@@ -223,7 +223,7 @@ meta-backups/                up to 5 older library copies
 packs/media-NNNNNN.pack      encrypted media (~1 GiB each; magic MVPK, entries MVPE)
 packs/thumbs-NNNNNN.pack     encrypted thumbnails, previews, derived data
 Files/                       only in a vault without encryption (version 4): ordinary files
-FORMAT.md                    format description;  .lock  one writer at a time
+FORMAT.md                    format description;  vault.lock  one writer at a time (was .lock up to build-115)
 ```
 - `version`: 1 = one file per object, 2 = packs, 3 = packs without a password, 4 = not encrypted.
 - One random 256-bit master key, wrapped by the password (Argon2id) and by a 24-word BIP-39 recovery key (HKDF).
@@ -332,6 +332,13 @@ How to record changes:
   build only after "go" (small bug fixes right away); ask questions directly; push once per finished batch.
 
 ### Recent changes
+- 2026-12-03 (Claude Code on the user's PC, asked by the user): **lock file renamed `.lock` -> `vault.lock`**
+  (OneDrive refuses files named `.lock`; two vaults in the user's OneDrive showed "can't sync"). `vault-core`
+  `LOCK_FILE` = `vault.lock`, `OLD_LOCK_FILE` = `.lock` still honoured: opening for writing refuses when an older
+  build holds `.lock` ("open in an older Media Vault"), a free `.lock` is removed; every library save checks it again,
+  so an older build that opens the vault later stops this one saving. Gap: an older build still opens a vault a new
+  build has open (it only knows `.lock`); the new build then refuses to save. 3 new tests in `vault_tests.rs`.
+  Rust not built on this PC: CI is the first compile.
 - 2026-11-27 (Claude Code on the user's PC, later): **reclaiming space reworked** (the user had 15 GB and 53 GB of
   "Space from deleted items"; the automatic reclaim only ran after deleting for good, so space left by replaced
   thumbnails/previews/3D data and by interrupted rewrites was never freed, and one deleted byte rewrote a whole 1 GB

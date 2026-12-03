@@ -24,7 +24,8 @@ meta-backups/             up to 5 previous versions of meta.db.enc (same format)
 packs/media-NNNNNN.pack   encrypted media files, many per pack (about 1 GiB each)
 packs/thumbs-NNNNNN.pack  encrypted thumbnails
 FORMAT.md                 this file
-.lock                     empty; prevents two programs writing at once
+vault.lock                empty; prevents two programs writing at once
+                          (older builds used ".lock"; still honoured, removed when free)
 ```
 
 Vaults made by the first version of the app (`"version": 1` in vault.json)

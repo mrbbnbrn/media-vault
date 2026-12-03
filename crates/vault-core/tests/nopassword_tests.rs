@@ -23,7 +23,7 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
                 continue;
             }
             let name = p.file_name().unwrap().to_string_lossy().into_owned();
-            if [HEADER_FILE, HEADER_BACKUP_FILE, "FORMAT.md", ".lock"].contains(&name.as_str()) {
+            if [HEADER_FILE, HEADER_BACKUP_FILE, "FORMAT.md", "vault.lock"].contains(&name.as_str()) {
                 continue;
             }
             out.insert(p.strip_prefix(root).unwrap().to_path_buf(), fs::read(&p).unwrap());

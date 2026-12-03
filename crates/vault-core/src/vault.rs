@@ -45,7 +45,12 @@ pub const BACKUP_DIR: &str = "meta-backups";
 pub const MEDIA_DIR: &str = "media";
 pub const THUMB_DIR: &str = "thumbs";
 pub const FORMAT_DOC_FILE: &str = "FORMAT.md";
-pub const LOCK_FILE: &str = ".lock";
+/// Locked while the vault is open for writing (one writer at a time). Empty.
+pub const LOCK_FILE: &str = "vault.lock";
+/// The lock file of older builds (up to build-115). OneDrive refuses this name,
+/// so it was renamed; it is still honoured: a vault an older build has open
+/// isn't opened (or saved) here, and a free one is removed.
+pub const OLD_LOCK_FILE: &str = ".lock";
 pub const DB_BACKUPS_KEPT: usize = 5;
 
 /// The database always uses this fixed object id.
@@ -536,12 +541,36 @@ impl Vault {
             .write(true)
             .open(self.root.join(LOCK_FILE))?;
         match f.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => {
+                return Err(Error::Invalid("this vault is already open in another window".into()));
+            }
+            Err(fs::TryLockError::Error(e)) => return Err(Error::Io(e)),
+        }
+        // Held while the old lock is checked, so no newer build can slip in.
+        self.check_old_lock()?;
+        self._lock = Some(f);
+        Ok(())
+    }
+
+    /// An older build (up to build-115) locks [`OLD_LOCK_FILE`] instead of
+    /// [`LOCK_FILE`]. Refuses when one holds it; removes it when it's free
+    /// (it is empty: only a lock, no data).
+    fn check_old_lock(&self) -> Result<()> {
+        let path = self.root.join(OLD_LOCK_FILE);
+        let f = match OpenOptions::new().write(true).open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(Error::Io(e)),
+        };
+        match f.try_lock() {
             Ok(()) => {
-                self._lock = Some(f);
+                // Removed while still locked, so an older build can't take it in between.
+                let _ = fs::remove_file(&path);
                 Ok(())
             }
             Err(fs::TryLockError::WouldBlock) => Err(Error::Invalid(
-                "this vault is already open in another window".into(),
+                "this vault is open in an older Media Vault: close it there first".into(),
             )),
             Err(fs::TryLockError::Error(e)) => Err(Error::Io(e)),
         }
@@ -1422,6 +1451,11 @@ impl Vault {
     /// can't be made is never left half-written, and doesn't stop the save.
     pub fn save_db_with(&self, sqlite_bytes: &[u8], min_gap: Option<std::time::Duration>) -> Result<()> {
         self.require_write()?;
+        // An older build that opened this vault after us only knows the old
+        // lock file: never save over its changes.
+        if self._lock.is_some() {
+            self.check_old_lock()?;
+        }
         // The database points into the packs, so they must be on disk first.
         self.packs.sync()?;
         let current = self.root.join(DB_FILE);

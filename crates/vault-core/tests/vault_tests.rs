@@ -159,6 +159,56 @@ fn only_one_writer_at_a_time() {
     assert!(Vault::unlock(&root, PW, Access::ReadWrite).is_ok());
 }
 
+/// What an older build (up to build-115) does: lock ".lock".
+fn old_build_lock(root: &Path) -> fs::File {
+    let f = fs::OpenOptions::new().create(true).truncate(false).write(true).open(root.join(".lock")).unwrap();
+    f.try_lock().unwrap();
+    f
+}
+
+#[test]
+fn lock_file_is_named_for_onedrive() {
+    let t = tempfile::tempdir().unwrap();
+    let (_v, _) = new_vault(t.path());
+    let root = t.path().join("v");
+    assert!(root.join("vault.lock").exists());
+    assert!(!root.join(".lock").exists());
+}
+
+#[test]
+fn vault_open_in_an_older_build_is_not_opened() {
+    let t = tempfile::tempdir().unwrap();
+    drop(new_vault(t.path()));
+    let root = t.path().join("v");
+    let old = old_build_lock(&root);
+    let err = Vault::unlock(&root, PW, Access::ReadWrite).err().unwrap();
+    assert!(err.to_string().contains("older Media Vault"), "{err}");
+    // Read-only is still allowed.
+    assert!(Vault::unlock(&root, PW, Access::ReadOnly).is_ok());
+    // Closed there: it opens here, and the free old lock file is removed.
+    drop(old);
+    let v = Vault::unlock(&root, PW, Access::ReadWrite).unwrap();
+    assert!(!root.join(".lock").exists());
+    drop(v);
+    // The new lock was let go, so it opens again.
+    assert!(Vault::unlock(&root, PW, Access::ReadWrite).is_ok());
+}
+
+#[test]
+fn older_build_opening_later_stops_saving_here() {
+    let t = tempfile::tempdir().unwrap();
+    let (v, _) = new_vault(t.path());
+    let root = t.path().join("v");
+    let bytes = db::serialize(&db::create_empty().unwrap()).unwrap();
+    v.save_db(&bytes).unwrap();
+    let old = old_build_lock(&root);
+    let err = v.save_db(&bytes).err().unwrap();
+    assert!(err.to_string().contains("older Media Vault"), "{err}");
+    drop(old);
+    v.save_db(&bytes).unwrap();
+    assert!(!root.join(".lock").exists());
+}
+
 // ---- encrypted objects -------------------------------------------------------
 
 #[test]
