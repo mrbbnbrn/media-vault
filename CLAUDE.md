@@ -338,7 +338,7 @@ How to record changes:
   build holds `.lock` ("open in an older Media Vault"), a free `.lock` is removed; every library save checks it again,
   so an older build that opens the vault later stops this one saving. Gap: an older build still opens a vault a new
   build has open (it only knows `.lock`); the new build then refuses to save. 3 new tests in `vault_tests.rs`.
-  Rust not built on this PC: CI is the first compile.
+  Commit `53e8e40`, **build-116** (CI passed, Linux + Windows).
 - 2026-11-27 (Claude Code on the user's PC, later): **reclaiming space reworked** (the user had 15 GB and 53 GB of
   "Space from deleted items"; the automatic reclaim only ran after deleting for good, so space left by replaced
   thumbnails/previews/3D data and by interrupted rewrites was never freed, and one deleted byte rewrote a whole 1 GB
