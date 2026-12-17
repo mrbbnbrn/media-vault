@@ -6,8 +6,8 @@ Depth Anything 3 source checked out next to it.
 
   python da3_export.py <model> <hf repo> <out dir>
 
-Writes <out dir>/model.onnx and <out dir>/export.json (what was made: the
-input sizes it takes, fp16 or fp32, and how close it is to PyTorch).
+Writes <out dir>/model.onnx (fp32) and <out dir>/export.json (what was made: the
+input sizes it takes, and how close it is to PyTorch).
 
 The network is wrapped so the ONNX model takes one picture (1 × 3 × H × W,
 ImageNet-normalised, H and W multiples of 14) and returns one "depth" map
@@ -17,11 +17,12 @@ code does (but with the maximum instead of a sampled quantile, so it exports).
 
 First it tries a model that takes any size (so the app's "High" detail can
 use 756 px); if that doesn't export, or doesn't match PyTorch at both sizes,
-it falls back to a model fixed at 518 × 518. Then it tries half precision
-(smaller, faster on graphics cards) and keeps it only if it still matches.
+it falls back to a model fixed at 518 × 518. DA3_FIXED=1: fixed straight away
+(what fp16_convert.py makes the half-precision pack from).
 """
 
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -153,6 +154,8 @@ def main():
     fp32 = OUT / "model-fp32.onnx"
     made = {"model": MODEL, "repo": REPO, "dynamic": False, "fp16": False}
     try:
+        if os.environ.get("DA3_FIXED") == "1":
+            raise RuntimeError("a fixed size was asked for")
         export(wrap, fp32, dynamic=True)
         score = check(fp32, wrap, [STANDARD, HIGH])
         print(f"any-size export: worst correlation {score:.5f}")
@@ -172,62 +175,7 @@ def main():
     sides = [STANDARD, HIGH] if made["dynamic"] else [STANDARD]
 
     final = OUT / "model.onnx"
-    half = OUT / "model-fp16.onnx"
-    import os
-
-    try:
-        # Half precision is smaller and faster on graphics cards, but the ONNX
-        # Runtime builds the app ships run it extremely slowly on the processor
-        # (the fallback when the graphics card can't), so it's off unless asked for.
-        if os.environ.get("DA3_FP16") != "1":
-            raise RuntimeError("half precision not asked for (DA3_FP16=1)")
-        import onnx
-        # ONNX Runtime's own converter (it handles the graph's existing Cast
-        # nodes, which onnxconverter-common turned into a broken model).
-        from onnxruntime.transformers.float16 import convert_float_to_float16
-
-        m = convert_float_to_float16(onnx.load(str(fp32)), keep_io_types=True,
-                                     op_block_list=["Resize", "ReduceMax", "Pow", "Sqrt", "ReduceMean", "Erf", "Softmax", "Range", "Sin", "Cos", "Floor", "Mod", "ConstantOfShape"])
-        # The converter can insert the same Cast twice (same input, same output
-        # name): keep the first, drop the identical copies; then make node names unique.
-        kept, outs = [], {}
-        for node in m.graph.node:
-            if node.op_type == "Cast":
-                to = next((a.i for a in node.attribute if a.name == "to"), None)
-                sig = (tuple(node.input), to)
-                key = tuple(node.output)
-                if outs.get(key) == sig:
-                    continue
-                outs[key] = sig
-            kept.append(node)
-        dropped = len(m.graph.node) - len(kept)
-        del m.graph.node[:]
-        m.graph.node.extend(kept)
-        seen = {}
-        for node in m.graph.node:
-            if node.name in seen:
-                seen[node.name] += 1
-                node.name = f"{node.name}_{seen[node.name]}"
-            else:
-                seen[node.name] = 0
-        print(f"half precision: dropped {dropped} duplicate casts")
-        onnx.save(m, str(half))
-        del m
-        s16 = check(half, wrap, sides)
-        print(f"half precision: worst correlation {s16:.5f}")
-        if s16 >= 0.99:
-            half.rename(final)
-            fp32.unlink()
-            made["fp16"] = True
-            made["fp16Correlation"] = s16
-        else:
-            half.unlink()
-    except Exception as e:  # noqa: BLE001
-        made["fp16Problem"] = f"{type(e).__name__}: {str(e)[:600]}"
-        half.unlink(missing_ok=True)
-        print(f"half precision not usable ({e}); keeping 32-bit")
-    if not final.exists():
-        fp32.rename(final)
+    fp32.rename(final)
     made["sizeBytes"] = final.stat().st_size
     made["sides"] = sides
     for f in folder.glob("LICENSE*"):

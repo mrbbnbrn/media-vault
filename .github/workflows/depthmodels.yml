@@ -7,6 +7,11 @@ name: depth models
 # and the licences. The "Fast" model stays the depth pack (depthpack.yml);
 # "Fast (half precision)" is built by depthhalf.yml (same tag).
 #
+# da3-mono-large-fp16 = Best in half precision (about half the memory,
+# quicker), for the graphics card only ("gpuOnly": true): made from the fp32
+# model and checked against it (.github/scripts/fp16_convert.py, correlation
+# >= 0.995). Its maps are saved under the full model's name ("savedAs").
+#
 # The model is converted here from the original PyTorch weights (Hugging Face)
 # and checked against PyTorch before it is packed (.github/scripts/da3_export.py).
 # Run by hand (Actions → depth models → Run workflow); never on a push.
@@ -16,11 +21,15 @@ on:
       model:
         description: Which model
         type: choice
-        options: [da3-mono-large]
+        options: [da3-mono-large, da3-mono-large-fp16]
         required: true
       tag:
         description: Release tag (default depth-models-<today>)
         required: false
+      runtime:
+        description: Put ONNX Runtime + DirectML in the zip (off = they come from MediaVault-runtime-windows.zip or another pack)
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -35,7 +44,7 @@ env:
 jobs:
   pack:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
 
@@ -45,6 +54,10 @@ jobs:
           case "${{ github.event.inputs.model }}" in
             da3-mono-large) echo "CFG=da3mono-large" >> "$GITHUB_ENV"; echo "HF=depth-anything/DA3MONO-LARGE" >> "$GITHUB_ENV"
                             echo "NAME=Best" >> "$GITHUB_ENV"; echo "TITLE=Depth Anything 3 Mono Large" >> "$GITHUB_ENV" ;;
+            # (Half precision is made from a model of one fixed size, the one the app sends.)
+            da3-mono-large-fp16) echo "CFG=da3mono-large" >> "$GITHUB_ENV"; echo "HF=depth-anything/DA3MONO-LARGE" >> "$GITHUB_ENV"
+                            echo "NAME=Best (half precision)" >> "$GITHUB_ENV"; echo "TITLE=Depth Anything 3 Mono Large (half precision)" >> "$GITHUB_ENV"
+                            echo "HALF=1" >> "$GITHUB_ENV"; echo "DA3_FIXED=1" >> "$GITHUB_ENV" ;;
             *) echo "unknown model"; exit 1 ;;
           esac
           echo "ID=${{ github.event.inputs.model }}" >> "$GITHUB_ENV"
@@ -79,6 +92,19 @@ jobs:
           if lic and lic not in ("apache-2.0",):
               raise SystemExit(f"weights licence is {lic}, not Apache-2.0")
           PY
+
+      - name: Half precision (its own converter, checked against the fp32 model)
+        if: env.HALF == '1'
+        run: |
+          set -euo pipefail
+          mkdir -p w
+          mv pack/model.onnx w/model-fp32.onnx
+          python -m venv half || { pip install virtualenv; python -m virtualenv half; }
+          half/bin/pip install --upgrade pip
+          half/bin/pip install numpy pillow scikit-image "onnx==1.23.2" "onnxconverter-common==1.16.0" "onnxruntime==$ORT_DML_VERSION"
+          half/bin/python .github/scripts/fp16_convert.py w/model-fp32.onnx pack/model.onnx --side 518 --keep32 ReduceMax,ReduceMean,Pow,Sqrt,Range,Sin,Cos,Floor,Mod,ConstantOfShape
+          rm w/model-fp32.onnx
+          ls -la pack
 
       - name: ONNX Runtime with DirectML (official NuGet packages, checked against nuget.org)
         run: |
@@ -115,6 +141,14 @@ jobs:
               "output": "depth", "patch": 14, "standardSide": 518, "highSide": 756 if dyn else 518,
               "mean": [0.485, 0.456, 0.406], "std": [0.229, 0.224, 0.225], "licence": "Apache-2.0",
           }
+          if os.environ.get("HALF") == "1":
+              # Graphics card only; its maps are the full model's, so they are saved as that one's.
+              manifest["gpuOnly"] = True
+              manifest["savedAs"] = os.environ["ID"].removesuffix("-fp16")
+              made["half"] = json.loads((p / "model.json").read_text())
+              made["sizeBytes"], made["fp16"] = made["half"]["sizeBytes"], True
+              (p / "model.json").unlink()
+              (p / "export.json").write_text(json.dumps(made, indent=2))
           (p / "depth.json").write_text(json.dumps(manifest, indent=2))
           print(json.dumps(manifest, indent=2))
           PY
@@ -128,6 +162,7 @@ jobs:
             echo "model.onnx   $TITLE by ByteDance Seed (https://github.com/ByteDance-Seed/Depth-Anything-3),"
             echo "    weights from https://huggingface.co/$HF under the Apache-2.0 licence, converted to ONNX"
             echo "    (one picture in, its depth out; camera and multi-view parts left out) from source commit $DA3_COMMIT."
+            [ "${HALF:-}" != 1 ] || echo "    Then converted to float16 (input and output kept float32) and checked against the fp32 model (CONVERSION.json)."
             echo "onnxruntime.dll   ONNX Runtime $ORT_DML_VERSION with DirectML (Microsoft, MIT licence)."
             echo "DirectML.dll      DirectML $DIRECTML_VERSION (Microsoft); redistributed under its licence below."
             echo
@@ -151,7 +186,8 @@ jobs:
           echo "TAG=$tag" >> "$GITHUB_ENV"
           printf '%s\n' "$tag" "$TITLE ($HF, source $DA3_COMMIT)" "onnxruntime-directml $ORT_DML_VERSION" "directml $DIRECTML_VERSION" > pack/VERSION.txt
           cp pack/export.json pack/CONVERSION.json && rm pack/export.json
-          (cd pack && sha256sum model.onnx *.dll > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          [ "${{ github.event.inputs.runtime }}" != "false" ] || rm -f pack/*.dll
+          (cd pack && sha256sum $(ls model.onnx *.dll 2>/dev/null) > SHA256SUMS.txt && cat SHA256SUMS.txt)
 
       - name: Zip and publish
         env:
@@ -163,7 +199,7 @@ jobs:
           zip_name="MediaVault-depth-$ID-windows.zip"
           (cd z && zip -qr -6 "../$zip_name" MediaVault)
           ls -la "$zip_name"
-          notes="Optional 3D-photo depth models (Depth Anything 3, Apache-2.0). Unzip into the same place as the app, then choose the model in Settings → 3D photos → Depth model. Fast = the depth pack (depth-2026-10-15); Best = depth-da3-mono-large."
+          notes="Optional 3D-photo depth models (Depth Anything 3, Apache-2.0). Unzip into the same place as the app, then choose the model in Settings → 3D photos → Depth model. Fast = the depth pack (depth-2026-10-15); Best = depth-da3-mono-large; Best (half precision) = depth-da3-mono-large-fp16 (graphics card only, about half the memory)."
           if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" "$zip_name" --clobber -R "$GITHUB_REPOSITORY"
           else

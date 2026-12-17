@@ -4,15 +4,21 @@ name: subject models
 # own downloads, MediaVault-subject-<id>-windows.zip, each unzipping to
 # MediaVault\tools\subject-<id>\ with model.onnx, subject.json (what the app
 # reads), ONNX Runtime + DirectML, and the licences:
-#   birefnet-lite = "Fast" (BiRefNet lite), birefnet = "Best" (BiRefNet).
+#   birefnet-lite = "Fast" (BiRefNet lite), birefnet = "Best" (BiRefNet);
+#   birefnet-lite-fp16, birefnet-fp16 = the same two in half precision.
 #
 # The model is converted here (fp32, 1024 x 1024) from the official PyTorch
 # weights (ZhengPeng7/BiRefNet_lite or ZhengPeng7/BiRefNet on Hugging Face,
 # pinned to a commit) and checked against the PyTorch model on several
 # pictures before it is packed (.github/scripts/birefnet_export.py: mask
 # correlation >= 0.995 and IoU >= 0.98 on every picture, else the job fails).
-# The weights' licence must be MIT. 32-bit only: half precision stalled the
-# shipped ONNX Runtime on the processor before.
+# The weights' licence must be MIT.
+#
+# Half precision (about half the memory, quicker) is for the graphics card only
+# ("gpuOnly": true; on the processor it stalls, so the app uses the full model
+# there). It is made from the fp32 model above and checked against it
+# (.github/scripts/fp16_convert.py: correlation >= 0.995, IoU >= 0.98). Its
+# outlines are the same, so they are saved under the full model's name ("savedAs").
 # Run by hand (Actions → subject models → Run workflow); never on a push.
 on:
   workflow_dispatch:
@@ -20,11 +26,15 @@ on:
       model:
         description: Which model
         type: choice
-        options: [birefnet-lite, birefnet]
+        options: [birefnet-lite, birefnet, birefnet-lite-fp16, birefnet-fp16]
         required: true
       tag:
         description: Release tag (default subject-models-<today>)
         required: false
+      runtime:
+        description: Put ONNX Runtime + DirectML in the zip (off = they come from MediaVault-runtime-windows.zip or another pack)
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -38,7 +48,7 @@ env:
 jobs:
   pack:
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 300
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -51,9 +61,13 @@ jobs:
           case "${{ github.event.inputs.model }}" in
             birefnet-lite) echo "NAME=Fast" >> "$GITHUB_ENV"; echo "TITLE=BiRefNet lite" >> "$GITHUB_ENV" ;;
             birefnet)      echo "NAME=Best" >> "$GITHUB_ENV"; echo "TITLE=BiRefNet" >> "$GITHUB_ENV" ;;
+            birefnet-lite-fp16) echo "NAME=Fast (half precision)" >> "$GITHUB_ENV"; echo "TITLE=BiRefNet lite (half precision)" >> "$GITHUB_ENV"; echo "HALF=1" >> "$GITHUB_ENV" ;;
+            birefnet-fp16)      echo "NAME=Best (half precision)" >> "$GITHUB_ENV"; echo "TITLE=BiRefNet (half precision)" >> "$GITHUB_ENV"; echo "HALF=1" >> "$GITHUB_ENV" ;;
             *) echo "unknown model"; exit 1 ;;
           esac
-          echo "ID=${{ github.event.inputs.model }}" >> "$GITHUB_ENV"
+          ID="${{ github.event.inputs.model }}"
+          echo "ID=$ID" >> "$GITHUB_ENV"
+          echo "BASE=${ID%-fp16}" >> "$GITHUB_ENV"
 
       - name: BiRefNet licence and the tools to convert the model
         run: |
@@ -70,7 +84,7 @@ jobs:
       - name: Convert and check against PyTorch
         run: |
           set -euo pipefail
-          python .github/scripts/birefnet_export.py "$ID" pack
+          python .github/scripts/birefnet_export.py "$BASE" pack
           ls -la pack
           # The weights' own licence (their model card) must be MIT.
           python - <<'PY'
@@ -84,6 +98,19 @@ jobs:
           if lic != "mit":
               raise SystemExit(f"the weights' licence is {lic or 'not stated'}, not MIT")
           PY
+
+      - name: Half precision (its own converter, checked against the fp32 model)
+        if: env.HALF == '1'
+        run: |
+          set -euo pipefail
+          mkdir -p w
+          mv pack/model.onnx w/model-fp32.onnx
+          python -m venv half || { pip install virtualenv; python -m virtualenv half; }
+          half/bin/pip install --upgrade pip
+          half/bin/pip install numpy pillow scikit-image "onnx==1.23.2" "onnxconverter-common==1.16.0" "onnxruntime==$ORT_DML_VERSION"
+          half/bin/python .github/scripts/fp16_convert.py w/model-fp32.onnx pack/model.onnx --side 1024 --mask
+          rm w/model-fp32.onnx
+          ls -la pack
 
       - name: ONNX Runtime with DirectML (official NuGet packages, checked against nuget.org)
         run: |
@@ -119,6 +146,14 @@ jobs:
               "side": made["side"], "mean": [0.485, 0.456, 0.406], "std": [0.229, 0.224, 0.225],
               "licence": "MIT", "output": made["output"],
           }
+          if os.environ.get("HALF") == "1":
+              # Graphics card only; its outlines are the full model's, so they are saved as that one's.
+              manifest["gpuOnly"] = True
+              manifest["savedAs"] = os.environ["BASE"]
+              made["half"] = json.loads((p / "model.json").read_text())
+              made["sizeBytes"], made["sha256"], made["fp16"] = made["half"]["sizeBytes"], made["half"]["sha256"], True
+              (p / "model.json").unlink()
+              (p / "export.json").write_text(json.dumps(made, indent=2))
           (p / "subject.json").write_text(json.dumps(manifest, indent=2))
           print(json.dumps(manifest, indent=2))
           PY
@@ -134,6 +169,7 @@ jobs:
             echo "    Weights from https://huggingface.co/$HF (commit $HF_REV) under the MIT licence, converted to"
             echo "    ONNX (fp32, 1024 x 1024 in, the finest mask out) and checked against the PyTorch model"
             echo "    (worst mask correlation $WORST_CORR, worst IoU $WORST_IOU; details in CONVERSION.json)."
+            [ "${HALF:-}" != 1 ] || echo "    Then converted to float16 (input and output kept float32) and checked against the fp32 model."
             echo "onnxruntime.dll   ONNX Runtime $ORT_DML_VERSION with DirectML (Microsoft, MIT licence)."
             echo "DirectML.dll      DirectML $DIRECTML_VERSION (Microsoft); redistributed under its licence below."
             echo
@@ -149,7 +185,8 @@ jobs:
             "" \
             "Unzip into the same place as the app: this adds MediaVault\\tools\\subject-$ID." \
             "Then choose it in View > 3D photo settings (in the viewer) or Settings > AI & 3D." \
-            "With nothing chosen, Best is used when it's there, else Fast." \
+            "With nothing chosen, Best is used when it's there, else Fast (in half precision where the graphics card can run it)." \
+            "A half-precision model is for graphics cards only: keep the full one installed too." \
             "" \
             "Everything runs offline, on the graphics card (DirectML) when it can, otherwise on the processor." \
             "Nothing decrypted is ever written to disk." > pack/README.txt
@@ -158,7 +195,8 @@ jobs:
           echo "TAG=$tag" >> "$GITHUB_ENV"
           printf '%s\n' "$tag" "$TITLE ($HF@$HF_REV, licence from BiRefNet source $BIREFNET_COMMIT)" "onnxruntime-directml $ORT_DML_VERSION" "directml $DIRECTML_VERSION" > pack/VERSION.txt
           cp pack/export.json pack/CONVERSION.json && rm pack/export.json
-          (cd pack && sha256sum model.onnx *.dll subject.json > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          [ "${{ github.event.inputs.runtime }}" != "false" ] || rm -f pack/*.dll
+          (cd pack && sha256sum $(ls model.onnx *.dll subject.json 2>/dev/null) > SHA256SUMS.txt && cat SHA256SUMS.txt)
 
       - name: Zip and publish
         env:
@@ -170,7 +208,7 @@ jobs:
           zip_name="MediaVault-subject-$ID-windows.zip"
           (cd z && zip -qr -6 "../$zip_name" MediaVault)
           ls -la "$zip_name"
-          notes="Optional subject outline models (BiRefNet, MIT). Unzip into the same place as the app, then choose the model in View ▾ → 3D photo settings or Settings → AI & 3D. Fast = subject-birefnet-lite; Best = subject-birefnet."
+          notes="Optional subject outline models (BiRefNet, MIT). Unzip into the same place as the app, then choose the model in View ▾ → 3D photo settings or Settings → AI & 3D. Fast = subject-birefnet-lite; Best = subject-birefnet; the -fp16 ones are the same in half precision (graphics card only, about half the memory)."
           if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" "$zip_name" --clobber -R "$GITHUB_REPOSITORY"
           else
