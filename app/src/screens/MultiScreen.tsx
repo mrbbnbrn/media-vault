@@ -41,7 +41,7 @@ import { favouriteWithUndo, weightWithUndo } from '../vieweractions';
 import { isRedoKey, pushUndo, redoLast, redoText, undoLast } from '../undo';
 import { freeEntry, freeSnapshot, restoreFree, setFreeLayouts, type FreeSnapshot } from '../customLayouts';
 import { onVaultClosed } from '../vaultclosed';
-import { hasSource, keepSetup, lastSetup, rememberSetup, sourceOf } from '../multiscreenmemory';
+import { hasSource, keepSetup, lastSetup, rememberSetup, sourceOf, withPicks } from '../multiscreenmemory';
 import type { LibView } from './Library';
 import { LayoutEditor, MyLayoutsMenu, useFreeLayouts, type EditTarget } from '../components/LayoutEditor';
 
@@ -258,6 +258,8 @@ export function MultiScreen({ nav, onBack, vault, from }: { nav: Nav; onBack: ()
   const def = layoutDef(isWall ? '4' : layout);
   const n = isWall ? 0 : def.count;
 
+  /** Chosen by hand since it opened (counts until the last set-up is back). */
+  const early = useRef<{ layout?: string; all?: boolean }>({});
   /** Deleted while watching one wall tile alone: they leave the wall when it shows again (the player there keeps its place meanwhile). */
   const wallGone = useRef(new Set<string>());
   useEffect(() => {
@@ -280,10 +282,14 @@ export function MultiScreen({ nav, onBack, vault, from }: { nav: Nav; onBack: ()
       setCameFrom(start);
       if (!was) {
         // First time since the vault was opened: as it was last time, else with what you came from.
-        const last = await lastSetup(list);
+        const kept = await lastSetup(list);
         if (!live) return;
-        if (last) await loadLayout({ id: null, name: 'last', settings: last });
-        if (start && !(last && hasSource(last))) await assign(last && isWallLayout(last.layout ?? '') ? 'wall' : 0, start);
+        // What you chose while that was read stays: a layout, what a panel plays, or a whole saved layout.
+        const { layout: mine, all } = early.current;
+        const picks = new Map(asked.current);
+        const last = kept && !all ? withPicks(kept, mine, picks) : null;
+        if (last) await loadLayout({ id: null, name: 'last', settings: last }, false);
+        if (start && !all && !picks.size && !(last && hasSource(last))) await assign(last && isWallLayout(last.layout ?? '') ? 'wall' : 0, start);
       }
       if (live) setRestored(true);
     })().catch(() => {}); // (couldn't be read: what is kept stays as it is)
@@ -412,7 +418,8 @@ export function MultiScreen({ nav, onBack, vault, from }: { nav: Nav; onBack: ()
     }
   };
 
-  const changeLayout = (id: string) => {
+  const changeLayout = (id: string, byHand = true) => {
+    if (byHand) early.current.layout = id;
     if (solo != null) exitSolo();
     closeWallSolo();
     setLayout(id);
@@ -507,7 +514,8 @@ export function MultiScreen({ nav, onBack, vault, from }: { nav: Nav; onBack: ()
     setLayouts(await api.listNamed<LayoutSettings>('layout'));
   };
   /** Puts it on the screen; done once every panel has what it shows. */
-  const loadLayout = async (l: Named<LayoutSettings>) => {
+  const loadLayout = async (l: Named<LayoutSettings>, byHand = true) => {
+    if (byHand) early.current.all = true;
     const filling: Promise<void>[] = [];
     asked.current.clear();
     const s = l.settings;
@@ -515,7 +523,7 @@ export function MultiScreen({ nav, onBack, vault, from }: { nav: Nav; onBack: ()
     const count = isWallLayout(id) ? 0 : layoutDef(id).count;
     const fresh = Array.from({ length: MAX_PANELS }, (_, i) => blank(normalize(s.panels?.[i]?.settings)));
     setPanels(fresh);
-    changeLayout(id);
+    changeLayout(id, false);
     setMaster(typeof s.master === 'number' ? s.master : 0.8);
     (s.panels ?? []).slice(0, count).forEach((p, i) => p.source && filling.push(assign(i, p.source)));
     if (s.wall) {
@@ -780,7 +788,7 @@ export function MultiScreen({ nav, onBack, vault, from }: { nav: Nav; onBack: ()
             <button type="button" className={`btn btn-sm${isBreathe ? ' accent-soft' : ''}`} onClick={() => changeLayout('breathe')}
               title="A calm slideshow that slowly breathes — and can beat like a heart to your music">Breathe</button>
           )}
-          {vault && <GridModeButtons current={layout} onPick={changeLayout} />}
+          {vault && <GridModeButtons current={layout} onPick={(id) => changeLayout(id)} />}
           <button type="button" className="btn btn-sm" onClick={() => openEditor()} title="Draw your own layout from boxes">Edit layout</button>
           {gridMode ? (
             <GridModeBar mode={gridMode} s={grids} set={setGrids} source={<Dropdown label={`Source: ${sourceLabel(wall.source)} ▾`} items={pickMenu('wall')} />} />

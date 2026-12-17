@@ -23,11 +23,22 @@ let asked: Record<string, unknown>[];
 let fails: Set<string>;
 /** Answers about items that are held back (null: they come at once). */
 let held: (() => void)[] | null;
+/** What happens while the last set-up is being read. */
+let slow: (() => unknown) | null = null;
 const preview = mock.call;
 mock.call = (async (cmd: string, a: Record<string, unknown>) => {
   if (fails.has(cmd)) throw 'the drive is gone';
   switch (cmd) {
-    case 'ui_get': return ui.get(a.key as string) ?? null;
+    case 'ui_get': {
+      const f = slow;
+      slow = null;
+      if (f) {
+        await sleep(60);
+        await f();
+        await sleep(60);
+      }
+      return ui.get(a.key as string) ?? null;
+    }
     case 'ui_set': return void ui.set(a.key as string, a.value as string);
     case 'library_folders': return structuredClone(folders);
     case 'query_items': {
@@ -101,6 +112,27 @@ describe('Multi-screen', () => {
     expect([s.layout, s.master, s.panels.length]).toEqual(['2', 0.35, 2]);
     expect(s.panels[0]).toMatchObject({ source: folderSource(1, 'Alpha 2026'), settings: { speed: 0.5 } });
     expect(s.panels[1].source).toEqual({ t: 'favourites' });
+  });
+
+  it('what was chosen before the last set-up came back stays, the rest comes back', async () => {
+    ui.set('multiscreen', JSON.stringify(SETTINGS));
+    slow = () => dropNow(['C:\\x.jpg'], 'player:0');
+    await open();
+    await leave();
+    const s = kept();
+    expect(s.panels.map((p: any) => p.source?.t)).toEqual(['local', 'favourites']);
+    expect([s.panels[0].settings.speed, s.master]).toEqual([0.5, 0.35]);
+  });
+
+  it('a layout chosen before the last set-up came back stays, with what the panels played', async () => {
+    ui.set('multiscreen', JSON.stringify(SETTINGS));
+    slow = async () => {
+      page.doc.querySelectorAll('button').find((b: any) => b.title?.startsWith('Wall') || b.textContent.trim() === 'Wall')!.dispatchEvent(event('click'));
+      await sleep(20);
+    };
+    await open();
+    await leave();
+    expect([kept().layout, kept().panels[0].source]).toEqual(['wall', folderSource(1, 'Alpha')]);
   });
 
   it('a folder that is gone leaves its panel empty', async () => {
