@@ -8,7 +8,7 @@ export const TRY_AGAIN_MS = 60_000;
 
 export class Failures {
   private at = new Map<string, number>();
-  constructor(private now: () => number = Date.now) {}
+  constructor(private now: () => number = () => Date.now()) {}
 
   note(key: string) {
     this.at.set(key, this.now());
