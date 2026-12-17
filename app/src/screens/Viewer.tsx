@@ -67,6 +67,8 @@ export function Viewer(props: {
   /** Back to the library; `last` = the item that was showing; `close`: what to shrink back into its tile (null: no animation). */
   onBack: (last: PlayItem | null, close: ViewerClose | null) => void;
   onShowFolder?: (item: PlayItem) => void;
+  /** Each item it shows (the river and the museum look at those again when it closes). */
+  onSeen?: (item: PlayItem) => void;
   /** Everything of a person (their person folder id), from a face box. */
   onShowPerson?: (folderId: number) => void;
   onOpenPerson?: (folderId: number) => void;
@@ -363,7 +365,7 @@ export function Viewer(props: {
         onShowPerson={props.onShowPerson}
         onOpenPerson={props.onOpenPerson}
         person={props.person}
-        onCurrent={(it) => { current.current = it; }}
+        onCurrent={(it) => { current.current = it; if (it) props.onSeen?.(it); }}
         onClose={() => (clean ? toggleClean() : back())}
         subtitle={(it) => it.itemId != null && props.onShowFolder ? (
           <button type="button" className="link p-folder" title="Show this item in its folder" onClick={() => props.onShowFolder?.(it)}>

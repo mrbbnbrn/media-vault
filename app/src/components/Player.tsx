@@ -1948,7 +1948,7 @@ export function Player(props: PlayerProps) {
     if (!menu || item?.itemId == null) return;
     let live = true;
     // Left out: what the viewer does itself (open, slideshow, favourite, weight) and what would leave it.
-    libraryItemMenu(item.itemId, ['open', 'play', 'showFolder', 'fav', 'weight', 'delete', 'similar', 'why', 'museum', 'speed', 'duel'])
+    libraryItemMenu(item.itemId, ['open', 'play', 'showFolder', 'fav', 'weight', 'delete', 'similar', 'why', 'museum', 'river', 'speed', 'duel'])
       .then((m) => live && setLibMenu(m));
     return () => {
       live = false;

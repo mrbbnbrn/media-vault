@@ -33,7 +33,7 @@ import type { WhyQuery } from '../components/WhyHere';
 import { FOLDER_SORTS, placeIds, sortFolders, sortPinned, sortSteady, sortTree, updateSnap, type FolderSort, type SortSnap } from '../foldersort';
 import { useFolderPrefs } from '../folderprefs';
 import { MuseumHost, museumOpen, openFolderMuseum, openMuseum } from '../components/museum/launch';
-import { openFolderRiver, openVaultRiver, RiverHost, RiverIcon, riverOpen } from '../components/river/launch';
+import { openFolderRiver, openRiver, openVaultRiver, RiverHost, RiverIcon, riverOpen } from '../components/river/launch';
 import { copyOut, readPaste, savePastedPicture } from '../winclip';
 import { maybeDragOut, lastDragOutError } from '../dragout';
 import { openRect, revealInGrid, setLibraryReveal, sourceElement, visibleRect } from '../viewerflip';
@@ -1360,6 +1360,9 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
     setView({ kind: 'folder', id: it.folderId });
     showItem(it.id);
   };
+  /** From the river's and the museum's viewer: everything of this person, here or in a new tab. */
+  const everythingOf = (person: number) => setView({ kind: 'search', tags: [], names: [], people: [person] });
+  const openPersonTab = (person: number) => tabs?.open({ kind: 'search', tags: [], names: [], people: [person] });
   /** Shift + middle-click a folder: play it as a slideshow. */
   const playFolder = async (f: FolderCard) => {
     const list = await api.queryItems({ folder: f.id, recursive: true });
@@ -2245,6 +2248,8 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
       oneFolder && { id: 'slots', group: 'More ways to play', label: 'Slot machine', hint: 'feeling lucky?', bar: true, title: 'Spin three reels of pictures from this folder', run: () => setDialog({ t: 'slots', folder: oneFolder }) },
       !keptOnly && { id: 'museum', group: 'More ways to play', label: 'Walk through as a museum', hint: '3D', bar: true, title: 'A 3D gallery of these pictures',
         run: onAll((list) => openMuseum(oneFolder ? oneFolder.name : one ? one.name : 'Selection', list, (text) => setNote({ text, at: 0 }))) },
+      !keptOnly && { id: 'river', group: 'More ways to play', label: 'Discovery river', hint: 'drift through them', bar: true, title: 'These pictures and videos float past in a slow river',
+        run: onAll((list) => openRiver(oneFolder ? oneFolder.name : one ? one.name : 'Selection', 'Discovery river', list, (text) => setNote({ text, at: 0 }))) },
       { id: 'share', group: 'Share and export', label: 'Share as encrypted .7z…', barLabel: 'Share as .7z…', title: 'A password-protected archive', sepBefore: true, bar: true,
         run: () => setDialog({ t: 'share', ids, folders: fs.map((f) => f.id), what }) },
       { id: 'export', group: 'Share and export', label: 'Export decrypted…', barLabel: 'Export…', icon: <ExportIcon />, title: 'Write unencrypted copies to a folder', bar: true,
@@ -2935,6 +2940,13 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
                       <SheetIcon /> Contact sheet
                     </button>
                   )}
+                  {/* A search, a tag, Favourites… (folders have it in their right-click menu). */}
+                  {shown.length > 0 && view.kind !== 'folder' && (
+                    <button type="button" className="btn btn-sm" title="Discovery river: everything shown here floats past" aria-label="Discovery river of everything shown here"
+                      onClick={() => openRiver(viewTitle(view, folder), 'Discovery river', shown, (text) => setNote({ text, at: 0 }))}>
+                      <RiverIcon /> River
+                    </button>
+                  )}
                   {/* Sort, what to show, layout and size in one menu. */}
                   <Dropdown label="View ▾" title={`${timeline ? (sort === 'oldest' ? 'Oldest first' : 'Newest first') : SORTS.find((x) => x.id === sort)?.label} · ${KINDS.find((x) => x.id === kind)?.label} · ${faceWall ? 'face wall' : scrollMode ? 'scroll' : shape ? 'true shape' : 'tiles'}${!scrollMode && !faceWall ? ` · ${cols} per row` : ''}`}
                     items={() => [
@@ -3377,9 +3389,9 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
           onPlay={(list, title) => { setDialog(null); playList(list, true, undefined, title); }} />
       )}
       {dialog?.t === 'why' && <WhyHere item={dialog.item} query={dialog.query} kind={kind} onClose={() => setDialog(null)} />}
-      <MuseumHost nav={nav} view={view} />
+      <MuseumHost nav={nav} view={view} onShowFolder={showInFolder} onShowPerson={everythingOf} onOpenPerson={tabs ? openPersonTab : undefined} />
       <FaceToolsHost nav={nav} onChanged={() => { void reload({ quiet: true }); nav.refresh().catch(() => {}); }} />
-      <RiverHost nav={nav} />
+      <RiverHost nav={nav} onShowFolder={showInFolder} onShowPerson={everythingOf} onOpenPerson={tabs ? openPersonTab : undefined} />
       {dialog?.t === 'share' && <ShareDialog ids={dialog.ids} folders={dialog.folders} what={dialog.what} onClose={() => setDialog(null)} />}
       {dialog?.t === 'convert' && (
         <ConvertDialog items={dialog.items} target={dialog.target} onClose={() => setDialog(null)} onDone={() => { kickThumbnails(); reloadCalmly(); }} />
