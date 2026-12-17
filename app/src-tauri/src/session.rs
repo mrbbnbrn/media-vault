@@ -467,6 +467,15 @@ impl Session {
         self.retired.lock().unwrap_or_else(|e| e.into_inner()).push((kind, id));
     }
 
+    /// These stay after all (a library that lists them is being put back).
+    /// Returns those that were waiting to go.
+    pub fn keep_waiting(&self, listed: &std::collections::HashSet<vault_core::ObjectId>) -> Vec<(vault_core::ObjectKind, vault_core::ObjectId)> {
+        let mut waiting = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+        let (stay, go) = waiting.drain(..).partition(|(_, id)| listed.contains(id));
+        *waiting = go;
+        stay
+    }
+
     /// Save right away in the background (changes made while it runs are
     /// picked up by the next save). Several requests at once make one save.
     pub fn save_soon(self: &std::sync::Arc<Self>) {

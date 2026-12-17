@@ -134,6 +134,14 @@ pub fn restore(s: &Session, name: &str) -> Result<(), String> {
     // 1. What the backup lists: where it is now, or still is although it was deleted since.
     let packs = s.vault().packs();
     let mut listed = stored_files(&back)?;
+    // None of it goes with the save below; should this fail, it waits again.
+    struct Waiting<'a>(&'a Session, Vec<(ObjectKind, ObjectId)>);
+    impl Drop for Waiting<'_> {
+        fn drop(&mut self) {
+            self.1.drain(..).for_each(|(kind, id)| self.0.delete_after_save(kind, id));
+        }
+    }
+    let mut waiting = Waiting(s, s.keep_waiting(&listed.iter().map(|(_, id)| *id).collect()));
     // (Ordinary files, in a vault without encryption, aren't in the packs.)
     listed.retain(|(kind, id)| *kind != ObjectKind::Media || s.vault().media_file(id).is_none());
     let hints: Places = db::load_index(&back).map_err(friendly)?.into_iter().collect();
@@ -164,6 +172,7 @@ pub fn restore(s: &Session, name: &str) -> Result<(), String> {
     had_items.extend(crate::rotate::retired(&lib)?.media.iter().filter_map(|x| ObjectId::from_hex(x).ok()));
     // 4. Saved without a gap. After this nothing can fail any more.
     s.vault().save_db_with(&back_bytes, None).map_err(|err| format!("Couldn't put the backup back: {}", friendly(err)))?;
+    waiting.1.clear();
     // 5. The open library is the backup from now on (the old one is closed by dropping it).
     packs.take_back(&listed, &found);
     s.vault().hold_backups(held);
@@ -220,6 +229,29 @@ mod tests {
 
     fn names(s: &Session) -> Vec<String> {
         s.db().prepare("SELECT name FROM folders ORDER BY name").unwrap().query_map([], |r| r.get(0)).unwrap().flatten().collect()
+    }
+
+    /// A vault without encryption: what is deleted there can't be found again.
+    #[test]
+    fn what_waits_to_be_deleted_stays_when_the_backup_lists_it() {
+        let t = tempfile::tempdir().unwrap();
+        let s = session::create_plain(t.path().to_str().unwrap(), "V", vault_core::KdfParams::TEST_ONLY).unwrap();
+        let id = import::add_bytes(&s, None, "a.jpg", &[7; 5000]).unwrap();
+        let object: String = s.db().query_row("SELECT object_id FROM media", [], |r| r.get(0)).unwrap();
+        s.save().unwrap();
+        let ms = s.vault().back_up_now().unwrap();
+        let in_the_way = s.vault().root().join("meta.db.enc.tmp");
+        std::fs::create_dir(&in_the_way).unwrap();
+        library::trash_items(&s.db(), &[id]).unwrap();
+        assert!(crate::cmd_library::delete_for_good(&s, library::empty_trash).is_err());
+        let name = list(&s).unwrap().into_iter().find(|b| b.at_ms == ms).unwrap().name;
+        assert!(restore(&s, &name).is_err());
+        let object = ObjectId::from_hex(&object).unwrap();
+        assert!(s.is_retired(&object), "it waits again");
+        std::fs::remove_dir(&in_the_way).unwrap();
+        restore(&s, &name).unwrap();
+        s.save().unwrap();
+        assert_eq!(s.vault().read_object(ObjectKind::Media, &object).unwrap()[..], [7u8; 5000][..]);
     }
 
     #[test]
