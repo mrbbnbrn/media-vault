@@ -1,5 +1,5 @@
 import { MessageStack } from './components/Messages';
-import { say } from './messages';
+import { dropVaultMessages, say } from './messages';
 import { watchWindowErrors } from './diagwatch';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -266,6 +266,7 @@ export function App() {
       clearJobs();
       clearTasks();
       clearTransfer();
+      dropVaultMessages();
       setToast(reason === 'manual' && !hadPassword.current ? 'Vault closed.' : LOCK_MESSAGES[reason] ?? 'Vault locked.');
       refresh().catch(() => {});
     });
