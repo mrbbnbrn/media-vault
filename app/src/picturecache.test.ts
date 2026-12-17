@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { budgetBytes, displayScale, Lru } from './picturecache';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { bigEnough, budgetBytes, displayScale, forgetPictures, fullPicture, holdPicture, loadPicture, Lru, type Picture, type ShownBox } from './picturecache';
 
 const MB = 1024 * 1024;
 
@@ -68,16 +68,35 @@ describe('decoded picture cache', () => {
     expect(gone).toEqual(['a', 'b']);
   });
 
-  it('decodes big pictures at screen size only', () => {
-    // A 50-megapixel photo on a 2560×1440 screen: about 30% of it.
-    const k = displayScale({ w: 8660, h: 5773 }, { w: 2560, h: 1440 })!;
-    expect(k).toBeCloseTo(0.2956, 3);
-    // Small (or barely bigger) pictures: as they are.
-    expect(displayScale({ w: 1600, h: 1200 }, { w: 1920, h: 1080 })).toBeNull();
-    expect(displayScale({ w: 2200, h: 1300 }, { w: 1920, h: 1080 })).toBeNull();
-    expect(displayScale(null, { w: 1920, h: 1080 })).toBeNull();
-    // A wide panorama is decoded tall enough to fill the screen's height.
-    expect(displayScale({ w: 20000, h: 2000 }, { w: 1920, h: 1080 })).toBeCloseTo(0.54, 3);
+  it('decodes big pictures at about the size they are shown at', () => {
+    const screen: ShownBox = { w: 2560, h: 1440, fit: 'contain' };
+    const width = (size: { w: number; h: number }, box: ShownBox) => Math.round(size.w * (displayScale(size, box) ?? 1));
+    // A portrait photo fits 1080 px wide: 1350 with the headroom, not the 2560 that would fill the screen.
+    expect(width({ w: 3024, h: 4032 }, screen)).toBe(1350);
+    // One of nine panels needs a third of that.
+    expect(width({ w: 3024, h: 4032 }, { w: 853, h: 480, fit: 'contain' })).toBe(450);
+    // "Fill": what fills it (2560 of 6000).
+    expect(width({ w: 6000, h: 8000 }, { ...screen, fit: 'cover' })).toBe(2560);
+    // Turned on its side, it fits like a landscape one.
+    expect(width({ w: 3024, h: 4032 }, { ...screen, turned: true })).toBe(1800);
+    // Never more than filling the box takes.
+    expect(width({ w: 8000, h: 4500 }, screen)).toBe(2560);
+    // Small (or barely bigger) pictures, and unknown sizes: as they are.
+    expect(displayScale({ w: 1600, h: 1200 }, screen)).toBeNull();
+    expect(displayScale({ w: 2800, h: 1600 }, screen)).toBeNull();
+    expect(displayScale(null, screen)).toBeNull();
+  });
+
+  it('what was decoded for a box is big enough for it, in every fit', () => {
+    for (const fit of ['contain', 'cover', 'original'] as const) {
+      for (const turned of [false, true]) {
+        for (const natural of [{ w: 8660, h: 5773 }, { w: 3024, h: 4032 }, { w: 20000, h: 2000 }, { w: 500, h: 9000 }]) {
+          const box: ShownBox = { w: 1707, h: 961, fit, turned };
+          const k = displayScale(natural, box);
+          if (k != null) expect(bigEnough({ bmp: { width: Math.round(natural.w * k) }, natural, full: false }, box)).toBe(true);
+        }
+      }
+    }
   });
 
   it('budget: an eighth of memory, between 256 MB and 1 GB', () => {
@@ -100,5 +119,84 @@ describe('forgetting while a picture is on screen', () => {
     expect(c.has('a')).toBe(false);
     c.unhold('a');
     expect(gone).toEqual(['B', 'A']);
+  });
+});
+
+// ---- two windows with the same picture ------------------------------------------------------
+
+describe('sharing decoded pictures', () => {
+  const size = { w: 4000, h: 3000 };
+  const panel: ShownBox = { w: 400, h: 300, fit: 'contain' };
+  const screen: ShownBox = { w: 2000, h: 1500, fit: 'contain' };
+  /** Every bitmap made, and how often each was closed. */
+  let made: { width: number; height: number; closed: number; close: () => void }[] = [];
+  const engine = (real = size) => {
+    made = [];
+    vi.stubGlobal('fetch', async () => ({ ok: true, arrayBuffer: async () => new ArrayBuffer(8) }));
+    vi.stubGlobal('createImageBitmap', async (_b: Blob, o?: { resizeWidth?: number }) => {
+      const width = o?.resizeWidth ?? real.w;
+      const b = { width, height: Math.round((width * real.h) / real.w), closed: 0, close: () => void (b.closed += 1) };
+      made.push(b);
+      return b;
+    });
+  };
+  afterEach(() => {
+    forgetPictures();
+    vi.unstubAllGlobals();
+  });
+
+  it('forgotten while two wait for it: neither closes it under the other', async () => {
+    engine();
+    const letGo = [holdPicture('a'), holdPicture('a')];
+    const both = [loadPicture('a', 'image', size, panel), loadPicture('a', 'image', size, panel)];
+    forgetPictures(); // (a saved rotation elsewhere, just then)
+    const [x, y] = (await Promise.all(both)) as Picture[];
+    expect(x.bmp).toBe(y.bmp);
+    letGo[0]();
+    expect(made[0].closed).toBe(0);
+    letGo[1]();
+    expect(made.map((b) => b.closed)).toEqual([1]);
+  });
+
+  it("a panel's small copy is not enough for the whole screen, and stays while the panel draws it", async () => {
+    engine();
+    const panelDone = holdPicture('a');
+    const small = (await loadPicture('a', 'image', size, panel)) as Picture;
+    expect(small.bmp.width).toBe(400);
+    const viewerDone = holdPicture('a');
+    const big = (await loadPicture('a', 'image', size, screen)) as Picture;
+    expect(big.bmp.width).toBe(2000); // (4:3 in a 4:3 box: filling it takes no more)
+    expect(made.map((b) => b.closed)).toEqual([0, 0]);
+    // The big one does for the panel too.
+    expect(await loadPicture('a', 'image', size, panel)).toBe(big);
+    viewerDone();
+    expect(made[0].closed).toBe(0);
+    panelDone();
+    expect(made.map((b) => b.closed)).toEqual([1, 0]);
+  });
+
+  it('asked for by a small and a big window at once: the big one gets enough', async () => {
+    engine();
+    const [, big] = (await Promise.all([loadPicture('a', 'image', size, panel), loadPicture('a', 'image', size, screen)])) as Picture[];
+    expect(bigEnough(big, screen)).toBe(true);
+  });
+
+  it('a size given the wrong way round still comes out sharp', async () => {
+    engine({ w: 8000, h: 3000 });
+    const p = (await loadPicture('a', 'image', { w: 3000, h: 8000 }, screen)) as Picture;
+    expect(p.natural).toEqual({ w: 8000, h: 3000 });
+    expect(bigEnough(p, screen)).toBe(true);
+  });
+
+  it('the whole picture can be asked for again after it failed once', async () => {
+    engine();
+    const p = (await loadPicture('a', 'image', size, panel)) as Picture;
+    const decode = globalThis.createImageBitmap;
+    vi.stubGlobal('createImageBitmap', async () => {
+      throw new Error('no memory');
+    });
+    await expect(fullPicture(p)).rejects.toThrow('no memory');
+    vi.stubGlobal('createImageBitmap', decode);
+    expect((await fullPicture(p))?.width).toBe(4000);
   });
 });

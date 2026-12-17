@@ -8,10 +8,12 @@
 // Out: { id, bmp, bytes } (both transferred back) or { id, error, bytes };
 // with `pixels`: { id, data: ArrayBuffer (RGBA), w, h, bytes } instead of the bitmap
 // (the 3D models' input and the 3D layers: no picture work on the window's thread at all).
+// Or In: { id, bmp, resizeWidth, resizeHeight }: a copy of a decoded picture, sharply resized. Out: { id, bmp }.
 
 interface Job {
   id: number;
   bytes: ArrayBuffer;
+  bmp?: ImageBitmap;
   resizeWidth?: number;
   resizeHeight?: number;
   pixels?: boolean;
@@ -21,6 +23,17 @@ const post = (msg: unknown, transfer: Transferable[]) => (self as unknown as Wor
 
 self.onmessage = async (e: MessageEvent<Job>) => {
   const { id, bytes, resizeWidth, resizeHeight, pixels } = e.data;
+  if (e.data.bmp) {
+    try {
+      const out = await createImageBitmap(e.data.bmp, { resizeWidth, resizeHeight, resizeQuality: 'high' });
+      post({ id, bmp: out }, [out]);
+    } catch (err) {
+      post({ id, error: String(err) }, []);
+    } finally {
+      e.data.bmp.close();
+    }
+    return;
+  }
   try {
     const blob = new Blob([bytes]);
     const opts: ImageBitmapOptions = { imageOrientation: 'from-image' };

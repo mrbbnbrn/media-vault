@@ -557,7 +557,9 @@ export function Player(props: PlayerProps) {
     const t = setTimeout(() => {
       const fwd = travel.current === 'next';
       const near = [...(fwd ? p.peek(2) : p.peekBack(2)), ...(fwd ? p.peekBack(1) : p.peek(1))].filter((x) => x.key !== item.key);
-      preloadPictures(near.map((x) => ({ src: x.src, kind: x.kind, size: x.width && x.height ? { w: x.width, h: x.height } : null })));
+      const dpr = window.devicePixelRatio || 1;
+      const box = stageWH.w > 0 && stageWH.h > 0 ? { w: Math.round(stageWH.w * dpr), h: Math.round(stageWH.h * dpr), fit: s.fit } : undefined;
+      preloadPictures(near.map((x) => ({ src: x.src, kind: x.kind, size: x.width && x.height ? { w: x.width, h: x.height } : null })), box);
       warmVideos(near.filter((x) => x.kind === 'video').map((x) => x.src));
     }, isPicture ? 30 : 400);
     return () => clearTimeout(t);

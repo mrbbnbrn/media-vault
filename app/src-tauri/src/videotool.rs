@@ -1716,12 +1716,18 @@ mod tests {
         let png = b"\x89PNG\r\n\x1a\n0000IHDRfake".to_vec();
         let orig = import::add_bytes(&s, Some(folder), "a.png", &png).unwrap();
         library::tag_items(&s.db(), &[orig], &["sea".into()]).unwrap();
+        s.db().execute("UPDATE media SET taken_at = 1111, file_mtime = 2222 WHERE id = ?", [orig]).unwrap();
         let mut edited = png.clone();
         edited.extend_from_slice(b"edited");
         let (id, reused) = save_copy(&s, orig, "a (edited).png", &edited, Some((30, 20))).unwrap();
         assert!(!reused && id != orig);
         let (f, w, h): (Option<i64>, i64, i64) = s.db().query_row("SELECT folder_id, width, height FROM media WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
         assert_eq!((f, w, h), (Some(folder), 30, 20));
+        // In the timeline it stands beside the original: the same dates (a saved frame or cut-out, whose size isn't given, too).
+        let dates = |id: i64| -> (i64, i64) { s.db().query_row("SELECT taken_at, file_mtime FROM media WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap() };
+        assert_eq!(dates(id), (1111, 2222));
+        let (frame, _) = save_copy(&s, orig, "a frame.jpg", b"\xff\xd8\xff\xe0frame", None).unwrap();
+        assert_eq!(dates(frame), (1111, 2222));
         assert_eq!(library::item_tags(&s.db(), id).unwrap().own, vec!["sea".to_string()]);
         assert_eq!(object(&s, orig).2, png, "the original is unchanged");
         // Saving the very same picture again uses the one already there.

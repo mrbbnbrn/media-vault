@@ -241,8 +241,9 @@ export function isRotationOnly(e: Edit): boolean {
  * Light and colour, on RGBA pixels in place (see-through stays as it was).
  * Brightness and contrast work through a table; saturation keeps each pixel's
  * brightness; warmth moves it towards orange (or blue); sharpness is an unsharp mask.
+ * `sharpScale`: how wide that mask reaches (sharpScales), so the saved copy looks like the preview.
  */
-export function adjustPixels(px: Uint8ClampedArray, w: number, h: number, a: Adjust): void {
+export function adjustPixels(px: Uint8ClampedArray, w: number, h: number, a: Adjust, sharpScale = 1): void {
   if (!hasAdjust(a)) return;
   const b = (a.brightness / 100) * 96;
   const c = a.contrast >= 0 ? 1 + (a.contrast / 100) * 1.4 : 1 + (a.contrast / 100) * 0.85;
@@ -273,25 +274,56 @@ export function adjustPixels(px: Uint8ClampedArray, w: number, h: number, a: Adj
       px[i + 2] = bl;
     }
   }
-  if (a.sharpness > 0 && w > 2 && h > 2) sharpen(px, w, h, (a.sharpness / 100) * 1.6);
+  if (a.sharpness > 0 && w > 2 && h > 2) sharpen(px, w, h, (a.sharpness / 100) * 1.6, sharpScale);
 }
 
-/** Unsharp mask with a 3 × 3 blur: each pixel moves away from its neighbours' average. */
-function sharpen(px: Uint8ClampedArray, w: number, h: number, amount: number) {
-  const src = new Uint8ClampedArray(px);
+/**
+ * How wide "Sharpness" reaches in the preview and in the saved copy, so both show the same:
+ * one pixel of the smaller of the two. (With the same 3 × 3 pixels in both, a 12-megapixel
+ * photo looked sharp in the preview, and the copy hardly changed.)
+ */
+export function sharpScales(previewW: number, savedW: number): { preview: number; saved: number } {
+  const k = savedW > 0 && previewW > 0 ? savedW / previewW : 1;
+  return { preview: Math.max(1, 1 / k), saved: Math.max(1, k) };
+}
+
+/**
+ * Unsharp mask: each pixel moves away from the average of the square around it, 3 × 3 pixels
+ * times `scale` (its outer pixels count in part, for sizes in between). As fast for a wide one.
+ */
+function sharpen(px: Uint8ClampedArray, w: number, h: number, amount: number, scale: number) {
+  const size = Math.min(3 * Math.max(1, scale), Math.min(w, h));
+  const r = Math.floor((size - 1) / 2);
+  const edge = (size - (2 * r + 1)) / 2;
   const row = w * 4;
+  const at = (i: number, n: number) => (i < 0 ? 0 : i >= n ? n - 1 : i);
+  // Along the rows, into a copy…
+  const across = new Uint8ClampedArray(px.length);
   for (let y = 0; y < h; y++) {
-    const y0 = y > 0 ? -row : 0;
-    const y1 = y < h - 1 ? row : 0;
-    for (let x = 0; x < w; x++) {
-      const i = y * row + x * 4;
-      const x0 = x > 0 ? -4 : 0;
-      const x1 = x < w - 1 ? 4 : 0;
-      for (let ch = 0; ch < 3; ch++) {
-        const j = i + ch;
-        const blur = (src[j + y0 + x0] + src[j + y0] + src[j + y0 + x1] + src[j + x0] + src[j] + src[j + x1] + src[j + y1 + x0] + src[j + y1] + src[j + y1 + x1]) / 9;
-        px[j] = src[j] + (src[j] - blur) * amount;
+    const o = y * row;
+    for (let ch = 0; ch < 3; ch++) {
+      let sum = 0;
+      for (let d = -r; d <= r; d++) sum += px[o + at(d, w) * 4 + ch];
+      for (let x = 0; x < w; x++) {
+        const next = px[o + at(x + r + 1, w) * 4 + ch];
+        across[o + x * 4 + ch] = (sum + edge * (px[o + at(x - r - 1, w) * 4 + ch] + next)) / size;
+        sum += next - px[o + at(x - r, w) * 4 + ch];
       }
+    }
+  }
+  // …then down the columns, straight into the picture.
+  const sums = new Float64Array(row);
+  for (let d = -r; d <= r; d++) for (let i = 0, o = at(d, h) * row; i < row; i++) sums[i] += across[o + i];
+  for (let y = 0; y < h; y++) {
+    const o = y * row;
+    const before = at(y - r - 1, h) * row;
+    const first = at(y - r, h) * row;
+    const next = at(y + r + 1, h) * row;
+    for (let i = 0; i < row; i++) {
+      if ((i & 3) === 3) continue;
+      const blur = (sums[i] + edge * (across[before + i] + across[next + i])) / size;
+      px[o + i] += (px[o + i] - blur) * amount;
+      sums[i] += across[next + i] - across[first + i];
     }
   }
 }

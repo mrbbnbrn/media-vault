@@ -11,7 +11,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { api } from '../api';
 import {
   adjustPixels, ASPECTS, aspectRatio, clampAngle, dragCrop, editedName, editMatrix, fitAspect, frameSize, FULL, hasAdjust,
-  isRotationOnly, isUnchanged, MAX_ANGLE, mul, NO_ADJUST, NO_EDIT, outputSize, turnEdit, type Adjust, type Aspect, type Edit, type Handle, type Matrix,
+  isRotationOnly, isUnchanged, MAX_ANGLE, mul, NO_ADJUST, NO_EDIT, outputSize, turnEdit, type Adjust, type Aspect, type Edit, type Handle, type Matrix, sharpScales,
 } from '../imageedit';
 import type { PlayItem } from '../media';
 import { savedNextTo } from '../vieweractions';
@@ -129,7 +129,7 @@ export function ImageEditor(props: {
       ctx.setTransform(1, 0, 0, 1, 0, 0);
       if (hasAdjust(edit.adjust)) {
         const d = ctx.getImageData(0, 0, c.width, c.height);
-        adjustPixels(d.data, c.width, c.height, edit.adjust);
+        adjustPixels(d.data, c.width, c.height, edit.adjust, sharpScales(c.width, frame.w).preview);
         ctx.putImageData(d, 0, 0);
       }
     });
@@ -225,7 +225,7 @@ export function ImageEditor(props: {
           reject(new Error("the picture couldn't be made"));
         };
         const copy = bytes.slice(0);
-        w.postMessage({ bytes: copy, name: item.name, out, matrix: editMatrix(W, H, edit), adjust: edit.adjust }, [copy]);
+        w.postMessage({ bytes: copy, name: item.name, out, matrix: editMatrix(W, H, edit), adjust: edit.adjust, sharpScale: sharpScales(cw * (window.devicePixelRatio || 1), frame.w).saved }, [copy]);
       });
       const fmt = { ext: made.ext };
       await api.diagNote(`editor save: encoded ${made.data.byteLength} bytes, sending`);

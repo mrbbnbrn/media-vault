@@ -9,7 +9,7 @@ import { api, type Named } from '../api';
 import type { Nav } from '../App';
 import { BeatStatusLine } from '../components/BeatStatus';
 import { Dropdown, PromptDialog } from '../components/Dialogs';
-import { BackIcon } from '../components/Icons';
+import { BackIcon, DiceIcon } from '../components/Icons';
 import { Player, type PlayerHandle } from '../components/Player';
 import { lazyPart } from '../lazypart';
 import { drawnRect, type Box } from '../flip';
@@ -90,6 +90,8 @@ export function Viewer(props: {
   person?: number | null;
   /** The folder being shown: its own slideshow settings and where you stopped are remembered. */
   place?: ShowPlace | null;
+  /** Opened by "Random journey": on to another random item. */
+  another?: () => void;
 }) {
   const current = useRef<PlayItem | null>(null);
   const player = useRef<PlayerHandle>(null);
@@ -398,6 +400,9 @@ export function Viewer(props: {
         }
         topRight={
           <>
+            {props.another && !mini && (
+              <button type="button" className="btn btn-sm glass" title="Random journey: jump to another random item in a random folder" onClick={props.another}><DiceIcon size={14} /> Another one</button>
+            )}
             {vault && <Dropdown className="btn btn-sm glass" label={`Preset: ${presetName ?? 'custom'} ▾`} items={presetItems} />}
             <SettingsMenu s={settings} set={(p) => { setSettings({ ...settings, ...p }); setPresetName(null); }}
               place={place ? { name: place.name, own, onUsual: toUsual, onMakeUsual: makeUsual } : undefined} />

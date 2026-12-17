@@ -1323,13 +1323,13 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
    * Open an item with its own folder as the playlist. `stay`: going back returns
    * to this view as it was (the People page); otherwise to the item's folder.
    */
-  const openInFolder = async (it: Item, stay = false) => {
+  const openInFolder = async (it: Item, stay = false, another?: () => void) => {
     try {
       if (opensAsInfo(it.kind)) return setDialog({ t: 'fileInfo', item: it });
       const fromRect = stay ? markOpen(it.id, false) : undefined;
       const list = viewerList(await api.queryItems({ folder: it.folderId }), it.kind, false);
       const name = it.folderId == null ? 'Top level' : folders.find((f) => f.id === it.folderId)?.name ?? 'Folder';
-      nav.go({ name: 'viewer', items: list.map(fromItem), startKey: `v${it.id}`, title: name, auto: false, back: stay ? view : { kind: 'folder', id: it.folderId }, fromRect });
+      nav.go({ name: 'viewer', items: list.map(fromItem), startKey: `v${it.id}`, title: name, auto: false, back: stay ? view : { kind: 'folder', id: it.folderId }, fromRect, another });
     } catch (e) {
       setError(errText(e));
     }
@@ -1338,7 +1338,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
     try {
       const p = await api.randomJourney();
       if (!p) return setError('Nothing to visit yet — import some pictures or videos first.');
-      openInFolder({ id: p.item, folderId: p.folder } as Item);
+      openInFolder({ id: p.item, folderId: p.folder } as Item, false, () => void randomJourney());
     } catch (e) {
       setError(errText(e));
     }
