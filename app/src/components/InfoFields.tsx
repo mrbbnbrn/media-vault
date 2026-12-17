@@ -7,7 +7,9 @@ import { say } from '../messages';
 import { putTags, splitTags, tagOptions } from '../tagactions';
 import { errText } from '../text';
 import { isRedoKey, pushUndo } from '../undo';
-import { noteWithUndo } from '../vieweractions';
+import { noteChanged } from '../vieweractions';
+import { onVaultClosed } from '../vaultclosed';
+import { beforeLock } from '../locking';
 import { PlusIcon } from './Icons';
 
 /** "Add a tag": Enter adds the marked one; while it is empty ← / → still go to the previous / next item. */
@@ -49,8 +51,9 @@ export function TagBox(props: {
             else e.currentTarget.blur();
           } else if ((k === 'ArrowDown' || k === 'ArrowUp') && options.length) setHi((picked + (k === 'ArrowDown' ? 1 : options.length - 1)) % options.length);
           else if ((k === 'ArrowLeft' || k === 'ArrowRight') && !text && !e.ctrlKey && !e.altKey) props.onStep(k === 'ArrowRight' ? 1 : -1);
-          else if (!text && z) props.onUndo();
-          else if (!text && isRedoKey(e)) props.onRedo();
+          else if (!text && (z || isRedoKey(e))) {
+            if (!e.repeat) (z ? props.onUndo : props.onRedo)();
+          }
           else return;
           e.preventDefault();
         }} />
@@ -69,36 +72,88 @@ export function TagBox(props: {
   );
 }
 
-/** The note of one item (give it the item's id as `key`): saved when you leave the box, or go on to another item. */
+/** Saved this long after the last key (ms): the vault may lock by itself at any moment, and then it is too late. */
+const SAVE_AFTER = 1000;
+/** Counts closed vaults: a box from before has nothing to save or to say any more. */
+let closed = 0;
+onVaultClosed(() => { closed += 1; });
+
+/**
+ * The note of one item (give it the item's id as `key`): saved shortly after you stop typing. Leaving the box,
+ * or going on to another item, saves the rest and makes it one step for Ctrl+Z.
+ */
 export function NoteBox(props: { id: number; name: string; note: string | null; onChanged: () => void }) {
   const [v, setV] = useState(props.note ?? '');
-  /** What the vault has. */
-  const kept = useRef(props.note ?? '');
+  /** What the vault has (or is being sent), and what it had before you began: Ctrl+Z goes back to that. */
+  const kept = useRef((props.note ?? '').trim());
+  const before = useRef(kept.current);
   const now = useRef(v);
   now.current = v;
-  const same = () => now.current.trim() === kept.current.trim();
-  const save = () => {
-    if (same()) return;
-    const text = now.current.trim();
+  const vault = useRef(closed);
+  const over = () => vault.current !== closed;
+  const same = () => now.current.trim() === kept.current;
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** One at a time, so an older text never arrives last. */
+  const sending = useRef<Promise<unknown> | null>(null);
+  const send = (text: string) => {
     const was = kept.current;
     kept.current = text;
-    noteWithUndo(props.id, props.name, text || null).then(props.onChanged, (e) => {
-      kept.current = was;
-      say(`Couldn't save the note on “${props.name}”: ${errText(e)}`, 'problem');
+    const put = () => api.setNote(false, props.id, text || null);
+    const p: Promise<unknown> = sending.current ? sending.current.catch(() => {}).then(put) : put();
+    sending.current = p;
+    p.catch(() => {
+      if (kept.current === text) kept.current = was;
+    }).finally(() => {
+      if (sending.current === p) sending.current = null;
+    });
+    return p;
+  };
+  /** (One that fails is tried again, and said, when you leave the box.) */
+  const saveSoFar = () => {
+    if (timer.current) clearTimeout(timer.current);
+    timer.current = null;
+    if (!over() && !same()) send(now.current.trim()).catch(() => {});
+  };
+  const leave = () => {
+    if (timer.current) clearTimeout(timer.current);
+    timer.current = null;
+    const text = now.current.trim();
+    const was = before.current;
+    if (over() || (same() && text === was)) return;
+    before.current = text;
+    (same() ? sending.current ?? Promise.resolve() : send(text)).then(() => {
+      if (over()) return;
+      if (text !== was) noteChanged(props.id, props.name, was || null, text || null);
+      props.onChanged();
+    }, (e) => {
+      before.current = was;
+      if (!over()) say(`Couldn't save the note on “${props.name}”: ${errText(e)}`, 'problem');
     });
   };
-  const saveNow = useRef(save);
-  saveNow.current = save;
-  useEffect(() => () => saveNow.current(), []);
+  const acts = useRef({ saveSoFar, leave });
+  acts.current = { saveSoFar, leave };
+  useEffect(() => {
+    const off = beforeLock(() => acts.current.saveSoFar());
+    return () => {
+      off();
+      acts.current.leave();
+    };
+  }, []);
   // Changed elsewhere (an undo): shown, unless something new is typed here.
   useEffect(() => {
-    if (!same()) return;
-    kept.current = props.note ?? '';
+    const there = (props.note ?? '').trim();
+    if (!same() || there === kept.current) return;
+    kept.current = before.current = there;
     setV(props.note ?? '');
   }, [props.note]); // eslint-disable-line react-hooks/exhaustive-deps
   return (
     <textarea autoComplete="off" className="input info-note" value={v} rows={Math.min(8, Math.max(2, v.split('\n').length))} aria-label="Note"
-      placeholder="Anything you want to remember about it (search finds it)" onChange={(e) => setV(e.target.value)} onBlur={save}
+      placeholder="Anything you want to remember about it (search finds it)" onBlur={leave}
+      onChange={(e) => {
+        setV(e.target.value);
+        if (timer.current) clearTimeout(timer.current);
+        timer.current = setTimeout(() => acts.current.saveSoFar(), SAVE_AFTER);
+      }}
       onKeyDown={(e) => {
         if (e.key !== 'Escape' && !(e.key === 'Enter' && e.ctrlKey)) return;
         e.preventDefault();

@@ -88,7 +88,7 @@ const isOut = (id: number | null): boolean => id != null && (world.leftOut.has(i
 const query = (f: any) => {
   const list = world.items.filter((i) => alive(i) && (f?.folder === undefined || i.folderId === f.folder || (f.recursive && below(f.folder).includes(i.folderId!)))
     && (!f?.favouritesOnly || i.favourite) && (!f?.ids || f.ids.includes(i.id)) && (!f?.viewed || i.lastViewedAt != null) && (!f?.surprise || !isOut(i.folderId))
-    && (f?.names ?? []).every((n: string) => i.name.includes(n)) && fits(i, f?.narrow, Object.values(world.tags).some((x) => x.items.includes(i.id))));
+    && (f?.names ?? []).every((n: string) => i.name.includes(n)) && (f?.tags ?? []).every((t: string) => world.tags[t]?.items.includes(i.id)) && fits(i, f?.narrow, Object.values(world.tags).some((x) => x.items.includes(i.id))));
   return f?.viewed ? list.sort((a, b) => b.lastViewedAt! - a.lastViewedAt!) : list;
 };
 const set = (ids: number[], patch: Partial<Item>) => world.items.forEach((i) => { if (ids.includes(i.id)) Object.assign(i, patch); });

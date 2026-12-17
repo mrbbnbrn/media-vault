@@ -1,7 +1,7 @@
 // After an import, or when things came from the phone: "Show them", "Tag them", "Quick sort" (arrived.ts).
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { $, $$, button, calls, click, closeLibrary, folder, goToSoon, heading, inFolder, item, mockEmit, openLibrary, tiles, until, viewNow, world } from '../testing/libraryworld';
+import { $, $$, button, calls, click, closeLibrary, cover, folder, goToSoon, heading, inFolder, item, mockEmit, openLibrary, tiles, until, viewNow, world } from '../testing/libraryworld';
 import { event } from '../testing/fakepage';
 import { setFolderOpener, setViewOpener } from '../folderlink';
 import { listenForTransfer } from '../transfer';
@@ -49,6 +49,22 @@ describe('after an import', () => {
     await until(() => $('[role=dialog] h2'));
     expect($('[role=dialog] h2').textContent).toBe('Tags of 2 items');
     expect(calls('tags_of_items')[0][1]).toEqual({ ids: [11, 12] });
+  });
+
+  it('“Tag them” in the settings goes to the library first: its window is there', async () => {
+    const opened: unknown[] = [];
+    setViewOpener((v) => {
+      opened.push(v);
+      void cover(false);
+    });
+    await openLibrary({ kind: 'folders' });
+    await cover(true);
+    listenForTransfer();
+    mockEmit('transfer-done', { dir: 'receive', done: 2, have: 0, cant: 0, failed: [], cancelled: false, stopped: null, waiting: 0, locked: false, folder: 3, ids: [11, 12] } as any);
+    await until(() => button('Tag them…'));
+    await click(button('Tag them…'));
+    await until(() => $('[role=dialog] h2'));
+    expect([opened, $('[role=dialog] h2').textContent, !!$('.library.covered')]).toEqual([[null], 'Tags of 2 items', false]);
   });
 
   it('quick sort goes through the new ones only', async () => {

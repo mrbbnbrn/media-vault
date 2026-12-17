@@ -201,6 +201,37 @@ describe('searching the settings', () => {
     expect($('.settings-search input').value).toBe('');
   });
 
+  it('offers only what is on the page now', async () => {
+    const found = async (q: string) => {
+      await type(q);
+      await sleep(60);
+      return $$('.settings-hit b').map((b) => b.textContent);
+    };
+    const session = app.session;
+    const was = structuredClone(SIZES);
+    try {
+      await open('about');
+      expect(await found('change password')).toContain('Change password');
+      expect(await found('tidy storage')).toContain('Tidy storage');
+      expect(await found('smart search')).toContain('Left over from smart search');
+      root!.unmount();
+      for (const c of [...page.doc.body.childNodes]) c.remove();
+      app.session = { ...session, hasPassword: false };
+      Object.assign(SIZES, {
+        storage_info: { ...(was.storage_info as object), looseObjects: 0 }, strays_info: { count: 0, bytes: 0, missing: 0, tell: false },
+        data_info: { ...(was.data_info as object), clipItems: 0, clipBytes: 0 },
+      });
+      await open('about');
+      const all = [...await found('password'), ...await found('storage'), ...await found('smart search'), ...await found('without a place')];
+      for (const t of ['Change password', 'Turn the password off', 'Tidy storage', 'Left over from smart search', 'Files without a place in the library']) expect(all).not.toContain(t);
+      expect(await found('recovery key')).toContain('New recovery key');
+      expect(await found('trash')).toContain('Trash');
+    } finally {
+      app.session = session;
+      Object.assign(SIZES, was);
+    }
+  });
+
   it('opens the 3D settings window for a setting in there', async () => {
     await open('about');
     await type('wiggle speed');

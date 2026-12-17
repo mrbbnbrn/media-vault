@@ -15,8 +15,10 @@ beforeEach(() => {
   world.tags = { sea: { color: '#123456', items: [11], folders: [] }, sun: { color: null, items: [12], folders: [] } };
 });
 let root: { unmount: () => void } | null = null;
-afterEach(() => {
+afterEach(async () => {
   root?.unmount();
+  root = null;
+  await new Promise((r) => setTimeout(r, 20)); // (a note saved on leaving belongs to this test)
   closeLibrary();
 });
 
@@ -84,6 +86,52 @@ describe('the info panel', () => {
     world.fails = {};
     note().dispatchEvent(event('focusout'));
     await until(() => noteOf(11) === 'the new pier');
+  });
+
+  it('a note is saved shortly after you stop typing, and is one step for Ctrl+Z', async () => {
+    await open();
+    write(note(), 'the new');
+    await until(() => noteOf(11) === 'the new');
+    expect(undo.peekUndo()).toBeNull();
+    write(note(), 'the new pier ');
+    await until(() => noteOf(11) === 'the new pier');
+    expect(note().value).toBe('the new pier '); // (nothing changes under your hands)
+    note().dispatchEvent(event('focusout'));
+    await until(() => undo.peekUndo());
+    await undo.undoLast();
+    expect([noteOf(11), undo.peekUndo()]).toEqual(['the old pier', null]);
+  });
+
+  it('the vault locks while a note is being typed: kept when the window locks it, and the lock screen never names the item', async () => {
+    const { lockVault } = await import('../locking');
+    const { dropVaultMessages, messagesNow } = await import('../messages');
+    const { forgetVault } = await import('../vaultclosed');
+    await open();
+    write(note(), 'half a sentence');
+    await new Promise((r) => setTimeout(r, 30));
+    void lockVault().catch(() => {});
+    await new Promise((r) => setTimeout(r, 200)); // (well before it would be saved by itself)
+    expect(noteOf(11)).toBe('half a sentence');
+    write(note(), 'half a sentence more');
+    // (What App does when it hears of a lock.)
+    world.fails.set_note = 'The vault is locked.';
+    dropVaultMessages();
+    forgetVault();
+    root!.unmount();
+    root = null;
+    await new Promise((r) => setTimeout(r, 1200));
+    expect(messagesNow().map((m) => m.text)).toEqual([]);
+  });
+
+  it('“Comes up” left without a choice: ← / → go to the next item, they don’t change it', async () => {
+    await open();
+    const list = $('select');
+    list.focus();
+    list.dispatchEvent(event('focusin'));
+    const e = event('keydown', { key: 'ArrowRight' });
+    list.dispatchEvent(e);
+    await until(() => note()?.value === '');
+    expect([e.defaultPrevented, page.doc.activeElement === list]).toEqual([true, false]);
   });
 
   it('tags: × takes one off, Enter adds the marked one, Ctrl+Z in the empty box undoes it with its colour', async () => {
