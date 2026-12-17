@@ -500,7 +500,7 @@ fn whatever_happens_the_copy_opens_and_has_all_it_names() {
         w.save();
         let mut finished = false;
         for step in 0..60 {
-            match dice.below(14) {
+            match dice.below(16) {
                 0..=2 => {
                     let n = 1 + dice.below(6);
                     w.add_some(n);
@@ -524,6 +524,16 @@ fn whatever_happens_the_copy_opens_and_has_all_it_names() {
                     w.save();
                     w.update_all();
                     w.assert_same();
+                }
+                10 => {
+                    // The vault folder is kept as it is now, or put back as it was then.
+                    w.save();
+                    w.v = None;
+                    let older = w.dir.path().join("older");
+                    let (from, to) = if older.exists() && dice.below(3) > 0 { (older, w.root()) } else { (w.root(), older) };
+                    let _ = fs::remove_dir_all(&to);
+                    copy_dir(&from, &to);
+                    w.reopen();
                 }
                 _ => {
                     w.save();
@@ -860,7 +870,21 @@ fn a_copy_is_not_opened_as_a_vault_by_accident() {
     assert!(look(&copy, PW).ids.contains(&theirs), "and left as it is");
     w.add_some(3);
     w.save();
-    assert!(matches!(w.update(&How { go_on: true, ..How::until(&|| false) }), Outcome::Done(_)));
+    // Made like the vault again when that is wanted, whole all the time as ever.
+    for at in 0.. {
+        let asked = Cell::new(0);
+        let stop = || {
+            asked.set(asked.get() + 1);
+            asked.get() > at
+        };
+        let out = w.update(&How { go_on: true, ..How::until(&stop) });
+        let s = look(&copy, PW);
+        assert!(s.bad.is_empty(), "after {at} steps: {:?}", s.bad);
+        if matches!(out, Outcome::Done(_)) {
+            break;
+        }
+        assert!(s.ids.contains(&theirs) || s.ids.len() == w.live.len());
+    }
     w.assert_same();
 
     // Taken over for good: an ordinary vault, which the first one leaves alone.

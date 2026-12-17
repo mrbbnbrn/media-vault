@@ -738,8 +738,13 @@ impl Job<'_> {
                 self.settled(here.clone())?;
             }
         }
-        if here.is_some() && here != self.state.library && !self.how.go_on {
-            return Ok(Outcome::Asks(Ask::Changed));
+        if here.is_some() && here != self.state.library {
+            if !self.how.go_on {
+                return Ok(Outcome::Asks(Ask::Changed));
+            }
+            // The notes are about another library: how far the packs go is found out again.
+            self.state.packs.clear();
+            self.settled(here.clone())?;
         }
         let packs = self.dir.join(PACK_DIR);
         self.state.forget_what_never_moved(&packs);
