@@ -117,7 +117,7 @@ export function QuickLook(props: {
         {isPhoneOriginal(it) ? (
           <div className="media-failed phone-orig-view">
             <span className="phone-orig-type">{typeBadge(it)}</span>
-            <span>Original from your phone, kept as it came. Open its playable copy ({copyName(it)}) to view it.</span>
+            <span>The original, kept as it came. Open its viewable copy ({copyName(it)}) to see it.</span>
           </div>
         ) : it.kind === 'audio' ? (
           <div className="media-failed stored-view">

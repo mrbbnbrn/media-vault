@@ -461,6 +461,8 @@ pub(crate) fn start_import(
         });
         inner.imports.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
         let _ = app.emit("import-done", &report);
+        // MOV, HEIC and the like: a viewable copy of each, as a job of its own.
+        crate::viewable::after_import(&inner, &s, &report.need_copy);
     });
     Ok(id)
 }

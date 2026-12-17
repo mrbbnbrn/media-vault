@@ -2,7 +2,7 @@
 // by tag and file name, the timeline, the trash, statistics, selection
 // actions with undo, and importing by drag and drop.
 
-import { isPhoneOriginal } from '../phoneoriginal';
+import { canMakeViewable, isPhoneOriginal, viewableText } from '../phoneoriginal';
 import { IMPORT_FILTERS, onlyShown, opensAsInfo, PHONE_HINT, phoneSkippedText, storedOnly, viewerList } from '../kinds';
 import { FileInfoDialog } from '../components/StoredItems';
 import { SORTS, minimapLabel, KINDS, PREVIEWS, viewTitle, NO_SEARCH, foldName, searchTitle, groupBy, saveColsLater, findAnchor } from './library/helpers';
@@ -65,6 +65,7 @@ import {
 import { monthGroups } from '../gridlayout';
 import { fromItem, kickThumbnails, onItemsChanged, onThumb } from '../media';
 import { beginStep, dropStep, endStep, whenImagesShown } from '../perf';
+import { endJob } from '../jobs';
 import { calmly, reuseSame, shallowSame, useStableList } from '../calm';
 import { useEvent } from '../useevent';
 import { sorted, type Order } from '../playlist';
@@ -81,7 +82,7 @@ import { loadShows } from '../slideshowmemory';
 import { cleanSideWidth, SIDE_DEFAULT, SIDE_MAX, SIDE_RAIL, sideDrag, sideStep } from '../sidebarwidth';
 import { keptText } from '../folderkeep';
 import { FolderKeepDialog } from '../components/FolderKeepDialog';
-import type { FoldersProtected } from '../api';
+import type { FoldersProtected, ViewableDone } from '../api';
 
 // Views and dialogs that load when first opened (lazypart.tsx).
 const ContactSheet = lazyPart(() => import('../components/ContactSheet').then((m) => m.ContactSheet));
@@ -1126,6 +1127,15 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
       reloadCalmly();
       nav.refresh().catch(() => {});
     });
+    // Viewable copies of MOV, HEIC… files: new items next to their originals.
+    const v = onEvent<ViewableDone>('viewable-done', (d) => {
+      if (d.error) say(d.error, 'problem');
+      else if (d.failed.length) say(`${plural(d.failed.length, 'viewable copy', 'viewable copies')} couldn't be made. ${d.failed[0][0]}: ${d.failed[0][1]}`, 'problem');
+      if (!d.made) return;
+      kickThumbnails();
+      reloadCalmly();
+      nav.refresh().catch(() => {});
+    });
     // Items that arrived from the phone are in the library now: the same as an import finishing.
     const offPhone = onTransferArrived(() => {
       kickThumbnails();
@@ -1134,6 +1144,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
     });
     return () => {
       b.then((u) => u());
+      v.then((u) => u());
       offPhone();
     };
   }, [reload]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -1780,7 +1791,16 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
       return;
     }
     setNote({ text: 'Copying…', at: 0 });
-    const r = await api.copyInto(clipboard.ids, clipboard.folders, t);
+    const r = await api.copyInto(clipboard.ids, clipboard.folders, t).catch((e) => {
+      setNote(null);
+      endJob('copy', { failed: true });
+      throw e;
+    });
+    // Stopped part way: what was copied stays and can be undone.
+    if (r.error) {
+      endJob('copy', { failed: true });
+      setError(`The copy stopped: ${r.error}`);
+    }
     const what = [r.folders.length ? plural(r.folders.length, 'folder') : '', r.items.length ? plural(r.items.length, 'item') : ''].filter(Boolean).join(' and ');
     did(`Copied ${what || 'nothing'}`, async () => {
       if (r.items.length) await api.deleteItems(r.items);
@@ -2149,6 +2169,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
     const keptOnly = itemsOnly && nI > 0 && ids.every((id) => storedOnly(itemById(id)?.kind));
     const pics = itemsOnly ? ids.filter((id) => itemById(id)?.kind === 'image') : [];
     const movs = itemsOnly ? ids.filter((id) => itemById(id)?.kind === 'video' || itemById(id)?.kind === 'gif') : [];
+    const viewable = itemsOnly ? ids.filter((id) => { const it = itemById(id); return !!it && canMakeViewable(it); }) : [];
     const picList = pictures(shownSel);
     const home = one && one.folderId != null ? folders.find((f) => f.id === one.folderId) ?? null : null;
     const here = view.kind === 'folder' ? view.id : undefined;
@@ -2210,9 +2231,15 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
         }) },
       !oneFolder && !keptOnly && (many || nF > 0) && { id: 'looks', group: 'Faces', label: 'Find look-alikes among these',
         run: onAll((list) => setView({ kind: 'lookalikes', folder: null, only: list.map((i) => i.id), onlyLabel: what })) },
-      one && one.thumb === 'failed' && one.kind === 'video' && { id: 'playable', label: 'Make a playable copy', hint: 'converts to MP4', run: () => setDialog({ t: 'convert', items: [one], target: 'mp4' }) },
-      // A picture from the phone the window can't show (HEIC…): its JPEG copy (made on arrival when the video tool is there).
-      one && one.kind === 'image' && isPhoneOriginal(one) && { id: 'playable', label: 'Make a playable copy', hint: 'converts to JPG', run: () => setDialog({ t: 'convert', items: [one], target: 'jpg' }) },
+      one && one.thumb === 'failed' && one.kind === 'video' && !isPhoneOriginal(one) && { id: 'playable', label: 'Make a playable copy', hint: 'converts to MP4', run: () => setDialog({ t: 'convert', items: [one], target: 'mp4' }) },
+      // Items the window can't show itself (HEIC, MOV…), also ones an older build kept as plain files.
+      viewable.length > 0 && { id: 'viewable', label: viewable.length > 1 ? 'Make viewable copies' : 'Make a viewable copy', hint: 'JPG or MP4, beside it',
+        run: () => failed(api.makeViewable(viewable).then((r) => {
+          say(viewableText(r), r.noTool ? 'problem' : r.copying + r.shown ? 'done' : 'note');
+          if (!r.shown) return;
+          kickThumbnails();
+          return reload({ quiet: true });
+        })) },
       !keptOnly && { id: 'convert', label: `Convert to…${inside}`, barLabel: 'Convert…', bar: true, run: itemsOnly && shownSel.length === nI ? () => setDialog({ t: 'convert', items: shownSel }) : onAll((list) => setDialog({ t: 'convert', items: list })) },
       // "Models in use": only the depth and outline models chosen in the 3D settings.
       ...([[false, true], [false, false], [true, true], [true, false]] as const).map(([faces, inUse], k) => {

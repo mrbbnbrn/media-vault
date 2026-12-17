@@ -45,9 +45,12 @@ pub const NO_STORE: &str = "no-store";
 
 pub fn mime_for(ext: &str) -> &'static str {
     match ext {
-        "jpg" | "jpeg" => "image/jpeg",
+        "jpg" | "jpeg" | "jpe" | "jfif" => "image/jpeg",
         "png" => "image/png",
+        "apng" => "image/apng",
         "webp" => "image/webp",
+        "avif" => "image/avif",
+        "bmp" => "image/bmp",
         "gif" => "image/gif",
         "mp4" | "m4v" => "video/mp4",
         "webm" => "video/webm",
@@ -780,6 +783,14 @@ mod tests {
         }
         assert_eq!(mime_for("mp3"), "audio/mpeg");
         assert_eq!(mime_for("docx"), "application/octet-stream");
+    }
+
+    #[test]
+    fn every_picture_the_window_shows_goes_with_its_own_type() {
+        for e in crate::import::IMAGE_EXT {
+            assert!(mime_for(e).starts_with("image/"), "{e}");
+        }
+        assert_eq!((mime_for("jfif"), mime_for("avif")), ("image/jpeg", "image/avif"));
     }
 
     #[test]

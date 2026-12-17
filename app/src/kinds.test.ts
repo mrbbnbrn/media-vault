@@ -56,6 +56,6 @@ describe('kinds', () => {
 
   it('the import picker starts with every file', () => {
     expect(IMPORT_FILTERS[0].extensions).toEqual(['*']);
-    for (const e of ['mp3', 'flac', 'opus', '7z']) expect(IMPORT_FILTERS[1].extensions).toContain(e);
+    for (const e of ['mp3', 'flac', 'opus', '7z', 'heic', 'mov', 'jfif', 'avif']) expect(IMPORT_FILTERS[1].extensions).toContain(e);
   });
 });

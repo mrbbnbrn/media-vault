@@ -58,14 +58,16 @@ pub fn clean_item_name(name: &str) -> String {
 
 pub fn mime_of(ext: &str) -> &'static str {
     match ext {
-        "jpg" | "jpeg" => "image/jpeg",
+        "jpg" | "jpeg" | "jpe" | "jfif" => "image/jpeg",
         "png" => "image/png",
+        "apng" => "image/apng",
         "webp" => "image/webp",
         "gif" => "image/gif",
         "heic" => "image/heic",
-        "heif" => "image/heif",
+        "heif" | "hif" => "image/heif",
         "avif" => "image/avif",
         "bmp" => "image/bmp",
+        "tif" | "tiff" => "image/tiff",
         "mp4" | "m4v" => "video/mp4",
         "webm" => "video/webm",
         "mov" => "video/quicktime",

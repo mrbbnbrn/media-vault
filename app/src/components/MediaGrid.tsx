@@ -614,7 +614,7 @@ const Tile = memo(function Tile(p: {
   const playing = p.playing;
   const place = p.faces ? placement(it, w, h, mode, p.faces, p.faceCrop) : null;
   const names = p.faceNames.split('\u0001');
-  // An original from the phone the window can't show (HEIC, MOV…): a calm placeholder, not "Can't play".
+  // An original the window can't show itself (HEIC, MOV…): a calm placeholder, not "Can't play".
   const phone = isPhoneOriginal(it);
   return (
     <button type="button" role="gridcell" aria-selected={sel} title={it.note ? `${it.name}\n${it.note}` : it.name} data-item={it.id}
@@ -625,7 +625,7 @@ const Tile = memo(function Tile(p: {
       ) : phone ? (
         <span className="tile-msg phone-orig">
           <span className="phone-orig-type">{typeBadge(it)}</span>
-          {w >= 110 && <span className="phone-orig-text">Original from phone · open the copy to view</span>}
+          {w >= 110 && <span className="phone-orig-text">Original · open its copy to view</span>}
         </span>
       ) : hasThumb && it.thumb !== 'failed' ? (
         <QueuedThumb key={tileThumbUrl(it, w, h, ready)} url={tileThumbUrl(it, w, h, ready)} prio={p.prio} flinging={p.flinging}

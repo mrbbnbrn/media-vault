@@ -190,6 +190,8 @@ export interface AppConfig {
   look: LookSettings;
   /** Remove camera info, location and dates from files that leave the vault. */
   stripMetadata: boolean;
+  /** Files added on this PC that the window can't show (MOV, HEIC…) get a viewable copy. On when missing. */
+  viewableCopies?: boolean;
   /** A Windows notification when a long job finishes in the background. */
   notifyDone: boolean;
   vaults: { path: string }[];
@@ -792,12 +794,48 @@ export interface ImportReport {
   job: number;
   imported: number;
   duplicates: number;
+  /** Which files were there already (the first 50). */
+  duplicateNames?: string[];
   skipped: string[];
   skippedCount: number;
   failed: [string, string][];
   cancelled: boolean;
   bytes: number;
   seconds: number;
+}
+
+/** What "Make a viewable copy" did with the chosen items (viewable.rs). */
+export interface ViewableAsked {
+  /** Copies of these are being made now ("viewable-progress", then "viewable-done"). */
+  copying: number;
+  /** Plain files before, ordinary pictures or videos now. */
+  shown: number;
+  already: number;
+  noTool: boolean;
+}
+
+/** "viewable-progress" */
+export interface ViewableProgress {
+  done: number;
+  total: number;
+  /** Everything together, 0…1. */
+  fraction: number;
+  made: number;
+}
+
+/** "viewable-done" */
+export interface ViewableDone {
+  made: number;
+  failed: [string, string][];
+  cancelled: boolean;
+  error: string | null;
+}
+
+/** "copy_into": what was made, and why it stopped when it isn't all of it. */
+export interface Copied {
+  items: number[];
+  folders: number[];
+  error: string | null;
 }
 
 export interface LocalItem {

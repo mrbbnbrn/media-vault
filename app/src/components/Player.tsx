@@ -1869,15 +1869,15 @@ export function Player(props: PlayerProps) {
       return (
         <div className="media-failed phone-orig-view">
           <span className="phone-orig-type">{typeBadge(item)}</span>
-          <span>This is the original from your phone, kept exactly as it came. Media Vault can't show this kind of file itself.</span>
+          <span>This is the original, kept exactly as it came. Media Vault can't show this kind of file itself.</span>
           {phoneCopy != null ? (
             <button type="button" className="btn btn-primary" onPointerDown={(e) => e.stopPropagation()}
               onClick={(e) => {
                 e.stopPropagation();
                 openPhoneCopy(phoneCopy);
-              }}>Open the playable copy</button>
+              }}>Open the viewable copy</button>
           ) : phoneCopy === null ? (
-            <span className="faint">No playable copy of it yet.</span>
+            <span className="faint">No viewable copy of it yet: right-click it in the library, “Make a viewable copy”.</span>
           ) : null}
         </div>
       );
