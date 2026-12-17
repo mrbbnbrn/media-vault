@@ -309,10 +309,10 @@ mod tests {
         assert!(crossed * 1000 < pairs, "{crossed} of {pairs}");
         // The order of a face's look-alikes: only ones that were (nearly) equally alike change places.
         for a in (0..before.len()).step_by(9) {
-            let mut order: Vec<usize> = (0..before.len()).filter(|b| *b != a).collect();
-            order.sort_by(|p, q| dot(&after[a], &after[*q]).total_cmp(&dot(&after[a], &after[*p])));
+            let mut order: Vec<(f32, usize)> = (0..before.len()).filter(|b| *b != a).map(|b| (dot(&after[a], &after[b]), b)).collect();
+            order.sort_by(|p, q| q.0.total_cmp(&p.0));
             let mut least = f32::MAX;
-            for b in order {
+            for (_, b) in order {
                 let s = dot(&before[a], &before[b]);
                 assert!(s <= least + 2.0 * MOST, "{s} after {least}");
                 least = least.min(s);
@@ -383,7 +383,7 @@ mod tests {
 
     fn graph() -> SavedGraph {
         let faces = (0..300u32)
-            .map(|i| SavedFace { id: 1000 + i as i64 * 3, check: i as u64 * 0x9e37_79b9_7f4a_7c15, near: (0..300).filter(|j| *j != i && (i + j) % 5 == 0).collect() })
+            .map(|i| SavedFace { id: 1000 + i as i64 * 3, check: (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15), near: (0..300).filter(|j| *j != i && (i + j) % 5 == 0).collect() })
             .collect();
         SavedGraph { model: 1, keep: 64, link: 0.28, dim: 512, faces }
     }
