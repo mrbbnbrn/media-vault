@@ -92,7 +92,7 @@ import { pickEffect, transitionMs, type Effect } from '../transitions';
 import { edgeZoneAt, followPx, isSideways, onPicture, swipeEnd, DRAG_START, type Side } from '../swipe';
 import { libraryItemMenu, trashFromViewer } from '../itemmenu';
 import { aboutTime, prep3dOf, stopPrepare3dOf, usePrep3d } from '../video3d';
-import { findTrack, onTrackChange, trackLook, type TrackIndex, type Video3dChoices } from '../track3d';
+import { allPrepared, findTrack, onTrackChange, trackLook, type TrackIndex, type Video3dChoices } from '../track3d';
 import { Prepare3DDialog } from './Prepare3D';
 
 export interface PlayerHandle {
@@ -1552,7 +1552,7 @@ export function Player(props: PlayerProps) {
     }
     const idx = trackHere;
     const initial = idx?.choices ?? null;
-    if (idx && idx.complete) {
+    if (idx && allPrepared(idx)) {
       return [{ label: `3D prepared · change what this ${thing} has…`, hint: 'its Prepare 3D', sepBefore: true, onSelect: () => setPrepAsk({ initial }) }];
     }
     const label = idx ? `Finish preparing 3D for this ${thing}…` : `Prepare 3D for this ${thing}…`;

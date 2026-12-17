@@ -178,7 +178,7 @@ export function PeopleView(props: {
         </div>
         <div className="row" style={{ gap: 8 }}>
           {everyone.length > 6 && (
-            <input className="input small people-find" type="search" placeholder="Find a person…" aria-label="Find a person" value={find} onChange={(e) => setFind(e.target.value)} />
+            <input autoComplete="off" className="input small people-find" type="search" placeholder="Find a person…" aria-label="Find a person" value={find} onChange={(e) => setFind(e.target.value)} />
           )}
           <button type="button" className="btn btn-sm" title="Go through every recognised person and move (or free-copy) their photos into their folder — you choose, person by person"
             onClick={() => openSortAll()}>Sort into folders…</button>

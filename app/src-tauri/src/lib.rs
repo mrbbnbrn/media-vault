@@ -62,6 +62,7 @@ mod growth;
 mod import;
 mod integrity;
 mod library;
+mod mp4box; // exact changes to MP4 files: a rotation in place, the index of one written to a pipe
 mod foldertrash; // deleting folders but keeping their favourites and free copies
 mod meta;
 mod protocol;
@@ -211,6 +212,12 @@ fn start_background(inner: Shared, s: Arc<Session>) {
             Ok(true) => cmd_library::reclaim_soon(inner.clone(), s2.clone()),
             Ok(false) => {}
             Err(x) => diaglog::note(&format!("the 30-day trash clean-up stopped: {x}")),
+        }
+        // Thumbnails and preview clips that failed in older builds: one more try, once per library.
+        match cmd_media::retry_failed_once(&s2) {
+            Ok(Some(n)) if n > 0 => diaglog::note(&format!("{n} items whose thumbnail or preview clip had failed are tried again")),
+            Err(x) => diaglog::note(&format!("failed thumbnails couldn't be queued again: {x}")),
+            _ => {}
         }
         // Files kept for undoing rotations last time (the undo list is new now).
         let _ = rotate::clean_retired(&s2);
@@ -467,10 +474,17 @@ pub fn run() {
     let config_dir = config::config_dir();
     let cfg = config::load(&config_dir);
     diaglog::init(&config_dir);
+    diaglog::watch_panics();
     headercopy::init(&config_dir);
     gpuroom::load_store(&config_dir);
     poorfaces::set_rule(&cfg.poor_faces);
     let engine = engine::prepare(&config_dir, cfg.builtin_engine);
+    diaglog::note(&format!("web engine: {} · built-in {}", engine.mode, engine.version.as_deref().unwrap_or("none")));
+    // Before the window (and with it the web engine) starts: what the engine had kept of typed text and crashes.
+    let profiles = engine::profiles(&config_dir);
+    engine::forget_typed_text(&config_dir, &profiles);
+    engine::delete_crash_dumps(&profiles);
+    std::thread::spawn(|| diaglog::note(&format!("graphics card: {}", engine::graphics_cards())));
     let inner: Shared = Arc::new(Inner {
         config_dir,
         config: Mutex::new(cfg),
@@ -530,6 +544,7 @@ pub fn run() {
             transfer::set_app(app.handle().clone());
             viewable::set_app(app.handle().clone());
             closing::set_app(app.handle().clone());
+            engine::open_window(app.handle())?;
             // The window starts hidden: put it back where it was, then show it.
             windowstate::restore(app.handle(), &inner.config_dir);
             // The panic key is a convenience; if another program owns the
@@ -556,6 +571,7 @@ pub fn run() {
             start_watcher(app.handle().clone(), inner.clone());
             for (_, w) in app.webview_windows() {
                 crashguard::watch(app.handle(), &w);
+                engine::keep_nothing(&w);
             }
             let block = inner.config.lock().unwrap_or_else(|e| e.into_inner()).block_capture;
             nocapture::apply_all(app.handle(), block);
@@ -679,12 +695,14 @@ pub fn run() {
             cmd_media::newest_item_id,
             cmd_media::save_thumb,
             cmd_media::thumb_failed,
+            cmd_media::make_thumb_with_tool,
+            cmd_media::thumbs_again,
             cmd_media::previews_needed,
             cmd_media::save_preview,
             cmd_media::preview_failed,
             cmd_media::save_tiny,
             cmd_media::tiny_failed,
-            cmd_media::make_tiny_with_tool,
+            cmd_media::make_previews_with_tool,
             cmd_vault::cache_info,
             cmd_misc::ui_get,
             transfer::playable::playable_copy,

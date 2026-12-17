@@ -62,7 +62,7 @@ export function CreateVault({ nav }: { nav: Nav }) {
 
           <div className="field">
             <label htmlFor="vname">Vault name</label>
-            <input id="vname" className="input" autoFocus placeholder="e.g. Photos" maxLength={80}
+            <input autoComplete="off" id="vname" className="input" autoFocus placeholder="e.g. Photos" maxLength={80}
               value={name} onChange={(e) => setName(e.target.value)} disabled={busy} />
           </div>
 

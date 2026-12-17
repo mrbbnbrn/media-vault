@@ -1000,13 +1000,12 @@ pub fn apply_index_changes(conn: &Connection, changes: &[IndexChange]) -> Result
     for c in changes {
         match c {
             IndexChange::Put(id, l) => {
-                tx.execute(
-                    "INSERT OR REPLACE INTO objects(object_id, kind, pack, offset, length) VALUES (?1, ?2, ?3, ?4, ?5)",
-                    rusqlite::params![id.to_hex(), l.kind as u8 as i64, l.pack as i64, l.offset as i64, l.len as i64],
-                )?;
+                // (Kept prepared: a reclaim moves up to 50,000 of them in one go.)
+                tx.prepare_cached("INSERT OR REPLACE INTO objects(object_id, kind, pack, offset, length) VALUES (?1, ?2, ?3, ?4, ?5)")?
+                    .execute(rusqlite::params![id.to_hex(), l.kind as u8 as i64, l.pack as i64, l.offset as i64, l.len as i64])?;
             }
             IndexChange::Remove(id) => {
-                tx.execute("DELETE FROM objects WHERE object_id = ?", [id.to_hex()])?;
+                tx.prepare_cached("DELETE FROM objects WHERE object_id = ?")?.execute([id.to_hex()])?;
             }
         }
     }

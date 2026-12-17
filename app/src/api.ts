@@ -221,8 +221,12 @@ export const api = {
   /** Older JPEG thumbnails to make again as WebP; `next` = looked at everything up to this id. */
   thumbsToWebp: (after: number, upto: number, limit: number) => call<{ tasks: { id: number; kind: Kind }[]; next: number }>('thumbs_to_webp', { after, upto, limit }),
   countToSharpen: (after: number, upto: number) => call<number>('count_to_sharpen', { after, upto }),
-  /** No thumbnail (couldn't be made, or music: `durationMs` = its length when found). */
-  thumbFailed: (id: number, durationMs: number | null = null) => call<void>('thumb_failed', { id, durationMs }),
+  /** No thumbnail (couldn't be made: `reason`, for the log; or music: `durationMs` = its length when found). */
+  thumbFailed: (id: number, durationMs: number | null = null, reason: string | null = null) => call<void>('thumb_failed', { id, durationMs, reason }),
+  /** Make the thumbnail with the video tool (for files the window can't read); false = no video tool installed. */
+  makeThumbWithTool: (id: number) => call<boolean>('make_thumb_with_tool', { id }),
+  /** "Make the thumbnail again": these go and the background work makes them new. Returns how many that is. */
+  thumbsAgain: (ids: number[]) => call<number>('thumbs_again', { ids }),
   /** The playable copy (JPEG / MP4) of an original received from the phone; null: none (any more). */
   playableCopy: (id: number) => call<number | null>('playable_copy', { id }),
   /** "Make a viewable copy": of MOV, HEIC… items (a job: "viewable-progress", "viewable-done"; stop it with task "viewable"). */
@@ -262,12 +266,12 @@ export const api = {
   previewsNeeded: (limit: number, prefer: number[]) =>
     call<{ id: number; durationMs: number | null; needStrip: boolean; needTiny: boolean }[]>('previews_needed', { limit, prefer }),
   savePreview: (id: number, data: Bytes) => callRaw<void>('save_preview', { id }, data),
-  previewFailed: (id: number) => call<void>('preview_failed', { id }),
+  previewFailed: (id: number, reason: string | null = null) => call<void>('preview_failed', { id, reason }),
   /** A tiny preview video made by the window (WebM or MP4 bytes). */
   saveTiny: (id: number, data: Bytes) => callRaw<void>('save_tiny', { id }, data),
   tinyFailed: (id: number) => call<void>('tiny_failed', { id }),
-  /** Make the tiny clip with the video tool; false = no video tool installed. */
-  makeTinyWithTool: (id: number, starts: number[], piece: number) => call<boolean>('make_tiny_with_tool', { id, starts, piece }),
+  /** Make the strip and / or the tiny clip with the video tool, in one go; null = no video tool installed. */
+  makePreviewsWithTool: (id: number, plan: PreviewPlan) => call<{ strip: boolean; tiny: boolean } | null>('make_previews_with_tool', { id, plan }),
 
   // outside-vault player
   scanLocal: (paths: string[]) => call<LocalSet>('scan_local', { paths }),
@@ -295,7 +299,8 @@ export const api = {
   // share as encrypted .7z: "share-progress" (ShareProgress), then "share-done" (ShareDone)
   share7zStart: (request: ShareRequest) => call<void>('share_7z_start', { request }),
   engineInfo: () => call<EngineInfo>('engine_info'),
-  engineStarted: () => call<void>('engine_started'),
+  /** The page is up; returns a message to show first, if there is one (the window had failed). */
+  engineStarted: () => call<string | null>('engine_started'),
   engineRetry: () => call<void>('engine_retry'),
 
   // faces
@@ -492,11 +497,24 @@ export const api = {
   rotatePicture: (item: number, quarter: number) => call<Turned>('rotate_picture', { item, quarter }),
   /** PNG, WebP or GIF turned by the window: replaces the stored file. */
   rotateReplace: (request: { itemId: number; quarter: number; lossless: boolean }, file: Uint8Array) => rotateReplace(request, file),
-  /** A video: only its rotation changes (needs the video tool). */
+  /** A video: only its rotation changes (an unusual file needs the video tool). */
   rotateVideo: (item: number, quarter: number) => call<Turned>('rotate_video', { item, quarter }),
   /** Ctrl+Z: the file from before comes back. */
   rotateUndo: (turned: Turned) => call<void>('rotate_undo', { turned }),
 };
+
+/** What the video tool makes of a video for the grid (previews.ts previewPlan). */
+export interface PreviewPlan {
+  /** Where each piece starts (seconds). */
+  starts: number[];
+  /** The tiny clip: this much of each piece (seconds). */
+  piece: number;
+  /** The frame strip: `per` frames from each piece, one every `step` seconds. */
+  step: number;
+  per: number;
+  strip: boolean;
+  tiny: boolean;
+}
 
 /** What "Save rotation" changed (handed back to undo it). */
 export interface Turned {
@@ -506,6 +524,8 @@ export interface Turned {
   copies: number;
   /** Nothing was re-encoded. */
   lossless: boolean;
+  /** The old file, as an item in the trash (when encoding it again lost something). */
+  kept?: number | null;
   oldObject: string;
   newObject: string;
   oldThumb: string | null;
@@ -821,7 +841,7 @@ export interface ClipboardContent {
 
 export const winshell = {
   /** Start a real Windows drag of these items/folders (the mouse button must still be held). */
-  dragOut: (ids: number[], folders: number[]) => call<'copied' | 'cancelled'>('drag_out', { ids, folders }),
+  dragOut: (ids: number[], folders: number[]) => call<'copied' | 'copying' | 'cancelled'>('drag_out', { ids, folders }),
   /** Ctrl+C: offer these items/folders to Explorer. Explorer asks before copying. Returns the file count. */
   clipboardPutFiles: (ids: number[], folders: number[]) => call<number>('clipboard_put_files', { ids, folders }),
   /** Take our items off the clipboard, if they are still on it. */

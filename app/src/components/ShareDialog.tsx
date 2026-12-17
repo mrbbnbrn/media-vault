@@ -159,7 +159,7 @@ export function ShareDialog(props: { ids: number[]; folders: number[]; what: str
         <div className="field">
           <label htmlFor="sh-dest">Save as</label>
           <div className="row" style={{ gap: 8 }}>
-            <input id="sh-dest" className="input" style={{ flex: 1, minWidth: 0 }} placeholder="Choose a place and a name…"
+            <input autoComplete="off" id="sh-dest" className="input" style={{ flex: 1, minWidth: 0 }} placeholder="Choose a place and a name…"
               value={dest} onChange={(e) => setDest(e.target.value)} />
             <button type="button" className="btn" onClick={choose}>Choose…</button>
           </div>

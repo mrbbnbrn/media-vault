@@ -4,7 +4,7 @@
 
 import { errText } from './text';
 import { invoke } from '@tauri-apps/api/core';
-import { makePreviewStrip, tinyPieces } from './previews';
+import { makePreviewStrip, previewPlan } from './previews';
 import { makeVideoPreviews } from './tinyclip';
 import { api, inTauri, localUrl, mediaUrl, onEvent, previewUrl, thumbUrl, tinyUrl, type DamageReport, type ExportDone, type Kind, type LocalItem } from './api';
 import { animationMs, makeThumb } from './media';
@@ -218,9 +218,10 @@ export async function runSelfTestIfRequested(): Promise<boolean> {
     await step('tiny preview clip (grid previews)', async () => {
       const t = performance.now();
       const item = await api.getItem(vid.id);
-      const plan = tinyPieces((item.durationMs ?? 0) / 1000);
-      let how = 'video tool';
-      if (!(await api.makeTinyWithTool(vid.id, plan.starts, plan.piece).catch(() => false))) {
+      let how = 'video tool, strip and clip in one go';
+      const tool = await api.makePreviewsWithTool(vid.id, previewPlan((item.durationMs ?? 0) / 1000, true, true)).catch(() => null);
+      if (tool?.strip) await checkImage(previewUrl(vid.id));
+      if (!tool?.tiny) {
         how = 'window';
         const m = await makeVideoPreviews(mediaUrl(vid.id), { strip: false, tiny: true });
         if (!m.tiny) throw new Error('this window has no video encoder (VP9/VP8)');

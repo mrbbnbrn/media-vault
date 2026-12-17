@@ -225,7 +225,7 @@ export function App() {
   useEffect(() => {
     import('./selftest').then((m) => m.runSelfTestIfRequested()).catch(() => {});
     // The window is up: the built-in web engine (if used) works.
-    api.engineStarted().catch(() => {});
+    api.engineStarted().then((m) => m && say(m, 'problem')).catch(() => {});
     refresh()
       .then((s) => {
         if (s.session) setScreen(s.session.needsNewPassword ? { name: 'newPassword' } : { name: 'library' });

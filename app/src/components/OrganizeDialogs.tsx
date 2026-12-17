@@ -189,7 +189,7 @@ export function NoteDialog(props: { name: string; note: string | null; onClose: 
   };
   return (
     <Modal title={`Note · ${props.name}`} onClose={props.onClose}>
-      <textarea className="input" style={{ minHeight: 140, padding: 10, resize: 'vertical', fontFamily: 'inherit' }} value={v} autoFocus
+      <textarea autoComplete="off" className="input" style={{ minHeight: 140, padding: 10, resize: 'vertical', fontFamily: 'inherit' }} value={v} autoFocus
         aria-label="Note" placeholder="Anything you want to remember about it. Notes are found by search."
         onChange={(e) => setV(e.target.value)}
         onKeyDown={(e) => { if (e.key === 'Enter' && e.ctrlKey) save(); }} />

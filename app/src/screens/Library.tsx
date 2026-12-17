@@ -2195,6 +2195,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
     maybeDragOut(e.nativeEvent, ids, fs, askDragOut).then((r) => {
       if (r === 'confirmed') setNote({ text: 'Now drag them out of the window again to copy them.', at: 0 });
       else if (r === 'copied') setNote({ text: 'Copied out of the vault.', at: 0 });
+      else if (r === 'copying') setNote({ text: 'Windows is copying them out of the vault. Leave it unlocked until that is done.', at: 0 });
       else if (r === 'error') setError(lastDragOutError());
     }).catch(() => {});
   };
@@ -2552,6 +2553,12 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
           if (!r.shown) return;
           kickThumbnails();
           return reload({ quiet: true });
+        })) },
+      itemsOnly && !keptOnly && { id: 'thumbAgain', label: nI > 1 ? 'Make the thumbnails again' : 'Make the thumbnail again', hint: one?.thumb === 'failed' ? 'it failed before' : undefined,
+        title: "For a thumbnail that is missing or came out wrong; preview clips that failed are tried again too", run: () => failed(api.thumbsAgain(ids).then((n) => {
+          if (!n) return say('There is no thumbnail to make for this.', 'note');
+          kickThumbnails();
+          reloadCalmly();
         })) },
       !keptOnly && { id: 'convert', label: `Convert to…${inside}`, barLabel: 'Convert…', bar: true, run: itemsOnly && shownSel.length === nI ? () => setDialog({ t: 'convert', items: shownSel }) : onAll((list) => setDialog({ t: 'convert', items: list })) },
       // "Models in use": only the depth and outline models chosen in the 3D settings.

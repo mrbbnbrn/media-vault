@@ -289,6 +289,17 @@ fn not_here(id: i64) {
     }
 }
 
+/// These are tried here again (their thumbnails are wanted new).
+pub(crate) fn try_again(ids: &[i64]) {
+    let mut g = NOT_HERE.lock().unwrap_or_else(|x| x.into_inner());
+    let before = g.len();
+    g.retain(|id| !ids.contains(id));
+    if g.len() != before {
+        drop(g);
+        *HERE_SQL.lock().unwrap_or_else(|x| x.into_inner()) = None;
+    }
+}
+
 /// The faces of one item (none is an answer too), stored and counted.
 fn store_faces(s: &Session, id: i64, found: &[faces::FaceIn]) -> usize {
     let n = faces::save(&s.db(), id, found, faces::ARCFACE).unwrap_or(0);

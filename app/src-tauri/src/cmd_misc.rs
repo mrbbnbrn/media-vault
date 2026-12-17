@@ -33,9 +33,11 @@ pub(crate) fn engine_info(state: State<'_, Shared>) -> engine::EngineInfo {
     state.engine.clone()
 }
 
+/// The page is up. Returns what it should say first, if anything (crashguard.rs).
 #[tauri::command]
-pub(crate) fn engine_started(state: State<'_, Shared>) {
+pub(crate) fn engine_started(state: State<'_, Shared>) -> Option<String> {
     engine::started(&state.config_dir, &state.engine);
+    crate::crashguard::take_message()
 }
 
 #[tauri::command]

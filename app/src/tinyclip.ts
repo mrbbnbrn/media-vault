@@ -11,6 +11,7 @@
 // keyframe before every single one.
 
 import { COLS, ROWS, FRAMES, frameTimes, tinyPieces, tinySize } from './previews';
+import { mediaError } from './retries';
 import { writeWebm, type WebmFrame } from './webm';
 import { canvasPicture, STRIP_JPEG_QUALITY, STRIP_WEBP_QUALITY } from './canvaspic';
 
@@ -131,7 +132,7 @@ export async function makeVideoPreviews(src: string, want: { strip: boolean; tin
     await timeout(
       new Promise<void>((res, rej) => {
         v.onloadeddata = () => res();
-        v.onerror = () => rej(new Error('unsupported'));
+        v.onerror = () => rej(mediaError(v));
       }),
       30_000,
     );

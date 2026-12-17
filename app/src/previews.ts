@@ -5,18 +5,22 @@
 //  - a frame strip: 48 little frames in one picture (WebP; older ones JPEG) (flip-books and
 //    seek-bar previews), and
 //  - a tiny clip: a few seconds of small silent video, made of short pieces
-//    spread through the video (tinyclip.ts in the window, or the video tool).
+//    spread through the video.
+// The video tool makes both in one go (about a second); without it, or for a
+// video it can't read, the window does (tinyclip.ts, a few seconds each).
 // A tile shows, as each becomes ready: thumbnail → flip-book → tiny clip →
 // the real video (when the PC keeps up; previewplan.ts decides). Hover always
 // plays the real video.
 
 import { useSyncExternalStore } from 'react';
-import { api, jobsApi, mediaUrl } from './api';
+import { api, jobsApi, mediaUrl, type PreviewPlan } from './api';
 import { loopJob } from './jobs';
 import { makeVideoPreviews } from './tinyclip';
 import { previewsPaused, onPreviewsPaused, whenPreviewsMayRun } from './previewgate';
 import { giveWay } from './bgpace';
 import { onVaultClosed } from './vaultclosed';
+import { passing, Retries } from './retries';
+import { errText } from './text';
 
 export const COLS = 8;
 export const ROWS = 6;
@@ -51,6 +55,13 @@ export function tinyPieces(duration: number): { starts: number[]; piece: number 
   if (!Number.isFinite(duration) || duration <= 0) return { starts: [0], piece: 1 };
   if (duration >= 4 * TINY_PIECE * 1.6) return { starts: PIECE_AT.map((p) => Math.round(p * duration * 1000) / 1000), piece: TINY_PIECE };
   return { starts: [0], piece: Math.max(0.2, Math.min(TINY_MAX, duration - 0.05)) };
+}
+
+/** What the video tool is asked to make: the same moments as `frameTimes` and `tinyPieces`. */
+export function previewPlan(duration: number, strip: boolean, tiny: boolean): PreviewPlan {
+  const p = tinyPieces(duration);
+  const long = p.starts.length > 1;
+  return { ...p, step: long ? 1 / CLIP_FPS : duration / FRAMES, per: FRAMES / p.starts.length, strip, tiny };
 }
 
 /** Where in the real video a moment of the tiny clip comes from (to carry on from there). */
@@ -101,35 +112,48 @@ export async function makePreviewStrip(id: number): Promise<Uint8Array> {
 export const makerLog: { id: number; ms: number; how: string }[] = [];
 
 let noTool = false;
+const retries = new Retries();
 
 /** Make what one video is missing. */
 async function makeFor(t: { id: number; durationMs: number | null; needStrip: boolean; needTiny: boolean }, stopped: () => boolean) {
   const t0 = performance.now();
-  let needTiny = t.needTiny;
+  let { needStrip, needTiny } = t;
   let how = '';
-  // The video tool makes tiny clips outside the window (and in H.264) when it is installed.
-  if (needTiny && !noTool && t.durationMs) {
-    const plan = tinyPieces(t.durationMs / 1000);
+  let toolSays = '';
+  // The video tool makes them outside the window (and the clip in H.264) when it is installed.
+  if (!noTool && t.durationMs) {
     try {
-      if (await api.makeTinyWithTool(t.id, plan.starts, plan.piece)) {
-        needTiny = false;
+      const made = await api.makePreviewsWithTool(t.id, previewPlan(t.durationMs / 1000, needStrip, needTiny));
+      if (made) {
         how = 'tool';
-        madeListeners.forEach((l) => l(t.id, 'tiny'));
+        if (made.strip) madeListeners.forEach((l) => l(t.id, 'strip'));
+        if (made.tiny) madeListeners.forEach((l) => l(t.id, 'tiny'));
+        needStrip &&= !made.strip;
+        needTiny &&= !made.tiny;
       } else noTool = true;
-    } catch {
+    } catch (e) {
       // The window tries instead.
+      toolSays = `; video tool: ${errText(e)}`;
     }
   }
-  if (stopped() || (!t.needStrip && !needTiny)) return how;
+  if (!needStrip && !needTiny) {
+    retries.forget(t.id);
+    return `${how} ${Math.round(performance.now() - t0)} ms`;
+  }
+  if (stopped()) return how;
   let made;
   try {
-    made = await makeVideoPreviews(mediaUrl(t.id), { strip: t.needStrip, tiny: needTiny });
-  } catch {
+    made = await makeVideoPreviews(mediaUrl(t.id), { strip: needStrip, tiny: needTiny });
+  } catch (e) {
     if (stopped()) return how;
-    if (t.needStrip) await api.previewFailed(t.id).catch(() => {});
+    // A wait that was too long, not a video that can't be read: again later.
+    if (passing(e) && retries.again(t.id)) return how + ' later';
+    retries.forget(t.id);
+    if (needStrip) await api.previewFailed(t.id, errText(e) + toolSays).catch(() => {});
     if (needTiny) await api.tinyFailed(t.id).catch(() => {});
     return how + ' failed';
   }
+  retries.forget(t.id);
   if (stopped()) return how;
   if (made.strip) {
     await api.savePreview(t.id, made.strip);
@@ -174,7 +198,7 @@ export function startPreviewMaker(): () => void {
     while (!stopped) {
       let tasks: { id: number; durationMs: number | null; needStrip: boolean; needTiny: boolean }[] = [];
       try {
-        tasks = await api.previewsNeeded(4, prefer);
+        tasks = (await api.previewsNeeded(4 + retries.size, prefer)).filter((t) => !retries.resting(t.id)).slice(0, 4);
       } catch {
         break; // locked
       }

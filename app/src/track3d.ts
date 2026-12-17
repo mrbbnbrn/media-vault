@@ -19,7 +19,7 @@
 import { api } from './api';
 import type { FrameInfo } from './video3dmath';
 import { onVaultClosed } from './vaultclosed';
-import { covers, frameStep, parseIndex, parseSegment, segmentFor, type Segment, type TrackIndex } from './trackformat';
+import { covers, frameStep, parseIndex, parseSegment, segmentFor, type Segment, type TrackIndex, allPrepared } from './trackformat';
 
 export * from './trackformat';
 
@@ -45,7 +45,8 @@ export function onTrackChange(cb: () => void): () => void {
 /** Which of an item's prepared 3D plays: a whole one before one still being made, else the newest. */
 export function betterTrack(a: TrackIndex | null, b: TrackIndex): TrackIndex {
   if (!a) return b;
-  if (a.complete !== b.complete) return a.complete ? a : b;
+  const whole = allPrepared(a);
+  if (whole !== allPrepared(b)) return whole ? a : b;
   return b.made > a.made ? b : a;
 }
 

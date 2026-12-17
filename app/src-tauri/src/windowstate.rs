@@ -148,6 +148,15 @@ pub fn restore<R: Runtime>(app: &AppHandle<R>, dir: &Path) {
     let _ = w.set_focus();
 }
 
+/// Save what was last seen of the window (the app starts itself again: no closing to see).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn save_now<R: Runtime>(app: &AppHandle<R>, dir: &Path) {
+    let g = app.try_state::<Tracker>().and_then(|t| *t.0.lock().unwrap_or_else(|e| e.into_inner()));
+    if let Some(g) = g {
+        let _ = save(dir, &g);
+    }
+}
+
 /// Follow the main window's moves and resizes; save when it closes.
 pub fn on_event<R: Runtime>(window: &Window<R>, event: &WindowEvent, dir: &Path) {
     if window.label() != MAIN {

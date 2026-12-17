@@ -342,7 +342,7 @@ export function WhoIsIt(props: {
             <span className="faint" style={{ fontSize: 12 }}>Or change it to:</span>
           </>
         ) : <b>Who is this?</b>}
-        <input className="input small" autoFocus placeholder="Search people…" value={q} onChange={(e) => setQ(e.target.value)} aria-label="Search people" />
+        <input autoComplete="off" className="input small" autoFocus placeholder="Search people…" value={q} onChange={(e) => setQ(e.target.value)} aria-label="Search people" />
         <div className="who-list">
           {list === null && <span className="faint">Loading…</span>}
           {list !== null && shown.length === 0 && <span className="faint">{list.length ? 'Nobody with that name.' : 'No person folders yet.'}</span>}

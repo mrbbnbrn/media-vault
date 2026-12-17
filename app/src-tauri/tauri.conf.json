@@ -13,6 +13,9 @@
     "windows": [
       {
         "label": "main",
+        "create": false,
+        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required --disable-component-update --disable-background-networking --disable-domain-reliability --no-pings --disable-breakpad",
+        "generalAutofillEnabled": false,
         "title": "Media Vault",
         "width": 1280,
         "height": 820,

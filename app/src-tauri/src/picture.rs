@@ -1,7 +1,7 @@
 //! Pictures decoded natively, in memory, for the analysis pass (analyse.rs):
 //! JPEG, PNG, WebP and GIF (first frame), turned the right way up from their
-//! EXIF orientation like the window does, transparent parts on black like
-//! the window's thumbnails. Then everything the pass makes from one decode:
+//! EXIF orientation like the window does, in the colours their own profile
+//! means (as sRGB), transparent parts on black like the window's thumbnails. Then everything the pass makes from one decode:
 //! the thumbnail, the look-alike fingerprint and the picture the face
 //! finder looks at. Nothing is ever written anywhere.
 //!
@@ -71,13 +71,14 @@ pub fn decode(bytes: &[u8]) -> Result<Rgb, String> {
     r.limits(limits);
     let mut dec = r.into_decoder().map_err(|e| bad(&e))?;
     let orientation = dec.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+    let profile = dec.icc_profile().ok().flatten();
     let mut img = DynamicImage::from_decoder(dec).map_err(|e| bad(&e))?;
     img.apply_orientation(orientation);
     let (w, h) = (img.width() as usize, img.height() as usize);
     if w == 0 || h == 0 {
         return Err("This picture is empty.".into());
     }
-    let px = if img.color().has_alpha() {
+    let mut px = if img.color().has_alpha() {
         // On black, like the window's thumbnails.
         let rgba = Zeroizing::new(img.into_rgba8().into_raw());
         let mut out = Zeroizing::new(Vec::with_capacity(w * h * 3));
@@ -89,7 +90,41 @@ pub fn decode(bytes: &[u8]) -> Result<Rgb, String> {
     } else {
         Zeroizing::new(img.into_rgb8().into_raw())
     };
+    if let Some(icc) = profile {
+        to_srgb(&mut px, w, &icc);
+    }
     Ok(Rgb { w, h, px })
+}
+
+/// The pixels of a picture with its own colour profile as sRGB, as the window
+/// shows it (else phone photos, Display P3, get duller thumbnails than the
+/// opened picture). Left as they are when the profile is sRGB itself, not for
+/// RGB, or can't be read.
+fn to_srgb(px: &mut [u8], w: usize, icc: &[u8]) {
+    use moxcms::{ColorProfile, DataColorSpace, Layout, TransformOptions};
+    let make = || {
+        let own = ColorProfile::new_from_slice(icc).ok()?;
+        if own.color_space != DataColorSpace::Rgb {
+            return None;
+        }
+        own.create_transform_8bit(Layout::Rgb, &ColorProfile::new_srgb(), Layout::Rgb, TransformOptions::default()).ok()
+    };
+    // (A damaged profile never takes the picture with it.)
+    let Ok(Some(t)) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)) else { return };
+    // sRGB under any name: nothing to do.
+    const LEVELS: [u8; 4] = [0, 80, 170, 255];
+    let some: Vec<u8> = LEVELS.iter().flat_map(|r| LEVELS.iter().flat_map(move |g| LEVELS.iter().flat_map(move |b| [*r, *g, *b]))).collect();
+    let mut seen = vec![0u8; some.len()];
+    if t.transform(&some, &mut seen).is_err() || some.iter().zip(&seen).all(|(a, b)| a.abs_diff(*b) <= 2) {
+        return;
+    }
+    let mut row = Zeroizing::new(vec![0u8; w * 3]);
+    for r in px.chunks_exact_mut(w * 3) {
+        row.copy_from_slice(r);
+        if t.transform(&row, r).is_err() {
+            return;
+        }
+    }
 }
 
 // ---- resampling ------------------------------------------------------------------------
@@ -516,6 +551,35 @@ mod tests {
         let g = pattern32();
         assert_eq!(phash(&g), "bd02ed03ad5253ad");
         assert!((sharpness(&g, 32, 32) - 9.843_332_098_765_433).abs() < 1e-9, "{}", sharpness(&g, 32, 32));
+    }
+
+    #[test]
+    fn pictures_are_read_in_the_colours_their_profile_means() {
+        use image::ImageEncoder;
+        let png = |icc: Option<Vec<u8>>| {
+            let mut out = Vec::new();
+            let mut e = image::codecs::png::PngEncoder::new(&mut out);
+            if let Some(icc) = icc {
+                e.set_icc_profile(icc).unwrap();
+            }
+            let px: Vec<u8> = [200u8, 50, 50].repeat(16 * 9);
+            e.write_image(&px, 16, 9, image::ExtendedColorType::Rgb8).unwrap();
+            out
+        };
+        let first = |b: &[u8]| {
+            let p = decode(b).unwrap();
+            assert_eq!((p.w, p.h), (16, 9));
+            let last: [u8; 3] = p.px[p.px.len() - 3..].try_into().unwrap();
+            assert_eq!(last, p.px[..3], "the whole picture");
+            last
+        };
+        assert_eq!(first(&png(None)), [200, 50, 50]);
+        assert_eq!(first(&png(Some(moxcms::ColorProfile::new_srgb().encode().unwrap()))), [200, 50, 50], "sRGB said so");
+        // The same numbers in Display P3 are a stronger red: worked out by hand, (218, 24, 40) in sRGB.
+        let p3 = first(&png(Some(moxcms::ColorProfile::new_display_p3().encode().unwrap())));
+        assert!(p3.iter().zip([218u8, 24, 40]).all(|(a, b)| a.abs_diff(b) <= 4), "{p3:?}");
+        // A damaged profile doesn't cost the picture.
+        assert_eq!(first(&png(Some(b"not a profile at all".to_vec()))), [200, 50, 50]);
     }
 
     fn solid(w: usize, h: usize, f: impl Fn(usize, usize) -> [u8; 3]) -> Rgb {

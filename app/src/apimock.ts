@@ -394,13 +394,17 @@ export const mock = {
       case 'river_faces':
         return [];
       case 'engine_info':
-        return { mode: 'system', available: false, version: null };
+        return { mode: 'system', available: false, version: null, build: 'demo' };
       case 'faces_status':
         return { queued: 0, scanned: 0, faces: 0, failed: 0 };
       case 'faces_review':
         return { people: [], unknown: [], status: { queued: 0, scanned: 0, faces: 0, failed: 0 } };
-      case 'make_tiny_with_tool':
+      case 'make_previews_with_tool':
+        return null;
+      case 'make_thumb_with_tool':
         return false;
+      case 'thumbs_again':
+        return (a.ids as number[]).length;
       case 'previews_needed':
       case 'thumbs_to_sharpen':
         return [];
