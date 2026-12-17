@@ -675,8 +675,10 @@ async function prepareOne(it: Want3d, s: Setup, c: Video3dChoices, progress: (f:
     let lastFill: { data: Uint8Array; w: number; h: number; luma: Float32Array } | null = null;
     let info: FrameInfo | null = null;
     const fillWanted = s.plate && !!s.fill && !!s.fillSide;
+    /** Time spent standing aside in this block (it isn't how fast preparing goes). */
+    let aside = 0;
     /** One model over these frames, several per call; the next call's squares are made while the card is busy. */
-    const overAll = async (shots: Shot[], perCall: number, side: number, speed: string, run: (sq: Uint8Array[]) => Promise<void>, also: (parts: Shot[], sq: Uint8Array[]) => void = () => {}) => {
+    const overAll = async (shots: Shot[], perCall: number, side: number, speed: string, run: (sq: Uint8Array[]) => Promise<void>) => {
       const parts: Shot[][] = [];
       for (let i = 0; i < shots.length; i += perCall) parts.push(shots.slice(i, i + perCall));
       const make = (p: Shot[] | undefined) => {
@@ -696,11 +698,8 @@ async function prepareOne(it: Want3d, s: Setup, c: Video3dChoices, progress: (f:
         const t0 = performance.now();
         await run(sq);
         noteMs(speed, (performance.now() - t0) / parts[i].length);
-        also(parts[i], sq);
       }
     };
-    /** Time spent standing aside in this block (it isn't how fast preparing goes). */
-    let aside = 0;
     while (!ended && !stopped()) {
       // A block of frames, then each model over the whole block in turn (several frames per call): the
       // graphics card keeps one model loaded at a time when they don't all fit, so going model by model

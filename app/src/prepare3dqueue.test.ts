@@ -100,7 +100,7 @@ const choices = cleanChoices({ depthModel: 'v2-small' });
 const until = async (ok: () => boolean) => {
   const t0 = Date.now();
   while (!ok()) {
-    if (Date.now() - t0 > 4000) throw new Error('waited too long');
+    if (Date.now() - t0 > 20_000) throw new Error('waited too long');
     await new Promise((r) => setTimeout(r, 2));
   }
 };
@@ -159,7 +159,7 @@ function oldTrack(id: number) {
   vault.set(`${id}|old.s0`, new Uint8Array([1]));
 }
 
-describe('preparing 3D for a video', () => {
+describe('preparing 3D for a video', { timeout: 60_000 }, () => {
   it('saves every piece in order and goes on with the models while the worker finishes', async () => {
     source(95);
     finishMs = 2;

@@ -11,7 +11,7 @@ import { IDLE_MS, startIdlePrepare } from './prepare';
 const map: DepthMap = { w: 2, h: 1, data: new Uint8Array([1, 2]) };
 let input: Map<string, () => void>;
 let made: string[];
-let have: ReturnType<typeof vi.spyOn>;
+let have: { mockResolvedValue: (v: never) => unknown };
 const srcs = Array.from({ length: 6 }, (_, i) => mediaUrl(i + 1));
 const idOf = (src: string) => srcs.indexOf(src) + 1;
 
@@ -28,7 +28,8 @@ beforeEach(() => {
   applyDepthSetup({ model: 'v2-small', side: 518, detail: 'standard' });
   notePictures(srcs.map((src, i) => ({ kind: 'image', src, itemId: i + 1 })));
   // 2 and 4 are saved already.
-  have = vi.spyOn(api, 'derivedHave').mockResolvedValue([2, 4] as never);
+  have = vi.spyOn(api, 'derivedHave');
+  have.mockResolvedValue([2, 4] as never);
   vi.spyOn(api, 'derivedGet').mockResolvedValue(null);
   vi.spyOn(api, 'derivedPut').mockResolvedValue(undefined as never);
   setDepthCompute(async (src) => {

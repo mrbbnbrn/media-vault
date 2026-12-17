@@ -28,17 +28,24 @@ describe('still pictures: the picture itself except in the filled hole and at th
 
   it('the hole texture holds the outline, and says everywhere the plate differs', () => {
     let filled = 0;
+    /** The worst difference, and where the plate differs without the texture saying so (counted: an expect per pixel takes seconds). */
+    let worst = 0;
+    let unsaid = 0;
+    let outline = 0;
     for (let i = 0; i < N * N; i++) {
-      expect(tex[i * 2]).toBe(mask.data[i]);
+      if (tex[i * 2] !== mask.data[i]) outline++;
       const a = clamp((tex[i * 2 + 1] / 255) * 8); // the shader's holeW
       if (a > 0) filled++;
       for (let c = 0; c < 3; c++) {
         const drawn = orig[i * 4 + c] + (plate[i * 4 + c] - orig[i * 4 + c]) * a;
-        // Never the subject's old colours where it was filled in (and no seam at the hole's rim).
-        expect(Math.abs(drawn - plate[i * 4 + c])).toBeLessThanOrEqual(9);
-        if (a === 0) expect(plate[i * 4 + c]).toBe(orig[i * 4 + c]);
+        worst = Math.max(worst, Math.abs(drawn - plate[i * 4 + c]));
+        if (a === 0 && plate[i * 4 + c] !== orig[i * 4 + c]) unsaid++;
       }
     }
+    expect(outline).toBe(0);
+    expect(unsaid).toBe(0);
+    // Never the subject's old colours where it was filled in (and no seam at the hole's rim).
+    expect(worst).toBeLessThanOrEqual(9);
     // Only around the subject (a circle of 34 px in 160 × 160 is 14 %).
     expect(filled / (N * N)).toBeGreaterThan(0.13);
     expect(filled / (N * N)).toBeLessThan(0.25);
@@ -46,16 +53,20 @@ describe('still pictures: the picture itself except in the filled hole and at th
 
   it('inside the subject its layer is the picture, so drawing the picture there changes nothing but its sharpness', () => {
     let inside = 0;
+    let worst = 0;
+    let rim = 0;
     for (let i = 0; i < N * N; i++) {
       const solid = clamp((mask.data[i] / 255 - 0.843) / 0.137); // the shader's solid
       if (solid > 0.99) inside++;
       for (let c = 0; c < 3; c++) {
         const drawn = fore[i * 4 + c] + (orig[i * 4 + c] - fore[i * 4 + c]) * solid;
-        if (solid > 0.99) expect(Math.abs(drawn - fore[i * 4 + c])).toBeLessThanOrEqual(4);
+        if (solid > 0.99) worst = Math.max(worst, Math.abs(drawn - fore[i * 4 + c]));
         // At the rim the cleaned colours stay (the picture's hold the old background).
-        if (mask.data[i] < 128) expect(drawn).toBe(fore[i * 4 + c]);
+        if (mask.data[i] < 128 && drawn !== fore[i * 4 + c]) rim++;
       }
     }
+    expect(worst).toBeLessThanOrEqual(4);
+    expect(rim).toBe(0);
     expect(inside).toBeGreaterThan(2000);
   });
 });
@@ -85,6 +96,7 @@ describe('videos: only what is drawn goes into the colour tiles', () => {
   const same = (a: Uint8Array, b: Uint8Array, i: number) => a[i * 4] === b[i * 4] && a[i * 4 + 1] === b[i * 4 + 1] && a[i * 4 + 2] === b[i * 4 + 2];
 
   it('every pixel the player can draw from them is unchanged (a pixel around too, for the filtering)', () => {
+    const wrong: string[] = [];
     for (let y = 0; y < H; y++) {
       for (let x = 0; x < W; x++) {
         let hole = 0;
@@ -97,13 +109,13 @@ describe('videos: only what is drawn goes into the colour tiles', () => {
           }
         }
         const i = y * W + x;
-        if (hole > 0) expect(same(flatPlate, plate, i), `plate ${x},${y}`).toBe(true);
-        if (rim > 0) expect(same(flatFore, fore, i), `subject ${x},${y}`).toBe(true);
+        if (hole > 0 && !same(flatPlate, plate, i)) wrong.push(`plate ${x},${y}`);
+        if (rim > 0 && !same(flatFore, fore, i)) wrong.push(`subject ${x},${y}`);
         // The depths (in the alpha) are read everywhere.
-        expect(flatPlate[i * 4 + 3]).toBe(plate[i * 4 + 3]);
-        expect(flatFore[i * 4 + 3]).toBe(fore[i * 4 + 3]);
+        if (flatPlate[i * 4 + 3] !== plate[i * 4 + 3] || flatFore[i * 4 + 3] !== fore[i * 4 + 3]) wrong.push(`depth ${x},${y}`);
       }
     }
+    expect(wrong).toEqual([]);
   });
 
   it('the rest is plain grey', () => {
