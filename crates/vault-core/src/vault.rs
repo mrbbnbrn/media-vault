@@ -1386,7 +1386,15 @@ impl Vault {
             let (file, _) = w.finish(&self.master)?;
             file.sync_all()?;
             drop(file);
-            fs::rename(&tmp, &path)?;
+            // Another program (a virus scanner, a sync app) may hold the old one for a moment.
+            let mut tries = 0;
+            while let Err(e) = fs::rename(&tmp, &path) {
+                if tries >= 10 || !held_elsewhere(&e) {
+                    return Err(e.into());
+                }
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(100));
+            }
             Ok(())
         })();
         if result.is_err() {
