@@ -85,8 +85,8 @@ describe('how long 3D takes', () => {
 });
 
 describe('which prepared 3D plays', () => {
-  const track = (made: number, complete: boolean): TrackIndex => ({
-    v: 2, tag: `t${made}`, kind: 'video', w: 16, h: 9, codec: 'vp09', segs: [], every: 1, complete, has: { subject: false, plate: false },
+  const track = (made: number, complete: boolean, until = 1): TrackIndex => ({
+    v: 2, tag: `t${made}`, kind: 'video', w: 16, h: 9, codec: 'vp09', segs: [{ n: 1, t0: 0, t1: until, frames: 24, bytes: 10 }], every: 1, complete, has: { subject: false, plate: false },
     models: { depth: 'd', subject: '', fill: '', edges: 0 }, duration: 1, made, choices: cleanChoices({}),
   });
   it('a whole one before one still being made, else the newest', () => {
@@ -96,5 +96,8 @@ describe('which prepared 3D plays', () => {
     expect(betterTrack(half, old)).toBe(old);
     expect(betterTrack(old, track(9, true)).made).toBe(9);
     expect(betterTrack(null, half)).toBe(half);
+    // Saved as complete by an older build, but it ends long before the video does.
+    const cut = { ...track(8, true, 1), duration: 60 };
+    expect(betterTrack(old, cut)).toBe(old);
   });
 });
