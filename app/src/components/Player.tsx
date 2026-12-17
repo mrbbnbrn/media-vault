@@ -1975,10 +1975,10 @@ export function Player(props: PlayerProps) {
       if ((e.ctrlKey || e.metaKey) && k === 'z' && !e.shiftKey) {
         if (props.undoAll) {
           e.preventDefault();
-          void undoHere();
+          if (!e.repeat) void undoHere();
         } else if (lastTurn.current && peekUndo() === lastTurn.current) {
           e.preventDefault();
-          undoTurn();
+          if (!e.repeat) void undoTurn();
         }
         return;
       }

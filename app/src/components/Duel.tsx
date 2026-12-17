@@ -114,7 +114,7 @@ export function Duel({ items, onClose }: { items: Item[]; onClose: () => void })
       if ((e.ctrlKey || e.metaKey) && k === 'z') {
         e.preventDefault();
         e.stopPropagation(); // not the library's undo
-        undo();
+        if (!e.repeat) undo();
         return;
       }
       if (k === 'escape') {

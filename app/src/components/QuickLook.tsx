@@ -85,8 +85,10 @@ export function QuickLook(props: {
         say('Moved to the trash · Ctrl+Z undoes it');
       } else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && k.toLowerCase() === 'z' && p.onUndo) {
         const top = peekUndo();
-        p.onUndo();
-        say(top ? `Undone: ${top.label}` : 'Nothing to undo');
+        if (!e.repeat) {
+          p.onUndo();
+          say(top ? `Undone: ${top.label}` : 'Nothing to undo');
+        }
       } else if (isRedoKey(e) && p.onRedo) {
         // (The library's own message says it when that can't be done.)
         const top = peekRedo();

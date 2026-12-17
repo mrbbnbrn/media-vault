@@ -144,6 +144,23 @@ describe('what left the page', () => {
     expect(last().textContent.trim()).toBe('New folder “Rome” in “Rome 2019”');
   });
 
+  it('Ctrl+Z held down undoes one step, in quick look too', async () => {
+    const done: number[] = [];
+    for (let i = 0; i < 12; i++) undo.pushUndo(`n${i}`, async () => void done.push(i));
+    await openLibrary(A);
+    const hold = async () => {
+      for (let i = 0; i < 10; i++) page.doc.activeElement.dispatchEvent(event('keydown', { key: 'z', ctrlKey: true, repeat: i > 0 }));
+      await sleep(80);
+    };
+    await hold();
+    expect(done).toEqual([11]);
+    await click(tile(tiles()[0]));
+    await key(' ');
+    await until(() => $('.qlook'));
+    await hold();
+    expect(done).toEqual([11, 10]);
+  });
+
   it('Ctrl+A with a filter takes only the items it shows, not the folders with what it hides', async () => {
     world.items = [item(11, 1, { kind: 'gif' }), item(12, 1), item(21, 2)];
     world.folders = [folder(1, 'Alpha'), folder(2, 'Inside', 1)];

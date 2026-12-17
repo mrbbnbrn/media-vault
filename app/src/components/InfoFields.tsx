@@ -51,8 +51,9 @@ export function TagBox(props: {
             else e.currentTarget.blur();
           } else if ((k === 'ArrowDown' || k === 'ArrowUp') && options.length) setHi((picked + (k === 'ArrowDown' ? 1 : options.length - 1)) % options.length);
           else if ((k === 'ArrowLeft' || k === 'ArrowRight') && !text && !e.ctrlKey && !e.altKey) props.onStep(k === 'ArrowRight' ? 1 : -1);
-          else if (!text && z) props.onUndo();
-          else if (!text && isRedoKey(e)) props.onRedo();
+          else if (!text && (z || isRedoKey(e))) {
+            if (!e.repeat) (z ? props.onUndo : props.onRedo)();
+          }
           else return;
           e.preventDefault();
         }} />

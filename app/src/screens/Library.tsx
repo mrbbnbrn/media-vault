@@ -1008,7 +1008,7 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
       const hiddenSel = keyActions.current.selectionHidden();
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !e.shiftKey) {
         e.preventDefault();
-        undo();
+        if (!e.repeat) undo(); // (one press, one step: held down it would go on and on)
       } else if (isRedoKey(e)) {
         e.preventDefault();
         if (!e.repeat) redo();

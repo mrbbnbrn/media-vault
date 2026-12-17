@@ -440,7 +440,7 @@ export function MultiScreen({ nav, onBack, vault, from }: { nav: Nav; onBack: ()
       const k = e.key.toLowerCase();
       if ((e.ctrlKey || e.metaKey) && k === 'z' && !e.shiftKey) {
         e.preventDefault();
-        void undoHere();
+        if (!e.repeat) void undoHere();
         return;
       }
       if (isRedoKey(e)) {
