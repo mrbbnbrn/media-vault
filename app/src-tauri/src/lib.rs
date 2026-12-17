@@ -492,9 +492,16 @@ pub fn run() {
     let config_dir = config::config_dir();
     let cfg = config::load(&config_dir);
     diaglog::init(&config_dir);
+    diaglog::watch_panics();
     gpuroom::load_store(&config_dir);
     poorfaces::set_rule(&cfg.poor_faces);
     let engine = engine::prepare(&config_dir, cfg.builtin_engine);
+    diaglog::note(&format!("web engine: {} · built-in {}", engine.mode, engine.version.as_deref().unwrap_or("none")));
+    // Before the window (and with it the web engine) starts: what the engine had kept of typed text and crashes.
+    let profiles = engine::profiles(&config_dir);
+    engine::forget_typed_text(&config_dir, &profiles);
+    engine::delete_crash_dumps(&profiles);
+    std::thread::spawn(|| diaglog::note(&format!("graphics card: {}", engine::graphics_cards())));
     let inner: Shared = Arc::new(Inner {
         config_dir,
         config: Mutex::new(cfg),
@@ -549,6 +556,7 @@ pub fn run() {
         })
         .setup(move |app| {
             transfer::set_app(app.handle().clone());
+            engine::open_window(app.handle())?;
             // The window starts hidden: put it back where it was, then show it.
             windowstate::restore(app.handle(), &inner.config_dir);
             // The panic key is a convenience; if another program owns the
@@ -575,6 +583,7 @@ pub fn run() {
             start_watcher(app.handle().clone(), inner.clone());
             for (_, w) in app.webview_windows() {
                 crashguard::watch(app.handle(), &w);
+                engine::keep_nothing(&w);
             }
             let block = inner.config.lock().unwrap_or_else(|e| e.into_inner()).block_capture;
             nocapture::apply_all(app.handle(), block);

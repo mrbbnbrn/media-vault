@@ -137,7 +137,7 @@ export function SeparateFaces(props: {
       <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
         <label className="check">
           <input type="radio" name="sep-dest" checked={dest === 'new'} onChange={() => setDest('new')} /> Into a new folder inside “{props.folder.name}”:
-          <input className="input" style={{ width: 220, flex: "none", marginLeft: 8 }} value={newName} onChange={(e) => { setNewName(e.target.value); setDest('new'); }} aria-label="New folder name" />
+          <input autoComplete="off" className="input" style={{ width: 220, flex: "none", marginLeft: 8 }} value={newName} onChange={(e) => { setNewName(e.target.value); setDest('new'); }} aria-label="New folder name" />
         </label>
         <label className="check">
           <input type="radio" name="sep-dest" checked={dest === 'pick'} onChange={() => setDest('pick')} /> Into

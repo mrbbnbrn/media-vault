@@ -66,7 +66,7 @@ export function TagItemsDialog(props: {
         </div>
       )}
       <form className="row" onSubmit={(e) => { e.preventDefault(); add(); }}>
-        <input className="input" style={{ flex: 1 }} list="known-tags" value={text} autoFocus aria-label="New tags"
+        <input autoComplete="off" className="input" style={{ flex: 1 }} list="known-tags" value={text} autoFocus aria-label="New tags"
           placeholder="Add tags, separated by commas" onChange={(e) => setText(e.target.value)} />
         <datalist id="known-tags">{props.all.map((t) => <option key={t.name} value={t.name} />)}</datalist>
         <button type="submit" className="btn btn-primary">Add</button>
@@ -77,7 +77,7 @@ export function TagItemsDialog(props: {
           const t = (new FormData(e.currentTarget).get('rm') as string).trim();
           if (t) { await remove(t); (e.currentTarget as HTMLFormElement).reset(); }
         }}>
-          <input name="rm" className="input" style={{ flex: 1 }} list="known-tags" placeholder="Remove a tag from all of them" aria-label="Tag to remove" />
+          <input autoComplete="off" name="rm" className="input" style={{ flex: 1 }} list="known-tags" placeholder="Remove a tag from all of them" aria-label="Tag to remove" />
           <button type="submit" className="btn">Remove</button>
         </form>
       )}
@@ -122,7 +122,7 @@ export function ArchivePasswordDialog(props: { summary: DropSummary; onClose: ()
       }}>
         <div className="field">
           <label htmlFor="arch-pw">Password{locked.length > 1 ? ' (tried on all of them)' : ''}</label>
-          <input id="arch-pw" className="input" type="password" value={pw} autoFocus onChange={(e) => setPw(e.target.value)} />
+          <input autoComplete="off" id="arch-pw" className="input" type="password" value={pw} autoFocus onChange={(e) => setPw(e.target.value)} />
         </div>
         {err && <div className="error" role="alert">{err}</div>}
         <div className="row" style={{ justifyContent: 'flex-end' }}>
@@ -235,7 +235,7 @@ export function CoverPicker(props: { folder: FolderCard; onClose: () => void; on
         </div>
         {source === 'all' && (
           <>
-            <input className="input" style={{ flex: 1, minWidth: 160 }} placeholder="Search by name…" value={q} onChange={(e) => setQ(e.target.value)} aria-label="Search by name" />
+            <input autoComplete="off" className="input" style={{ flex: 1, minWidth: 160 }} placeholder="Search by name…" value={q} onChange={(e) => setQ(e.target.value)} aria-label="Search by name" />
             <label className="check"><input type="checkbox" checked={favs} onChange={(e) => setFavs(e.target.checked)} /> Favourites only</label>
           </>
         )}

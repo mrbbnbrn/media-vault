@@ -118,7 +118,7 @@ export function BookmarksPanel(props: {
         {props.list.map((b) => (
           <div key={b.id} className="bm-row">
             <button type="button" className="link mono" onClick={() => props.onJump(b.positionMs)}>{formatTime(b.positionMs)}</button>
-            <input className="input small" data-id={b.id} defaultValue={b.note} placeholder="Add a note…" maxLength={500}
+            <input autoComplete="off" className="input small" data-id={b.id} defaultValue={b.note} placeholder="Add a note…" maxLength={500}
               aria-label={`Note for ${formatTime(b.positionMs)}`}
               onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
               onBlur={async (e) => {

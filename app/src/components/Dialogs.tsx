@@ -106,7 +106,7 @@ export function PromptDialog(props: {
       >
         <div className="field">
           <label htmlFor="prompt-input">{props.label}</label>
-          <input id="prompt-input" className="input" type={props.type ?? 'text'} value={v} autoFocus
+          <input autoComplete="off" id="prompt-input" className="input" type={props.type ?? 'text'} value={v} autoFocus
             step={props.type === 'number' ? 'any' : undefined} onChange={(e) => setV(e.target.value)} />
           {props.hint && <span className="faint" style={{ fontSize: 12 }}>{props.hint}</span>}
         </div>
@@ -223,7 +223,7 @@ export function FolderPicker(props: {
   };
   return (
     <Modal title={props.title} onClose={props.onClose}>
-      <input type="search" className="input" placeholder={`Search ${props.folders.length.toLocaleString()} folders…`} value={q} autoFocus
+      <input autoComplete="off" type="search" className="input" placeholder={`Search ${props.folders.length.toLocaleString()} folders…`} value={q} autoFocus
         aria-label="Search folders"
         onChange={(e) => {
           setQ(e.target.value);

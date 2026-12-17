@@ -116,7 +116,7 @@ export function RenameDialog(props: {
       <Modal title={props.entries[0].kind === 'folder' ? 'Rename folder' : 'Rename'} onClose={props.onClose}>
         <form className="stack" onSubmit={(e) => { e.preventDefault(); submit(); }}>
           <div className="row" style={{ gap: 6, alignItems: 'center' }}>
-            <input className="input" style={{ flex: 1 }} value={each[0]} aria-label="New name" autoFocus
+            <input autoComplete="off" className="input" style={{ flex: 1 }} value={each[0]} aria-label="New name" autoFocus
               onFocus={(e) => e.currentTarget.select()} onChange={(e) => setEach([e.target.value])} />
             {suf && <span className="faint mono">{suf}</span>}
           </div>
@@ -145,7 +145,7 @@ export function RenameDialog(props: {
           <div className="row" style={{ gap: 10, flexWrap: 'wrap', alignItems: 'flex-end' }}>
             <div className="field" style={{ flex: 2, minWidth: 200 }}>
               <label htmlFor="rn-base">Name</label>
-              <input id="rn-base" className="input" value={base} autoFocus onFocus={(e) => e.currentTarget.select()} onChange={(e) => setBase(e.target.value)} />
+              <input autoComplete="off" id="rn-base" className="input" value={base} autoFocus onFocus={(e) => e.currentTarget.select()} onChange={(e) => setBase(e.target.value)} />
             </div>
             <div className="field" style={{ width: 110 }}>
               <label htmlFor="rn-start">Start at</label>
@@ -162,11 +162,11 @@ export function RenameDialog(props: {
           <div className="row" style={{ gap: 10, flexWrap: 'wrap', alignItems: 'flex-end' }}>
             <div className="field" style={{ flex: 1, minWidth: 180 }}>
               <label htmlFor="rn-find">Find</label>
-              <input id="rn-find" className="input" value={find} autoFocus onChange={(e) => setFind(e.target.value)} />
+              <input autoComplete="off" id="rn-find" className="input" value={find} autoFocus onChange={(e) => setFind(e.target.value)} />
             </div>
             <div className="field" style={{ flex: 1, minWidth: 180 }}>
               <label htmlFor="rn-repl">Replace with</label>
-              <input id="rn-repl" className="input" value={repl} onChange={(e) => setRepl(e.target.value)} />
+              <input autoComplete="off" id="rn-repl" className="input" value={repl} onChange={(e) => setRepl(e.target.value)} />
             </div>
             <label className="check" style={{ minHeight: 44 }}>
               <input type="checkbox" checked={matchCase} onChange={(e) => setMatchCase(e.target.checked)} /> Match case
@@ -177,11 +177,11 @@ export function RenameDialog(props: {
           <div className="row" style={{ gap: 10, flexWrap: 'wrap' }}>
             <div className="field" style={{ flex: 1, minWidth: 180 }}>
               <label htmlFor="rn-before">At the start</label>
-              <input id="rn-before" className="input" value={before} autoFocus onChange={(e) => setBefore(e.target.value)} />
+              <input autoComplete="off" id="rn-before" className="input" value={before} autoFocus onChange={(e) => setBefore(e.target.value)} />
             </div>
             <div className="field" style={{ flex: 1, minWidth: 180 }}>
               <label htmlFor="rn-after">At the end (before the extension)</label>
-              <input id="rn-after" className="input" value={after} onChange={(e) => setAfter(e.target.value)} />
+              <input autoComplete="off" id="rn-after" className="input" value={after} onChange={(e) => setAfter(e.target.value)} />
             </div>
           </div>
         )}
@@ -196,7 +196,7 @@ export function RenameDialog(props: {
                 <span className="faint">→</span>
                 {mode === 'each' ? (
                   <span className="row" style={{ gap: 4, flex: 1, minWidth: 0 }}>
-                    <input className="input rename-input" value={each[i]} aria-label={`New name for ${e.name}`} autoFocus={i === 0}
+                    <input autoComplete="off" className="input rename-input" value={each[i]} aria-label={`New name for ${e.name}`} autoFocus={i === 0}
                       onChange={(ev) => setEach((a) => a.map((x, k) => (k === i ? ev.target.value : x)))} />
                     {suf && <span className="faint mono">{suf}</span>}
                   </span>
