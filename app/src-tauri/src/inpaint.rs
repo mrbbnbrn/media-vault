@@ -35,7 +35,6 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -207,13 +206,9 @@ pub fn scan(base: Option<&Path>, any_name: bool, single: Option<&Path>, others: 
     }
     let own: Vec<PathBuf> = packs.iter().filter(|p| upscale::runtime_in(&p.dir).is_some()).map(|p| p.dir.clone()).collect();
     for p in &mut packs {
-        p.runtime = if upscale::runtime_in(&p.dir).is_some() {
-            Some(p.dir.clone())
-        } else {
-            own.iter().chain(others.iter()).find(|d| upscale::runtime_in(d).is_some()).cloned()
-        };
+        p.runtime = upscale::runtime_for(&p.dir, own.iter().chain(others.iter()));
         if p.problem.is_none() && p.runtime.is_none() {
-            p.problem = Some("The background fill pack is incomplete (onnxruntime is missing).".into());
+            p.problem = Some(format!("The background fill pack is incomplete ({}).", upscale::NO_RUNTIME));
         }
     }
     packs
@@ -298,7 +293,7 @@ fn friendly(e: &str) -> String {
 
 /// The known models (installed or not) and any other packs found, in the order MI-GAN, LaMa, others.
 pub fn catalogue(packs: &[Pack], base: Option<&Path>) -> Vec<ModelEntry> {
-    let broken = BROKEN.lock().unwrap().clone();
+    let broken = BROKEN.now();
     let entry = |p: &Pack, zip: Option<&str>| ModelEntry {
         id: p.manifest.id.clone(),
         name: p.manifest.name.clone(),
@@ -353,7 +348,7 @@ pub fn info(wanted: &str) -> InpaintInfo {
         model_name: None,
         input_side: DEFAULT_SIDE,
     };
-    let broken = BROKEN.lock().unwrap().clone();
+    let broken = BROKEN.now();
     let ready: Vec<Pack> = all.iter().filter(|p| !broken.contains_key(&p.manifest.id)).cloned().collect();
     let Some(pack) = choose(&ready, wanted) else {
         // Say what's wrong with the pack that's there, if there is one.
@@ -364,7 +359,7 @@ pub fn info(wanted: &str) -> InpaintInfo {
         };
     };
     let rt = pack.runtime.clone().unwrap_or_else(|| pack.dir.clone());
-    let known = LAST_DEVICE.lock().unwrap().get(&pack.manifest.id).copied();
+    let known = LAST_DEVICE.of(&pack.manifest.id);
     let guess = onnxmodel::device_guess(&rt);
     InpaintInfo {
         available: true,
@@ -392,9 +387,9 @@ struct Loaded {
 /// This module's own slot: kept loaded alongside the other kinds of model (modelslot.rs).
 static MODEL: ModelSlot<Loaded> = ModelSlot::new(IDLE_UNLOAD);
 /// Graphics card (true) or processor, per model, once it has run.
-static LAST_DEVICE: Mutex<BTreeMap<String, bool>> = Mutex::new(BTreeMap::new());
-/// Models whose runtime or file couldn't start at all (shown in Settings), per model.
-static BROKEN: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+static LAST_DEVICE: onnxmodel::Devices = onnxmodel::Devices::new();
+/// Models whose runtime or file couldn't start (shown in Settings, tried again after a while), per model.
+static BROKEN: onnxmodel::Broken = onnxmodel::Broken::new();
 
 /// The model's own (square) input size when it is fixed; `want` otherwise.
 fn session_side(session: &ort::session::Session, want: usize) -> usize {
@@ -405,9 +400,10 @@ fn session_side(session: &ort::session::Session, want: usize) -> usize {
 }
 
 fn load(pack: &Pack, gpu: bool) -> Result<Loaded, String> {
-    let rt = pack.runtime.as_ref().ok_or("The background fill pack is incomplete (onnxruntime is missing).")?;
+    let rt = pack.runtime.as_ref().ok_or_else(|| format!("The background fill pack is incomplete ({}).", upscale::NO_RUNTIME))?;
     let env = upscale::start_runtime(rt).map_err(|e| friendly(&e))?;
-    let session = upscale::open_session(env, &pack.dir.join(&pack.manifest.file), gpu).map_err(|e| friendly(&e))?;
+    let file = pack.dir.join(&pack.manifest.file);
+    let session = upscale::open_session(env, &file, gpu, upscale::Pool::for_file(&file, false)).map_err(|e| friendly(&e))?;
     let side = session_side(&session, pack.manifest.side);
     Ok(Loaded { session, key: pack.manifest.id.clone(), side, gpu })
 }
@@ -438,6 +434,7 @@ fn with_model<T>(pack: &Pack, loaded_ms: &mut f64, f: &mut dyn FnMut(&mut Loaded
         id: &key,
         key: &key,
         measured_as: None,
+        count: 1,
         try_gpu: onnxmodel::can_use_gpu(pack.runtime.as_deref()),
         gpu_only: None,
         failed: "Background fill couldn't run.",
@@ -602,7 +599,7 @@ fn run_once(m: &mut Loaded, rgba: &[u8], fill: &[f32], w: usize, h: usize) -> Re
 
 fn pack_for(wanted: &str) -> Result<Pack, String> {
     let all = packs();
-    let broken = BROKEN.lock().unwrap().clone();
+    let broken = BROKEN.now();
     let ready: Vec<Pack> = all.iter().filter(|p| !broken.contains_key(&p.manifest.id)).cloned().collect();
     choose(&ready, wanted).cloned().ok_or_else(|| {
         all.iter().find(|p| p.manifest.id == wanted).and_then(|p| p.problem.clone().or_else(|| broken.get(&p.manifest.id).cloned())).unwrap_or_else(|| NOT_INSTALLED.into())

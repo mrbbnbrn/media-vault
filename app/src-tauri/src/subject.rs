@@ -27,7 +27,6 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -79,6 +78,14 @@ pub struct Manifest {
     pub licence: Option<String>,
     #[serde(default = "default_output")]
     pub output: Output,
+    /// Only for the graphics card (half precision): never run on the processor;
+    /// when the graphics card can't be used, the full model is used instead.
+    #[serde(default)]
+    pub gpu_only: bool,
+    /// The same model as this one, checked to give the same outlines (in full
+    /// precision): outlines worked out with either count as worked out with both.
+    #[serde(default)]
+    pub saved_as: Option<String>,
 }
 
 fn default_side() -> usize {
@@ -107,6 +114,8 @@ impl Manifest {
             std: IMAGENET_STD,
             licence: None,
             output: Output::Logits,
+            gpu_only: false,
+            saved_as: None,
         }
     }
 
@@ -122,6 +131,9 @@ impl Manifest {
         let id_ok = !self.id.is_empty() && self.id.len() <= 40 && self.id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
         if !id_ok {
             return Err("its subject.json has an odd id".into());
+        }
+        if self.saved_as.as_deref().is_some_and(|s| s.is_empty() || s.len() > 40 || !s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')) {
+            return Err("its subject.json names an odd model it is the same as".into());
         }
         if self.name.trim().is_empty() || self.name.len() > 40 || self.model.len() > 80 {
             return Err("its subject.json has an odd name".into());
@@ -144,14 +156,21 @@ impl Manifest {
 
 pub const FAST: &str = "birefnet-lite";
 pub const BEST: &str = "birefnet";
+/// The same two in half precision, for the graphics card only (much quicker there).
+pub const FAST16: &str = "birefnet-lite-fp16";
+pub const BEST16: &str = "birefnet-fp16";
 /// The models the app knows about, so the ones not installed can be offered
 /// too: (id, name, model, download).
-const KNOWN: [(&str, &str, &str, &str); 2] = [
+const KNOWN: [(&str, &str, &str, &str); 4] = [
     (FAST, "Fast", "BiRefNet lite", "MediaVault-subject-birefnet-lite-windows.zip"),
+    (FAST16, "Fast (half precision)", "BiRefNet lite (half precision)", "MediaVault-subject-birefnet-lite-fp16-windows.zip"),
     (BEST, "Best", "BiRefNet", "MediaVault-subject-birefnet-windows.zip"),
+    (BEST16, "Best (half precision)", "BiRefNet (half precision)", "MediaVault-subject-birefnet-fp16-windows.zip"),
 ];
-/// When nothing is chosen (or the choice isn't installed): the best one there is.
+/// When nothing is chosen (or the choice isn't installed): the best one there is
+/// (in half precision where the graphics card can run it).
 const PREFERENCE: [&str; 2] = [BEST, FAST];
+const NO_GPU: &str = "Needs a graphics card that works with DirectML; the full-precision one is used instead.";
 const NOT_INSTALLED: &str = "The subject outline pack isn't installed.";
 
 /// An installed (or half-installed) pack.
@@ -164,11 +183,13 @@ pub struct Pack {
     /// Where its ONNX Runtime comes from.
     pub runtime: Option<PathBuf>,
     pub size_bytes: u64,
+    /// The graphics card can be tried (Windows, and DirectML is there).
+    pub gpu: bool,
 }
 
 impl Pack {
     fn usable(&self) -> bool {
-        self.problem.is_none()
+        self.problem.is_none() && (!self.manifest.gpu_only || self.gpu)
     }
 }
 
@@ -198,7 +219,7 @@ fn read_pack(dir: &Path) -> Option<Pack> {
     };
     let size_bytes = std::fs::read_dir(dir).map(|r| r.flatten().filter_map(|e| e.metadata().ok()).filter(|m| m.is_file()).map(|m| m.len()).sum()).unwrap_or(0);
     let problem = problem.or_else(|| (!dir.join(&manifest.file).is_file()).then(|| "The subject outline pack is incomplete (the model is missing).".to_string()));
-    Some(Pack { manifest, dir: dir.to_path_buf(), problem, runtime: None, size_bytes })
+    Some(Pack { manifest, dir: dir.to_path_buf(), problem, runtime: None, size_bytes, gpu: false })
 }
 
 /// Every pack in `base` (folders `subject-*`, or any folder with a `subject.json`
@@ -232,14 +253,11 @@ pub fn scan(base: Option<&Path>, any_name: bool, single: Option<&Path>, others: 
     }
     let own: Vec<PathBuf> = packs.iter().filter(|p| upscale::runtime_in(&p.dir).is_some()).map(|p| p.dir.clone()).collect();
     for p in &mut packs {
-        p.runtime = if upscale::runtime_in(&p.dir).is_some() {
-            Some(p.dir.clone())
-        } else {
-            own.iter().chain(others.iter()).find(|d| upscale::runtime_in(d).is_some()).cloned()
-        };
+        p.runtime = upscale::runtime_for(&p.dir, own.iter().chain(others.iter()));
         if p.problem.is_none() && p.runtime.is_none() {
-            p.problem = Some("The subject outline pack is incomplete (onnxruntime is missing).".into());
+            p.problem = Some(format!("The subject outline pack is incomplete ({}).", upscale::NO_RUNTIME));
         }
+        p.gpu = onnxmodel::can_use_gpu(p.runtime.as_deref());
     }
     packs
 }
@@ -265,7 +283,8 @@ pub fn packs() -> Vec<Pack> {
     scan(base.as_deref(), any, single.as_deref(), &others)
 }
 
-/// The pack to use: the chosen one if it's ready, else the best one that is.
+/// The pack to use: the chosen one if it's ready, else the same model in full
+/// (when a half-precision one was chosen and can't run here), else the best one there is.
 pub fn choose<'a>(packs: &'a [Pack], wanted: &str) -> Option<&'a Pack> {
     let ready = |id: &str| packs.iter().find(|p| p.manifest.id == id && p.usable());
     if !wanted.is_empty()
@@ -273,7 +292,12 @@ pub fn choose<'a>(packs: &'a [Pack], wanted: &str) -> Option<&'a Pack> {
     {
         return Some(p);
     }
-    PREFERENCE.iter().find_map(|id| ready(id)).or_else(|| packs.iter().find(|p| p.usable()))
+    let found = packs.iter().find(|p| p.manifest.id == wanted);
+    if let Some(p) = found.and_then(|p| p.manifest.saved_as.as_deref()).or(wanted.strip_suffix("-fp16")).and_then(ready) {
+        return Some(p);
+    }
+    let in_half = |id: &str| packs.iter().find(|p| p.usable() && p.manifest.gpu_only && p.manifest.saved_as.as_deref() == Some(id));
+    PREFERENCE.iter().find_map(|id| in_half(id).or_else(|| ready(id))).or_else(|| packs.iter().find(|p| p.usable()))
 }
 
 // ---- what the window is told ----------------------------------------------------------------
@@ -292,6 +316,8 @@ pub struct SubjectInfo {
     /// The model in use (the chosen one, or the best installed when that isn't there).
     pub model: Option<String>,
     pub model_name: Option<String>,
+    /// Its saved outlines are kept under this model's name (`savedAs`, else its own id).
+    pub saved_as: Option<String>,
     /// Pictures are sent at this size (square).
     pub input_side: usize,
 }
@@ -314,26 +340,30 @@ pub struct ModelEntry {
     pub zip: Option<String>,
     pub input_side: usize,
     pub licence: Option<String>,
+    /// Graphics card only (half precision): the full one is used instead when it can't run.
+    pub gpu_only: bool,
 }
 
 fn friendly(e: &str) -> String {
     e.replace("The upscaler", "Subject outlines").replace("the upscaler", "subject outlines")
 }
 
-/// The known models (installed or not) and any other packs found, in the order Fast, Best, others.
+/// The known models (installed or not) and any other packs found, in the order
+/// Fast, Best (each with its half-precision one after it), others.
 pub fn catalogue(packs: &[Pack], base: Option<&Path>) -> Vec<ModelEntry> {
-    let broken = BROKEN.lock().unwrap().clone();
+    let broken = BROKEN.now();
     let entry = |p: &Pack, zip: Option<&str>| ModelEntry {
         id: p.manifest.id.clone(),
         name: p.manifest.name.clone(),
         model: p.manifest.model.clone(),
         folder: Some(p.dir.display().to_string()),
         installed: true,
-        problem: p.problem.clone().or_else(|| broken.get(&p.manifest.id).cloned()),
+        problem: why_not(p, &broken),
         size_bytes: p.size_bytes,
         zip: zip.map(String::from),
         input_side: p.manifest.side,
         licence: p.manifest.licence.clone(),
+        gpu_only: p.manifest.gpu_only,
     };
     let mut out: Vec<ModelEntry> = KNOWN
         .iter()
@@ -350,6 +380,7 @@ pub fn catalogue(packs: &[Pack], base: Option<&Path>) -> Vec<ModelEntry> {
                 zip: Some(zip.into()),
                 input_side: DEFAULT_SIDE,
                 licence: Some("MIT".into()),
+                gpu_only: id == FAST16 || id == BEST16,
             },
         })
         .collect();
@@ -375,20 +406,21 @@ pub fn info(wanted: &str) -> SubjectInfo {
         device_known: false,
         model: None,
         model_name: None,
+        saved_as: None,
         input_side: DEFAULT_SIDE,
     };
-    let broken = BROKEN.lock().unwrap().clone();
+    let broken = BROKEN.now();
     let ready: Vec<Pack> = all.iter().filter(|p| !broken.contains_key(&p.manifest.id)).cloned().collect();
     let Some(pack) = choose(&ready, wanted) else {
         // Say what's wrong with the pack that's there, if there is one.
         let p = all.iter().find(|p| p.manifest.id == wanted).or_else(|| all.first());
         return match p {
-            Some(p) => missing(p.problem.as_deref().or(broken.get(&p.manifest.id).map(String::as_str)).unwrap_or(NOT_INSTALLED), Some(p.dir.display().to_string())),
+            Some(p) => missing(why_not(p, &broken).as_deref().unwrap_or(NOT_INSTALLED), Some(p.dir.display().to_string())),
             None => missing(NOT_INSTALLED, fallback_folder),
         };
     };
     let rt = pack.runtime.clone().unwrap_or_else(|| pack.dir.clone());
-    let known = LAST_DEVICE.lock().unwrap().get(&pack.manifest.id).copied();
+    let known = LAST_DEVICE.of(&pack.manifest.id);
     let guess = onnxmodel::device_guess(&rt);
     SubjectInfo {
         available: true,
@@ -398,6 +430,7 @@ pub fn info(wanted: &str) -> SubjectInfo {
         device_known: known.is_some(),
         model: Some(pack.manifest.id.clone()),
         model_name: Some(pack.manifest.name.clone()),
+        saved_as: Some(pack.manifest.saved_as.clone().unwrap_or_else(|| pack.manifest.id.clone())),
         input_side: pack.manifest.side,
     }
 }
@@ -419,18 +452,17 @@ struct Loaded {
 /// This module's own slot: kept loaded alongside the other kinds of model (modelslot.rs).
 static MODEL: ModelSlot<Loaded> = ModelSlot::new(IDLE_UNLOAD);
 /// Graphics card (true) or processor, per model, once it has run.
-static LAST_DEVICE: Mutex<BTreeMap<String, bool>> = Mutex::new(BTreeMap::new());
-/// Models whose runtime or file couldn't start at all (shown in Settings), per model.
-static BROKEN: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+static LAST_DEVICE: onnxmodel::Devices = onnxmodel::Devices::new();
+/// Models whose runtime or file couldn't start (shown in Settings, tried again after a while), per model.
+static BROKEN: onnxmodel::Broken = onnxmodel::Broken::new();
 
-
-/// The model on the graphics card (exactly like the upscaler's), or on the
-/// processor without ONNX Runtime's memory pool: at 1024 px a picture needs a
-/// few GB while it runs, and without the pool that is given back afterwards
-/// instead of being held for as long as the model stays loaded.
+/// The model on the graphics card or on the processor, on both without ONNX
+/// Runtime's memory pool: at 1024 px a picture needs a few GB while it runs,
+/// and without the pool that is given back afterwards instead of being held
+/// for as long as the model stays loaded.
 fn open_session(env: &ort::environment::Environment, path: &Path, gpu: bool) -> Result<ort::session::Session, String> {
     if gpu {
-        return upscale::open_session(env, path, true).map_err(|e| friendly(&e));
+        return upscale::open_session(env, path, true, upscale::Pool::GiveBack).map_err(|e| friendly(&e));
     }
     let err = |e: &dyn std::fmt::Display| format!("Subject outlines couldn't load their model ({e}).");
     let b = ort::session::Session::builder(env).map_err(|e| err(&e))?;
@@ -443,7 +475,7 @@ fn open_session(env: &ort::environment::Environment, path: &Path, gpu: bool) -> 
 }
 
 fn load(pack: &Pack, gpu: bool) -> Result<Loaded, String> {
-    let rt = pack.runtime.as_ref().ok_or("The subject outline pack is incomplete (onnxruntime is missing).")?;
+    let rt = pack.runtime.as_ref().ok_or_else(|| format!("The subject outline pack is incomplete ({}).", upscale::NO_RUNTIME))?;
     let env = upscale::start_runtime(rt).map_err(|e| friendly(&e))?;
     let session = open_session(env, &pack.dir.join(&pack.manifest.file), gpu)?;
     let m = &pack.manifest;
@@ -467,17 +499,29 @@ pub fn last_used() -> Option<Instant> {
 }
 
 /// Run `f` with this model (on the graphics card when possible; a failure
-/// there is tried once more on the processor). Only one model is kept.
-/// `loaded_ms` is set to how long loading took (0 when it was loaded already).
-fn with_model<T>(pack: &Pack, loaded_ms: &mut f64, f: &mut dyn FnMut(&mut Loaded) -> Result<T, String>) -> Result<T, String> {
+/// there is tried once more on the processor, except for a graphics-card-only
+/// model: that one is marked as not usable for a while). Only one model is kept.
+/// `count`: how many pictures this run is for. `loaded_ms` is set to how long
+/// loading took (0 when it was loaded already).
+fn with_model<T>(pack: &Pack, count: usize, loaded_ms: &mut f64, f: &mut dyn FnMut(&mut Loaded) -> Result<T, String>) -> Result<T, String> {
     let key = pack.manifest.id.clone();
+    let refused = |e: &str| {
+        let why = format!("{NO_GPU} ({e})");
+        BROKEN.note(&key, &why);
+        why
+    };
+    let gpu_only = pack.manifest.gpu_only;
+    if gpu_only && !pack.gpu {
+        return Err(refused("no graphics card here"));
+    }
     let run = onnxmodel::Run {
         kind: crate::gpuroom::Kind::Subject,
         id: &key,
         key: &key,
         measured_as: Some(&key),
-        try_gpu: onnxmodel::can_use_gpu(pack.runtime.as_deref()),
-        gpu_only: None,
+        count,
+        try_gpu: pack.gpu,
+        gpu_only: if gpu_only { Some(&refused) } else { None },
         failed: "Subject outlines couldn't run.",
     };
     let records = onnxmodel::Records { last_device: &LAST_DEVICE, broken: &BROKEN };
@@ -617,11 +661,28 @@ fn run_once(m: &mut Loaded, rgba: &[u8], w: usize, h: usize) -> Result<Mask, Str
 
 fn pack_for(wanted: &str) -> Result<Pack, String> {
     let all = packs();
-    let broken = BROKEN.lock().unwrap().clone();
+    let broken = BROKEN.now();
     let ready: Vec<Pack> = all.iter().filter(|p| !broken.contains_key(&p.manifest.id)).cloned().collect();
-    choose(&ready, wanted).cloned().ok_or_else(|| {
-        all.iter().find(|p| p.manifest.id == wanted).and_then(|p| p.problem.clone().or_else(|| broken.get(&p.manifest.id).cloned())).unwrap_or_else(|| NOT_INSTALLED.into())
-    })
+    choose(&ready, wanted).cloned().ok_or_else(|| all.iter().find(|p| p.manifest.id == wanted).and_then(|p| why_not(p, &broken)).unwrap_or_else(|| NOT_INSTALLED.into()))
+}
+
+/// Why this pack can't be used, in one sentence (None: it can).
+fn why_not(p: &Pack, broken: &BTreeMap<String, String>) -> Option<String> {
+    p.problem.clone().or_else(|| broken.get(&p.manifest.id).cloned()).or_else(|| (p.manifest.gpu_only && !p.gpu).then(|| NO_GPU.to_string()))
+}
+
+/// Run `f` with the model to use for this choice (`count` pictures). When the
+/// graphics card can't run a half-precision one after all: the full one instead.
+fn with_choice<T>(wanted: &str, count: usize, f: &mut dyn FnMut(&mut Loaded) -> Result<T, String>) -> Result<T, String> {
+    let pack = pack_for(wanted)?;
+    let mut load_ms = 0.0;
+    match with_model(&pack, count, &mut load_ms, f) {
+        Err(e) if pack.manifest.gpu_only => match pack_for(wanted) {
+            Ok(next) if next.manifest.id != pack.manifest.id => with_model(&next, count, &mut load_ms, f),
+            _ => Err(e),
+        },
+        r => r,
+    }
 }
 
 /// The outlines of several RGBA frames of one size (prepared 3D for videos): one turn on the
@@ -631,9 +692,7 @@ pub fn estimate_many(rgba: &[u8], count: usize, w: usize, h: usize, wanted: &str
     if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE || !(1..=64).contains(&count) || one.checked_mul(count) != Some(rgba.len()) {
         return Err("The frames didn't arrive whole.".into());
     }
-    let pack = pack_for(wanted)?;
-    let mut load_ms = 0.0;
-    with_model(&pack, &mut load_ms, &mut |m| rgba.chunks_exact(one).map(|f| run_once(m, f, w, h)).collect())
+    with_choice(wanted, count, &mut |m| rgba.chunks_exact(one).map(|f| run_once(m, f, w, h)).collect())
 }
 
 /// The subject mask of an RGBA picture, with the chosen model ("" = best installed).
@@ -641,9 +700,7 @@ pub fn estimate(rgba: &[u8], w: usize, h: usize, wanted: &str) -> Result<Mask, S
     if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE || w.checked_mul(h).and_then(|p| p.checked_mul(4)) != Some(rgba.len()) {
         return Err("The picture didn't arrive whole.".into());
     }
-    let pack = pack_for(wanted)?;
-    let mut load_ms = 0.0;
-    with_model(&pack, &mut load_ms, &mut |m| run_once(m, rgba, w, h))
+    with_choice(wanted, 1, &mut |m| run_once(m, rgba, w, h))
 }
 
 /// The result of a speed test.
@@ -688,7 +745,8 @@ pub fn benchmark(id: &str) -> Result<Benchmark, String> {
     let picture = test_picture(side);
     let mut load_ms = 0.0;
     let mut device = false;
-    let ms = with_model(pack, &mut load_ms, &mut |m| {
+    // (Three runs, the first a slow one.)
+    let ms = with_model(pack, 3, &mut load_ms, &mut |m| {
         device = m.gpu;
         run_once(m, &picture, side, side)?;
         let start = Instant::now();
@@ -999,6 +1057,38 @@ mod tests {
         assert!(choose(&[], "").is_none());
     }
 
+    /// The half-precision packs: only on the graphics card, and the full model wherever that can't run them.
+    #[test]
+    fn half_precision_stands_in_for_the_full_model() {
+        let half = |id: &str, same: &str| manifest_for(id, "Half").replace("\"output\"", &format!("\"gpuOnly\":true,\"savedAs\":\"{same}\",\"output\""));
+        let m = Manifest::parse(half(BEST16, BEST).as_bytes()).unwrap();
+        assert!(m.gpu_only && m.saved_as.as_deref() == Some(BEST));
+        assert!(!Manifest::parse(LITE.as_bytes()).unwrap().gpu_only, "absent = any device");
+        assert!(Manifest::parse(half(BEST16, "../x").as_bytes()).is_err());
+        let t = tempfile::tempdir().unwrap();
+        let base = t.path();
+        make_pack(base, "subject-birefnet-lite", Some(LITE), &["model.onnx", runtime_file()]);
+        make_pack(base, "subject-birefnet", Some(&manifest_for(BEST, "Best")), &["model.onnx"]);
+        make_pack(base, "subject-birefnet-fp16", Some(&half(BEST16, BEST)), &["model.onnx"]);
+        make_pack(base, "subject-birefnet-lite-fp16", Some(&half(FAST16, FAST)), &["model.onnx"]);
+        let mut packs = scan(Some(base), false, None, &[]);
+        let pick = |p: &[Pack], w: &str| choose(p, w).map(|p| p.manifest.id.clone());
+        packs.iter_mut().for_each(|p| p.gpu = false);
+        assert_eq!(pick(&packs, "").as_deref(), Some(BEST));
+        assert_eq!(pick(&packs, BEST16).as_deref(), Some(BEST));
+        assert_eq!(pick(&packs, FAST16).as_deref(), Some(FAST), "the same model in full, not the best one");
+        assert!(why_not(packs.iter().find(|p| p.manifest.id == BEST16).unwrap(), &BTreeMap::new()).unwrap().contains("graphics card"));
+        packs.iter_mut().for_each(|p| p.gpu = true);
+        assert_eq!(pick(&packs, "").as_deref(), Some(BEST16));
+        assert_eq!(pick(&packs, BEST).as_deref(), Some(BEST), "chosen by hand: that one");
+        assert_eq!(pick(&packs, FAST16).as_deref(), Some(FAST16));
+        assert!(why_not(packs.iter().find(|p| p.manifest.id == BEST16).unwrap(), &BTreeMap::new()).is_none());
+        // It wouldn't run after all (left out for a while): the full one.
+        packs.retain(|p| p.manifest.id != BEST16);
+        assert_eq!(pick(&packs, BEST16).as_deref(), Some(BEST));
+        assert_eq!(pick(&packs, "").as_deref(), Some(BEST));
+    }
+
     #[test]
     fn the_catalogue_lists_every_known_model() {
         let t = tempfile::tempdir().unwrap();
@@ -1008,24 +1098,27 @@ mod tests {
         let packs = scan(Some(base), false, None, &[]);
         let list = catalogue(&packs, Some(base));
         let ids: Vec<&str> = list.iter().map(|e| e.id.as_str()).collect();
-        assert_eq!(ids, [FAST, BEST, "extra"]);
+        assert_eq!(ids, [FAST, FAST16, BEST, BEST16, "extra"]);
         let fast = &list[0];
         assert!(fast.installed && fast.problem.is_none() && fast.size_bytes > 0);
         assert_eq!((fast.input_side, fast.zip.as_deref(), fast.name.as_str()), (512, Some("MediaVault-subject-birefnet-lite-windows.zip"), "Fast"));
-        let best = &list[1];
+        let half = &list[1];
+        assert!(!half.installed && half.gpu_only && half.zip.as_deref() == Some("MediaVault-subject-birefnet-lite-fp16-windows.zip"));
+        let best = &list[2];
         assert!(!best.installed && best.zip.as_deref() == Some("MediaVault-subject-birefnet-windows.zip"));
         assert!(best.problem.as_deref().unwrap().contains("MediaVault-subject-birefnet-windows.zip"));
         assert!(best.folder.as_deref().unwrap().ends_with("subject-birefnet"));
         assert_eq!((best.input_side, best.name.as_str(), best.model.as_str()), (DEFAULT_SIDE, "Best", "BiRefNet"));
-        assert!(list[2].zip.is_none() && list[2].installed);
+        assert!(!best.gpu_only && list[3].gpu_only);
+        assert!(list[4].zip.is_none() && list[4].installed);
         // camelCase for the window.
         let j = serde_json::to_value(&list[0]).unwrap();
         for k in ["id", "name", "model", "folder", "installed", "problem", "sizeBytes", "zip", "inputSide", "licence"] {
             assert!(j.get(k).is_some(), "{k}");
         }
-        // Without any pack: both known models, not installed.
+        // Without any pack: all the known models, not installed.
         let none = catalogue(&[], None);
-        assert_eq!(none.len(), 2);
+        assert_eq!(none.len(), 4);
         assert!(none.iter().all(|e| !e.installed && e.folder.is_none()));
     }
 

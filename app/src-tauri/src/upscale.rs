@@ -20,12 +20,14 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
 use zeroize::Zeroizing;
 
+use crate::gpuroom;
 use crate::import;
 use crate::session::Session;
 use crate::upscale_img::{self as img, Plan, STOPPED};
@@ -72,6 +74,36 @@ pub(crate) fn runtime_in(dir: &Path) -> Option<PathBuf> {
         .find(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("libonnxruntime.so.")))
 }
 
+/// The shared runtime, so the packs needn't each bring their own copy of the
+/// same two files: `tools/runtime` next to the app (while developing also the
+/// folder named by MV_ORT_DIR, or `tools/onnxruntime`, which came with an old download).
+pub(crate) fn shared_runtime() -> Option<PathBuf> {
+    let tools = std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.join("tools")));
+    let places = [std::env::var_os("MV_ORT_DIR").map(PathBuf::from), tools.as_ref().map(|t| t.join("runtime")), tools.as_ref().map(|t| t.join("onnxruntime"))];
+    places.into_iter().flatten().find(|d| complete_runtime(d))
+}
+
+/// The runtime is in `dir`, with DirectML beside it on Windows (without it
+/// nothing could use the graphics card).
+fn complete_runtime(dir: &Path) -> bool {
+    runtime_in(dir).is_some() && (!cfg!(windows) || dir.join("DirectML.dll").is_file())
+}
+
+/// Where a pack's ONNX Runtime comes from: the shared folder, else the pack
+/// itself, else the first of `others` (the other packs) that has it.
+pub(crate) fn runtime_for<'a>(pack: &Path, others: impl IntoIterator<Item = &'a PathBuf>) -> Option<PathBuf> {
+    pick_runtime(shared_runtime(), pack, others)
+}
+
+fn pick_runtime<'a>(shared: Option<PathBuf>, pack: &Path, others: impl IntoIterator<Item = &'a PathBuf>) -> Option<PathBuf> {
+    shared
+        .or_else(|| runtime_in(pack).is_some().then(|| pack.to_path_buf()))
+        .or_else(|| others.into_iter().find(|d| runtime_in(d).is_some()).cloned())
+}
+
+/// What is missing when no ONNX Runtime is found, for the packs' messages.
+pub(crate) const NO_RUNTIME: &str = "onnxruntime is missing; MediaVault-runtime-windows.zip has it";
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpscalerInfo {
@@ -84,6 +116,8 @@ pub struct UpscalerInfo {
     pub device: Option<String>,
     /// True once a model has actually run (so `device` is certain).
     pub device_known: bool,
+    /// Why the graphics card isn't used (it refused; it is tried again later).
+    pub card_problem: Option<String>,
 }
 
 pub fn info() -> UpscalerInfo {
@@ -95,54 +129,99 @@ pub fn info() -> UpscalerInfo {
         folder: folder.clone(),
         device: None,
         device_known: false,
+        card_problem: None,
     };
     let Some(dir) = dir.filter(|d| d.is_dir()) else {
         return missing("The upscaler pack isn't installed.");
     };
-    if runtime_in(&dir).is_none() {
-        return missing("The upscaler pack is incomplete (onnxruntime is missing).");
-    }
+    let Some(rt) = runtime_dir(&dir) else {
+        return missing(&format!("The upscaler pack is incomplete ({NO_RUNTIME})."));
+    };
     if !dir.join(ESRGAN_FILE).is_file() || !dir.join(GFPGAN_FILE).is_file() {
         return missing("The upscaler pack is incomplete (a model is missing).");
     }
-    if let Some(Err(e)) = RUNTIME.get() {
-        return missing(e);
+    if let Some(e) = runtime_problem() {
+        return missing(&e);
     }
-    let known = *LAST_DEVICE.lock().unwrap();
-    let guess = if cfg!(windows) && dir.join("DirectML.dll").is_file() { "gpu" } else { "cpu" };
+    let known = *lock(&LAST_DEVICE);
+    let guess = if cfg!(windows) && rt.join("DirectML.dll").is_file() { "gpu" } else { "cpu" };
     UpscalerInfo {
         available: true,
         problem: None,
         folder,
         device: Some(known.map(|g| if g { "gpu" } else { "cpu" }).unwrap_or(guess).to_string()),
         device_known: known.is_some(),
+        card_problem: if known == Some(false) { lock(&CARD_PROBLEM).clone() } else { None },
     }
+}
+
+/// The upscaler's ONNX Runtime: the shared one, its own, else the faces pack's.
+fn runtime_dir(pack: &Path) -> Option<PathBuf> {
+    runtime_for(pack, crate::faceid::pack_dir().iter())
+}
+
+/// A lock that one crash while it was held doesn't break for good.
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 // ---- the runtime and the models --------------------------------------------------------
 
-static RUNTIME: OnceLock<Result<ort::environment::Environment, String>> = OnceLock::new();
+static RUNTIME: OnceLock<ort::environment::Environment> = OnceLock::new();
+/// Why it couldn't start, and when: tried again after a while (a full memory passes).
+static RUNTIME_FAILED: Mutex<Option<(String, Instant)>> = Mutex::new(None);
 /// Whether the last model ran on the graphics card.
 static LAST_DEVICE: Mutex<Option<bool>> = Mutex::new(None);
+/// What the graphics card said when it refused the upscaler's models.
+static CARD_PROBLEM: Mutex<Option<String>> = Mutex::new(None);
+
+/// ONNX Runtime couldn't start a moment ago: why.
+pub(crate) fn runtime_problem() -> Option<String> {
+    if RUNTIME.get().is_some() {
+        return None;
+    }
+    lock(&RUNTIME_FAILED).as_ref().filter(|(_, at)| at.elapsed() < crate::onnxmodel::TRY_AGAIN_AFTER).map(|(e, _)| e.clone())
+}
 
 pub(crate) fn start_runtime(dir: &Path) -> Result<&'static ort::environment::Environment, String> {
-    RUNTIME
-        .get_or_init(|| {
-            let lib = runtime_in(dir).ok_or("The upscaler pack is incomplete (onnxruntime is missing).")?;
-            // The DirectML that came with the pack, not the older one in Windows.
-            let dml = dir.join("DirectML.dll");
-            if cfg!(windows) && dml.is_file() {
-                let _ = ort::util::preload_dylib(dml.as_path());
-            }
-            ort::init_from(&lib)
-                .map_err(|e| format!("The upscaler couldn't start ({e})."))?
-                .with_name("MediaVault")
-                .with_telemetry(false)
-                .build()
-                .map_err(|e| format!("The upscaler couldn't start ({e})."))
-        })
-        .as_ref()
-        .map_err(|e| e.clone())
+    if let Some(env) = RUNTIME.get() {
+        return Ok(env);
+    }
+    // One at a time, and not again straight after it failed.
+    let mut failed = lock(&RUNTIME_FAILED);
+    if let Some(env) = RUNTIME.get() {
+        return Ok(env);
+    }
+    if let Some((e, at)) = failed.as_ref()
+        && at.elapsed() < crate::onnxmodel::TRY_AGAIN_AFTER
+    {
+        return Err(e.clone());
+    }
+    let start = || -> Result<ort::environment::Environment, String> {
+        let lib = runtime_in(dir).ok_or_else(|| format!("The upscaler pack is incomplete ({NO_RUNTIME})."))?;
+        // The DirectML that came with the pack, not the older one in Windows.
+        let dml = dir.join("DirectML.dll");
+        if cfg!(windows) && dml.is_file() {
+            let _ = ort::util::preload_dylib(dml.as_path());
+        }
+        ort::init_from(&lib)
+            .map_err(|e| format!("The upscaler couldn't start ({e})."))?
+            .with_name("MediaVault")
+            .with_telemetry(false)
+            .build()
+            .map_err(|e| format!("The upscaler couldn't start ({e})."))
+    };
+    match start() {
+        Ok(env) => {
+            *failed = None;
+            Ok(RUNTIME.get_or_init(|| env))
+        }
+        Err(e) => {
+            crate::gpuroom::say(&format!("model: ONNX Runtime couldn't start: {e}"));
+            *failed = Some((e.clone(), Instant::now()));
+            Err(e)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
@@ -170,7 +249,31 @@ struct Loaded {
 /// Models stay loaded while the viewer is open (GFPGAN takes a while to load).
 static MODELS: Mutex<Option<Loaded>> = Mutex::new(None);
 
-pub(crate) fn open_session(env: &ort::environment::Environment, path: &Path, gpu: bool) -> Result<ort::session::Session, String> {
+/// DirectML's memory pool. With it the working memory of a model is rounded up
+/// to the next power of two and kept for as long as the model stays loaded: up
+/// to twice what it needs, so the big models pushed each other (and the
+/// window) off the card. Without it that memory is given back after every run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Pool {
+    /// Small models: kept (a little quicker, and little to keep).
+    Keep,
+    /// Big models: given back after every run.
+    GiveBack,
+}
+
+impl Pool {
+    /// For a model file of this size (`half`: in half precision, so the same model is twice as big).
+    pub(crate) fn for_model(file_bytes: u64, half: bool) -> Pool {
+        const BIG: u64 = 150 << 20;
+        if file_bytes * if half { 2 } else { 1 } >= BIG { Pool::GiveBack } else { Pool::Keep }
+    }
+
+    pub(crate) fn for_file(path: &Path, half: bool) -> Pool {
+        Pool::for_model(std::fs::metadata(path).map(|m| m.len()).unwrap_or(0), half)
+    }
+}
+
+pub(crate) fn open_session(env: &ort::environment::Environment, path: &Path, gpu: bool, pool: Pool) -> Result<ort::session::Session, String> {
     let err = |e: &dyn std::fmt::Display| format!("The upscaler couldn't load its model ({e}).");
     let mut b = ort::session::Session::builder(env).map_err(|e| err(&e))?;
     if !gpu {
@@ -183,6 +286,9 @@ pub(crate) fn open_session(env: &ort::environment::Environment, path: &Path, gpu
         // DirectML wants these two off.
         b = b.with_memory_pattern(false).map_err(|e| err(&e))?;
         b = b.with_parallel_execution(false).map_err(|e| err(&e))?;
+        if pool == Pool::GiveBack {
+            b = b.with_config_entry("ep.dml.disable_memory_arena", "1").map_err(|e| err(&e))?;
+        }
         b = b
             .with_execution_providers([ort::ep::DirectML::default().build().error_on_failure()])
             .map_err(|e| err(&e))?;
@@ -190,49 +296,89 @@ pub(crate) fn open_session(env: &ort::environment::Environment, path: &Path, gpu
     b.commit_from_file(path).map_err(|e| err(&e))
 }
 
-/// Run `f` with the model loaded (on the graphics card if possible). A model
-/// that fails on the graphics card is tried once more on the processor.
+/// What the graphics card's records call the upscaler (gpuroom.rs).
+const CARD_KEY: &str = "upscaler";
+/// Room its models need on the card (bytes): the 3D models make way when it isn't there.
+const CARD_NEED: u64 = 2 << 30;
+
+/// Run `f` with the model loaded (on the graphics card if possible, waiting
+/// for its turn there like every other model). A model that fails on the
+/// graphics card is tried once more on the processor; the card is tried again
+/// for a later picture.
 fn with_model<T>(
     dir: &Path,
     model: Model,
     f: &mut dyn FnMut(&mut ort::session::Session) -> Result<T, String>,
 ) -> Result<T, String> {
-    let env = start_runtime(dir)?;
-    let try_gpu = cfg!(windows) && dir.join("DirectML.dll").is_file();
-    let mut guard = MODELS.lock().unwrap();
+    let rt = runtime_dir(dir).ok_or_else(|| format!("The upscaler pack is incomplete ({NO_RUNTIME})."))?;
+    let env = start_runtime(&rt)?;
+    let card = cfg!(windows) && rt.join("DirectML.dll").is_file();
+    let empty = |gpu: bool| Loaded { esrgan: None, gfpgan: None, gpu };
+    // (Taken before the models' own lock, as everywhere; given back when it runs on the processor.)
+    let mut turn = card.then(gpuroom::turn);
+    let mut guard = lock(&MODELS);
+    if card && guard.as_ref().is_some_and(|l| !l.gpu) && gpuroom::retry_gpu_due(CARD_KEY) {
+        *guard = None;
+    }
     for attempt in 0..2 {
-        let loaded = guard.get_or_insert_with(|| Loaded { esrgan: None, gfpgan: None, gpu: try_gpu });
+        let loaded = guard.get_or_insert_with(|| empty(card));
+        let gpu = loaded.gpu;
+        if !gpu {
+            turn = None;
+        }
         let slot = match model {
             Model::Realesrgan => &mut loaded.esrgan,
             Model::Gfpgan => &mut loaded.gfpgan,
         };
+        let started = Instant::now();
+        let mut load_ms = 0.0;
+        let mut result = Ok(());
         if slot.is_none() {
+            if gpu {
+                gpuroom::room_for_upscaler(CARD_NEED);
+            }
             let path = dir.join(model.file());
-            match open_session(env, &path, loaded.gpu) {
-                Ok(s) => *slot = Some(s),
-                Err(_) if loaded.gpu => {
-                    // No usable graphics card: everything on the processor from now on.
-                    *guard = Some(Loaded { esrgan: None, gfpgan: None, gpu: false });
-                    continue;
+            match open_session(env, &path, gpu, Pool::Keep) {
+                Ok(s) => {
+                    *slot = Some(s);
+                    load_ms = started.elapsed().as_secs_f64() * 1000.0;
                 }
-                Err(e) => return Err(e),
+                Err(e) => result = Err(e),
             }
         }
-        let gpu = loaded.gpu;
-        let session = slot.as_mut().expect("loaded above");
-        match f(session) {
+        let done = match (result, slot.as_mut()) {
+            (Ok(()), Some(session)) => f(session),
+            (Err(e), _) => Err(e),
+            (Ok(()), None) => Err("The upscaler couldn't load its model.".into()),
+        };
+        let device = if gpu { "graphics card" } else { "processor" };
+        match done {
             Ok(v) => {
-                *LAST_DEVICE.lock().unwrap() = Some(gpu);
+                *lock(&LAST_DEVICE) = Some(gpu);
+                let back = gpu && gpuroom::on_gpu(CARD_KEY);
+                if gpu {
+                    *lock(&CARD_PROBLEM) = None;
+                }
+                if load_ms > 0.0 || back {
+                    gpuroom::say(&format!("model: upscaler {} on the {device} · loaded in {:.1} s · picture done in {:.1} s", model.file(), load_ms / 1000.0, started.elapsed().as_secs_f64()));
+                }
                 return Ok(v);
             }
             Err(e) if e == STOPPED => return Err(e),
-            Err(_) if gpu && attempt == 0 => {
-                *guard = Some(Loaded { esrgan: None, gfpgan: None, gpu: false });
-                continue;
+            Err(e) if gpu && attempt == 0 => {
+                // The card refuses: the processor for now (said in the badge and the log).
+                gpuroom::say(&format!("model: upscaler {} failed on the graphics card ({e}): on the processor for now", model.file()));
+                *lock(&CARD_PROBLEM) = Some(e);
+                gpuroom::fell_back(CARD_KEY);
+                *guard = Some(empty(false));
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                gpuroom::say(&format!("model: upscaler {} failed on the {device} ({e})", model.file()));
+                return Err(e);
+            }
         }
     }
+    drop(turn);
     Err("The upscaler couldn't run.".into())
 }
 
@@ -251,7 +397,7 @@ fn run_planar(session: &mut ort::session::Session, data: Vec<f32>, side: usize) 
 
 /// Free the models' memory (when the viewer closes).
 pub fn unload() {
-    *MODELS.lock().unwrap() = None;
+    *lock(&MODELS) = None;
 }
 
 /// Free the models unless they are running right now (making room for another model: gpuroom.rs).
@@ -281,12 +427,12 @@ static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
 
 /// The picture behind `vault://localhost/upscaled/<token>` (PNG).
 pub fn shown(token: u64) -> Option<Arc<Zeroizing<Vec<u8>>>> {
-    RESULTS.lock().unwrap().iter().find(|r| r.token == token).map(|r| r.png.clone())
+    lock(&RESULTS).iter().find(|r| r.token == token).map(|r| r.png.clone())
 }
 
 /// Forget every result (the viewer closed, or the vault locked).
 pub fn forget_all() {
-    RESULTS.lock().unwrap().clear();
+    lock(&RESULTS).clear();
 }
 
 // ---- running a job --------------------------------------------------------------------------
@@ -328,6 +474,8 @@ pub struct Done {
     pub faces: usize,
     /// "gpu" or "cpu".
     pub device: Option<String>,
+    /// Why it ran on the processor though there is a graphics card.
+    pub card_problem: Option<String>,
     pub cancelled: bool,
     pub error: Option<String>,
 }
@@ -342,20 +490,20 @@ static NEXT_JOB: AtomicU64 = AtomicU64::new(1);
 pub fn new_job() -> (u64, Arc<AtomicBool>) {
     let job = NEXT_JOB.fetch_add(1, Ordering::SeqCst);
     let flag = Arc::new(AtomicBool::new(false));
-    if let Some((_, old)) = CURRENT.lock().unwrap().replace((job, flag.clone())) {
+    if let Some((_, old)) = lock(&CURRENT).replace((job, flag.clone())) {
         old.store(true, Ordering::SeqCst);
     }
     (job, flag)
 }
 
 pub fn cancel() {
-    if let Some((_, f)) = CURRENT.lock().unwrap().as_ref() {
+    if let Some((_, f)) = lock(&CURRENT).as_ref() {
         f.store(true, Ordering::SeqCst);
     }
 }
 
 fn end_job(job: u64) {
-    let mut c = CURRENT.lock().unwrap();
+    let mut c = lock(&CURRENT);
     if c.as_ref().is_some_and(|(j, _)| *j == job) {
         *c = None;
     }
@@ -485,7 +633,7 @@ pub fn run(
         drop(out);
         let png = encode_png(&px, plan.out_w, plan.out_h, ch == 4, png::Compression::Fast)?;
         let token = NEXT_TOKEN.fetch_add(1, Ordering::SeqCst);
-        let mut keep = RESULTS.lock().unwrap();
+        let mut keep = lock(&RESULTS);
         keep.retain(|r| !(r.item == req.item_id && r.model == req.model));
         while keep.len() >= KEEP_RESULTS {
             keep.remove(0);
@@ -503,7 +651,8 @@ pub fn run(
         done.token = Some(token);
         done.width = plan.out_w;
         done.height = plan.out_h;
-        done.device = LAST_DEVICE.lock().unwrap().map(|g| if g { "gpu".into() } else { "cpu".into() });
+        done.device = lock(&LAST_DEVICE).map(|g| if g { "gpu".into() } else { "cpu".into() });
+        done.card_problem = if done.device.as_deref() == Some("cpu") { lock(&CARD_PROBLEM).clone() } else { None };
         Ok(())
     })();
     match r {
@@ -516,15 +665,13 @@ pub fn run(
 }
 
 fn info_ok(dir: &Path) -> bool {
-    runtime_in(dir).is_some() && dir.join(ESRGAN_FILE).is_file() && dir.join(GFPGAN_FILE).is_file()
+    runtime_dir(dir).is_some() && dir.join(ESRGAN_FILE).is_file() && dir.join(GFPGAN_FILE).is_file()
 }
 
 /// A Real-ESRGAN result of the same item at the same size: GFPGAN only has
 /// to do the faces then.
 fn reuse_background(item: i64, plan: Plan) -> Option<Arc<Zeroizing<Vec<u8>>>> {
-    RESULTS
-        .lock()
-        .unwrap()
+    lock(&RESULTS)
         .iter()
         .find(|r| r.item == item && r.model == Model::Realesrgan && r.width == plan.out_w && r.height == plan.out_h)
         .map(|r| r.pixels.clone())
@@ -589,7 +736,7 @@ pub struct Saved {
 /// date taken and tags. The original isn't touched.
 pub fn save(s: &Session, token: u64) -> Result<Saved, String> {
     let (item, w, h, px, alpha) = {
-        let r = RESULTS.lock().unwrap();
+        let r = lock(&RESULTS);
         let st = r.iter().find(|r| r.token == token).ok_or("That upscaled picture is no longer in memory. Upscale it again.")?;
         (st.item, st.width, st.height, st.pixels.clone(), st.alpha)
     };
@@ -793,6 +940,37 @@ mod tests {
         assert!(!info_ok(t.path()));
         std::fs::write(t.path().join(ESRGAN_FILE), b"x").unwrap();
         assert!(!info_ok(t.path()));
+    }
+
+    #[test]
+    fn the_shared_runtime_comes_first_then_the_packs_own() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = |n: &str, with: bool| {
+            let d = t.path().join(n);
+            std::fs::create_dir_all(&d).unwrap();
+            if with {
+                std::fs::write(d.join(runtime_name()), b"x").unwrap();
+                std::fs::write(d.join("DirectML.dll"), b"x").unwrap();
+            }
+            d
+        };
+        let (shared, own, bare, other) = (dir("runtime", true), dir("own", true), dir("bare", false), dir("other", true));
+        assert!(complete_runtime(&shared) && !complete_runtime(&bare));
+        assert_eq!(pick_runtime(Some(shared.clone()), &own, [&other]).as_ref(), Some(&shared));
+        assert_eq!(pick_runtime(None, &own, [&other]).as_ref(), Some(&own));
+        assert_eq!(pick_runtime(None, &bare, [&bare, &other]).as_ref(), Some(&other), "a pack without its own copy");
+        assert_eq!(pick_runtime(None, &bare, [&bare]), None);
+    }
+
+    #[test]
+    fn big_models_give_their_working_memory_back() {
+        let mb = 1u64 << 20;
+        assert_eq!(Pool::for_model(99 * mb, false), Pool::Keep); // the Fast depth model
+        assert_eq!(Pool::for_model(50 * mb, true), Pool::Keep); // the same in half precision
+        assert_eq!(Pool::for_model(200 * mb, false), Pool::GiveBack); // LaMa
+        assert_eq!(Pool::for_model(1300 * mb, false), Pool::GiveBack); // Depth Anything 3
+        assert_eq!(Pool::for_model(100 * mb, true), Pool::GiveBack, "half precision of a 200 MB model");
+        assert_eq!(Pool::for_file(Path::new("not there.onnx"), false), Pool::Keep);
     }
 
     /// The real thing, on the processor, when a pack is around:
