@@ -5,6 +5,7 @@ import { beginStep, dropStep } from '../perf';
 import { Busy, ErrorBox, OfflineFooter, TopBar } from '../components/Chrome';
 import { PlayIcon } from '../components/Icons';
 import { FolderIcon, LockIcon, PlusIcon } from '../components/Icons';
+import { UnsavedNotice } from '../components/SaveGuard';
 import { formatBytes } from '../theme';
 import { pickAction, vaultBadge } from '../vaultpick';
 
@@ -107,6 +108,7 @@ export function Start({ nav, select }: { nav: Nav; select?: string }) {
           <PlayIcon size={14} /> Open player
         </button>
       </TopBar>
+      {app.unsaved && <UnsavedNotice unsaved={app.unsaved} onSeen={() => void nav.refresh()} />}
       <div className="center">
         <section className="vaults" aria-label="Your vaults">
           <div className="eyebrow" style={{ marginBottom: 4 }}>Your vaults</div>
@@ -126,7 +128,7 @@ export function Start({ nav, select }: { nav: Nav; select?: string }) {
                 <span className="path">{v.path}</span>
               </span>
               <span className="status">
-                {v.status === 'ready' ? formatBytes(sizes[v.path] ?? v.sizeBytes) : v.status === 'missing' ? 'Drive not connected' : 'Not a vault'}
+                {v.status === 'ready' ? formatBytes(sizes[v.path] ?? v.sizeBytes) : v.status === 'missing' ? 'Drive not connected' : v.keyLost ? 'Key file missing' : 'Not a vault'}
               </span>
               {vaultBadge(v) === 'lock' && (
                 <span className="vault-lock" aria-label="Has a password"><LockIcon size={14} /></span>
@@ -161,13 +163,15 @@ export function Start({ nav, select }: { nav: Nav; select?: string }) {
           ) : vault.status !== 'ready' ? (
             <>
               <div className="field" style={{ gap: 6 }}>
-                <span className="muted" style={{ fontSize: 13 }}>{vault.status === 'missing' ? 'Not connected' : 'Not a vault'}</span>
+                <span className="muted" style={{ fontSize: 13 }}>{vault.status === 'missing' ? 'Not connected' : vault.keyLost ? 'Key file missing' : 'Not a vault'}</span>
                 <h1 style={{ fontSize: 24 }}>{vault.name}</h1>
               </div>
               <p className="lead" style={{ fontSize: 14 }}>
                 {vault.status === 'missing'
                   ? 'This vault’s folder can’t be found. If it’s on an external drive, plug it in and it will appear here.'
-                  : 'This folder no longer contains a Media Vault.'}
+                  : vault.keyLost
+                    ? 'This vault’s key file (vault.json) is missing or damaged, and there is no copy of it on this PC. Put vault.json back from a backup of the vault folder, or open the vault once on a PC where it was open before. Don’t delete anything in the folder.'
+                    : 'This folder no longer contains a Media Vault.'}
               </p>
               <ErrorBox error={error} />
               <div className="row">
@@ -209,6 +213,11 @@ export function Start({ nav, select }: { nav: Nav; select?: string }) {
                   aria-describedby={caps ? 'pw-caps' : undefined} />
                 {caps && <span id="pw-caps" className="caps-warn" role="status">Caps Lock is on</span>}
               </div>
+              {vault.keyLost && (
+                <div className="notice">
+                  This vault’s key file (vault.json) is missing or damaged. This PC has a copy: unlock as usual and it is put back.
+                </div>
+              )}
               <ErrorBox error={error} />
               <button type="submit" className="btn btn-primary" disabled={busy || !password}>
                 {busy ? <Busy label="Unlocking…" /> : 'Unlock'}

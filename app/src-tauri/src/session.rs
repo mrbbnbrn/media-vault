@@ -8,8 +8,14 @@ use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use vault_core::db::{self, Connection};
-use vault_core::{Access, Error, KdfParams, Vault};
+use vault_core::db;
+use vault_core::open::open_library;
+use vault_core::pack::IndexCheck;
+use vault_core::vault::{BackupKeep, BackupMade, HeaderKey, VaultHeader};
+use vault_core::{Access, Error, KdfParams, Vault, known};
+
+use crate::dbguard::{DbGuard, Library};
+use crate::diaglog::{self, Few, mb};
 
 pub const MIN_PASSWORD_CHARS: usize = 8;
 
@@ -17,17 +23,27 @@ pub const MIN_PASSWORD_CHARS: usize = 8;
 /// always when the vault locks or the app closes).
 pub const BACKGROUND_SAVE_EVERY: Duration = Duration::from_secs(60);
 
+/// Looking at things (when an item was last seen, where a video was left
+/// off, how the window was left) is saved with any other change, and at
+/// least this often: the whole library isn't written for it every minute.
+pub const SOFT_SAVE_EVERY: Duration = Duration::from_secs(5 * 60);
+
+/// A backup copy of the library at most this often while the app saves.
+const BACKUP_EVERY: Duration = Duration::from_secs(600);
+
 /// An unlocked vault. Shared (behind an `Arc`) between commands, the import
 /// worker and the media stream; dropping the last reference wipes the master
 /// key from memory.
 pub struct Session {
     vault: RwLock<Vault>,
-    db: Mutex<Connection>,
+    db: Library,
     /// Opened with the recovery key: the user must set a new password.
     needs_new_password: AtomicBool,
     pub restored_from_backup: Option<PathBuf>,
     /// Set when the vault is locked; background work stops as soon as it sees it.
     closed: AtomicBool,
+    /// The vault was let go: this session can't save any more.
+    released: AtomicBool,
     dirty: AtomicBool,
     /// Unsaved changes made only by background work, all of which can be
     /// made again (thumbnails, fingerprints, sketches,
@@ -36,6 +52,19 @@ pub struct Session {
     dirty_bg: AtomicBool,
     /// When the oldest unsaved background change was made.
     first_unsaved_bg: Mutex<Option<Instant>>,
+    /// Unsaved notes about what was looked at, the oldest one's time (see `mark_dirty_soft`).
+    soft: Mutex<Option<Instant>>,
+    /// Saving doesn't work: since when and why (None: it does).
+    trouble: Mutex<Option<SaveTrouble>>,
+    stats: Mutex<SaveStats>,
+    /// Why the last library backup couldn't be made (None: it was).
+    backup_trouble: Mutex<Option<String>>,
+    /// How library and pack files fitted together when the vault was opened.
+    pub index: IndexCheck,
+    /// Files without an item were looked for for a reason (a crash, an older library): say so.
+    pub tell_strays: AtomicBool,
+    /// When the next automatic reclaim runs (several requests share one).
+    pub reclaim_due: Mutex<Option<Instant>>,
     last_change: Mutex<Instant>,
     /// A save has been asked for and not started yet.
     save_pending: AtomicBool,
@@ -49,6 +78,44 @@ pub struct Session {
     /// pointing at them is saved (a crash before then leaves them, not a
     /// library pointing at nothing).
     retired: Mutex<Vec<(vault_core::ObjectKind, vault_core::ObjectId)>>,
+}
+
+/// Saving the library doesn't work at the moment; the changes are only in memory.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveTrouble {
+    /// When it began (milliseconds since 1970).
+    pub since: i64,
+    pub why: String,
+    /// The vault's folder can't be reached (its drive was unplugged).
+    pub gone: bool,
+}
+
+/// Saves since the vault was opened (one line in diagnostics.log when it closes).
+#[derive(Debug, Default)]
+struct SaveStats {
+    saves: u32,
+    failed: u32,
+    total: Duration,
+    longest: Duration,
+    bytes: u64,
+    backups: u32,
+}
+
+/// A save that failed: what the window says, and what the log says (no names or paths).
+struct SaveError {
+    text: String,
+    log: String,
+}
+
+/// An error for the log: what kind it is, without paths or names.
+pub fn log_error(e: &Error) -> String {
+    match e {
+        Error::Io(x) => format!("disk error {:?} (code {})", x.kind(), x.raw_os_error().unwrap_or(0)),
+        Error::NotAVault(_) => "not a vault".into(),
+        Error::AlreadyExists(_) => "already exists".into(),
+        other => other.to_string(),
+    }
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -83,6 +150,9 @@ pub struct VaultEntry {
     pub passwordless: bool,
     /// False for a vault without encryption.
     pub encrypted: bool,
+    /// Its vault.json is lost. "ready" then means a copy on this PC can put
+    /// it back (unlocking as usual does).
+    pub key_lost: bool,
 }
 
 pub fn friendly(e: Error) -> String {
@@ -144,8 +214,11 @@ pub fn describe(path: &str) -> VaultEntry {
 /// (`vault_size` adds it up).
 pub fn describe_quick(path: &str) -> VaultEntry {
     let p = Path::new(path);
+    let lost = if p.exists() { crate::headercopy::lost(p) } else { None };
     let (status, size) = if !p.exists() {
         ("missing", None)
+    } else if let Some(copy) = lost {
+        (if copy { "ready" } else { "notVault" }, known_size(path))
     } else if !vault_core::is_vault(p) {
         ("notVault", None)
     } else {
@@ -161,6 +234,7 @@ pub fn describe_quick(path: &str) -> VaultEntry {
         size_bytes: size,
         passwordless,
         encrypted,
+        key_lost: lost.is_some(),
     }
 }
 
@@ -182,18 +256,75 @@ pub fn check_password(pw: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// How many library backups to keep with this much free space on the drive.
+fn backups_to_keep(free: Option<u64>) -> BackupKeep {
+    match free {
+        Some(f) if f < 5_000_000_000 => BackupKeep::FEWEST,
+        Some(f) if f < 20_000_000_000 => BackupKeep::FEWER,
+        _ => BackupKeep::USUAL,
+    }
+}
+
+/// When more than a quarter of the library is empty pages (a lot was
+/// deleted), it is made smaller: every save writes all of it.
+fn shrink(db: &rusqlite::Connection) -> Option<(u64, u64)> {
+    let n = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0).max(0) as u64;
+    let (pages, free, size) = (n("PRAGMA page_count"), n("PRAGMA freelist_count"), n("PRAGMA page_size"));
+    if free * 4 <= pages || free * size < 8 << 20 {
+        return None;
+    }
+    db.execute_batch("VACUUM").ok()?;
+    Some((pages * size, n("PRAGMA page_count") * size))
+}
+
 fn open_session(vault: Vault, needs_new_password: bool) -> Result<Session, String> {
-    let (bytes, backup) = vault.load_db().map_err(friendly)?;
-    let db = db::deserialize(&bytes).map_err(friendly)?;
-    vault.load_index(db::load_index(&db).map_err(friendly)?);
-    // A vault without encryption: where its ordinary files are.
-    vault.set_media_files(db::load_plain_files(&db).map_err(friendly)?);
+    let t0 = Instant::now();
+    vault.set_backup_keep(backups_to_keep(crate::diskspace::free_bytes(vault.root())));
+    let lib = open_library(&vault).map_err(|e| {
+        diaglog::note(&format!("unlock: the library can't be opened: {}", log_error(&e)));
+        friendly(e)
+    })?;
+    let mut line = format!("unlock: library {} read and checked in {} ms, {} files in the index", mb(lib.bytes as u64), t0.elapsed().as_millis(), vault.packs().index_len());
+    if let Some(v) = lib.upgraded_from {
+        line.push_str(&format!("; upgraded from schema {v}"));
+    }
+    if let (Some(_), Some(why)) = (&lib.backup, &lib.why) {
+        line.push_str(&format!("; the library file is damaged ({why}), a backup was used"));
+    }
+    if lib.index.needs_mending {
+        line.push_str(&format!(
+            "; it doesn't fit the pack files: {} entries out of place{}{}",
+            lib.index.broken,
+            if lib.index.grown { ", packs go further than it had seen" } else { "" },
+            if lib.index.older { ", it is an older one" } else { "" },
+        ));
+    }
+    diaglog::note(&line);
+    let backup_trouble = match &lib.kept {
+        BackupMade::Failed(why) => {
+            diaglog::note("unlock: no backup copy of the library could be made");
+            Some(why.clone())
+        }
+        _ => None,
+    };
+    let shrunk = shrink(&lib.conn);
+    if let Some((from, to)) = shrunk {
+        diaglog::note(&format!("unlock: the library had many empty pages: {} -> {}", mb(from), mb(to)));
+    }
     Ok(Session {
         vault: RwLock::new(vault),
-        db: Mutex::new(db),
+        db: Library::new(lib.conn),
         needs_new_password: AtomicBool::new(needs_new_password),
-        restored_from_backup: backup,
+        restored_from_backup: lib.backup,
+        soft: Mutex::new(None),
+        trouble: Mutex::new(None),
+        stats: Mutex::new(SaveStats::default()),
+        backup_trouble: Mutex::new(backup_trouble),
+        index: lib.index,
+        tell_strays: AtomicBool::new(false),
+        reclaim_due: Mutex::new(None),
         closed: AtomicBool::new(false),
+        released: AtomicBool::new(false),
         dirty: AtomicBool::new(false),
         dirty_bg: AtomicBool::new(false),
         first_unsaved_bg: Mutex::new(None),
@@ -218,8 +349,17 @@ impl Session {
         self.vault.write().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub fn db(&self) -> MutexGuard<'_, Connection> {
-        self.db.lock().unwrap_or_else(|e| e.into_inner())
+    /// The library. Held until the guard is dropped (a long hold is noted in
+    /// diagnostics.log with the caller's place, see dbguard.rs).
+    #[track_caller]
+    pub fn db(&self) -> DbGuard<'_> {
+        self.db.lock()
+    }
+
+    /// A copy of the vault's header (salts and wrapped keys), for the copy
+    /// kept outside the vault.
+    pub fn header(&self) -> VaultHeader {
+        self.vault().header().clone()
     }
 
     /// False for a vault that opens without a password (it never locks by itself).
@@ -247,6 +387,7 @@ impl Session {
     /// once, so it can be opened again straight away even while some
     /// background work still holds this session; that work can't write any more.
     pub fn release(&self) {
+        self.released.store(true, Ordering::SeqCst);
         self.vault_mut().release();
     }
 
@@ -266,6 +407,42 @@ impl Session {
         self.changes.fetch_add(1, Ordering::SeqCst);
         self.first_unsaved_bg.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(Instant::now());
         self.dirty_bg.store(true, Ordering::SeqCst);
+    }
+
+    /// Something was noted that only tells what was looked at (written with
+    /// `util::quiet`): nothing shown depends on it, and it is saved with the
+    /// next other change or after `SOFT_SAVE_EVERY`.
+    pub fn mark_dirty_soft(&self) {
+        self.soft.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(Instant::now());
+    }
+
+    /// Why saving doesn't work at the moment (None: it does).
+    pub fn save_trouble(&self) -> Option<SaveTrouble> {
+        self.trouble.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Why the last library backup couldn't be made (None: it was).
+    pub fn backup_trouble(&self) -> Option<String> {
+        self.backup_trouble.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// One line about the saves of this session, for the log.
+    pub fn save_summary(&self) -> String {
+        let st = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+        format!(
+            "saves: {} ({} failed), {} ms on average, the longest {} ms, library {}, {} backups made",
+            st.saves,
+            st.failed,
+            if st.saves > 0 { st.total.as_millis() / st.saves as u128 } else { 0 },
+            st.longest.as_millis(),
+            mb(st.bytes),
+            st.backups
+        )
+    }
+
+    /// Stored files waiting to be removed after the next save.
+    pub fn is_retired(&self, id: &vault_core::ObjectId) -> bool {
+        self.retired.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(_, o)| o == id)
     }
 
     /// Remove this stored file after the next save (see `retired`).
@@ -299,9 +476,9 @@ impl Session {
         self.changes.load(Ordering::SeqCst)
     }
 
-    /// Anything unsaved at all (your edits or background work).
+    /// Anything unsaved at all (your edits, background work, what was looked at).
     pub fn is_dirty(&self) -> bool {
-        self.dirty.load(Ordering::SeqCst) || self.dirty_bg.load(Ordering::SeqCst)
+        self.dirty.load(Ordering::SeqCst) || self.dirty_bg.load(Ordering::SeqCst) || self.soft.lock().unwrap_or_else(|e| e.into_inner()).is_some()
     }
 
     /// Unsaved edits of your own (saved within seconds).
@@ -311,12 +488,54 @@ impl Session {
 
     /// Encrypt and save the library database now.
     pub fn save(&self) -> Result<(), String> {
+        static FAILED_LINES: Few = Few::per_minute(6);
         let _one_at_a_time = self.save_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.released.load(Ordering::SeqCst) {
+            // Background work that still holds this session: not a failure to tell anyone about.
+            return Err("The vault is locked.".into());
+        }
+        let r = self.save_now();
+        let mut trouble = self.trouble.lock().unwrap_or_else(|e| e.into_inner());
+        match r {
+            Ok(()) => {
+                if trouble.take().is_some() {
+                    diaglog::note("save: works again");
+                }
+                Ok(())
+            }
+            Err(e) => {
+                self.stats.lock().unwrap_or_else(|x| x.into_inner()).failed += 1;
+                let gone = !self.vault().root().is_dir();
+                if FAILED_LINES.allow(Instant::now()) {
+                    diaglog::note(&format!("save: FAILED: {}{}", e.log, if gone { " (the vault's folder can't be reached)" } else { "" }));
+                }
+                let why = if gone {
+                    "The vault's drive isn't there any more (was it unplugged or disconnected?). Connect it again and saving carries on by itself.".to_string()
+                } else {
+                    e.text
+                };
+                let since = trouble.as_ref().map_or_else(crate::util::now_ms, |t| t.since);
+                *trouble = Some(SaveTrouble { since, why: why.clone(), gone });
+                Err(why)
+            }
+        }
+    }
+
+    /// Whether the next save is likely to fail (the last one did, or the
+    /// vault's folder can't be reached).
+    pub fn in_trouble(&self) -> bool {
+        self.save_trouble().is_some() || !self.vault().root().is_dir()
+    }
+
+    fn save_now(&self) -> Result<(), SaveError> {
+        static SLOW_LINES: Few = Few::per_minute(6);
+        let t0 = Instant::now();
         // Taken now: changes made while this save runs make the next one.
         let user = self.dirty.swap(false, Ordering::SeqCst);
         let bg = self.dirty_bg.swap(false, Ordering::SeqCst);
         let first = self.first_unsaved.lock().unwrap_or_else(|e| e.into_inner()).take();
         let first_bg = self.first_unsaved_bg.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let soft = self.soft.lock().unwrap_or_else(|e| e.into_inner()).take();
         // A failed save: everything it held is unsaved again.
         let restore_first = || {
             if user {
@@ -331,6 +550,9 @@ impl Session {
             if let Some(f) = first_bg {
                 self.first_unsaved_bg.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(f);
             }
+            if let Some(f) = soft {
+                self.soft.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(f);
+            }
         };
         // Files retired before this point go once this save is done.
         let retired: Vec<_> = std::mem::take(&mut *self.retired.lock().unwrap_or_else(|e| e.into_inner()));
@@ -343,7 +565,9 @@ impl Session {
             restore_first();
             restore_retired(retired.clone());
         };
-        // Where new encrypted files landed in the packs goes into the database too.
+        // Where new encrypted files landed in the packs goes into the database
+        // too, and how far the packs went just before (in this order).
+        let known = self.vault().known_packs();
         let changes = self.vault().drain_index_changes();
         // The library is held only while it is copied into memory; encrypting
         // and writing the copy happen after it is let go, so the window and
@@ -353,33 +577,57 @@ impl Session {
             if let Err(e) = db::apply_index_changes(&db, &changes) {
                 self.vault().restore_index_changes(changes);
                 restore_first();
-                return Err(format!("Couldn't save the library: {}", friendly(e)));
+                return Err(SaveError { log: log_error(&e), text: format!("Couldn't save the library: {}", friendly(e)) });
+            }
+            if let Some(k) = known {
+                // (Not being able to note it only means the packs are looked through once more.)
+                let _ = crate::util::quiet(&db, |c| known::store(c, &k));
             }
             match db::serialize(&db) {
                 Ok(b) => b,
                 Err(e) => {
                     restore_first();
-                    return Err(friendly(e));
+                    return Err(SaveError { log: log_error(&e), text: friendly(e) });
                 }
             }
         };
+        let copied = t0.elapsed();
         // A full drive: say so plainly (the library stays in memory, nothing is lost yet).
         let root = self.vault().root().to_path_buf();
         let need = bytes.len() as u64;
         if !crate::diskspace::has_room(&root, need, 8 << 20) {
             restore_first();
-            return Err(format!(
-                "The vault's drive is full, so the library couldn't be saved. Free up at least {} there; your changes are kept while the app stays open.",
-                crate::diskspace::size_text(need + (8 << 20))
-            ));
+            return Err(SaveError {
+                log: format!("the drive is full (the library is {})", mb(need)),
+                text: format!(
+                    "The vault's drive is full, so the library couldn't be saved. Free up at least {} there; your changes are kept while the app stays open.",
+                    crate::diskspace::size_text(need + (8 << 20))
+                ),
+            });
         }
-        // A backup copy at most every 10 minutes (saving happens after every
-        // change); none while space is short (the save itself comes first).
-        let backup = crate::diskspace::has_room(&root, need * 2, 64 << 20).then_some(Duration::from_secs(600));
-        self.vault().save_db_with(&bytes, backup).map_err(|e| {
+        // A backup copy now and then (saving happens after every change);
+        // none while space is short (the save itself comes first).
+        let room = crate::diskspace::has_room(&root, need * 2, 64 << 20);
+        self.vault().set_backup_keep(backups_to_keep(crate::diskspace::free_bytes(&root)));
+        let made = self.vault().save_db_with(&bytes, room.then_some(BACKUP_EVERY)).map_err(|e| {
             restore_first();
-            format!("Couldn't save the library: {}", friendly(e))
+            SaveError { log: log_error(&e), text: format!("Couldn't save the library: {}", friendly(e)) }
         })?;
+        drop(bytes);
+        let made = if room { made } else { BackupMade::Failed("The drive is nearly full.".into()) };
+        self.note_backup(&made);
+        let took = t0.elapsed();
+        {
+            let mut st = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+            st.saves += 1;
+            st.total += took;
+            st.longest = st.longest.max(took);
+            st.bytes = need;
+            st.backups += u32::from(made == BackupMade::Made);
+        }
+        if took >= Duration::from_millis(300) && SLOW_LINES.allow(Instant::now()) {
+            diaglog::note(&format!("save: {} in {} ms (of it {} ms holding the library)", mb(need), took.as_millis(), copied.as_millis()));
+        }
         if !retired.is_empty() {
             // Taking them out of the pack index is itself a change, saved next time.
             let v = self.vault();
@@ -390,6 +638,21 @@ impl Session {
             self.mark_dirty_bg();
         }
         Ok(())
+    }
+
+    /// What became of the library's backup copy: kept for Settings, noted once in the log.
+    fn note_backup(&self, made: &BackupMade) {
+        let mut t = self.backup_trouble.lock().unwrap_or_else(|e| e.into_inner());
+        match made {
+            BackupMade::Made => *t = None,
+            BackupMade::NotDue => {}
+            BackupMade::Failed(why) => {
+                if t.is_none() {
+                    diaglog::note("save: no backup copy of the library could be made (the library itself was saved)");
+                }
+                *t = Some(why.clone());
+            }
+        }
     }
 
     /// Save your edits once they have settled for `settle` (so a burst of
@@ -416,7 +679,8 @@ impl Session {
             .unwrap_or_default();
         let user_due = self.has_user_changes() && (age >= settle || waiting >= max_wait);
         let bg_due = self.dirty_bg.load(Ordering::SeqCst) && waiting_bg >= bg_wait;
-        if user_due || bg_due { self.save() } else { Ok(()) }
+        let soft_due = self.soft.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| t.elapsed() >= SOFT_SAVE_EVERY);
+        if user_due || bg_due || soft_due { self.save() } else { Ok(()) }
     }
 
     pub fn info(&self) -> SessionInfo {
@@ -545,8 +809,16 @@ fn create_inner(
     Ok((open_session(vault, false)?, words))
 }
 
+/// vault.json is lost, and no copy on this PC opens with what was typed.
+const KEY_LOST: &str = "This vault's key file (vault.json) is missing or damaged, and what you typed doesn't open the copy kept on this PC. Try again, or put vault.json back from a backup of the vault folder.";
+
 pub fn unlock(path: &str, password: &str) -> Result<Session, String> {
+    let t0 = Instant::now();
+    if crate::headercopy::lost(Path::new(path)).is_some() && !crate::headercopy::put_back(Path::new(path), &HeaderKey::Password(password)) {
+        return Err(KEY_LOST.into());
+    }
     let vault = Vault::unlock(Path::new(path), password, Access::ReadWrite).map_err(friendly)?;
+    diaglog::note(&format!("unlock: password checked in {} ms", t0.elapsed().as_millis()));
     open_session(vault, false)
 }
 
@@ -557,6 +829,9 @@ pub fn open_without_password(path: &str) -> Result<Session, String> {
 }
 
 pub fn unlock_with_recovery(path: &str, phrase: &str) -> Result<Session, String> {
+    if crate::headercopy::lost(Path::new(path)).is_some() && !crate::headercopy::put_back(Path::new(path), &HeaderKey::Words(phrase)) {
+        return Err(KEY_LOST.into());
+    }
     let vault = Vault::unlock_with_recovery(Path::new(path), phrase, Access::ReadWrite)
         .map_err(friendly)?;
     // A vault without a password has no password to replace.

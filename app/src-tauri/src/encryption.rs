@@ -69,7 +69,13 @@ pub fn run(s: &Session, gate: &std::sync::Mutex<()>, mut progress: impl FnMut(us
         let todo = s.vault().conversion_todo().map_err(session::friendly)?;
         if todo.is_empty() {
             // Everything converted: the old copies' space is reclaimed, then it's final (still holding the gate).
-            crate::storage::reclaim_all_deleted(s)?;
+            let freed = crate::storage::reclaim_all_deleted(s)?;
+            if !s.vault().conversion_todo().map_err(session::friendly)?.is_empty() {
+                continue; // files nobody knew turned up in an old pack: converted too
+            }
+            if to == "encrypted" && (freed.packs_left > 0 || freed.unreadable > 0) {
+                return Err("Some pack files with unencrypted copies couldn't be deleted yet (another program has them open, e.g. a sync app, or the drive can't read them).".into());
+            }
             let left = s.vault_mut().finish_conversion().map_err(session::friendly)?;
             if to == "encrypted" {
                 let _ = s.db().execute("DELETE FROM plain_files", []);
@@ -151,6 +157,7 @@ fn start(app: AppHandle, inner: crate::Shared, s: Arc<Session>) {
             }
         });
         RUNNING.store(false, Ordering::SeqCst);
+        crate::headercopy::keep(&inner.config_dir, &s);
         let done = match r {
             Ok(Some(left)) => Done {
                 to: to.clone(),
@@ -193,6 +200,7 @@ pub async fn encryption_off(app: AppHandle, state: State<'_, crate::Shared>, cur
             let _turn = inner.import_gate.lock().unwrap_or_else(|e| e.into_inner());
             s.vault_mut().begin_plain().map_err(session::friendly)?;
         }
+        crate::headercopy::keep(&inner.config_dir, &s);
         let info = s.info();
         start(app, inner.clone(), s);
         Ok(info)
@@ -222,6 +230,7 @@ pub async fn encryption_on(app: AppHandle, state: State<'_, crate::Shared>, pass
         };
         let words = phrase.words().iter().map(|w| w.to_string()).collect();
         let info = s.info();
+        crate::headercopy::keep(&inner.config_dir, &s);
         start(app, inner.clone(), s);
         Ok(Started { session: info, words })
     })

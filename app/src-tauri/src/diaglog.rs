@@ -46,7 +46,39 @@ pub fn note(text: &str) {
 const SLOW: std::time::Duration = std::time::Duration::from_millis(50);
 /// At most this many such lines per minute (a busy minute shouldn't fill the log).
 const SLOW_PER_MINUTE: u32 = 4;
-static SLOW_LINES: Mutex<Option<(Instant, u32)>> = Mutex::new(None);
+static SLOW_LINES: Few = Few::per_minute(SLOW_PER_MINUTE);
+
+/// Lets only so many lines of one kind through per minute.
+pub struct Few {
+    most: u32,
+    state: Mutex<Option<(Instant, u32)>>,
+}
+
+impl Few {
+    pub const fn per_minute(most: u32) -> Self {
+        Self { most, state: Mutex::new(None) }
+    }
+
+    /// Whether a line may be written now (and count it).
+    pub fn allow(&self, now: Instant) -> bool {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match g.as_mut() {
+            Some((since, n)) if now.duration_since(*since) < std::time::Duration::from_secs(60) => {
+                *n += 1;
+                *n <= self.most
+            }
+            _ => {
+                *g = Some((now, 1));
+                true
+            }
+        }
+    }
+}
+
+/// A size for the log: "287.4 MB".
+pub fn mb(bytes: u64) -> String {
+    format!("{:.1} MB", bytes as f64 / 1_000_000.0)
+}
 
 /// The command a closure belongs to, from its type name
 /// ("media_vault_app::library_page::{{closure}}" → "library_page").
@@ -55,25 +87,10 @@ pub fn command_name<F>() -> &'static str {
     full.split("::").filter(|p| !p.starts_with('{') && !p.is_empty()).last().unwrap_or(full)
 }
 
-/// Whether a slow library call should be written down now (and count it).
-fn slow_line_allowed(now: Instant) -> bool {
-    let mut g = SLOW_LINES.lock().unwrap_or_else(|e| e.into_inner());
-    match g.as_mut() {
-        Some((since, n)) if now.duration_since(*since) < std::time::Duration::from_secs(60) => {
-            *n += 1;
-            *n <= SLOW_PER_MINUTE
-        }
-        _ => {
-            *g = Some((now, 1));
-            true
-        }
-    }
-}
-
 /// A command waited for the library (held by a save, an import, background
 /// work) or ran long: noted when either took over 50 ms (no names from the vault).
 pub fn library_time(command: &str, waited: std::time::Duration, ran: std::time::Duration) {
-    if (waited >= SLOW || ran >= SLOW) && slow_line_allowed(Instant::now()) {
+    if (waited >= SLOW || ran >= SLOW) && SLOW_LINES.allow(Instant::now()) {
         note(&format!("library: {command} waited {} ms for the library, then took {} ms", waited.as_millis(), ran.as_millis()));
     }
 }
@@ -97,9 +114,10 @@ mod tests {
         assert_eq!(takes(&f), "slow_library_calls_are_named_and_kept_few");
         assert_eq!(command_name::<fn()>(), "fn()");
         let t = Instant::now() + std::time::Duration::from_secs(3600);
-        let allowed = (0..10).filter(|_| slow_line_allowed(t)).count();
+        let few = Few::per_minute(SLOW_PER_MINUTE);
+        let allowed = (0..10).filter(|_| few.allow(t)).count();
         assert_eq!(allowed, SLOW_PER_MINUTE as usize);
-        assert!(slow_line_allowed(t + std::time::Duration::from_secs(61)), "a new minute");
+        assert!(few.allow(t + std::time::Duration::from_secs(61)), "a new minute");
     }
 
     #[test]

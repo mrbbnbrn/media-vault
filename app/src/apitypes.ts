@@ -260,6 +260,43 @@ export interface VaultEntry {
   passwordless: boolean;
   /** False for a vault without encryption. */
   encrypted?: boolean;
+  /** Its vault.json is lost. With status 'ready' a copy on this PC can put it back (unlocking does). */
+  keyLost?: boolean;
+}
+
+/** Saving the open library doesn't work at the moment. */
+export interface SaveTrouble {
+  /** Milliseconds since 1970. */
+  since: number;
+  why: string;
+  /** The vault's folder can't be reached. */
+  gone: boolean;
+}
+
+/** The last changes of a vault that couldn't be saved when it was locked or closed. */
+export interface Unsaved {
+  path: string;
+  name: string;
+  at: number;
+  since: number;
+  why: string;
+}
+
+/** Originals no item points to, and items whose original is gone (strays.rs). */
+export interface Strays {
+  count: number;
+  bytes: number;
+  missing: number;
+  tell: boolean;
+}
+
+/** The last "Check for damage" (kept in the library). */
+export interface LastCheck {
+  at: number;
+  items: number;
+  damaged: number;
+  /** It got to the end (not stopped by the drive). */
+  whole: boolean;
 }
 
 export interface SessionInfo {
@@ -291,6 +328,12 @@ export interface DamageReport {
   bytesChecked: number;
   damaged: { id: number; name: string; location: string; inTrash: boolean; problem: string }[];
   thumbsRedone: number;
+  /** Preview clips and prepared 3D files that will be made again. */
+  madeRedone: number;
+  /** vault.json, its copy or the library file was damaged and has been written again. */
+  vaultFilesFixed: number;
+  /** The drive stopped answering: the check ended there. */
+  drive: string | null;
   backupsOk: number;
   backupsBad: string[];
   cancelled: boolean;
@@ -574,6 +617,8 @@ export interface AppState {
   vaults: VaultEntry[];
   session: SessionInfo | null;
   minPasswordChars: number;
+  saveTrouble?: SaveTrouble | null;
+  unsaved?: Unsaved | null;
 }
 
 /** `audio`: music, played in the app. `file`: any other file, only stored and exported. */
@@ -842,6 +887,8 @@ export interface DataInfo {
   backups: number;
   backupBytes: number;
   libraryBytes: number;
+  /** Why the last library backup couldn't be made (null: it was). */
+  backupTrouble?: string | null;
 }
 
 /** One of the library backups (meta-backups/ in the vault folder). */
@@ -852,7 +899,7 @@ export interface LibraryBackup {
   bytes: number;
 }
 
-export type StorageTask = 'convert' | 'reclaim' | 'deleteThumbs' | 'deletePreviews';
+export type StorageTask = 'convert' | 'reclaim' | 'deleteThumbs' | 'deletePreviews' | 'recover' | 'missingToTrash';
 
 export interface StorageProgress {
   task: StorageTask;

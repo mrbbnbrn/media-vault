@@ -308,7 +308,7 @@ fn analyse_again(conn: &Connection, ids: &[i64]) -> Result<(), String> {
 
 const RETIRED: &str = "rotate:retired";
 
-fn retired(conn: &Connection) -> Result<Orphans, String> {
+pub(crate) fn retired(conn: &Connection) -> Result<Orphans, String> {
     let v: Option<String> = conn.query_row("SELECT value FROM settings WHERE key = ?", [RETIRED], |r| r.get(0)).optional().map_err(e)?;
     let (media, thumbs): (Vec<String>, Vec<String>) = v.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
     Ok(Orphans { media, thumbs })

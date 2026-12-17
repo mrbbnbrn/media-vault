@@ -1,0 +1,437 @@
+//! Originals in the vault that no item points to: what was being added when
+//! the app was closed the hard way, or what came after the library backup
+//! that was put back. They are never deleted by themselves. The window says
+//! how many there are and offers to put them in a folder "Recovered".
+//!
+//! Also what an older library needs so it does no harm: its trash isn't
+//! emptied for a while (it doesn't know what was taken out again since).
+
+use std::collections::HashSet;
+use std::io::Read;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use tauri::State;
+use vault_core::{ObjectId, ObjectKind};
+
+use crate::session::{Session, log_error};
+use crate::util::sql_err as e;
+use crate::{Shared, blocking, diaglog, import, library, rotate, sess, storage};
+
+/// The folder they are put in.
+const FOLDER: &str = "Recovered";
+/// How many there were when "Leave them" was pressed (told again when there are more).
+const LEFT_KEY: &str = "strays:left";
+/// Until when the trash isn't emptied by itself (seconds since 1970).
+const HOLD_KEY: &str = "trash:hold_until";
+
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Strays {
+    /// Originals no item points to, and their size.
+    pub count: usize,
+    pub bytes: u64,
+    /// Items (not in the trash) whose original isn't in the vault any more.
+    pub missing: usize,
+    /// Worth saying now (found after a crash, or after an older library was used).
+    pub tell: bool,
+}
+
+/// Names of files an older library doesn't know (written when it is put
+/// back, from the library before it).
+fn names_table(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS stray_files(object_id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, \
+         folder TEXT, taken_at INTEGER, file_mtime INTEGER)",
+    )
+    .map_err(e)
+}
+
+/// `back` takes the place of `now`: remember the names of the files only `now` knows.
+pub fn keep_names(now: &Connection, back: &Connection) -> Result<(), String> {
+    names_table(back)?;
+    let known: HashSet<String> = back
+        .prepare("SELECT DISTINCT object_id FROM media")
+        .map_err(e)?
+        .query_map([], |r| r.get(0))
+        .map_err(e)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(e)?;
+    let mut from = now
+        .prepare(
+            "SELECT m.object_id, m.original_name, m.kind, f.name, m.taken_at, m.file_mtime FROM media m \
+             LEFT JOIN folders f ON f.id = m.folder_id ORDER BY m.id",
+        )
+        .map_err(e)?;
+    let mut to = back
+        .prepare("INSERT OR IGNORE INTO stray_files(object_id, name, kind, folder, taken_at, file_mtime) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")
+        .map_err(e)?;
+    let mut rows = from.query([]).map_err(e)?;
+    while let Some(r) = rows.next().map_err(e)? {
+        let id: String = r.get(0).map_err(e)?;
+        if known.contains(&id) {
+            continue;
+        }
+        let (name, kind, folder): (String, String, Option<String>) = (r.get(1).map_err(e)?, r.get(2).map_err(e)?, r.get(3).map_err(e)?);
+        let (taken, mtime): (Option<i64>, Option<i64>) = (r.get(4).map_err(e)?, r.get(5).map_err(e)?);
+        to.execute(params![id, name, kind, folder, taken, mtime]).map_err(e)?;
+    }
+    // (What an earlier library left behind and isn't known here either.)
+    if now.query_row("SELECT 1 FROM sqlite_master WHERE name = 'stray_files'", [], |_| Ok(())).is_ok() {
+        let mut st = now.prepare("SELECT object_id, name, kind, folder, taken_at, file_mtime FROM stray_files").map_err(e)?;
+        let mut rows = st.query([]).map_err(e)?;
+        while let Some(r) = rows.next().map_err(e)? {
+            let (id, name, kind): (String, String, String) = (r.get(0).map_err(e)?, r.get(1).map_err(e)?, r.get(2).map_err(e)?);
+            let (folder, taken, mtime): (Option<String>, Option<i64>, Option<i64>) = (r.get(3).map_err(e)?, r.get(4).map_err(e)?, r.get(5).map_err(e)?);
+            to.execute(params![id, name, kind, folder, taken, mtime]).map_err(e)?;
+        }
+    }
+    Ok(())
+}
+
+/// An older library is used from now on: nothing leaves its trash by itself
+/// for as long as things normally stay there. What was taken out of the
+/// trash after that copy was made would otherwise be deleted for good.
+pub fn hold_trash(conn: &Connection) {
+    let until = library::now_secs() + library::TRASH_DAYS * 86_400;
+    let _ = conn.execute(
+        "INSERT INTO settings(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![HOLD_KEY, until.to_string()],
+    );
+}
+
+pub fn trash_is_held(conn: &Connection) -> bool {
+    setting(conn, HOLD_KEY).is_some_and(|until| library::now_secs() < until)
+}
+
+fn setting(conn: &Connection, key: &str) -> Option<i64> {
+    let v: Option<String> = conn.query_row("SELECT value FROM settings WHERE key = ?", [key], |r| r.get(0)).optional().ok().flatten();
+    v?.parse().ok()
+}
+
+/// The originals in the vault no item points to (not the ones that are on
+/// their way in or out right now).
+pub fn unused(s: &Session) -> Result<Vec<ObjectId>, String> {
+    // The files first: one stored after this line has no row yet, and isn't in this list.
+    let all = s.vault().list_objects(ObjectKind::Media).map_err(|x| x.to_string())?;
+    if all.is_empty() {
+        return Ok(Vec::new());
+    }
+    let used: HashSet<String> = {
+        let db = s.db();
+        let mut used: HashSet<String> = db
+            .prepare("SELECT DISTINCT object_id FROM media")
+            .map_err(e)?
+            .query_map([], |r| r.get(0))
+            .map_err(e)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(e)?;
+        // Kept for undoing a rotation: the app removes these itself.
+        used.extend(rotate::retired(&db)?.media);
+        used
+    };
+    let v = s.vault();
+    Ok(all.into_iter().filter(|id| !used.contains(&id.to_hex()) && !v.is_stored_now(id) && !s.is_retired(id)).collect())
+}
+
+/// Count them (and the items whose original is gone).
+pub fn look(s: &Session) -> Result<Strays, String> {
+    let ids = unused(s)?;
+    let bytes = {
+        let v = s.vault();
+        ids.iter().filter_map(|id| v.object_location(ObjectKind::Media, id)).map(|(_, _, len)| len).sum()
+    };
+    let missing = storage::missing_originals(s, &|| s.is_closed())?.len();
+    let left = setting(&s.db(), LEFT_KEY).unwrap_or(0).max(0) as usize;
+    let tell = s.tell_strays.load(Ordering::SeqCst) && (ids.len() > left || missing > 0);
+    Ok(Strays { count: ids.len(), bytes, missing, tell })
+}
+
+/// Right after unlocking, in the background: when library and pack files
+/// don't fit together, they are compared, and what was found is told.
+/// Until this is done no space can be reclaimed.
+pub fn after_unlock(s: &Arc<Session>) {
+    let older = s.index.older || s.restored_from_backup.is_some();
+    if older {
+        hold_trash(&s.db());
+        s.mark_dirty();
+    }
+    match storage::mend(s) {
+        Ok(m) => {
+            if older || m.is_some_and(|m| m.strangers > 0) {
+                tell(s);
+            }
+        }
+        Err(x) if s.is_closed() => drop(x),
+        Err(x) => diaglog::note(&format!("the pack files couldn't be compared with the library: {x}")),
+    }
+}
+
+/// Look, and tell the window when there is something to tell.
+pub fn tell(s: &Session) {
+    s.tell_strays.store(true, Ordering::SeqCst);
+    match look(s) {
+        Ok(found) => {
+            if found.count > 0 || found.missing > 0 {
+                diaglog::note(&format!(
+                    "files without an item: {} ({}); items whose file is gone: {}",
+                    found.count,
+                    diaglog::mb(found.bytes),
+                    found.missing
+                ));
+            }
+            if found.tell {
+                crate::closing::tell("strays-found", found);
+            }
+        }
+        Err(x) => diaglog::note(&format!("files without an item couldn't be counted: {x}")),
+    }
+}
+
+/// The type of a file from its first bytes: its usual extension.
+fn sniff(head: &[u8]) -> &'static str {
+    let at = |i: usize, b: &[u8]| head.len() >= i + b.len() && &head[i..i + b.len()] == b;
+    if at(0, b"\xFF\xD8\xFF") {
+        "jpg"
+    } else if at(0, b"\x89PNG\r\n\x1A\n") {
+        "png"
+    } else if at(0, b"GIF8") {
+        "gif"
+    } else if at(0, b"RIFF") && at(8, b"WEBP") {
+        "webp"
+    } else if at(0, b"RIFF") && at(8, b"AVI ") {
+        "avi"
+    } else if at(0, b"RIFF") && at(8, b"WAVE") {
+        "wav"
+    } else if at(4, b"ftyp") {
+        match head.get(8..12).unwrap_or_default() {
+            b"avif" | b"avis" => "avif",
+            b"heic" | b"heix" | b"hevc" | b"mif1" | b"msf1" | b"heim" | b"heis" => "heic",
+            b"qt  " => "mov",
+            b"M4A " | b"M4B " => "m4a",
+            _ => "mp4",
+        }
+    } else if at(0, b"\x1A\x45\xDF\xA3") {
+        if head.windows(4).take(64).any(|w| w == b"webm") { "webm" } else { "mkv" }
+    } else if at(0, b"BM") {
+        "bmp"
+    } else if at(0, b"%PDF") {
+        "pdf"
+    } else if at(0, b"ID3") || (head.len() > 1 && head[0] == 0xFF && head[1] & 0xE6 == 0xE2) {
+        "mp3"
+    } else if at(0, b"fLaC") {
+        "flac"
+    } else if at(0, b"OggS") {
+        "ogg"
+    } else if at(0, b"PK\x03\x04") {
+        "zip"
+    } else if at(0, b"7z\xBC\xAF\x27\x1C") {
+        "7z"
+    } else {
+        "bin"
+    }
+}
+
+/// Enough of a file to tell its type and the date in a picture.
+const HEAD: usize = 256 * 1024;
+
+/// Put every original no item points to in the folder "Recovered", with its
+/// old name where one is known. Every byte is read once (so a damaged one
+/// isn't offered as fine). Returns how many came back, and how many are damaged.
+pub fn recover(s: &Session, cancel: &AtomicBool, progress: &mut dyn FnMut(usize, usize)) -> Result<(usize, usize), String> {
+    let stop = || cancel.load(Ordering::SeqCst) || s.is_closed();
+    let ids = unused(s)?;
+    if ids.is_empty() {
+        return Ok((0, 0));
+    }
+    let folder = {
+        let db = s.db();
+        names_table(&db)?;
+        library::get_or_create_folder(&db, None, FOLDER)?
+    };
+    let (mut back, mut damaged) = (0, 0);
+    let total = ids.len();
+    for (i, id) in ids.into_iter().enumerate() {
+        if stop() {
+            break;
+        }
+        match read_whole(s, &id, &stop) {
+            Ok(Some((size, sha, head))) => {
+                add_row(s, folder, &id, size, &sha, &head, back + 1)?;
+                s.mark_dirty();
+                back += 1;
+            }
+            Ok(None) => break, // stopped
+            Err(vault_core::Error::Io(x)) if x.kind() != std::io::ErrorKind::NotFound => {
+                return Err(format!("The vault's drive stopped answering ({x}). {back} files are back; try again later for the rest."));
+            }
+            Err(x) => {
+                diaglog::note(&format!("recovering files without an item: one can't be read: {}", log_error(&x)));
+                damaged += 1;
+            }
+        }
+        progress(i + 1, total);
+    }
+    s.save()?;
+    Ok((back, damaged))
+}
+
+/// Size, SHA-256 and the first bytes. None: stopped.
+fn read_whole(s: &Session, id: &ObjectId, stop: &dyn Fn() -> bool) -> vault_core::Result<Option<(u64, String, Vec<u8>)>> {
+    let mut r = s.vault().open_object(ObjectKind::Media, id)?;
+    r.verify_until(stop)?;
+    let (mut sha, mut head, mut size) = (Sha256::new(), Vec::new(), 0u64);
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        if stop() {
+            return Ok(None);
+        }
+        let n = r.read(&mut buf)?;
+        if n == 0 {
+            return Ok(Some((size, hex::encode(sha.finalize()), head)));
+        }
+        sha.update(&buf[..n]);
+        head.extend_from_slice(&buf[..n.min(HEAD.saturating_sub(head.len()))]);
+        size += n as u64;
+    }
+}
+
+fn add_row(s: &Session, folder: i64, id: &ObjectId, size: u64, sha: &str, head: &[u8], n: usize) -> Result<(), String> {
+    type Known = (String, String, Option<i64>, Option<i64>);
+    let db = s.db();
+    let object = id.to_hex();
+    let known: Option<Known> = db
+        .query_row("SELECT name, kind, taken_at, file_mtime FROM stray_files WHERE object_id = ?", [&object], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .optional()
+        .map_err(e)?;
+    let (name, kind, taken, mtime) = known.unwrap_or_else(|| {
+        let name = format!("Recovered {n:04}.{}", sniff(head));
+        let kind = if sniff(head) == "webp" && import::is_animated_webp(head) { "gif" } else { import::stored_kind(&name) };
+        let taken = crate::meta::media_date::<std::io::Cursor<&[u8]>>(&import::ext_of(&name), head, None);
+        (name, kind.to_string(), taken, None)
+    });
+    db.execute(
+        "INSERT INTO media(object_id, folder_id, kind, original_name, ext, size, sha256, imported_at, taken_at, file_mtime, thumb_object_id) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![object, folder, kind, name, import::ext_of(&name), size as i64, sha, library::now_secs(), taken, mtime, import::first_thumb(&kind)],
+    )
+    .map_err(e)?;
+    db.execute("DELETE FROM stray_files WHERE object_id = ?", [&object]).map_err(e)?;
+    Ok(())
+}
+
+/// Items whose original isn't in the vault any more go to the trash (asked
+/// for in the window). Nothing is deleted.
+pub fn missing_to_trash(s: &Session) -> Result<usize, String> {
+    let ids: Vec<i64> = storage::missing_originals(s, &|| s.is_closed())?.into_iter().map(|m| m.0).collect();
+    for part in ids.chunks(500) {
+        library::trash_items(&s.db(), part)?;
+    }
+    if !ids.is_empty() {
+        s.mark_dirty();
+        s.save()?;
+    }
+    Ok(ids.len())
+}
+
+// ---- commands ------------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn strays_info(state: State<'_, Shared>) -> Result<Strays, String> {
+    let s = sess(&state)?;
+    blocking(move || look(&s)).await
+}
+
+/// "Leave them": not told again until there are more.
+#[tauri::command]
+pub async fn strays_leave(state: State<'_, Shared>) -> Result<(), String> {
+    let s = sess(&state)?;
+    blocking(move || {
+        let n = unused(&s)?.len();
+        s.tell_strays.store(false, Ordering::SeqCst);
+        s.db()
+            .execute(
+                "INSERT INTO settings(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![LEFT_KEY, n.to_string()],
+            )
+            .map_err(e)?;
+        s.mark_dirty();
+        Ok(())
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{import, session};
+    use vault_core::KdfParams;
+
+    fn names(s: &Session, folder: &str) -> Vec<String> {
+        s.db()
+            .prepare("SELECT m.original_name FROM media m JOIN folders f ON f.id = m.folder_id WHERE f.name = ? AND m.deleted_at IS NULL ORDER BY m.original_name")
+            .unwrap()
+            .query_map([folder], |r| r.get(0))
+            .unwrap()
+            .map(|x| x.unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn files_being_added_when_the_app_died_are_found_and_put_in_recovered() {
+        let t = tempfile::tempdir().unwrap();
+        let (s, _) = session::create(t.path().to_str().unwrap(), "V", "long enough pw", KdfParams::TEST_ONLY).unwrap();
+        let root = s.vault().root().to_path_buf();
+        import::add_bytes(&s, None, "saved.jpg", &[1u8; 9000]).unwrap();
+        s.save().unwrap();
+        let mut lost = b"\xFF\xD8\xFF\xE0".to_vec();
+        lost.resize(5000, 7);
+        import::add_bytes(&s, None, "lost.jpg", &lost).unwrap();
+        // On their way in: never counted as left behind.
+        assert!(unused(&s).unwrap().is_empty());
+        drop(s); // the app died before the save
+
+        let s = Arc::new(session::unlock(root.to_str().unwrap(), "long enough pw").unwrap());
+        assert!(s.vault().packs().needs_mending());
+        after_unlock(&s);
+        let found = look(&s).unwrap();
+        assert_eq!((found.count, found.missing, found.tell), (1, 0, true));
+        assert_eq!(recover(&s, &AtomicBool::new(false), &mut |_, _| {}).unwrap(), (1, 0));
+        assert_eq!(names(&s, FOLDER), ["Recovered 0001.jpg"]);
+        assert_eq!(look(&s).unwrap().count, 0);
+        let (hex, kind, sha): (String, String, String) =
+            s.db().query_row("SELECT object_id, kind, sha256 FROM media WHERE original_name LIKE 'Recovered%'", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+        assert_eq!(kind, "image");
+        assert_eq!(sha, hex::encode(Sha256::digest(&lost)));
+        assert_eq!(s.vault().read_object(ObjectKind::Media, &ObjectId::from_hex(&hex).unwrap()).unwrap()[..], lost[..]);
+        // Nothing to look for at the next unlock.
+        drop(s);
+        let s = session::unlock(root.to_str().unwrap(), "long enough pw").unwrap();
+        assert!(!s.index.needs_mending, "{:?}", s.index);
+    }
+
+    #[test]
+    fn an_old_librarys_trash_is_not_emptied_by_itself_for_a_while() {
+        let c = vault_core::db::create_empty().unwrap();
+        assert!(!trash_is_held(&c));
+        hold_trash(&c);
+        assert!(trash_is_held(&c));
+        c.execute("UPDATE settings SET value = ?1 WHERE key = ?2", params![(library::now_secs() - 1).to_string(), HOLD_KEY]).unwrap();
+        assert!(!trash_is_held(&c));
+    }
+
+    #[test]
+    fn tells_types_by_their_first_bytes() {
+        assert_eq!(sniff(b"\x00\x00\x00\x18ftypheic"), "heic");
+        assert_eq!(sniff(b"\x00\x00\x00\x18ftypisom"), "mp4");
+        assert_eq!(sniff(b"\x1A\x45\xDF\xA3\x01\x00\x00\x00\x42\x82\x84webm"), "webm");
+        assert_eq!(sniff(b"\x1A\x45\xDF\xA3\x01\x00\x00\x00\x42\x82\x88matroska"), "mkv");
+        assert_eq!(sniff(b"RIFF\x00\x00\x00\x00WEBPVP8 "), "webp");
+        assert_eq!(sniff(b"GIF89a"), "gif");
+        assert_eq!(sniff(b""), "bin");
+        assert_eq!(sniff(b"hello"), "bin");
+    }
+}

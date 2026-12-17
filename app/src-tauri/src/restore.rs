@@ -1,21 +1,24 @@
 //! Putting a library backup back (Settings → Storage → Library backups).
 //!
-//! The vault keeps up to 5 earlier copies of the library (meta-backups/).
+//! The vault keeps earlier copies of the library (meta-backups/; see
+//! `vault_core::vault::backups_to_drop` for which).
 //! Putting one back: the library as it is now is saved and kept as a backup
 //! first, the chosen copy is decrypted in memory only, and it takes the open
 //! library's place. The encrypted files in the packs are never touched:
 //! where every one of them is (the pack index) is carried over from the
 //! library as it is now, so nothing goes missing and nothing is deleted.
+//! Files the older library doesn't know are told and offered (strays.rs).
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use serde::Serialize;
 use tauri::State;
 use vault_core::db::{self, Connection};
+use vault_core::known;
 use vault_core::pack::IndexChange;
 
 use crate::session::{friendly, Session};
-use crate::{blocking, sess, Shared};
+use crate::{blocking, sess, strays, Shared};
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -25,11 +28,6 @@ pub struct LibraryBackup {
     /// When it was made (milliseconds since 1970).
     pub at_ms: u64,
     pub bytes: u64,
-}
-
-/// When a backup was made, from its name (meta-<ms>.db.enc).
-fn made_at(p: &Path) -> Option<u64> {
-    p.file_name()?.to_str()?.strip_prefix("meta-")?.strip_suffix(".db.enc")?.parse().ok()
 }
 
 /// The library backups, newest first.
@@ -42,7 +40,7 @@ pub fn list(s: &Session) -> Result<Vec<LibraryBackup>, String> {
         .filter_map(|p| {
             Some(LibraryBackup {
                 name: p.file_name()?.to_str()?.to_string(),
-                at_ms: made_at(p)?,
+                at_ms: vault_core::vault::backup_ms(p)?,
                 bytes: std::fs::metadata(p).map(|m| m.len()).unwrap_or(0),
             })
         })
@@ -112,6 +110,11 @@ pub fn restore(s: &Session, name: &str) -> Result<(), String> {
     drop(now_bytes);
     // 2. The backup keeps every encrypted file where it is now.
     carry_over(&lib, &back)?;
+    let seen = s.vault().known_packs().or_else(|| known::load(&lib)).unwrap_or_default();
+    known::store(&back, &seen).map_err(friendly)?;
+    // …what the files it doesn't know were called, and its trash stays for now.
+    strays::keep_names(&lib, &back)?;
+    strays::hold_trash(&back);
     let back_bytes = db::serialize(&back).map_err(friendly)?;
     // 3. Saved without a gap: the library as it was a moment ago becomes a backup first.
     s.vault().save_db(&back_bytes).map_err(|err| format!("Couldn't put the backup back: {}", friendly(err)))?;
@@ -148,6 +151,7 @@ pub async fn restore_library_backup(state: State<'_, Shared>, name: String) -> R
         let s2 = s.clone();
         std::thread::spawn(move || {
             if !s2.is_closed() {
+                strays::tell(&s2);
                 let _ = crate::faces::warm(&*s2);
             }
         });
@@ -192,7 +196,7 @@ mod tests {
         let kept = db::deserialize(&newest).unwrap();
         let n: i64 = kept.query_row("SELECT COUNT(*) FROM folders WHERE name = 'New'", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 1);
-        // The new encrypted file is still there and still found.
+        // The new encrypted file is still there and still found (and nothing reclaims it).
         assert_eq!(&s.vault().read_object(ObjectKind::Media, &obj).unwrap()[..], &[7u8; 5000][..]);
 
         // Saved for good: opening the vault again shows the restored library.

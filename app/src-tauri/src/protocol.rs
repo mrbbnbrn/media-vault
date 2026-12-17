@@ -482,7 +482,12 @@ fn serve_cached(s: &Session, oid: &ObjectId, mime: &str, range: &str) -> Respons
         None => match s.vault().open_object(ObjectKind::Media, oid) {
             Ok(r) => {
                 let (len, cs) = (r.len(), r.header().chunk_size());
-                chunks().add_file(*oid, len, cs);
+                // (Asked while holding the cache: locking closes the session, then empties it.)
+                let mut kept = chunks();
+                if !s.is_closed() {
+                    kept.add_file(*oid, len, cs);
+                }
+                drop(kept);
                 reader = Some(r);
                 (len, cs, u64::MAX)
             }
@@ -537,7 +542,11 @@ fn serve_cached(s: &Session, oid: &ObjectId, mime: &str, range: &str) -> Respons
                 let mut first = None;
                 for (k, d) in v.into_iter().enumerate() {
                     let d = Arc::new(d);
-                    chunks().put(oid, index + k as u64, d.clone());
+                    let mut kept = chunks();
+                    if !s.is_closed() {
+                        kept.put(oid, index + k as u64, d.clone());
+                    }
+                    drop(kept);
                     if k == 0 {
                         first = Some(d);
                     } else {

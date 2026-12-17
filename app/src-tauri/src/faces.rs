@@ -14,7 +14,7 @@
 //! show every photo they are recognised in. Moving is only ever offered.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde::{Deserialize, Serialize};
@@ -49,7 +49,8 @@ use crate::util::now_secs as now;
 
 /// Something holding the open library (the session, or a bare database in tests).
 pub trait Lib {
-    fn conn(&self) -> MutexGuard<'_, Connection>;
+    #[track_caller]
+    fn conn(&self) -> crate::dbguard::DbGuard<'_>;
     /// Which vault (so remembered work is never mixed up between vaults).
     fn key(&self) -> String;
     /// Something was written that should be saved.
@@ -57,7 +58,8 @@ pub trait Lib {
 }
 
 impl Lib for crate::session::Session {
-    fn conn(&self) -> MutexGuard<'_, Connection> {
+    #[track_caller]
+    fn conn(&self) -> crate::dbguard::DbGuard<'_> {
         self.db()
     }
     fn key(&self) -> String {
@@ -70,8 +72,8 @@ impl Lib for crate::session::Session {
 }
 
 impl Lib for Mutex<Connection> {
-    fn conn(&self) -> MutexGuard<'_, Connection> {
-        self.lock().unwrap_or_else(|x| x.into_inner())
+    fn conn(&self) -> crate::dbguard::DbGuard<'_> {
+        self.lock().unwrap_or_else(|x| x.into_inner()).into()
     }
     fn key(&self) -> String {
         format!("mem:{:p}", self as *const _)

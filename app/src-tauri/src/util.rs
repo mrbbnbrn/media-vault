@@ -68,12 +68,38 @@ pub fn conn_token(conn: &rusqlite::Connection) -> u64 {
     v
 }
 
+/// Rows written "quietly" per connection (see [`quiet`]).
+static QUIET: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
 /// Identifies the library's contents as they are now: changes whenever
 /// anything is written through this connection (every insert, update and
-/// delete, including those made by triggers).
+/// delete, including those made by triggers), except inside [`quiet`].
 pub fn conn_state(conn: &rusqlite::Connection) -> (u64, u64) {
     let token = conn_token(conn);
-    (token, conn.total_changes())
+    let quiet = QUIET.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|q| q.0 == token).map_or(0, |q| q.1);
+    (token, conn.total_changes().saturating_sub(quiet))
+}
+
+/// Write something that no remembered list, count or picture depends on (when
+/// an item was last looked at, where a video was left off, how the window was
+/// left): what is remembered for `conn_state` stays good.
+pub fn quiet<T>(conn: &rusqlite::Connection, f: impl FnOnce(&rusqlite::Connection) -> T) -> T {
+    let token = conn_token(conn);
+    let before = conn.total_changes();
+    let out = f(conn);
+    let n = conn.total_changes().saturating_sub(before);
+    let mut all = QUIET.lock().unwrap_or_else(|e| e.into_inner());
+    match all.iter_mut().find(|q| q.0 == token) {
+        Some(q) => q.1 += n,
+        None => {
+            // Only the libraries opened last matter.
+            if all.len() >= 64 {
+                all.remove(0);
+            }
+            all.push((token, n));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -90,6 +116,12 @@ mod tests {
         assert_ne!(conn_token(&a), conn_token(&b));
         a.execute("INSERT INTO t VALUES (1)", []).unwrap();
         assert_ne!(conn_state(&a), s1);
+        // A quiet write leaves it as it is; the next ordinary one doesn't.
+        let s2 = conn_state(&a);
+        quiet(&a, |c| c.execute("UPDATE t SET x = 2", []).unwrap());
+        assert_eq!(conn_state(&a), s2);
+        a.execute("UPDATE t SET x = 3", []).unwrap();
+        assert_ne!(conn_state(&a), s2);
         // A temporary table never reaches the saved library.
         let names: i64 = a.query_row("SELECT COUNT(*) FROM main.sqlite_master WHERE name = 'mv_conn_token'", [], |r| r.get(0)).unwrap();
         assert_eq!(names, 0);

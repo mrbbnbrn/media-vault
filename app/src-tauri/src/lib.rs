@@ -2,6 +2,9 @@
 //! vault core. All crypto happens here in Rust; the UI never sees keys.
 
 mod access;
+mod closing; // locking, closing the window, ending the app
+mod dbguard; // the open library, and who holds it
+mod headercopy; // a copy of vault.json outside the vault
 mod previewsoff; // "Don't make preview clips here" (folders)
 mod encryption; // turning a vault's encryption off or on
 mod plainfiles; // vaults without encryption: ordinary files in folders
@@ -70,6 +73,7 @@ mod organize;
 mod similar;
 mod sketch;
 mod storage;
+mod strays; // originals in the vault that no item points to
 mod restore; // putting a library backup back
 mod throttle;
 mod diskspace; // free space on the vault's drive (one clear message when it is full)
@@ -142,56 +146,9 @@ fn panic_shortcut() -> Shortcut {
     Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyL)
 }
 
-/// Wipe the open vault from memory and tell the UI. Safe to call any time.
+/// Lock the open vault (see closing.rs). Safe to call any time, never waits.
 fn lock_now(app: &AppHandle, inner: &Inner, reason: LockReason) {
-    // The phone hears about it first (and nothing more is received).
-    transfer::stop();
-    let taken = inner.session.lock().unwrap_or_else(|e| e.into_inner()).take();
-    let was_open = taken.is_some();
-    upscale::cancel();
-    upscale::forget_all();
-    if let Some(s) = &taken {
-        // The face look-alike graph goes into the library (saved just below).
-        faces::keep_graphs(&**s);
-    }
-    faces::forget_cache();
-    facecrops::forget();
-    focus::set(None);
-    faceid::unload();
-    analyse::stop();
-    userbusy::reset();
-    gpuroom::reset();
-    protocol::forget_cache();
-    library::forget_cache();
-    depth::unload();
-    subject::unload();
-    inpaint::unload();
-    video3d::stop_all();
-    if let Some(s) = taken {
-        s.close(); // background work stops promptly
-        // Again, now that it is closed: whatever a request still running put back.
-        protocol::forget_cache();
-        // Twice when needed: files replaced since the last save are removed
-        // after the first, which the second records.
-        for _ in 0..2 {
-            if s.is_dirty() {
-                let _ = s.save();
-            }
-        }
-        // Background work may still hold it for a moment: the vault can be opened again meanwhile.
-        s.release();
-        drop(s); // the last reference wipes the keys
-    }
-    if was_open {
-        let _ = app.emit("vault-locked", reason.as_str());
-        winshell::on_lock(app);
-    }
-    beatlisten::stop(app);
-    if reason == LockReason::PanicKey
-        && let Some(w) = app.get_webview_window("main")
-    {
-        let _ = w.minimize();
-    }
+    closing::lock(app, inner, reason);
 }
 
 fn sess(inner: &Inner) -> Result<Arc<Session>, String> {
@@ -218,12 +175,10 @@ fn install_session(inner: &Shared, s: Session) -> SessionInfo {
     *inner.activity.lock().unwrap_or_else(|e| e.into_inner()) = Activity::new(Instant::now());
     let s = Arc::new(s);
     if let Some(old) = inner.session.lock().unwrap_or_else(|e| e.into_inner()).replace(s.clone()) {
-        old.close();
-        if old.is_dirty() {
-            let _ = old.save();
-        }
-        old.release();
+        closing::replace(&inner.config_dir, old);
     }
+    closing::opened();
+    headercopy::keep(&inner.config_dir, &s);
     // Nothing decrypted from another vault stays in memory.
     protocol::forget_cache();
     library::forget_cache();
@@ -243,14 +198,22 @@ fn install_session(inner: &Shared, s: Session) -> SessionInfo {
 fn start_background(inner: Shared, s: Arc<Session>) {
     let s2 = s.clone();
     std::thread::spawn(move || {
-        let orphans = library::purge_trash(&s2.db(), library::TRASH_DAYS);
+        // Does the library fit the pack files? (An older one, or a crash:
+        // what it doesn't know is kept and told.) Before anything is deleted.
+        strays::after_unlock(&s2);
+        if s2.is_closed() {
+            return;
+        }
+        let orphans = {
+            let db = s2.db();
+            if strays::trash_is_held(&db) { Ok(Default::default()) } else { library::purge_trash(&db, library::TRASH_DAYS) }
+        };
         if let Ok(o) = orphans
             && !o.media.is_empty()
         {
             s2.mark_dirty();
             if s2.save().is_ok() {
                 import::remove_objects(&s2, &o);
-                cmd_library::reclaim_soon(inner.clone(), s2.clone());
             }
         }
         // Files kept for undoing rotations last time (the undo list is new now).
@@ -259,9 +222,6 @@ fn start_background(inner: Shared, s: Arc<Session>) {
         match derived::clear_more_layers_once(&s2) {
             Ok(Some(n)) => {
                 diaglog::note(&format!("removed look More layers: {n} saved layers deleted"));
-                if n > 0 {
-                    cmd_library::reclaim_soon(inner.clone(), s2.clone());
-                }
             }
             Ok(None) => {}
             Err(x) => diaglog::note(&format!("removed look More layers: couldn't delete its saved layers: {x}")),
@@ -269,7 +229,7 @@ fn start_background(inner: Shared, s: Arc<Session>) {
         // Space left in the packs by anything (deleted items, replaced thumbnails,
         // previews and 3D data, an interrupted reclaim): reclaimed after each
         // unlock when worth it (cheap when not; logged in diagnostics.log).
-        cmd_library::reclaim_soon(inner.clone(), s2.clone());
+        storage::reclaim_soon(inner.clone(), s2.clone(), storage::AFTER_UNLOCK);
         // The kept folder counts are checked once per unlock (put right if ever wrong).
         if let Ok(false) = vault_core::db::check_folder_stats(&s2.db()) {
             s2.mark_dirty();
@@ -303,13 +263,17 @@ async fn blocking<T: Send + 'static>(
 /// Run `f` on the library, noting in diagnostics.log when the command
 /// waited long for it (another part of the app held it) or ran long.
 fn timed_db<F: FnOnce(&rusqlite::Connection) -> R, R>(s: &Session, f: F) -> R {
+    timed_db_as(diaglog::command_name::<F>(), s, f)
+}
+
+fn timed_db_as<F: FnOnce(&rusqlite::Connection) -> R, R>(command: &str, s: &Session, f: F) -> R {
     let t0 = Instant::now();
     let db = s.db();
     let waited = t0.elapsed();
     let t1 = Instant::now();
     let out = f(&db);
     drop(db);
-    diaglog::library_time(diaglog::command_name::<F>(), waited, t1.elapsed());
+    diaglog::library_time(command, waited, t1.elapsed());
     out
 }
 
@@ -337,7 +301,20 @@ async fn edit_db<T: Send + 'static>(
     .await
 }
 
-/// A library change from background work (analysis, scans, view counts):
+/// A note about what was looked at (nothing shown depends on it; see
+/// `Session::mark_dirty_soft`): nothing worked out from the library is
+/// thrown away for it, and the library isn't written just for this.
+async fn note_db<T: Send + 'static, F: FnOnce(&rusqlite::Connection) -> Result<T, String> + Send + 'static>(inner: &Shared, f: F) -> Result<T, String> {
+    let s = sess(inner)?;
+    blocking(move || {
+        let out = timed_db_as(diaglog::command_name::<F>(), &s, |c| util::quiet(c, f))?;
+        s.mark_dirty_soft();
+        Ok(out)
+    })
+    .await
+}
+
+/// A library change from background work (analysis, scans):
 /// saved with the next regular save (within a few seconds).
 async fn edit_db_bg<T: Send + 'static>(
     inner: &Shared,
@@ -409,10 +386,13 @@ fn start_watcher(app: AppHandle, inner: Shared) {
     std::thread::spawn(move || {
         let mut sleep = SleepDetector::new(SystemTime::now());
         let mut backoff = session::SaveBackoff::default();
+        // What the window was last told about saving.
+        let mut told: Option<session::SaveTrouble> = None;
         loop {
             std::thread::sleep(Duration::from_secs(2));
             let slept = sleep.tick(SystemTime::now());
             let Some(open) = inner.session.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+                told = None;
                 continue;
             };
             // Save your library edits shortly after they happen: once they
@@ -435,19 +415,16 @@ fn start_watcher(app: AppHandle, inner: Shared) {
                         eprintln!("Couldn't put files in their folders: {e}");
                     }
                 }
-                Some(Err(e)) => {
-                    // The vault's folder itself is gone: its drive was removed or disconnected.
-                    let gone = !open.vault().root().is_dir();
-                    if backoff.failed(Instant::now()) {
-                        if gone {
-                            let msg = "The vault's drive isn't there any more (was it unplugged or disconnected?). Connect it again and saving carries on by itself.";
-                            let _ = app.emit("vault-gone", msg);
-                            let _ = app.emit("save-failed", msg);
-                        } else {
-                            let _ = app.emit("save-failed", e);
-                        }
-                    }
+                Some(Err(_)) => {
+                    backoff.failed(Instant::now());
                 }
+            }
+            // A failed save (the watcher's or any other) stays visible in the
+            // window until one works again.
+            let trouble = open.save_trouble();
+            if trouble != told {
+                let _ = app.emit("save-state", &trouble);
+                told = trouble;
             }
             // A vault without a password never locks by itself (opening it
             // again asks nothing); closing it by hand and the panic key still work.
@@ -492,6 +469,7 @@ pub fn run() {
     let config_dir = config::config_dir();
     let cfg = config::load(&config_dir);
     diaglog::init(&config_dir);
+    headercopy::init(&config_dir);
     gpuroom::load_store(&config_dir);
     poorfaces::set_rule(&cfg.poor_faces);
     let engine = engine::prepare(&config_dir, cfg.builtin_engine);
@@ -549,6 +527,7 @@ pub fn run() {
         })
         .setup(move |app| {
             transfer::set_app(app.handle().clone());
+            closing::set_app(app.handle().clone());
             // The window starts hidden: put it back where it was, then show it.
             windowstate::restore(app.handle(), &inner.config_dir);
             // The panic key is a convenience; if another program owns the
@@ -584,16 +563,16 @@ pub fn run() {
             // Remember the window's size, place and maximised state.
             let dir = window.app_handle().state::<Shared>().inner().config_dir.clone();
             windowstate::on_event(window, event, &dir);
-            // Closing the window: save the library first.
             if let WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed = event {
                 diaglog::note(&format!("window '{}': {}", window.label(), if matches!(event, WindowEvent::Destroyed) { "destroyed" } else { "closing" }));
-                let inner = window.app_handle().state::<Shared>().inner().clone();
-                let open = inner.session.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                if let Some(s) = open
-                    && s.is_dirty()
-                {
-                    let _ = s.save();
-                }
+            }
+            // Closing the window: the library is saved first, behind a hidden
+            // window, so it never freezes; it only comes back if that fails.
+            if let WindowEvent::CloseRequested { api, .. } = event
+                && window.label() == "main"
+                && closing::close_requested(window)
+            {
+                api.prevent_close();
             }
             if let WindowEvent::Resized(_) = event {
                 let app = window.app_handle();
@@ -627,7 +606,10 @@ pub fn run() {
             cmd_vault::set_new_password,
             cmd_vault::change_password,
             cmd_vault::reset_recovery,
-            cmd_vault::lock_vault,
+            closing::lock_vault,
+            closing::unsaved_seen,
+            closing::close_question_shown,
+            closing::close_answer,
             cmd_vault::report_activity,
             userbusy::set_user_busy,
             gpuroom::models_log,
@@ -707,6 +689,9 @@ pub fn run() {
             cmd_vault::smart_data_delete,
             restore::library_backups,
             restore::restore_library_backup,
+            strays::strays_info,
+            strays::strays_leave,
+            integrity::last_check,
             cmd_library::extract_folder,
             cmd_library::unextract_folder,
             cmd_misc::ui_set,
@@ -885,13 +870,7 @@ pub fn run() {
             }
             if let tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit = event {
                 beatlisten::stop(app);
-                let inner = app.state::<Shared>().inner().clone();
-                let open = inner.session.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                if let Some(s) = open
-                    && s.is_dirty()
-                {
-                    let _ = s.save();
-                }
+                closing::finish(app);
             }
         });
 }

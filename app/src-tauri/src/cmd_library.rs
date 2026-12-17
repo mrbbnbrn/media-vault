@@ -6,12 +6,11 @@
 //! good is reclaimed here too (reclaim_soon).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 
-use crate::{Shared, blocking, edit_db, edit_db_bg, read_db, sess};
+use crate::{Shared, blocking, edit_db, note_db, read_db, sess};
 use crate::{analyse, banner, extras, import, library, organize, session, storage, throttle};
 
 #[tauri::command]
@@ -175,32 +174,10 @@ async fn delete_and_clean(
     Ok(n.0)
 }
 
-/// A reclaim is waiting to run (several deletions in a row share one).
-static RECLAIM_PENDING: AtomicBool = AtomicBool::new(false);
-
-/// With "Reclaim space automatically" on: a few seconds after deleting for
-/// good (and after unlocking), packs that are mostly unused space are
-/// rewritten in the background (never during an import); every pack holding
-/// anything deleted with "Remove deleted files' bytes right away" on.
+/// A few seconds after deleting for good, the space is reclaimed in the
+/// background (see `storage::reclaim_soon`).
 pub(crate) fn reclaim_soon(inner: Shared, s: Arc<session::Session>) {
-    let (auto, all) = {
-        let c = inner.config.lock().unwrap_or_else(|e| e.into_inner());
-        (c.auto_reclaim, c.reclaim_all)
-    };
-    if !auto || RECLAIM_PENDING.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_secs(4));
-        let _turn = inner.import_gate.lock().unwrap_or_else(|e| e.into_inner());
-        RECLAIM_PENDING.store(false, Ordering::SeqCst);
-        if !s.is_closed()
-            && let Err(err) = storage::reclaim_auto(&s, all)
-        {
-            // Also written to diagnostics.log by reclaim_auto.
-            eprintln!("Reclaiming space didn't finish: {err}");
-        }
-    });
+    storage::reclaim_soon(inner, s, std::time::Duration::from_secs(4));
 }
 
 /// "Delete" puts things in the trash; they can be restored for 30 days.
@@ -272,7 +249,7 @@ pub(crate) async fn library_stats(state: State<'_, Shared>) -> Result<extras::St
 
 #[tauri::command]
 pub(crate) async fn mark_viewed(state: State<'_, Shared>, id: i64) -> Result<(), String> {
-    edit_db_bg(state.inner(), move |c| extras::mark_viewed(c, id)).await
+    note_db(state.inner(), move |c| extras::mark_viewed(c, id)).await
 }
 
 #[tauri::command]
@@ -454,7 +431,7 @@ pub(crate) async fn unextract_folder(state: State<'_, Shared>, id: i64, extracte
 /// Where a video was left off (None = from the start). Background save.
 #[tauri::command]
 pub(crate) async fn set_resume(state: State<'_, Shared>, id: i64, ms: Option<i64>) -> Result<(), String> {
-    edit_db_bg(state.inner(), move |c| {
+    note_db(state.inner(), move |c| {
         c.execute("UPDATE media SET resume_ms = ?1 WHERE id = ?2", rusqlite::params![ms.filter(|m| *m > 0), id])
             .map_err(|e| e.to_string())?;
         Ok(())
