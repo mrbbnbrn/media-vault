@@ -92,7 +92,7 @@ pub struct Caps {
 /// What the settings allow the face scan now.
 fn allowed() -> facescan::Allowed {
     let o = *OPTIONS.lock().unwrap_or_else(|e| e.into_inner());
-    facescan::Allowed { paused: o.faces_paused, asked_only: o.faces_away && !userbusy::away() }
+    facescan::Allowed { paused: o.faces_paused, asked_only: o.faces_away && !facescan::everything() && !userbusy::away() }
 }
 
 fn caps() -> Caps {
@@ -677,7 +677,10 @@ pub fn kick() {
 
 /// Start the pass for this session (or just take the new options).
 pub fn start(app: AppHandle, s: Arc<Session>, opts: Options) {
-    *OPTIONS.lock().unwrap_or_else(|e| e.into_inner()) = opts;
+    let before = std::mem::replace(&mut *OPTIONS.lock().unwrap_or_else(|e| e.into_inner()), opts);
+    if opts.faces_away && !before.faces_away {
+        facescan::not_everything();
+    }
     let mut r = RUNNER.lock().unwrap_or_else(|e| e.into_inner());
     let same = r.as_ref().is_some_and(|r| Arc::ptr_eq(&r.session, &s) && !r.stop.load(Ordering::SeqCst));
     if !same {

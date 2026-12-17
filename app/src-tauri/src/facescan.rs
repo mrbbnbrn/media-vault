@@ -76,6 +76,20 @@ const RECOUNT: Duration = Duration::from_secs(30);
 /// Faces were found since the last naming pass.
 static FOUND: AtomicBool = AtomicBool::new(false);
 
+/// "Scan everything" was asked for and isn't done (forgotten with the app:
+/// after a restart the setting decides again).
+static EVERYTHING: AtomicBool = AtomicBool::new(false);
+
+/// You asked for everything: it is scanned now, also with "Only when I'm away".
+pub fn everything() -> bool {
+    EVERYTHING.load(Ordering::SeqCst)
+}
+
+/// "Only when I'm away" was chosen: that counts from now on.
+pub fn not_everything() {
+    EVERYTHING.store(false, Ordering::SeqCst);
+}
+
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|x| x.into_inner())
 }
@@ -157,6 +171,10 @@ pub fn ask(conn: &Connection, req: &faces::ScanRequest) -> R<usize> {
     let n = faces::queue(conn, req)?;
     if n == 0 || req.all {
         *lock(&COUNTED) = None;
+        // Everything: nothing is first, but it doesn't wait until you are away either.
+        if n > 0 {
+            EVERYTHING.store(true, Ordering::SeqCst);
+        }
         return Ok(n);
     }
     let mut first = lock(&FIRST).first.clone();
@@ -205,6 +223,7 @@ pub fn load(conn: &Connection) -> R<()> {
 
 /// "Stop face search" emptied the queue: nothing is asked for any more.
 pub fn stopped(conn: &Connection) -> R<()> {
+    not_everything();
     *lock(&PART) = NOTHING;
     set(conn, First::default())?;
     keep(conn, &First::default())
@@ -212,6 +231,7 @@ pub fn stopped(conn: &Connection) -> R<()> {
 
 /// The vault locked.
 pub fn forget() {
+    not_everything();
     *lock(&FIRST) = Kept { first: First::default(), sql: String::new() };
     *lock(&PART) = NOTHING;
     *lock(&COUNTED) = None;
@@ -368,6 +388,9 @@ pub fn ended(s: &Session) -> R<Option<Finished>> {
     if !over(now) {
         return Ok(None);
     }
+    if now.0 == 0 {
+        not_everything();
+    }
     let part = std::mem::replace(&mut *lock(&PART), NOTHING);
     let first = lock(&FIRST).first.clone();
     if asked {
@@ -460,6 +483,7 @@ mod tests {
             deep = add(&c, Some(sub));
             assert_eq!(ask(&c, &ScanRequest { all: true, ..Default::default() }).unwrap(), 24);
             assert_eq!(order_of(&c)[0], backlog[0], "everything: nothing is first");
+            assert!(everything());
             // One folder of it: its items (and its subfolders') come before the other 20.
             assert_eq!(ask(&c, &ScanRequest { folder: Some(folder), ..Default::default() }).unwrap(), 4);
             let want: Vec<i64> = mine.iter().copied().chain([deep]).collect();
@@ -493,14 +517,17 @@ mod tests {
         assert_eq!((f.asked, f.items, f.faces, f.failed, f.waiting, f.folders.clone()), (true, 4, 5, 1, 20, vec![folder]));
         assert!(line(&f).contains("4 items · 5 faces · 1 couldn't be read"), "{}", line(&f));
         assert!(ended(&s).unwrap().is_none(), "told once");
-        assert_eq!(asked_sql(), "");
+        assert_eq!((asked_sql(), everything()), (String::new(), false), "(a restart ended \"everything\")");
+        EVERYTHING.store(true, Ordering::SeqCst);
         assert!(take_found() && !take_found());
         // The rest goes on, counted on its own; then that is done too.
         for id in &backlog {
             faces::save(&s.db(), *id, &[], faces::ARCFACE).unwrap();
             note(Some(0));
         }
+        assert!(everything(), "until all of it is done");
         let f = ended(&s).unwrap().expect("everything is done");
+        assert!(!everything());
         assert_eq!((f.asked, f.items, f.waiting), (false, 20, 0));
         let kept: i64 = s.db().query_row("SELECT COUNT(*) FROM settings WHERE key = ?", [KEY], |r| r.get(0)).unwrap();
         assert_eq!(kept, 0);
