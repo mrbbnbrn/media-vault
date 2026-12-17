@@ -444,6 +444,7 @@ fn a_vault_put_back_from_an_older_folder_is_asked_about_first() {
     fs::remove_dir_all(w.root()).unwrap();
     copy_dir(&older, &w.root());
     w.live = known_then;
+    w.token.take(); // (its library is from before the first copy)
     w.reopen();
     let before = tree(&w.copy());
     let a = w.asks();
@@ -496,6 +497,7 @@ fn originals_only_the_copy_has_come_back_into_an_older_vault() {
     w.v = None;
     fs::remove_dir_all(w.root()).unwrap();
     copy_dir(&older, &w.root());
+    w.token.take();
     w.reopen();
     assert!(w.asks().gone.items > 5);
     let src = w.v().second_source().unwrap();
