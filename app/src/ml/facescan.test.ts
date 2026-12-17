@@ -38,7 +38,7 @@ vi.mock('../api', async (real) => {
 import { backgroundPaused, setBackgroundPaused } from '../bgpace';
 import { noteFolders } from '../folderbus';
 import { clearJobs, jobList } from '../jobs';
-import { askFaceScan, engineProblem, faceScanPaused, faceScanWhen, followFaceScanPause, NO_FACE_PACK, noteFaceScan, noteFaceScanDone, setFaceScanPaused, setFaceScanWhen, startFaceScanner, stopFaceSearch } from './facescan';
+import { askFaceScan, engineProblem, faceScanPaused, faceScanWhen, followFaceScanPause, kickFaceScanner, NO_FACE_PACK, noteFaceScan, noteFaceScanDone, setFaceScanPaused, setFaceScanWhen, startFaceScanner, stopFaceSearch } from './facescan';
 import type { FaceScan } from '../api';
 
 const scan = (p: Partial<FaceScan> = {}): FaceScan => ({
@@ -142,6 +142,40 @@ describe('the window’s own loop', () => {
     expect(calls.list.filter((c) => c === 'needed')).toHaveLength(1);
     await vi.advanceTimersByTimeAsync(11_000);
     expect(calls.list.filter((c) => c === 'needed')).toHaveLength(2);
+    stop();
+  });
+
+  const asked = () => calls.list.filter((c) => c === 'needed').length;
+
+  it('a picture left to it by the app’s own pass is looked for within seconds, not after a minute', async () => {
+    const stop = startFaceScanner();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(asked()).toBe(1);
+    // Nothing waits: no need to ask often.
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(asked()).toBe(1);
+    noteFaceScan(scan({ asked: 1240, askedLeft: 1, waiting: 1 }));
+    kickFaceScanner();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(asked()).toBe(2);
+    await vi.advanceTimersByTimeAsync(5100);
+    expect(asked()).toBe(3);
+    stop();
+  });
+
+  it('asking for a scan while it is just looking for work isn’t lost', async () => {
+    let answer = (_: unknown[]) => {};
+    calls.needed = [() => new Promise<unknown[]>((r) => (answer = r))];
+    const stop = startFaceScanner();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(asked()).toBe(1);
+    kickFaceScanner(); // a folder of videos was asked for; the answer on its way is from before
+    answer([]);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(asked()).toBe(2);
+    // Only once, then it sleeps.
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(asked()).toBe(2);
     stop();
   });
 

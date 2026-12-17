@@ -158,6 +158,31 @@ export function scanItem(id: number, kind: Kind): Promise<FaceIn[]> {
 
 let stopFn: (() => void) | null = null;
 let wake: (() => void) | null = null;
+/** Sleeps that can be ended. A wake that comes while the loop isn't asleep (it is just asking what to do) ends its next sleep at once. */
+function naps() {
+  let woken = false;
+  let end: (() => void) | null = null;
+  return {
+    wake: () => {
+      if (end) end();
+      else woken = true;
+    },
+    sleep: (ms: number) =>
+      new Promise<void>((r) => {
+        const t = setTimeout(() => end?.(), woken ? 0 : ms);
+        woken = false;
+        end = () => {
+          clearTimeout(t);
+          end = null;
+          r();
+        };
+      }),
+  };
+}
+/** With nothing for this loop to do: how soon it looks again while the app's own pass goes on (that may
+ *  leave a picture it can't read to this loop at any moment), and when nothing waits at all. */
+const LOOK_AGAIN = 5000;
+const LOOK_AGAIN_IDLE = 60_000;
 let paused = false;
 /** New pictures only while nobody is at the computer (Settings → Background). */
 let awayOnly = false;
@@ -377,14 +402,8 @@ void onLocked(() => {
 export function startFaceScanner(): () => void {
   if (stopFn) return stopFn;
   let stopped = false;
-  const sleep = (ms: number) =>
-    new Promise<void>((r) => {
-      const t = setTimeout(r, ms);
-      wake = () => {
-        clearTimeout(t);
-        r();
-      };
-    });
+  const { sleep, wake: wakeThis } = naps();
+  wake = wakeThis;
   let upgraded = false;
   let worked = false;
   (async () => {
@@ -427,7 +446,7 @@ export function startFaceScanner(): () => void {
           tell(true);
           api.analyseKick().catch(() => {});
         }
-        await sleep(60_000);
+        await sleep((scan?.waiting ?? 0) > 0 ? LOOK_AGAIN : LOOK_AGAIN_IDLE);
         continue;
       }
       for (const t of tasks) {
@@ -451,7 +470,7 @@ export function startFaceScanner(): () => void {
   })();
   const stop = () => {
     stopped = true;
-    wake?.();
+    wakeThis();
     if (stopFn === stop) stopFn = null;
   };
   stopFn = stop;
