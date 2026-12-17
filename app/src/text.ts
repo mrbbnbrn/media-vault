@@ -7,7 +7,7 @@ export const errText = (e: unknown): string => (e instanceof Error ? e.message :
 const nf = new Intl.NumberFormat();
 /**
  * A number with its thousands marked ("1,240"). One kept formatter: `toLocaleString()` sets up
- * a new one each time, and with 1,500 folders that took longer than drawing them.
+ * a new one each time, and with very many folders that took longer than drawing them.
  */
 export const count = (n: number): string => nf.format(n);
 

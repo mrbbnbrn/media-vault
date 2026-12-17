@@ -581,7 +581,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
    * and what is on screen keeps its order (calm.ts). Views worked out from the
    * fingerprints (similar, look-alikes) aren't recomputed then.
    * `around` (with `quiet`): only the folders and tags, when the items on screen already show the change
-   * (a favourite, a weight, a move out of here): a folder of 30,000 is 14 MB to ask for again.
+   * (a favourite, a weight, a move out of here): a very large folder is many megabytes to ask for again.
    */
   /** Each load gets a number: an answer that arrives after a newer load started is dropped. */
   const loadGen = useRef(0);
@@ -1486,12 +1486,12 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
   }, [folders, sideSort, fprefs.pins, fprefs.opened, tree])); // eslint-disable-line react-hooks/exhaustive-deps
   const selIds = [...selected];
   const allSelected = shown.length > 0 && shown.every((i) => selected.has(i.id));
-  /** Everything shown here: the folder cards and the items (not the folder you are in). */
   /** Look-alikes: everything but the best of each group marked again, also what you unmarked by hand. */
   const markAgain = () => {
     resetMarks();
     setLookTick((t) => t + 1);
   };
+  /** Everything shown here: the folder cards and the items (not the folder you are in). */
   function selectAll() {
     if (view.kind === 'lookalikes') return markAgain();
     setSelFolders(new Set(inTrash ? [] : cards.map((f) => f.id)));
@@ -1920,8 +1920,9 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
         const name = target === null ? 'Top level' : folders.find((f) => f.id === target)?.name ?? 'folder';
         const what = [moved.length ? plural(moved.length, 'folder') : '', items ? plural(items, 'item') : ''].filter(Boolean).join(' and ');
         did(`Moved ${what} to “${name}”`, async () => {
-          await api.moveFolders(moved.map((f) => [f.id, f.parentId]));
           if (items) await moveBack(before);
+          const back = await api.moveFolders(moved.map((f) => [f.id, f.parentId]));
+          if (back.error) throw new Error(back.error);
         });
       }
       if (viewKRef.current === at) {
@@ -2236,6 +2237,8 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
     // Gone from the screen right away (to the trash); the next picture is selected.
     const at = viewKRef.current;
     const gone = items.length > 0 && now.current.view.kind !== 'trash';
+    // (The other ones of a picture with free copies show a mark for that: they are asked for again.)
+    const linked = links.length > 0 || items.some((id) => itemIndex.get(id)?.linked);
     const putBack = gone ? takeAway(items) : undefined;
     try {
       await api.deleteFolders(fs.map((f) => f.id));
@@ -2254,7 +2257,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
     noteBannerGone(items);
     if (fs.length && viewKRef.current === at) setSelFolders(new Set());
     if (!gone && viewKRef.current === at) setSelected(new Set());
-    if (!leaveDeleted(fs)) await reload({ quiet: true, around: gone && !fs.length });
+    if (!leaveDeleted(fs)) await reload({ quiet: true, around: gone && !fs.length && !linked });
     nav.refresh().catch(() => {});
   };
   const moveFolders = async (fs: FolderCard[], parent: number | null) => {
@@ -2691,8 +2694,6 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
   const itemMenuRef2 = useRef<(ids: number[], it: Item, people: number[]) => MenuItem[]>(() => []);
   itemMenuRef2.current = (ids, it, people) => menuOf(mediaActions([], ids, it, people));
 
-  // Living folder cards: hovering a card cycles through a few items inside
-  // (the counter lives in the hovered card's FolderCover, not here).
   // ---- the top bar: your buttons in your order (right-click → Customise top bar) ----------
   const [topEdit, setTopEdit] = useState(false);
   const topButtons: Record<string, { label: string; node: React.ReactNode }> = {

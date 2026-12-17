@@ -1,7 +1,7 @@
 // What the sidebar's folder rows and the folder cards can do, as one object that
 // never changes: the rows are memoised and draw again only when their own folder
 // (or whether it is open, selected, cut or folded) changes, not on every click or
-// rubber-band step. With 1,500 folders that was most of the time a click took.
+// rubber-band step. With very many folders that was most of the time a click took.
 
 import { useMemo } from 'react';
 import type { FolderCard } from '../../api';

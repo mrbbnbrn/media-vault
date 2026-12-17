@@ -1,6 +1,6 @@
 // The folders in the sidebar: the tree, the pinned list, and the compact strip.
 // Each row is memoised (folderacts.ts says why) and asks the selection store
-// itself whether it is selected, so a click draws two rows again, not 1,500.
+// itself whether it is selected, so a click draws two rows again, not all of them.
 
 import { memo } from 'react';
 import type { FolderCard } from '../../api';

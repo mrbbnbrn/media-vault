@@ -8,7 +8,7 @@ import { useThumbVersion, verTag } from '../thumbver';
 
 export function CoverImg(props: { id: number; small?: boolean; className?: string; style?: CSSProperties }) {
   const v = useThumbVersion(props.id);
-  // (Loaded once it is on screen or close: with 1,500 folders that is a few dozen pictures, not 3,000. `loading` before `src`.)
+  // (Loaded once it is on screen or close: with very many folders that is a few dozen pictures, not all of them. `loading` before `src`.)
   return <img loading="lazy" className={props.className} style={props.style} src={thumbUrl(props.id, verTag(v), props.small)} alt="" draggable={false} />;
 }
 

@@ -3,7 +3,7 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import { api, type TagInfo } from '../api';
-import { errText } from '../text';
+import { errText, fold } from '../text';
 import { plural } from '../undo';
 import { ConfirmDialog, Modal } from './Dialogs';
 import { CloseIcon, SearchIcon, TagIcon } from './Icons';
@@ -72,8 +72,8 @@ export function TagManager(props: {
     }
   };
 
-  const q = filter.trim().toLowerCase();
-  const shown = (tags ?? []).filter((t) => !q || t.name.toLowerCase().includes(q));
+  const q = fold(filter);
+  const shown = (tags ?? []).filter((t) => !q || fold(t.name).includes(q));
   return (
     // (Esc while renaming a tag leaves the name as it was; a second Esc closes the window.)
     <Modal title="Tags" onClose={() => (editing != null ? setEditing(null) : props.onClose())} wide>
