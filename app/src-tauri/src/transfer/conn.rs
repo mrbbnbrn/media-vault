@@ -779,7 +779,7 @@ impl Conn {
         }
         let stored = match held {
             Held::Memory(v) => s.vault().add_object(ObjectKind::Media, &v[..]),
-            Held::Aside(w) => s.vault().add_incoming(*w),
+            Held::Aside(w) => s.vault().add_incoming(*w, &|| self.rt.is_stopped()),
         };
         match stored {
             Ok((id, w)) if w.sha256_hex == offered && w.plaintext_len == it.size => One::Stored(id.to_hex(), offered),

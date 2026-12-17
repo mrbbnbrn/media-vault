@@ -602,6 +602,9 @@ impl Rt {
                 (std::mem::take(&mut c.queue), c.cancel.clone())
             };
             let (made, failed) = (self.hooks.playable)(&self.s, &ids, &cancel, &mut |done, total| {
+                if self.is_stopped() {
+                    return;
+                }
                 (self.hooks.keep_awake)();
                 self.emit("transfer-copies", &CopiesProgress { done, total });
             });
@@ -628,11 +631,16 @@ impl Rt {
     }
 
     pub fn status_changed(&self) {
-        self.emit("transfer-status", &self.status());
+        // Left from a vault that was locked: the one that is open now (if any) speaks for itself.
+        let st = if self.is_stopped() { status() } else { self.status() };
+        self.emit("transfer-status", &st);
     }
 
     /// A few times a second at most (always when `force`).
     pub fn emit_progress(&self, p: &Progress, force: bool) {
+        if self.is_stopped() {
+            return; // the window has put it away already
+        }
         let mut last = self.last_progress.lock().unwrap_or_else(|e| e.into_inner());
         if force || last.elapsed() >= Duration::from_millis(250) {
             *last = Instant::now();

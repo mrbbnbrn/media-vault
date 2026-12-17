@@ -79,18 +79,36 @@ impl Vault {
     /// Store a complete [`Incoming`] file: from its part into the pack in one
     /// go. Returns its id, plaintext length and SHA-256, like
     /// [`Vault::add_object`]. Whatever happens, the part is gone afterwards.
-    pub fn add_incoming(&self, mut inc: Incoming) -> Result<(ObjectId, WrittenObject)> {
+    /// `stop` is asked all the time (locking doesn't wait for gigabytes to be
+    /// copied): once it says true, nothing is stored and this fails.
+    pub fn add_incoming(&self, mut inc: Incoming, stop: &dyn Fn() -> bool) -> Result<(ObjectId, WrittenObject)> {
         self.require_write()?;
         let writer = inc.writer.take().ok_or_else(|| Error::Invalid("already stored".into()))?;
         let (mut file, written) = writer.finish(&self.master)?;
         if self.writes_plain() {
             // A vault without encryption (or one just being changed to that): stored like any new file there.
             let reader = ObjectReader::open(file, &self.master, inc.id, Some(inc.kind))?;
-            return self.add_object(inc.kind, reader);
+            return self.add_object(inc.kind, Until { inner: reader, stop });
         }
         file.seek(SeekFrom::Start(0))?;
-        self.packs.append_raw(inc.kind, inc.id, BufReader::with_capacity(1 << 20, file))?;
+        // A copy that fails part way leaves the pack exactly as it was.
+        self.packs.append_raw(inc.kind, inc.id, BufReader::with_capacity(1 << 20, Until { inner: file, stop }))?;
         Ok((inc.id, written))
+    }
+}
+
+/// Reads until `stop` says so.
+struct Until<'a, R> {
+    inner: R,
+    stop: &'a dyn Fn() -> bool,
+}
+
+impl<R: Read> Read for Until<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if (self.stop)() {
+            return Err(std::io::Error::other("stopped"));
+        }
+        self.inner.read(buf)
     }
 }
 
