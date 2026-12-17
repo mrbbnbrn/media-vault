@@ -22,6 +22,9 @@ use tauri::State;
 use zeroize::Zeroizing;
 
 use crate::faceid_math::{self as fm, Detection};
+use crate::gpuroom;
+use crate::modelslot::ModelSlot;
+use crate::onnxmodel;
 use crate::upscale;
 use crate::upscale_img;
 
@@ -44,22 +47,9 @@ pub fn pack_dir() -> Option<PathBuf> {
     Some(std::env::current_exe().ok()?.parent()?.join("tools").join("faces"))
 }
 
-/// Where ONNX Runtime comes from: the faces pack itself, else another
-/// folder that has it: MV_ORT_DIR (while developing), `tools/onnxruntime`
-/// (it came with the old models download) or the upscaler pack.
+/// Where ONNX Runtime comes from: the shared one, the faces pack itself, else the upscaler pack.
 fn runtime_dir(pack: &Path) -> Option<PathBuf> {
-    if upscale::runtime_in(pack).is_some() {
-        return Some(pack.to_path_buf());
-    }
-    let mut others = Vec::new();
-    if let Some(d) = std::env::var_os("MV_ORT_DIR") {
-        others.push(PathBuf::from(d));
-    }
-    if let Some(exe) = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)) {
-        others.push(exe.join("tools").join("onnxruntime"));
-    }
-    others.extend(upscale::pack_dir());
-    others.into_iter().find(|d| upscale::runtime_in(d).is_some())
+    upscale::runtime_for(pack, upscale::pack_dir().iter())
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -74,8 +64,10 @@ pub struct EngineInfo {
     /// "gpu" or "cpu" (a guess until a model has run).
     pub device: Option<String>,
     pub device_known: bool,
-    /// The runtime is shared with the upscaler pack.
+    /// The runtime comes from another folder than the faces pack's.
     pub shared_runtime: bool,
+    /// Why the graphics card isn't used (it refused; it is tried again later).
+    pub card_problem: Option<String>,
 }
 
 fn friendly(e: &str) -> String {
@@ -85,7 +77,7 @@ fn friendly(e: &str) -> String {
 pub fn info() -> EngineInfo {
     let dir = pack_dir();
     let folder = dir.as_ref().map(|d| d.display().to_string());
-    let missing = |p: &str| EngineInfo { available: false, problem: Some(p.into()), folder: folder.clone(), device: None, device_known: false, shared_runtime: false };
+    let missing = |p: &str| EngineInfo { available: false, problem: Some(p.into()), folder: folder.clone(), device: None, device_known: false, shared_runtime: false, card_problem: None };
     let Some(dir) = dir.filter(|d| d.is_dir()) else {
         return missing("The face recognition pack isn't installed.");
     };
@@ -93,12 +85,12 @@ pub fn info() -> EngineInfo {
         return missing("The face recognition pack is incomplete (a model is missing).");
     }
     let Some(rt) = runtime_dir(&dir) else {
-        return missing("The face recognition pack is incomplete (onnxruntime is missing).");
+        return missing(&format!("The face recognition pack is incomplete ({}).", upscale::NO_RUNTIME));
     };
-    if let Some(e) = BROKEN.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+    if let Some(e) = BROKEN.now().remove(CARD_KEY) {
         return missing(&e);
     }
-    let known = *LAST_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+    let known = DEVICE.of(CARD_KEY);
     let guess = if cfg!(windows) && rt.join("DirectML.dll").is_file() { "gpu" } else { "cpu" };
     EngineInfo {
         available: true,
@@ -107,6 +99,7 @@ pub fn info() -> EngineInfo {
         device: Some(known.map(|g| if g { "gpu" } else { "cpu" }).unwrap_or(guess).into()),
         device_known: known.is_some(),
         shared_runtime: rt != dir,
+        card_problem: if known == Some(false) { CARD_PROBLEM.lock().unwrap_or_else(|e| e.into_inner()).clone() } else { None },
     }
 }
 
@@ -124,98 +117,97 @@ struct Loaded {
     gpu: bool,
 }
 
-static MODELS: Mutex<Option<Loaded>> = Mutex::new(None);
-static LAST_USE: Mutex<Option<Instant>> = Mutex::new(None);
-static LAST_DEVICE: Mutex<Option<bool>> = Mutex::new(None);
-/// The runtime or the models couldn't start at all (shown in Settings;
-/// faces aren't scanned until the app restarts).
-static BROKEN: Mutex<Option<String>> = Mutex::new(None);
+/// Their own slot: freed after a while without use (modelslot.rs).
+static MODELS: ModelSlot<Loaded> = ModelSlot::new(IDLE_UNLOAD);
+/// What the records (device, resting from the graphics card) call the two models.
+const CARD_KEY: &str = "faces";
+static DEVICE: onnxmodel::Devices = onnxmodel::Devices::new();
+/// The runtime or the models couldn't start (shown in Settings; faces aren't
+/// scanned until they are tried again a few minutes later).
+static BROKEN: onnxmodel::Broken = onnxmodel::Broken::new();
+/// What the graphics card said when it refused the models.
+static CARD_PROBLEM: Mutex<Option<String>> = Mutex::new(None);
 
 fn load(dir: &Path, gpu: bool) -> Result<Loaded, String> {
-    let rt = runtime_dir(dir).ok_or("The face recognition pack is incomplete (onnxruntime is missing).")?;
+    let rt = runtime_dir(dir).ok_or_else(|| format!("The face recognition pack is incomplete ({}).", upscale::NO_RUNTIME))?;
     let env = upscale::start_runtime(&rt).map_err(|e| friendly(&e))?;
-    let det = upscale::open_session(env, &dir.join(DET_FILE), gpu).map_err(|e| friendly(&e))?;
-    let rec = upscale::open_session(env, &dir.join(REC_FILE), gpu).map_err(|e| friendly(&e))?;
-    Ok(Loaded { det, rec, gpu })
-}
-
-/// Free the models after a while without use.
-fn reaper() {
-    std::thread::spawn(|| loop {
-        std::thread::sleep(Duration::from_secs(20));
-        let idle = LAST_USE.lock().unwrap_or_else(|e| e.into_inner()).is_none_or(|t| t.elapsed() > IDLE_UNLOAD);
-        if idle {
-            if let Ok(mut m) = MODELS.try_lock() {
-                *m = None;
-            } else {
-                continue;
-            }
-            *LAST_USE.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            return;
-        }
-    });
+    let open = |file: &str| upscale::open_session(env, &dir.join(file), gpu, upscale::Pool::Keep).map_err(|e| friendly(&e));
+    Ok(Loaded { det: open(DET_FILE)?, rec: open(REC_FILE)?, gpu })
 }
 
 /// Free the models now (the vault locked). If a picture is being looked at
 /// right now, they are freed a little later (when idle).
 pub fn unload() {
-    if let Ok(mut m) = MODELS.try_lock() {
-        *m = None;
-    }
+    MODELS.unload();
 }
 
-/// Run `f` with both models (on the graphics card when possible; a failure
-/// there is tried once more on the processor).
+/// Run `f` with both models: on the graphics card when possible (one model at
+/// a time there, and whatever the picture on screen needs goes first), else on
+/// the processor. When the card refuses, the reason is kept and written down,
+/// the processor does it, and the card is tried again a while later.
 fn with_models<T>(f: &mut dyn FnMut(&mut Loaded) -> Result<T, String>) -> Result<T, String> {
     let dir = pack_dir().filter(|d| d.is_dir()).ok_or("The face recognition pack isn't installed.")?;
-    let try_gpu = cfg!(windows) && runtime_dir(&dir).is_some_and(|r| r.join("DirectML.dll").is_file());
-    let mut guard = MODELS.lock().unwrap_or_else(|e| e.into_inner());
-    {
-        let mut last = LAST_USE.lock().unwrap_or_else(|e| e.into_inner());
-        if last.is_none() {
-            reaper();
-        }
-        *last = Some(Instant::now());
+    let card = onnxmodel::can_use_gpu(runtime_dir(&dir).as_deref());
+    let mut guard = MODELS.lock();
+    let mut use_card = guard.as_ref().is_some_and(|l| l.gpu);
+    if !use_card && card && (gpuroom::retry_gpu_due(CARD_KEY) || !gpuroom::resting(CARD_KEY)) {
+        *guard = None;
+        use_card = true;
     }
-    for attempt in 0..2 {
-        if guard.is_none() {
-            let first = if attempt == 0 { try_gpu } else { false };
-            if first {
-                crate::gpuroom::room_for_other(1 << 30); // room beside the 3D models first
-            }
-            match load(&dir, first) {
-                Ok(l) => *guard = Some(l),
-                Err(_) if first => match load(&dir, false) {
-                    Ok(l) => *guard = Some(l),
-                    Err(e) => {
-                        *BROKEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.clone());
-                        return Err(e);
-                    }
-                },
-                Err(e) => {
-                    *BROKEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.clone());
-                    return Err(e);
-                }
-            }
-        }
-        let loaded = guard.as_mut().expect("loaded above");
-        let gpu = loaded.gpu;
-        match f(loaded) {
+    loop {
+        // (The models' lock first, then the turn: nobody waits for these models while holding a turn.)
+        let turn = use_card.then(gpuroom::turn_after_others);
+        let r = run_on(&dir, use_card, &mut guard, f);
+        drop(turn);
+        match r {
             Ok(v) => {
-                *LAST_DEVICE.lock().unwrap_or_else(|e| e.into_inner()) = Some(gpu);
+                DEVICE.note(CARD_KEY, use_card);
+                if use_card {
+                    *CARD_PROBLEM.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    if gpuroom::on_gpu(CARD_KEY) {
+                        gpuroom::say("model: faces back on the graphics card");
+                    }
+                }
                 return Ok(v);
             }
-            Err(_) if gpu && attempt == 0 => {
-                *guard = None; // next round: the processor
-                continue;
+            Err(e) if use_card => {
+                gpuroom::say(&format!("model: faces failed on the graphics card ({e}): on the processor for now"));
+                *CARD_PROBLEM.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
+                gpuroom::fell_back(CARD_KEY);
+                *guard = None;
+                use_card = false;
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                if guard.is_none() {
+                    BROKEN.note(CARD_KEY, &e); // they didn't even load
+                }
+                return Err(e);
+            }
         }
     }
-    Err("Face recognition couldn't run.".into())
 }
 
-fn run_det(s: &mut ort::session::Session, input: Vec<f32>, plan: &fm::DetPlan) -> Result<Vec<Detection>, String> {
+/// Load the models on this device if they aren't, and run `f`.
+fn run_on<T>(dir: &Path, gpu: bool, slot: &mut Option<Loaded>, f: &mut dyn FnMut(&mut Loaded) -> Result<T, String>) -> Result<T, String> {
+    if slot.is_none() {
+        if gpu {
+            gpuroom::room_for_other(1 << 30); // room beside the 3D models first
+        }
+        let start = Instant::now();
+        *slot = Some(load(dir, gpu)?);
+        gpuroom::say(&format!("model: faces on the {} · loaded in {:.1} s", if gpu { "graphics card" } else { "processor" }, start.elapsed().as_secs_f64()));
+    }
+    f(slot.as_mut().ok_or("Face recognition couldn't run.")?)
+}
+
+/// The finder on a picture already scaled to the plan's size (`small`), in the
+/// shape this device takes. Boxes in the scaled picture's pixels.
+fn find(m: &mut Loaded, small: &[f32], plan: &fm::DetPlan, thresh: f32) -> Result<Vec<Detection>, String> {
+    let plan = plan.for_device(m.gpu);
+    run_det(&mut m.det, fm::det_input(small, &plan), &plan, thresh)
+}
+
+fn run_det(s: &mut ort::session::Session, input: Vec<f32>, plan: &fm::DetPlan, thresh: f32) -> Result<Vec<Detection>, String> {
     let t = ort::value::Tensor::from_array(([1usize, 3, plan.in_h, plan.in_w], input)).map_err(|e| format!("The face finder couldn't run ({e})."))?;
     let out = s.run(ort::inputs![t]).map_err(|e| format!("The face finder couldn't run ({e})."))?;
     if out.len() < 9 {
@@ -226,9 +218,20 @@ fn run_det(s: &mut ort::session::Session, input: Vec<f32>, plan: &fm::DetPlan) -
         let get = |k: usize| -> Result<&[f32], String> {
             out[k].try_extract_tensor::<f32>().map(|(_, v)| v).map_err(|e| format!("The face finder gave back something unexpected ({e})."))
         };
-        all.extend(fm::decode(get(i)?, get(i + 3)?, get(i + 6)?, plan.in_w, plan.in_h, stride, fm::DET_THRESH)?);
+        all.extend(fm::decode(get(i)?, get(i + 3)?, get(i + 6)?, plan.in_w, plan.in_h, stride, thresh)?);
     }
     Ok(fm::nms(all, fm::NMS_IOU))
+}
+
+/// The fingerprints of all these lined-up faces (`n` × 3 × 112 × 112), as many
+/// in one run as this device takes.
+fn fingerprints(m: &mut Loaded, crops: &[f32], n: usize) -> Result<Vec<Vec<f32>>, String> {
+    let per = 3 * fm::REC * fm::REC;
+    let mut out = Vec::with_capacity(n);
+    for part in crops[..n * per].chunks(fm::rec_batch(m.gpu) * per) {
+        out.extend(run_rec(&mut m.rec, part, part.len() / per)?);
+    }
+    Ok(out)
 }
 
 fn run_rec(s: &mut ort::session::Session, crops: &[f32], n: usize) -> Result<Vec<Vec<f32>>, String> {
@@ -259,20 +262,22 @@ pub struct Found {
     pub kps: [[f32; 2]; 5],
 }
 
-/// Find the faces in an RGBA picture and fingerprint them.
-pub fn analyse(rgba: &[u8], w: usize, h: usize) -> Result<Vec<Found>, String> {
+/// The picture as the finder takes it: scaled (smoothly) to fit 640 × 640.
+fn for_the_finder(rgba: &[u8], w: usize, h: usize) -> Result<(fm::DetPlan, Zeroizing<Vec<f32>>), String> {
     if w.checked_mul(h).and_then(|p| p.checked_mul(4)) != Some(rgba.len()) {
         return Err("The picture didn't arrive whole.".into());
     }
     let plan = fm::det_plan(w, h, fm::DET_SIZE).ok_or("This picture is empty.")?;
-    // The finder's input: the picture scaled (smoothly) to fit 640 × 640.
-    let input = {
-        let rgb = Zeroizing::new(rgba.chunks_exact(4).flat_map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]).collect::<Vec<f32>>());
-        let small = Zeroizing::new(upscale_img::resize(&rgb, 3, w, h, plan.w, plan.h));
-        fm::det_input(&small, &plan)
-    };
+    let rgb = Zeroizing::new(rgba.chunks_exact(4).flat_map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]).collect::<Vec<f32>>());
+    let small = Zeroizing::new(upscale_img::resize(&rgb, 3, w, h, plan.w, plan.h));
+    Ok((plan, small))
+}
+
+/// Find the faces in an RGBA picture and fingerprint them.
+pub fn analyse(rgba: &[u8], w: usize, h: usize) -> Result<Vec<Found>, String> {
+    let (plan, small) = for_the_finder(rgba, w, h)?;
     with_models(&mut |m| {
-        let mut dets: Vec<Detection> = run_det(&mut m.det, input.clone(), &plan)?
+        let mut dets: Vec<Detection> = find(m, &small, &plan, fm::DET_THRESH)?
             .into_iter()
             .map(|d| d.unscaled(plan.scale))
             .filter(|d| d.bbox[2] - d.bbox[0] >= MIN_FACE_PX)
@@ -286,18 +291,88 @@ pub fn analyse(rgba: &[u8], w: usize, h: usize) -> Result<Vec<Found>, String> {
             fm::warp_arcface(rgba, w, h, &t, &mut crops[k * 3 * fm::REC * fm::REC..(k + 1) * 3 * fm::REC * fm::REC]);
             kept.push(*d);
         }
-        let mut out = Vec::new();
-        const BATCH: usize = 16;
-        let per = 3 * fm::REC * fm::REC;
-        for (ci, chunk) in kept.chunks(BATCH).enumerate() {
-            let from = ci * BATCH * per;
-            let embs = run_rec(&mut m.rec, &crops[from..from + chunk.len() * per], chunk.len())?;
-            for (d, e) in chunk.iter().zip(embs) {
-                out.push(Found { bbox: d.bbox, score: d.score, embedding: e, kps: d.kps });
-            }
-        }
-        Ok(out)
+        let embs = fingerprints(m, &crops, kept.len())?;
+        Ok(kept.iter().zip(embs).map(|(d, e)| Found { bbox: d.bbox, score: d.score, embedding: e, kps: d.kps }).collect())
     })
+}
+
+/// How sure the finder has to be in the quick look at a thumbnail: far less
+/// than for a real face, so a picture is only passed over when there is nothing near one.
+const LOOK_THRESH: f32 = 0.3;
+
+/// A quick look at a thumbnail: could there be a face in the picture? (No: the
+/// picture itself needn't be read at all.)
+pub fn may_have_faces(rgba: &[u8], w: usize, h: usize) -> Result<bool, String> {
+    let (plan, small) = for_the_finder(rgba, w, h)?;
+    with_models(&mut |m| Ok(!find(m, &small, &plan, LOOK_THRESH)?.is_empty()))
+}
+
+/// The scan runs on the graphics card now (where finding faces costs far less than reading the picture).
+pub fn on_card() -> bool {
+    DEVICE.of(CARD_KEY) == Some(true)
+}
+
+// ---- a check with made-up pictures ---------------------------------------------------------
+
+/// How long each device takes for a picture with three faces (ms).
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineCheck {
+    pub cpu_ms: f64,
+    /// None: no graphics card that can be tried.
+    pub gpu_ms: Option<f64>,
+    /// The graphics card couldn't load the models (the processor does it then)…
+    pub gpu_load_error: Option<String>,
+    /// …or loaded them and refused a picture: a shape it doesn't take.
+    pub gpu_run_error: Option<String>,
+}
+
+/// Both models on both devices with what a real scan sends: a 4:3 picture and
+/// three faces. Uses its own copies of the models, so a running scan isn't disturbed.
+pub fn check() -> Result<EngineCheck, String> {
+    let dir = pack_dir().filter(|d| d.is_dir()).ok_or("The face recognition pack isn't installed.")?;
+    let (w, h) = (1600usize, 1200usize);
+    let rgba: Vec<u8> = (0..w * h).flat_map(|i| [(i % w * 255 / w) as u8, (i / w * 255 / h) as u8, 90, 255]).collect();
+    let (plan, small) = for_the_finder(&rgba, w, h)?;
+    let crops: Vec<f32> = (0..3 * 3 * fm::REC * fm::REC).map(|i| ((i % 97) as f32 - 48.0) / 48.0).collect();
+    let run = |m: &mut Loaded| -> Result<f64, String> {
+        let mut ms = 0.0;
+        // (The first run is slow: only the second is timed.)
+        for _ in 0..2 {
+            let start = Instant::now();
+            find(m, &small, &plan, fm::DET_THRESH)?;
+            let embs = fingerprints(m, &crops, 3)?;
+            if embs.len() != 3 || embs.iter().any(|e| e.len() != fm::DIM || e.iter().any(|v| !v.is_finite())) {
+                return Err("The face model gave back something unexpected.".into());
+            }
+            ms = start.elapsed().as_secs_f64() * 1000.0;
+        }
+        Ok(ms)
+    };
+    let mut out = EngineCheck { cpu_ms: run(&mut load(&dir, false)?)?, ..Default::default() };
+    if onnxmodel::can_use_gpu(runtime_dir(&dir).as_deref()) {
+        let _turn = gpuroom::turn();
+        match load(&dir, true) {
+            Ok(mut m) => match run(&mut m) {
+                Ok(ms) => out.gpu_ms = Some(ms),
+                Err(e) => out.gpu_run_error = Some(e),
+            },
+            Err(e) => out.gpu_load_error = Some(e),
+        }
+    }
+    let card = match (&out.gpu_ms, &out.gpu_load_error, &out.gpu_run_error) {
+        (Some(ms), _, _) => format!("{ms:.0} ms"),
+        (_, Some(e), _) | (_, _, Some(e)) => format!("no ({e})"),
+        _ => "none".into(),
+    };
+    gpuroom::say(&format!("model: faces checked · processor {:.0} ms · graphics card {card}", out.cpu_ms));
+    Ok(out)
+}
+
+/// Settings → Faces → Test, and the self-test.
+#[tauri::command]
+pub async fn faces_engine_check() -> Result<EngineCheck, String> {
+    tauri::async_runtime::spawn_blocking(check).await.map_err(|e| e.to_string())?
 }
 
 /// The upscaler (GFPGAN): the five face points (eyes, nose tip, mouth
@@ -310,17 +385,9 @@ pub fn points(rgba: &[u8], w: usize, h: usize) -> Result<Vec<[[f32; 2]; 5]>, Str
 /// and five points, in the picture's pixels. Used to measure how turned
 /// faces found earlier are (poorfaces.rs) and by the upscaler.
 pub fn detections(rgba: &[u8], w: usize, h: usize) -> Result<Vec<crate::poorfaces::Detected>, String> {
-    if w.checked_mul(h).and_then(|p| p.checked_mul(4)) != Some(rgba.len()) {
-        return Err("The picture didn't arrive whole.".into());
-    }
-    let plan = fm::det_plan(w, h, fm::DET_SIZE).ok_or("This picture is empty.")?;
-    let input = {
-        let rgb = Zeroizing::new(rgba.chunks_exact(4).flat_map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]).collect::<Vec<f32>>());
-        let small = Zeroizing::new(upscale_img::resize(&rgb, 3, w, h, plan.w, plan.h));
-        fm::det_input(&small, &plan)
-    };
+    let (plan, small) = for_the_finder(rgba, w, h)?;
     with_models(&mut |m| {
-        let mut dets: Vec<Detection> = run_det(&mut m.det, input.clone(), &plan)?.into_iter().map(|d| d.unscaled(plan.scale)).collect();
+        let mut dets: Vec<Detection> = find(m, &small, &plan, fm::DET_THRESH)?.into_iter().map(|d| d.unscaled(plan.scale)).collect();
         dets.truncate(MAX_FACES);
         Ok(dets.into_iter().map(|d| (d.bbox, d.kps)).collect())
     })
@@ -422,6 +489,8 @@ mod tests {
 
     #[test]
     fn broken_pictures_are_refused_before_any_model() {
+        assert!(may_have_faces(&[0; 3], 1, 1).is_err());
+        assert!(detections(&[0; 8], 1, 1).is_err());
         assert!(analyse(&[0; 7], 1, 1).is_err());
         assert!(analyse(&[], 0, 0).is_err());
     }
@@ -436,6 +505,7 @@ mod tests {
     fn real_faces() {
         let dir = std::env::var("MV_FACES_PHOTOS").expect("MV_FACES_PHOTOS");
         assert!(info().available, "{:?}", info().problem);
+        eprintln!("{:?}", check().unwrap());
         let mut files: Vec<PathBuf> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).collect();
         files.sort();
         let mut all: Vec<(String, Found)> = Vec::new();

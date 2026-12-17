@@ -39,8 +39,9 @@ pub const ARCFACE: [[f32; 2]; 5] = [
 
 /// How a `w` × `h` picture is fed to the finder: scaled to fit `size` ×
 /// `size` (bigger or smaller), placed top left, the rest padded with black.
-/// The padding is only up to the next multiple of 32 (the model takes any
-/// such size), which saves work on wide or tall pictures.
+/// On the processor the padding is only up to the next multiple of 32 (the
+/// model takes any such size there), which saves work on wide or tall
+/// pictures; the graphics card takes only the whole square ([`DetPlan::square`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DetPlan {
     /// Picture pixels → input pixels.
@@ -51,6 +52,27 @@ pub struct DetPlan {
     /// The input (multiples of 32).
     pub in_w: usize,
     pub in_h: usize,
+}
+
+impl DetPlan {
+    /// The same picture in the same place, padded to the whole square (as
+    /// InsightFace itself does): DirectML refuses every other shape of this
+    /// model ("The parameter is incorrect").
+    pub fn square(self) -> DetPlan {
+        let side = self.in_w.max(self.in_h).max(DET_SIZE);
+        DetPlan { in_w: side, in_h: side, ..self }
+    }
+
+    /// The input for the device the finder runs on.
+    pub fn for_device(self, gpu: bool) -> DetPlan {
+        if gpu { self.square() } else { self }
+    }
+}
+
+/// Faces fingerprinted in one run: one at a time on the graphics card
+/// (DirectML refuses this model with any other number), several on the processor.
+pub fn rec_batch(gpu: bool) -> usize {
+    if gpu { 1 } else { 16 }
 }
 
 pub fn det_plan(w: usize, h: usize, size: usize) -> Option<DetPlan> {
@@ -254,6 +276,50 @@ mod tests {
         // Extremely thin: never zero.
         let p = det_plan(10_000, 3, 640).unwrap();
         assert_eq!((p.h, p.in_h), (1, 32));
+    }
+
+    #[test]
+    fn the_graphics_card_gets_one_shape_only() {
+        // Landscape, portrait, square, 4:3, panorama, tiny: always 640 × 640 on the card…
+        for (w, h) in [(1920, 1080), (1080, 1920), (900, 900), (1600, 1200), (1200, 1600), (8000, 700), (30, 41), (1, 5000)] {
+            let cpu = det_plan(w, h, DET_SIZE).unwrap();
+            let gpu = cpu.for_device(true);
+            assert_eq!((gpu.in_w, gpu.in_h), (640, 640), "{w} × {h}");
+            // …with the picture itself at the same size and scale, so boxes come out the same.
+            assert_eq!((gpu.w, gpu.h, gpu.scale), (cpu.w, cpu.h, cpu.scale));
+            // The processor keeps the smaller input.
+            assert_eq!(cpu.for_device(false), cpu);
+            assert!(cpu.in_w <= 640 && cpu.in_h <= 640 && (cpu.in_w == 640 || cpu.in_h == 640));
+        }
+        assert_eq!((rec_batch(true), rec_batch(false)), (1, 16));
+    }
+
+    #[test]
+    fn the_square_input_is_the_small_one_with_more_black_around_it() {
+        let cpu = det_plan(4, 3, DET_SIZE).unwrap(); // 4:3 → 640 × 480
+        assert_eq!((cpu.in_w, cpu.in_h), (640, 480));
+        let rgb: Vec<f32> = (0..cpu.w * cpu.h * 3).map(|i| (i % 251) as f32).collect();
+        let (a, b) = (det_input(&rgb, &cpu), det_input(&rgb, &cpu.square()));
+        assert_eq!((a.len(), b.len()), (3 * 640 * 480, 3 * 640 * 640));
+        let pad = -127.5 / 128.0;
+        for c in 0..3 {
+            for y in 0..640 {
+                let row = &b[c * 640 * 640 + y * 640..][..640];
+                if y < 480 {
+                    assert_eq!(row, &a[c * 640 * 480 + y * 640..][..640], "row {y} of channel {c}");
+                } else {
+                    assert!(row.iter().all(|v| *v == pad));
+                }
+            }
+        }
+        // The decoder expects the anchors of the shape that was sent.
+        let n: usize = STRIDES.iter().map(|&s| anchor_count(640, 640, s)).sum();
+        assert_eq!(n, 16800);
+        for &s in &STRIDES {
+            let k = anchor_count(640, 640, s);
+            assert!(decode(&vec![0.0; k], &vec![0.0; k * 4], &vec![0.0; k * 10], 640, 640, s, DET_THRESH).unwrap().is_empty());
+            assert!(decode(&vec![0.0; k], &vec![0.0; k * 4], &vec![0.0; k * 10], 640, 480, s, DET_THRESH).is_err());
+        }
     }
 
     #[test]
