@@ -732,7 +732,9 @@ fn reclaim_rounds(s: &Session, min_waste: f64, cancel: &AtomicBool, how: Manners
 /// put back: what it lists may be in one of them, and is in the index again after that.
 pub(crate) fn delete_emptied(s: &Session, plan: &CompactPlan) -> Result<Vec<std::path::PathBuf>, String> {
     let _saves = s.hold_saves();
-    s.vault().packs().delete_retired(plan).map_err(|e| e.to_string())
+    // (The vault itself isn't held: a pack another program holds is waited for.)
+    let packs = s.vault().packs();
+    packs.delete_retired(plan).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
