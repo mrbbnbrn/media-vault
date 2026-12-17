@@ -88,7 +88,7 @@ const isOut = (id: number | null): boolean => id != null && (world.leftOut.has(i
 const query = (f: any) => {
   const list = world.items.filter((i) => alive(i) && (f?.folder === undefined || i.folderId === f.folder || (f.recursive && below(f.folder).includes(i.folderId!)))
     && (!f?.favouritesOnly || i.favourite) && (!f?.ids || f.ids.includes(i.id)) && (!f?.viewed || i.lastViewedAt != null) && (!f?.surprise || !isOut(i.folderId))
-    && (f?.names ?? []).every((n: string) => i.name.includes(n)) && fits(i, f?.narrow, Object.values(world.tags).some((x) => x.items.includes(i.id))));
+    && (f?.names ?? []).every((n: string) => i.name.includes(n)) && (f?.tags ?? []).every((t: string) => world.tags[t]?.items.includes(i.id)) && fits(i, f?.narrow, Object.values(world.tags).some((x) => x.items.includes(i.id))));
   return f?.viewed ? list.sort((a, b) => b.lastViewedAt! - a.lastViewedAt!) : list;
 };
 const set = (ids: number[], patch: Partial<Item>) => world.items.forEach((i) => { if (ids.includes(i.id)) Object.assign(i, patch); });
@@ -162,7 +162,7 @@ mock.call = async (cmd: string, a: any) => {
         dropUnused();
         return had;
       }
-      case 'tag_folder': for (const t of a.tags) if (!tagged(t).folders.includes(a.folder)) world.tags[t].folders.push(a.folder); return null;
+      case 'tag_folder': { const fresh = a.tags.filter((t: string) => !tagged(t).folders.includes(a.folder)); for (const t of fresh) world.tags[t].folders.push(a.folder); return fresh; }
       case 'untag_folder':
         if (world.tags[a.tag]) world.tags[a.tag].folders = world.tags[a.tag].folders.filter((id) => id !== a.folder);
         dropUnused();
@@ -174,7 +174,6 @@ mock.call = async (cmd: string, a: any) => {
         return { total: a.ids.length, own: own.filter((t) => t.items), inherited: [] };
       }
       case 'items_by_ids': return a.ids.map((id: number) => world.items.find((i) => i.id === id)).filter((i?: Item) => i && alive(i));
-      case 'set_weight': set(a.ids, { weight: a.weight }); return null;
       case 'set_note': { const i = world.items.find((x) => x.id === a.id)!; const was = i.note; i.note = a.note || null; return was; }
       case 'library_stats': return {
         items: 1, bytes: 1, folders: 1, tags: 0, favourites: 0, neverViewed: 2, totalViews: 3, trashItems: 0, trashBytes: 0,

@@ -66,7 +66,7 @@ export function Settings({ nav, page, at }: { nav: Nav; page?: SettingsPage; at?
     if (e.in3d) setWindow3d(true);
     marking.current();
     marking.current = showSetting(e);
-  });
+  }, { password: nav.app.session?.hasPassword !== false, encrypted: nav.app.session?.encrypted !== false && !nav.app.session?.converting });
   // Opened on a page from somewhere else ("More 3D settings…" in the viewer): that page, scrolled to the part asked for.
   useEffect(() => {
     if (page) setSection(page);
@@ -694,7 +694,7 @@ function StorageSection() {
             <div key={b.name} className="backup-row">
               <span className="when">
                 <b>{backupDate(b.atMs)}</b>
-                <span className="faint" style={{ fontSize: 12 }}>{timeAgo(b.atMs)} · {formatBytes(b.bytes)}</span>
+                <span className="faint" style={{ fontSize: 12 }}>{timeAgo(b.atMs)} · {formatBytes(b.bytes)}{b.beforeUpgrade && ' · from before the app’s update'}</span>
               </span>
               <button type="button" className="btn btn-sm" onClick={() => setRestoring(b)}>Restore…</button>
             </div>

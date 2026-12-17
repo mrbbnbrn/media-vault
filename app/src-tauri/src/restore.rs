@@ -28,6 +28,8 @@ pub struct LibraryBackup {
     /// When it was made (milliseconds since 1970).
     pub at_ms: u64,
     pub bytes: u64,
+    /// Made right before the library was upgraded.
+    pub before_upgrade: bool,
 }
 
 /// The library backups, newest first.
@@ -42,6 +44,7 @@ pub fn list(s: &Session) -> Result<Vec<LibraryBackup>, String> {
                 name: p.file_name()?.to_str()?.to_string(),
                 at_ms: vault_core::vault::backup_ms(p)?,
                 bytes: std::fs::metadata(p).map(|m| m.len()).unwrap_or(0),
+                before_upgrade: vault_core::vault::is_before_upgrade(p),
             })
         })
         .collect();

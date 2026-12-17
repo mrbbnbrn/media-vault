@@ -4,7 +4,7 @@
 // the viewer closes, its thumbnail is made, and Ctrl+Z takes it away again.
 
 import { api } from './api';
-import { howOften } from './howoften';
+import { comesUp } from './howoften';
 import { kickThumbnails, noteItemsChanged, type PlayItem } from './media';
 import { pushUndo } from './undo';
 
@@ -39,14 +39,13 @@ export async function favouriteWithUndo(it: PlayItem, on: boolean): Promise<void
   pushUndo(on ? `Added “${it.name}” to favourites` : `Removed “${it.name}” from favourites`, () => set(!on), () => set(on));
 }
 
-/** The note of an item (null: none). */
-export async function noteWithUndo(id: number, name: string, note: string | null): Promise<void> {
+/** The note of an item was changed from `was` (null: none) to `note`: Ctrl+Z puts the old one back. */
+export function noteChanged(id: number, name: string, was: string | null, note: string | null) {
   const set = async (to: string | null) => {
-    const was = await api.setNote(false, id, to);
+    await api.setNote(false, id, to);
     noteItemsChanged();
-    return was;
   };
-  const was = await set(note);
+  noteItemsChanged();
   pushUndo(note ? `Saved the note on “${name}”` : `Removed the note on “${name}”`, () => set(was), () => set(note));
 }
 
@@ -58,5 +57,5 @@ export async function weightWithUndo(it: PlayItem, weight: number, was: number):
     noteItemsChanged();
   };
   await set(weight);
-  pushUndo(`“${it.name}” comes up ${howOften(weight)}`, () => set(was), () => set(weight));
+  pushUndo(`“${it.name}” ${comesUp(weight)}`, () => set(was), () => set(weight));
 }

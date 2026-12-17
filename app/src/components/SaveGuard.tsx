@@ -15,6 +15,7 @@ import { MissingFromCopy } from './SecondCopy';
 export function SaveGuard({ app, refresh }: { app: AppState; refresh: () => Promise<unknown> }) {
   const [trouble, setTrouble] = useState<SaveTrouble | null>(app.saveTrouble ?? null);
   const [lockWhy, setLockWhy] = useState<string | null>(null);
+  const [without, setWithout] = useState(false);
   const [closeWhy, setCloseWhy] = useState<string | null>(null);
   const [strays, setStrays] = useState<Strays | null>(null);
   const open = !!app.session && !app.session.needsNewPassword;
@@ -26,6 +27,7 @@ export function SaveGuard({ app, refresh }: { app: AppState; refresh: () => Prom
     if (!app.session) {
       setTrouble(null);
       setLockWhy(null);
+      setWithout(false);
       setStrays(null);
     }
   }, [app.session]);
@@ -57,8 +59,21 @@ export function SaveGuard({ app, refresh }: { app: AppState; refresh: () => Prom
       {open && trouble && (
         <div className="error row-between savebar" role="alert">
           <span className="row" style={{ gap: 10, alignItems: 'flex-start' }}><WarnIcon size={18} /> <span><b>Not saved.</b> {troubleText(trouble)}</span></span>
-          <button type="button" className="btn btn-sm" onClick={() => void tryAgain()}>Save now</button>
+          <span className="row" style={{ gap: 8, flexShrink: 0 }}>
+            {trouble.ask && <button type="button" className="btn btn-sm" onClick={() => setWithout(true)}>Go on without it…</button>}
+            <button type="button" className="btn btn-sm" onClick={() => void tryAgain()}>{trouble.ask ? 'Try again' : 'Save now'}</button>
+          </span>
         </div>
+      )}
+      {open && without && (
+        <ConfirmDialog title="Save without keeping the old library?" confirm="Save without it" danger cancel="Not now" onClose={() => setWithout(false)}
+          onConfirm={() => void api.saveWithoutWayBack().then(() => {
+            setTrouble(null);
+            say('Everything is saved.', 'done');
+          }, (e) => say(errText(e), 'problem'))}>
+          This version keeps the library in a new form that older builds can’t open. Without the old one there is no way back to them for this
+          vault. Nothing else is lost: your folders, tags, pictures and videos all stay.
+        </ConfirmDialog>
       )}
       {lockWhy && (
         <ConfirmDialog title="The last changes can't be saved" confirm="Lock anyway" danger cancel="Stay open"

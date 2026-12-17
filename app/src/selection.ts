@@ -87,6 +87,15 @@ export function nextAfter(order: readonly number[], gone: ReadonlySet<number>): 
   return last >= 0 ? order[last] : null;
 }
 
+/** `id` left the page: the one that took its place, or the one before it when it was at the end (null: nothing is left). */
+export function inPlaceOf(order: readonly number[], id: number, here: { has(id: number): boolean }): number | null {
+  const at = order.indexOf(id);
+  if (at < 0) return null;
+  for (let i = at + 1; i < order.length; i++) if (here.has(order[i])) return order[i];
+  for (let i = at - 1; i >= 0; i--) if (here.has(order[i])) return order[i];
+  return null;
+}
+
 /** The same ids in both? (Then nothing needs to draw again.) */
 export function sameIds(a: ReadonlySet<number>, b: ReadonlySet<number>): boolean {
   if (a === b) return true;

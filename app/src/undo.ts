@@ -82,17 +82,19 @@ export function redoLast(): Promise<{ label: string; done: boolean } | null> {
     undone = undone.slice(0, -1);
     notify();
     const was = cleared;
+    const back = () => {
+      if (was === cleared) stack = [...stack.slice(-(MAX - 1)), { ...e, at: Date.now() }];
+      notify();
+    };
     try {
       await e.redo();
     } catch (x) {
+      // (Perhaps half done: Ctrl+Z puts that back, not what was done before it.)
       undone = [];
-      notify();
+      back();
       throw x;
     }
-    if (was === cleared) {
-      stack = [...stack.slice(-(MAX - 1)), { ...e, at: Date.now() }];
-      notify();
-    }
+    back();
     return { label: e.label, done: true };
   });
 }

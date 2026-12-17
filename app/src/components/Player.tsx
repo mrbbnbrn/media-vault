@@ -86,7 +86,7 @@ import { DepthSettingsDialog } from './DepthSettings';
 import { SETTINGS_3D, WORDS_3D as W, type Words } from '../threedwords';
 import { InfoPanel, infoPanelWasOpen, rememberInfoPanel } from './InfoPanel';
 import { TagWindow } from './TagWindow';
-import { HOW_OFTEN, howOften } from '../howoften';
+import { ComesUp, HOW_OFTEN, howOften } from '../howoften';
 import { useUpscale } from './Upscale';
 import { BookmarksPanel, GifMakerDialog, Mp4CutDialog, PositionBar, preciseTime, ScalingMenu } from './VideoTools';
 import { ImageEditor } from './ImageEditor';
@@ -1975,10 +1975,10 @@ export function Player(props: PlayerProps) {
       if ((e.ctrlKey || e.metaKey) && k === 'z' && !e.shiftKey) {
         if (props.undoAll) {
           e.preventDefault();
-          void undoHere();
+          if (!e.repeat) void undoHere();
         } else if (lastTurn.current && peekUndo() === lastTurn.current) {
           e.preventDefault();
-          undoTurn();
+          if (!e.repeat) void undoTurn();
         }
         return;
       }
@@ -2175,6 +2175,8 @@ export function Player(props: PlayerProps) {
       setFlash(`Couldn't change how often it comes up: ${errText(e)}`);
     });
   };
+  /** Tags have the viewer's own window (T): the slideshow waits for it and the info panel follows. */
+  const ownTags = infoAllowed && !!props.onFavourite;
   // The library's actions for the right-click menu (itemmenu.ts), asked for when it opens.
   const [libMenu, setLibMenu] = useState<MenuItem[]>([]);
   useEffect(() => {
@@ -2182,7 +2184,7 @@ export function Player(props: PlayerProps) {
     if (!menu || item?.itemId == null) return;
     let live = true;
     // Left out: what the viewer does itself (open, slideshow, favourite, weight) and what would leave it.
-    libraryItemMenu(item.itemId, ['open', 'play', 'showFolder', 'fav', 'weight', 'delete', 'similar', 'why', 'museum', 'river', 'speed', 'duel'])
+    libraryItemMenu(item.itemId, ['open', 'play', 'showFolder', 'fav', 'weight', 'delete', 'similar', 'why', 'museum', 'river', 'speed', 'duel', ...(ownTags ? ['tags'] : [])])
       .then((m) => live && setLibMenu(m));
     return () => {
       live = false;
@@ -2460,6 +2462,7 @@ export function Player(props: PlayerProps) {
           // The same actions as the library's right-click menu (tags, move, rename, share…).
           ...(inVault && item?.itemId != null ? [
             ...(props.onFavourite ? [{ label: fav ? 'Remove from favourites' : 'Add to favourites', hint: 'F', sepBefore: true, onSelect: () => { setMenu(null); toggleFavourite(); } }] : []),
+            ...(ownTags ? [{ label: 'Tags…', hint: 'T', onSelect: () => { setMenu(null); setTagging({ ids: [item.itemId!], name: item.name }); } }] : []),
             ...libMenu.map((m, k) => (k === 0 ? { ...m, sepBefore: false } : m)),
             ...(!props.compact ? [{ label: 'Move to trash', hint: 'Delete', danger: true, sepBefore: true, onSelect: () => { setMenu(null); deleteCurrent(); } }] : []),
           ] : []),
@@ -2496,7 +2499,7 @@ export function Player(props: PlayerProps) {
           </div>
           <div className="row">
             {item?.itemId != null && props.onWeight && (
-              <Dropdown className="btn btn-sm glass" label={<>Comes up {howOften(weight)}</>} title="How often it comes up when the sort is “Random, some more often”"
+              <Dropdown className="btn btn-sm glass" label={ComesUp(weight)} title="How often it comes up when the sort is “Random, some more often”"
                 items={HOW_OFTEN.map((w) => ({ label: howOften(w), checked: w === weight, onSelect: () => changeWeight(w) }))} />
             )}
             {item?.itemId != null && props.onFavourite && (

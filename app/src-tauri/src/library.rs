@@ -791,10 +791,22 @@ pub fn query_items(conn: &Connection, f: &ItemFilter) -> R<Vec<Item>> {
 
 /// How many items a filter asks for, without reading them ("12 of 340").
 pub fn count_items(conn: &Connection, f: &ItemFilter) -> R<i64> {
-    if f.names.iter().any(|n| !fold(n.trim()).is_empty()) {
-        return Ok(query_items(conn, f)?.len() as i64);
+    let names: Vec<String> = f.names.iter().map(|n| fold(n.trim())).filter(|n| !n.is_empty()).collect();
+    if !names.is_empty() && f.viewed {
+        return Ok(query_items(conn, f)?.len() as i64); // (only among the last ones viewed)
     }
     let Some((wh, args)) = conditions(conn, f)? else { return Ok(0) };
+    if !names.is_empty() {
+        // Only what a name search looks in, one row at a time: the items themselves were read for the list.
+        let mut st = conn.prepare(&format!("SELECT m.original_name, m.note FROM media m WHERE {wh}")).map_err(e)?;
+        let mut rows = st.query(params_from_iter(args)).map_err(e)?;
+        let mut n = 0;
+        while let Some(r) = rows.next().map_err(e)? {
+            let text = haystack(&r.get::<_, String>(0).map_err(e)?, r.get::<_, Option<String>>(1).map_err(e)?.as_deref());
+            n += names.iter().all(|q| text.contains(q.as_str())) as i64;
+        }
+        return Ok(n);
+    }
     let n: i64 = conn
         .query_row(&format!("SELECT COUNT(*) FROM media m WHERE {wh}"), params_from_iter(args), |r| r.get(0))
         .map_err(e)?;
@@ -804,7 +816,11 @@ pub fn count_items(conn: &Connection, f: &ItemFilter) -> R<i64> {
 /// What a name search looks in: the file name and your note (folded).
 /// Shared with "Why is this here?" (explain.rs) so the two can't drift apart.
 pub fn name_haystack(i: &Item) -> String {
-    fold(&format!("{} {}", i.name, i.note.as_deref().unwrap_or("")))
+    haystack(&i.name, i.note.as_deref())
+}
+
+fn haystack(name: &str, note: Option<&str>) -> String {
+    fold(&format!("{name} {}", note.unwrap_or("")))
 }
 
 /// Does the item match every (already folded, non-empty) searched word?
@@ -1843,16 +1859,17 @@ pub fn untag_items(conn: &Connection, ids: &[i64], tag: &str) -> R<Vec<i64>> {
     Ok(had)
 }
 
-pub fn tag_folder(conn: &Connection, folder: i64, tags: &[String]) -> R<()> {
+/// Returns the tags the folder didn't have before (an undo takes off only those).
+pub fn tag_folder(conn: &Connection, folder: i64, tags: &[String]) -> R<Vec<String>> {
+    let mut fresh = Vec::new();
     for t in tags.iter().filter_map(|t| clean_tag(t)) {
         let tid = tag_id(conn, &t)?;
-        conn.execute(
-            "INSERT OR IGNORE INTO folder_tags(folder_id, tag_id) VALUES (?, ?)",
-            [folder, tid],
-        )
-        .map_err(e)?;
+        let sql = "INSERT OR IGNORE INTO folder_tags(folder_id, tag_id) VALUES (?, ?)";
+        if conn.execute(sql, [folder, tid]).map_err(e)? > 0 {
+            fresh.push(t);
+        }
     }
-    Ok(())
+    Ok(fresh)
 }
 
 pub fn untag_folder(conn: &Connection, folder: i64, tag: &str) -> R<()> {
@@ -2508,7 +2525,8 @@ mod tests {
         let (a, b) = (add(&c, "a", None, "image"), add(&c, "b", Some(f), "image"));
         tag_items(&c, &[a, b], &["sea".into()]).unwrap();
         tag_items(&c, &[a], &["sun".into()]).unwrap();
-        tag_folder(&c, f, &["sea".into()]).unwrap();
+        assert_eq!(tag_folder(&c, f, &["sea".into()]).unwrap(), ["sea"]);
+        assert!(tag_folder(&c, f, &["#Sea".into()]).unwrap().is_empty(), "it has it");
         let counts = || all_tags(&c).unwrap().iter().map(|t| (t.name.clone(), t.items, t.folders)).collect::<Vec<_>>();
         assert_eq!(counts(), vec![("sea".into(), 2, 1), ("sun".into(), 1, 0)]);
         trash_folder(&c, f).unwrap();

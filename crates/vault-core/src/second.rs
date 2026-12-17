@@ -815,6 +815,8 @@ impl Job<'_> {
                     return Ok(true);
                 }
                 Err(Error::Io(e)) => return Err(e.into()),
+                // (Too little memory says nothing about the file.)
+                Err(e) if e.is_out_of_memory() => return Err(e.into()),
                 Err(_) => {}
             }
         }
@@ -832,6 +834,7 @@ impl Job<'_> {
                     break;
                 }
                 Err(Error::Io(e)) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+                Err(e) if e.is_out_of_memory() => return Err(e.into()),
                 Err(_) => {}
             }
         }

@@ -82,7 +82,7 @@ export function spaceRows(s: SpaceSizes, makesPreviews: boolean): SpaceRow[] {
 }
 
 /** Everything's size, asked for side by side. What can't be worked out is left out (`failed`). */
-async function loadSizes(): Promise<{ sizes: SpaceSizes; failed: string | null }> {
+export async function loadSizes(): Promise<{ sizes: SpaceSizes; failed: string | null }> {
   const sizes: SpaceSizes = {};
   let failed: string | null = null;
   const get = <K extends keyof SpaceSizes>(k: K, p: Promise<SpaceSizes[K]>) => p.then((v) => void (sizes[k] = v), (e) => void (failed ??= errText(e)));
@@ -108,6 +108,8 @@ export async function startStorage(task: StorageTask): Promise<void> {
 export function FreeSpaceSection({ cfg }: { cfg: AppConfig }) {
   const [got, setGot] = useState<{ sizes: SpaceSizes; failed: string | null } | null>(null);
   const [ask, setAsk] = useState<RowId | null>(null);
+  /** "Delete the library backups": the one from before an upgrade as well. */
+  const [wayBackToo, setWayBackToo] = useState(false);
   const [done, setDone] = useState<StorageDone | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const live = useRef(true);
@@ -148,7 +150,10 @@ export function FreeSpaceSection({ cfg }: { cfg: AppConfig }) {
   const press = (id: RowId) => {
     if (id === 'files') openLibraryView({ kind: 'stats' });
     else if (id === 'unused') void run('reclaim');
-    else setAsk(id);
+    else {
+      setWayBackToo(false);
+      setAsk(id);
+    }
   };
   const s = got?.sizes ?? {};
   const rows = spaceRows(s, cfg.makePreviews !== false);
@@ -198,8 +203,19 @@ export function FreeSpaceSection({ cfg }: { cfg: AppConfig }) {
         <>{count(s.cache?.previews ?? 0)} preview clips ({bytesOf('previews')}) are deleted and the space is given back. Your files are not touched.</>)}
       {ask === 'thumbs' && question('Delete all thumbnails?', 'Delete', () => run('deleteThumbs'),
         <>{count(s.cache?.thumbs ?? 0)} thumbnails ({bytesOf('thumbs')}) are deleted and the space is given back. Your files are not touched.</>)}
-      {ask === 'backups' && question('Delete the library backups?', 'Delete', async () => say(await api.deleteData('backups'), 'done'),
-        <>{count(s.data?.backups ?? 0)} earlier copies of the library ({bytesOf('backups')}) are deleted. Your current library is not affected.</>)}
+      {ask === 'backups' && question('Delete the library backups?', 'Delete', async () => say(await api.deleteData(wayBackToo ? 'backupsAndWayBack' : 'backups'), 'done'),
+        <>
+          The earlier copies of the library are deleted ({bytesOf('backups')} in all). Your current library is not affected.
+          {s.data?.wayBackAt != null && (
+            <label className="check" style={{ marginTop: 12 }}>
+              <input type="checkbox" checked={wayBackToo} onChange={(e) => setWayBackToo(e.target.checked)} />
+              <span>
+                Also the copy from before the app’s update on {new Date(s.data.wayBackAt).toLocaleDateString()} ({formatBytes(s.data.wayBackBytes ?? 0)}).
+                It is the only way back to an older version of the app, and goes by itself after some weeks.
+              </span>
+            </label>
+          )}
+        </>)}
       {ask === 'faces' && question('Delete face recognition data?', 'Delete', async () => say(await api.deleteData('faces'), 'done'),
         <>{count(s.data?.faces ?? 0)} faces ({bytesOf('faces')}) and your answers about them are deleted. This can't be undone, but scanning again finds the faces again.</>)}
       {ask === 'smart' && question('Delete all smart search data?', 'Delete', async () => {

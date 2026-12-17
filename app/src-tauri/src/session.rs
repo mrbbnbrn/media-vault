@@ -91,6 +91,9 @@ pub struct SaveTrouble {
     pub why: String,
     /// The vault's folder can't be reached (its drive was unplugged).
     pub gone: bool,
+    /// The library was upgraded and the one before it can't be kept: nothing
+    /// is saved until that works or the person says to go on without it.
+    pub ask: bool,
 }
 
 /// Saves since the vault was opened (one line in diagnostics.log when it closes).
@@ -108,6 +111,16 @@ struct SaveStats {
 struct SaveError {
     text: String,
     log: String,
+    /// See [`SaveTrouble::ask`].
+    ask: bool,
+}
+
+impl SaveError {
+    fn new(e: Error) -> SaveError {
+        let (log, ask) = (log_error(&e), matches!(e, Error::NoWayBack(_)));
+        let text = if ask { friendly(e) } else { format!("Couldn't save the library: {}", friendly(e)) };
+        SaveError { text, log, ask }
+    }
 }
 
 /// An error for the log: what kind it is, without paths or names.
@@ -118,6 +131,7 @@ pub fn log_error(e: &Error) -> String {
         Error::AlreadyExists(_) => "already exists".into(),
         Error::NotItsCopy(_) => "not this vault's second copy".into(),
         Error::SecondCopy(_) => "a second copy".into(),
+        Error::NoWayBack(_) => "the library from before the upgrade can't be kept, so nothing is saved over it".into(),
         other => other.to_string(),
     }
 }
@@ -175,6 +189,8 @@ pub fn friendly(e: Error) -> String {
             )
         }
         Error::SecondCopy(_) => SECOND_COPY.into(),
+        e if e.is_out_of_memory() => "There isn't enough free memory for this vault's library. Close other programs and try again. Nothing was changed.".into(),
+        Error::NoWayBack(why) => format!("Nothing is saved yet, because the library as it was before this version can't be kept: {why}"),
         other => other.to_string(),
     }
 }
@@ -279,22 +295,17 @@ fn backups_to_keep(free: Option<u64>) -> BackupKeep {
     }
 }
 
-fn library_size(db: &rusqlite::Connection) -> u64 {
-    let n = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0).max(0) as u64;
-    n("PRAGMA page_count") * n("PRAGMA page_size")
-}
-
 /// When more than a quarter of the library is empty pages (a lot was
 /// deleted), it is made smaller: every save writes all of it. (Its size before and now.)
-fn shrink(db: rusqlite::Connection) -> vault_core::Result<(rusqlite::Connection, Option<(u64, u64)>)> {
+fn shrink(db: rusqlite::Connection) -> (rusqlite::Connection, Option<(u64, u64)>) {
     let n = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0).max(0) as u64;
-    let (free, before) = (n("PRAGMA freelist_count") * n("PRAGMA page_size"), library_size(&db));
+    let (free, before) = (n("PRAGMA freelist_count") * n("PRAGMA page_size"), db::size(&db));
     if free * 4 <= before || free < 8 << 20 {
-        return Ok((db, None));
+        return (db, None);
     }
-    let db = db::compacted(db)?;
-    let now = library_size(&db);
-    Ok((db, Some((before, now))))
+    let db = db::compacted(db);
+    let now = db::size(&db);
+    (db, Some((before, now)))
 }
 
 /// The start screen says that the library of an older build is being made
@@ -303,8 +314,9 @@ fn say_upgrading(bytes: usize) {
     crate::closing::tell("library-upgrade", bytes);
 }
 
-fn open_session(vault: Vault, needs_new_password: bool) -> Result<Session, String> {
+fn open_session(mut vault: Vault, needs_new_password: bool) -> Result<Session, String> {
     let t0 = Instant::now();
+    vault.set_free_space(crate::diskspace::free_bytes);
     vault.set_backup_keep(backups_to_keep(crate::diskspace::free_bytes(vault.root())));
     let failed = |e: Error| {
         diaglog::note(&format!("unlock: the library can't be opened: {}", log_error(&e)));
@@ -313,7 +325,7 @@ fn open_session(vault: Vault, needs_new_password: bool) -> Result<Session, Strin
     let lib = open_library_with(&vault, &say_upgrading).map_err(failed)?;
     let mut line = format!("unlock: library {} read and checked in {} ms, {} files in the index", mb(lib.bytes as u64), t0.elapsed().as_millis(), vault.packs().index_len());
     if let Some(v) = lib.upgraded_from {
-        line.push_str(&format!("; upgraded from schema {v}, now {}", mb(library_size(&lib.conn))));
+        line.push_str(&format!("; upgraded from schema {v}, now {}", mb(db::size(&lib.conn))));
     }
     if let (Some(_), Some(why)) = (&lib.backup, &lib.why) {
         line.push_str(&format!("; the library file is damaged ({why}), a backup was used"));
@@ -334,12 +346,17 @@ fn open_session(vault: Vault, needs_new_password: bool) -> Result<Session, Strin
         }
         _ => None,
     };
-    let (conn, shrunk) = shrink(lib.conn).map_err(failed)?;
+    let (conn, shrunk) = shrink(lib.conn);
     if let Some((from, to)) = shrunk {
         diaglog::note(&format!("unlock: the library had many empty pages: {} -> {}", mb(from), mb(to)));
     }
-    // An upgraded library is saved at once, so it is only upgraded once. Not
-    // unasked, though, when the one before it couldn't be kept as a backup.
+    // Upgraded, and the library before it couldn't be kept: nothing is saved
+    // until it can be, or somebody said to go on without (`save_without_way_back`).
+    let trouble = match &lib.kept {
+        BackupMade::Failed(why) if vault.misses_way_back() => Some(SaveTrouble { since: crate::util::now_ms(), why: friendly(Error::NoWayBack(why.clone())), gone: false, ask: true }),
+        _ => None,
+    };
+    // An upgraded library is saved at once, so it is only upgraded once.
     let save_it = lib.upgraded_from.is_some() && lib.backup.is_none() && lib.kept == BackupMade::Made;
     let s = Session {
         vault: RwLock::new(vault),
@@ -347,7 +364,7 @@ fn open_session(vault: Vault, needs_new_password: bool) -> Result<Session, Strin
         needs_new_password: AtomicBool::new(needs_new_password),
         restored_from_backup: lib.backup,
         soft: Mutex::new(None),
-        trouble: Mutex::new(None),
+        trouble: Mutex::new(trouble),
         stats: Mutex::new(SaveStats::default()),
         backup_trouble: Mutex::new(backup_trouble),
         index: lib.index,
@@ -555,10 +572,23 @@ impl Session {
                     e.text
                 };
                 let since = trouble.as_ref().map_or_else(crate::util::now_ms, |t| t.since);
-                *trouble = Some(SaveTrouble { since, why: why.clone(), gone });
+                *trouble = Some(SaveTrouble { since, why: why.clone(), gone, ask: e.ask && !gone });
                 Err(why)
             }
         }
+    }
+
+    /// Nothing is saved until the library from before an upgrade is kept (see `SaveTrouble::ask`).
+    pub fn waits_for_yes(&self) -> bool {
+        self.vault().misses_way_back()
+    }
+
+    /// The person was asked and goes on without a way back to older builds.
+    pub fn save_without_way_back(&self) -> Result<(), String> {
+        self.vault().go_on_without_way_back();
+        diaglog::note("save: goes on without the library from before the upgrade, as asked");
+        self.mark_dirty();
+        self.save()
     }
 
     /// Whether the next save is likely to fail (the last one did, or the
@@ -570,6 +600,13 @@ impl Session {
     fn save_now(&self) -> Result<(), SaveError> {
         static SLOW_LINES: Few = Few::per_minute(6);
         let t0 = Instant::now();
+        // Before the library is copied for nothing (asked again by every save, see `SaveTrouble::ask`).
+        if self.vault().misses_way_back() {
+            let size = db::size(&self.db());
+            if let BackupMade::Failed(why) = self.vault().try_way_back(size) {
+                return Err(SaveError::new(Error::NoWayBack(why)));
+            }
+        }
         // Taken now: changes made while this save runs make the next one.
         let user = self.dirty.swap(false, Ordering::SeqCst);
         let bg = self.dirty_bg.swap(false, Ordering::SeqCst);
@@ -617,7 +654,7 @@ impl Session {
             if let Err(e) = db::apply_index_changes(&db, &changes) {
                 self.vault().restore_index_changes(changes);
                 restore_first();
-                return Err(SaveError { log: log_error(&e), text: format!("Couldn't save the library: {}", friendly(e)) });
+                return Err(SaveError::new(e));
             }
             if let Some(k) = known {
                 // (Not being able to note it only means the packs are looked through once more.)
@@ -627,7 +664,7 @@ impl Session {
                 Ok(b) => b,
                 Err(e) => {
                     restore_first();
-                    return Err(SaveError { log: log_error(&e), text: friendly(e) });
+                    return Err(SaveError { log: log_error(&e), text: friendly(e), ask: false });
                 }
             }
         };
@@ -643,6 +680,7 @@ impl Session {
                     "The vault's drive is full, so the library couldn't be saved. Free up at least {} there; your changes are kept while the app stays open.",
                     crate::diskspace::size_text(need + (8 << 20))
                 ),
+                ask: false,
             });
         }
         // A backup copy now and then (saving happens after every change);
@@ -651,7 +689,7 @@ impl Session {
         self.vault().set_backup_keep(backups_to_keep(crate::diskspace::free_bytes(&root)));
         let made = self.vault().save_db_with(&bytes, room.then_some(BACKUP_EVERY)).map_err(|e| {
             restore_first();
-            SaveError { log: log_error(&e), text: format!("Couldn't save the library: {}", friendly(e)) }
+            SaveError::new(e)
         })?;
         drop(bytes);
         let made = if room { made } else { BackupMade::Failed("The drive is nearly full.".into()) };
@@ -1121,6 +1159,40 @@ mod tests {
         std::fs::write(&backups, b"in the way").unwrap();
         let s = unlock(&path, "long enough pw").unwrap();
         assert!(!s.is_dirty() && s.backup_trouble().is_some());
+        // Told at once, and no later change gets past it.
+        assert!(s.save_trouble().is_some_and(|t| t.ask && t.why.contains("can't be kept")));
+        let file = s.vault().root().join("meta.db.enc");
+        let old = std::fs::read(&file).unwrap();
+        s.mark_dirty_soft();
+        s.save().unwrap_err();
+        s.mark_dirty();
+        s.save().unwrap_err();
+        assert!(s.is_dirty() && s.save_trouble().is_some_and(|t| t.ask));
+        assert_eq!(std::fs::read(&file).unwrap(), old);
+        // The person says to go on without it.
+        s.save_without_way_back().unwrap();
+        assert!(!s.is_dirty() && s.save_trouble().is_none());
+        assert_ne!(std::fs::read(&file).unwrap(), old);
+    }
+
+    #[test]
+    fn the_copy_from_before_an_upgrade_is_made_as_soon_as_there_is_room() {
+        let _turn = crate::diskspace::TEST_TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        let (s, _) = create(t.path().to_str().unwrap(), "V", "long enough pw", KDF).unwrap();
+        let path = s.info().path;
+        as_before_v23(&s);
+        drop(s);
+        crate::diskspace::set_test_free(t.path(), Some(50 << 20));
+        let s = unlock(&path, "long enough pw").unwrap();
+        s.mark_dirty();
+        let r = s.save();
+        crate::diskspace::set_test_free(t.path(), None);
+        assert!(r.unwrap_err().contains("nearly full"));
+        s.save().unwrap();
+        assert!(s.save_trouble().is_none());
+        let kept = s.vault().db_backups().unwrap();
+        assert_eq!(kept.iter().filter(|p| vault_core::vault::is_before_upgrade(p)).count(), 1);
     }
 
     #[test]

@@ -3,7 +3,11 @@
 // and with no set-up yet the first panel shows the folder you came from.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { makePage, page } from '../testing/fakepage';
+import { event, makePage, page } from '../testing/fakepage';
+
+/** Files dropped from Windows go to this. */
+const drops = vi.hoisted(() => ({ to: null as ((paths: string[], target: string | null) => void) | null }));
+vi.mock('../drop', async (real) => ({ ...(await real<typeof import('../drop')>()), setDropHandler: (h: typeof drops.to) => { drops.to = h; } }));
 
 vi.setConfig({ testTimeout: 30_000 });
 
@@ -23,11 +27,22 @@ let asked: Record<string, unknown>[];
 let fails: Set<string>;
 /** Answers about items that are held back (null: they come at once). */
 let held: (() => void)[] | null;
+/** What happens while the last set-up is being read. */
+let slow: (() => unknown) | null = null;
 const preview = mock.call;
 mock.call = (async (cmd: string, a: Record<string, unknown>) => {
   if (fails.has(cmd)) throw 'the drive is gone';
   switch (cmd) {
-    case 'ui_get': return ui.get(a.key as string) ?? null;
+    case 'ui_get': {
+      const f = slow;
+      slow = null;
+      if (f) {
+        await sleep(60);
+        await f();
+        await sleep(60);
+      }
+      return ui.get(a.key as string) ?? null;
+    }
     case 'ui_set': return void ui.set(a.key as string, a.value as string);
     case 'library_folders': return structuredClone(folders);
     case 'query_items': {
@@ -103,6 +118,29 @@ describe('Multi-screen', () => {
     expect(s.panels[1].source).toEqual({ t: 'favourites' });
   });
 
+  it('what was chosen before the last set-up came back stays, the rest comes back', async () => {
+    ui.set('multiscreen', JSON.stringify(SETTINGS));
+    slow = () => drops.to!(['C:\\x.jpg'], 'player:0');
+    await open();
+    await sleep(100);
+    await leave();
+    const s = kept();
+    expect(s.panels.map((p: any) => p.source?.t)).toEqual(['local', 'favourites']);
+    expect([s.panels[0].settings.speed, s.master]).toEqual([0.5, 0.35]);
+  });
+
+  it('a layout chosen before the last set-up came back stays, with what the panels played', async () => {
+    ui.set('multiscreen', JSON.stringify(SETTINGS));
+    slow = async () => {
+      for (const b of page.doc.querySelectorAll('button') as any[]) if (b.textContent.trim() === 'Wall') b.dispatchEvent(event('click'));
+      await sleep(20);
+    };
+    await open();
+    await sleep(100);
+    await leave();
+    expect([kept().layout, kept().panels[0].source]).toEqual(['wall', folderSource(1, 'Alpha')]);
+  });
+
   it('a folder that is gone leaves its panel empty', async () => {
     ui.set('multiscreen', JSON.stringify(SETTINGS));
     folders.shift();
@@ -161,5 +199,9 @@ describe('Multi-screen', () => {
     expect(sourceOf({ kind: 'favourites' } as any, folders)).toEqual({ t: 'favourites' });
     expect(sourceOf({ kind: 'stats' } as any, folders)).toBeNull();
     expect(sourceOf(undefined, folders)).toBeNull();
+    const sun = { kind: 'search', tags: ['sun'], names: [], people: [] };
+    expect(sourceOf(sun as any, folders)).toEqual({ t: 'tags', tags: ['sun'] });
+    expect(sourceOf({ ...sun, within: 1 } as any, folders)).toBeNull();
+    expect(sourceOf({ kind: 'folder', id: 2, filter: { kinds: ['video'] } } as any, folders)).toBeNull();
   });
 });

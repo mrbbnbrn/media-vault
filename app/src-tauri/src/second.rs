@@ -191,6 +191,9 @@ fn key_mark(h: &VaultHeader) -> String {
 /// Why this vault can't have a second copy now (None: it can).
 fn not_possible(s: &Session) -> Option<String> {
     let v = s.vault();
+    if s.waits_for_yes() {
+        return Some("The library was upgraded, but nothing is saved until you answer the question about that. Come back after it.".into());
+    }
     if v.conversion().is_some() {
         return Some("The vault's encryption is being changed. Come back when that is done.".into());
     }
@@ -571,6 +574,9 @@ impl Job<'_> {
     /// no room beside the old copy, that one is deleted first.
     fn update(&self, answer: Option<&str>, start_over: bool) -> Result<End, String> {
         let s = self.s;
+        if let Some(why) = not_possible(s) {
+            return Err(why);
+        }
         if start_over && !self.st.healed.is_empty() {
             return Err("Some files are damaged or missing in the vault and only good in the second copy. Repair them from it first.".into());
         }

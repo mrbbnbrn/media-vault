@@ -6,12 +6,13 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rusqlite::params;
 use vault_core::db::{self, Connection};
 use vault_core::open::{OpenLibrary, open_library, open_library_with};
 use vault_core::prints::{self, SavedGraph};
-use vault_core::vault::BackupMade;
+use vault_core::vault::{BackupMade, is_before_upgrade};
 use vault_core::{Access, Error, KdfParams, ObjectId, ObjectKind, Vault, known};
 
 const PW: &str = "upgrade test password";
@@ -332,10 +333,85 @@ fn without_room_for_a_backup_the_upgraded_library_still_opens() {
     let _ = fs::remove_dir_all(root.join("meta-backups"));
     fs::write(root.join("meta-backups"), b"in the way").unwrap();
     let file = fs::read(root.join("meta.db.enc")).unwrap();
-    let (_v, lib) = open(&root);
+    let (v, lib) = open(&root);
     assert!(matches!(lib.kept, BackupMade::Failed(_)), "told, so nobody saves over the old one unasked");
     assert_eq!(rows(&lib.conn), rows(&old));
+    // No way of saving gets past it.
+    let bytes = db::serialize(&lib.conn).unwrap();
+    assert!(matches!(v.save_db(&bytes), Err(Error::NoWayBack(_))));
+    assert!(matches!(v.save_db_with(&bytes, None), Err(Error::NoWayBack(_))));
+    assert!(v.misses_way_back());
     assert_eq!(fs::read(root.join("meta.db.enc")).unwrap(), file);
+    // It can be made after all: first the copy, then the save.
+    fs::remove_file(root.join("meta-backups")).unwrap();
+    v.save_db_with(&bytes, None).unwrap();
+    let kept = v.db_backups().unwrap();
+    assert!(kept.len() == 1 && is_before_upgrade(&kept[0]) && !v.misses_way_back());
+    assert_eq!(fs::read(&kept[0]).unwrap(), file);
+    assert_ne!(fs::read(root.join("meta.db.enc")).unwrap(), file);
+}
+
+#[test]
+fn somebody_who_was_asked_can_save_without_a_way_back() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("v");
+    let old = old_library(20);
+    vault(&root, &old);
+    let _ = fs::remove_dir_all(root.join("meta-backups"));
+    fs::write(root.join("meta-backups"), b"in the way").unwrap();
+    let (v, lib) = open(&root);
+    assert!(save(&v, &lib.conn).is_err());
+    v.go_on_without_way_back();
+    save(&v, &lib.conn).unwrap();
+    drop((v, lib));
+    let (_v, lib) = open(&root);
+    assert_eq!((lib.upgraded_from, rows(&lib.conn) == rows(&old)), (None, true));
+}
+
+#[test]
+fn the_copy_leaves_room_for_the_saves_after_it() {
+    static FREE: AtomicU64 = AtomicU64::new(0);
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("v");
+    vault(&root, &old_library(300));
+    let size = fs::metadata(root.join("meta.db.enc")).unwrap().len();
+    let next = 1_000_000u64;
+    let need = 2 * next + (64 << 20);
+    for (links, needs) in [(true, need), (false, need + size)] {
+        let mut v = Vault::unlock(&root, PW, Access::ReadWrite).unwrap();
+        v.set_free_space(|_| Some(FREE.load(Ordering::SeqCst)));
+        if !links {
+            v.set_no_links();
+        }
+        let before = v.db_backups().unwrap().len();
+        FREE.store(needs - 1, Ordering::SeqCst);
+        assert!(matches!(v.keep_before_upgrade(None, next), BackupMade::Failed(_)), "links {links}");
+        assert_eq!(v.db_backups().unwrap().len(), before);
+        FREE.store(needs, Ordering::SeqCst);
+        assert_eq!(v.try_way_back(next), BackupMade::Made);
+        assert!(!v.misses_way_back());
+    }
+}
+
+#[test]
+fn a_backup_used_for_a_damaged_library_is_kept_before_it_is_upgraded() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("v");
+    let old = old_library(20);
+    vault(&root, &old);
+    {
+        let v = Vault::unlock(&root, PW, Access::ReadWrite).unwrap();
+        save(&v, &old).unwrap(); // (the one before is a backup now)
+    }
+    fs::write(root.join("meta.db.enc"), b"damaged").unwrap();
+    let (v, lib) = open(&root);
+    let used = fs::read(lib.backup.as_ref().unwrap()).unwrap();
+    assert_eq!((lib.upgraded_from, &lib.kept), (Some(22), &BackupMade::Made));
+    for _ in 0..6 {
+        save(&v, &lib.conn).unwrap();
+    }
+    let kept = v.db_backups().unwrap().into_iter().find(|p| is_before_upgrade(p)).unwrap();
+    assert_eq!(fs::read(kept).unwrap(), used);
 }
 
 #[test]

@@ -3,7 +3,8 @@
 
 import { useEffect, useRef, useState } from 'react';
 import type { SettingsPage } from '../settingslink';
-import { findSettings, type SettingEntry } from '../settingssearch';
+import { findSettings, needsRows, plainTitle, settingThere, type SettingEntry, type VaultNow } from '../settingssearch';
+import { loadSizes, spaceRows } from './FreeSpace';
 import { SearchIcon } from './Icons';
 
 export function SettingsSearchBox({ q, setQ, onKey }: { q: string; setQ: (q: string) => void; onKey: (e: React.KeyboardEvent) => void }) {
@@ -28,8 +29,24 @@ export function SettingsSearchBox({ q, setQ, onKey }: { q: string; setQ: (q: str
 }
 
 /** What was found, and the keys for it (they come from the search box). */
-export function useSettingsSearch(q: string, setQ: (q: string) => void, pageName: (p: SettingsPage) => string, onPick: (e: SettingEntry) => void) {
-  const hits = findSettings(q, pageName);
+export function useSettingsSearch(q: string, setQ: (q: string) => void, pageName: (p: SettingsPage) => string, onPick: (e: SettingEntry) => void, vault: Omit<VaultNow, 'rows'>) {
+  const all = findSettings(q, pageName);
+  // Which rows "Free up space" has now: looked up once, when one of them is found.
+  const [rows, setRows] = useState<VaultNow['rows']>(null);
+  const look = needsRows(all);
+  useEffect(() => {
+    if (!look) return;
+    let live = true;
+    void loadSizes().then(({ sizes }) => {
+      if (!live) return;
+      const titles = spaceRows(sizes, true).map((r) => plainTitle(r.title));
+      setRows(new Set([...titles, ...(sizes.storage && sizes.storage.looseObjects > 0 ? ['Tidy storage'] : [])]));
+    });
+    return () => {
+      live = false;
+    };
+  }, [look]);
+  const hits = all.filter((e) => settingThere(e, { ...vault, rows }));
   const [at, setAt] = useState(0);
   useEffect(() => setAt(0), [q]);
   const onKey = (e: React.KeyboardEvent) => {

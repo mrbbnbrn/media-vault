@@ -18,6 +18,8 @@ export interface Asked3d {
   pictures: PrepareRequest[];
 }
 
+/** A random name for this vault's list, kept with it: the starts counted on this computer belong to it. */
+let run = '';
 /** What was read from this vault and nobody has started again yet. */
 let waiting: Asked3d | null = null;
 /** What the jobs of this session still have to do. */
@@ -29,8 +31,9 @@ let timer: ReturnType<typeof setTimeout> | null = null;
 
 function parse(raw: string | null): Asked3d | null {
   try {
-    const j = JSON.parse(raw ?? 'null') as { videos?: { c: Partial<Video3dChoices>; ids: number[] }[]; pictures?: PrepareRequest[] } | null;
+    const j = JSON.parse(raw ?? 'null') as { run?: string; videos?: { c: Partial<Video3dChoices>; ids: number[] }[]; pictures?: PrepareRequest[] } | null;
     if (!j) return null;
+    if (typeof j.run === 'string') run = j.run;
     const v = new Map<number, Video3dChoices>();
     for (const g of j.videos ?? []) {
       const c = cleanChoices(g.c);
@@ -42,6 +45,8 @@ function parse(raw: string | null): Asked3d | null {
     return null;
   }
 }
+
+const runName = () => (run ||= Math.random().toString(36).slice(2, 10));
 
 /** As it is kept: videos with the same choices together. */
 function text(): string {
@@ -55,7 +60,7 @@ function text(): string {
   }
   const p = [...(waiting?.pictures ?? []), ...pictures.values()];
   if (!all.size && !p.length) return '';
-  return JSON.stringify({ videos: [...groups].map(([c, ids]) => ({ c: JSON.parse(c) as Video3dChoices, ids })), pictures: p });
+  return JSON.stringify({ run: runName(), videos: [...groups].map(([c, ids]) => ({ c: JSON.parse(c) as Video3dChoices, ids })), pictures: p });
 }
 
 function read(): Promise<void> {
@@ -138,25 +143,30 @@ export function forgetPictures() {
   write();
 }
 
-// How often it was started again after an unlock without anything getting done since. On this
+// How often the app stopped (a crash, a hard close) after it had started this again by itself, without anything
+// getting done since: counted when it starts, and taken back when the vault locks or closes as it should. On this
 // computer, not in the vault: it has to be there after a crash, and the vault isn't saved just for it.
 const STARTS = 'mv-3d-starts';
+/** This session's start is in the count. */
+let counted = false;
 export function startsSoFar(): number {
   try {
-    return Number(localStorage.getItem(STARTS)) || 0;
+    const [of, n] = (localStorage.getItem(STARTS) ?? '').split(' ');
+    return run && of === run ? Number(n) || 0 : 0;
   } catch {
     return 0;
   }
 }
 function setStarts(n: number) {
   try {
-    if (n) localStorage.setItem(STARTS, String(n));
-    else localStorage.removeItem(STARTS);
+    if (n) localStorage.setItem(STARTS, `${runName()} ${n}`);
+    else if (startsSoFar()) localStorage.removeItem(STARTS); // (not another vault's)
   } catch { /* not counted then */ }
 }
 /** Something got done: preparing isn't what makes the app stop each time. */
 export function gotOn() {
-  if (startsSoFar()) setStarts(0);
+  if (counted || startsSoFar()) setStarts(0);
+  counted = false;
 }
 
 // ---- after an unlock (resume3d.ts) ------------------------------------------------------------
@@ -169,6 +179,7 @@ export async function leftFromBefore(): Promise<Asked3d | null> {
 /** It is started again now (the jobs note it themselves), or it isn't wanted any more. */
 export function takeLeft(how: 'start' | 'forget') {
   setStarts(how === 'start' ? startsSoFar() + 1 : 0);
+  counted = how === 'start';
   waiting = null;
   write();
 }
@@ -177,6 +188,10 @@ export function takeLeft(how: 'start' | 'forget') {
 void onLocked(() => {
   if (timer) clearTimeout(timer);
   timer = null;
+  // (It got through this time, even when nothing was finished: you were using the window, or it is paused.)
+  if (counted) setStarts(startsSoFar() - 1);
+  counted = false;
+  run = '';
   reading = null;
   waiting = null;
   onItsOwn = false;

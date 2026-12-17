@@ -19,7 +19,8 @@ describe('what the question says', () => {
     expect(updateWords(info({ build: 117, step: 'same' })).lead).toContain('the one you have');
     const older = updateWords(info({ build: 116, step: 'older', oldLibrary: true }));
     expect(older).toMatchObject({ lead: 'This is build 116, older than yours (117).', careful: true });
-    expect(older.warn).toContain('older version may not be able to open vaults');
+    expect(older.warn).toContain('Build 116 can’t open vaults');
+    expect(older.warn).toContain('could remove files');
     expect(updateWords(info({ build: null, step: 'older' })).lead).toContain('older version than yours (build 117)');
     expect(updateWords(info({ build: 118, current: null, step: 'unknown' })).lead).toBe('This is build 118.');
     expect(updateWords(info({ build: 118, oldLibrary: true })).warn).toBeNull();
@@ -35,7 +36,9 @@ describe('what the question says', () => {
     const s = (build: number | null, previous: UpdateStatus['previous']): UpdateStatus => ({ build, previous, runsPrevious: false });
     expect(previousWords(s(118, null))).toBeNull();
     expect(previousWords(s(118, { build: 117, oldLibrary: true }))).toMatchObject({ title: 'Go back to build 117', button: 'Go back…' });
-    expect(previousWords(s(118, { build: 117, oldLibrary: true }))!.warn).not.toBeNull();
+    expect(previousWords(s(118, { build: 117, oldLibrary: true }))!.warn).toContain('README.txt');
+    expect(previousWords(s(118, { build: 117, oldLibrary: false }))!.warn).toBeNull();
+    expect(previousWords(s(118, { build: null, oldLibrary: true }))!.warn).toContain('could remove files');
     expect(previousWords(s(117, { build: 118, oldLibrary: false }))).toMatchObject({ title: 'Go to build 118 again', warn: null });
     expect(previousWords(s(118, { build: null, oldLibrary: true }))!.title).toBe('Go back to the version before');
     // Opened as "MediaVault (previous).exe" because the new one didn't open.

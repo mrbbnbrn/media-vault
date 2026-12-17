@@ -363,6 +363,11 @@ If `meta.db.enc` is damaged, use the newest file in `meta-backups/`; it has the
 same format. An older library may place objects in packs that are gone (space was
 reclaimed since): look for their ids in the other packs.
 
+To open a vault with a build from before the last schema change, put its
+`meta-<ms>-before-upgrade.db.enc` in the place of `meta.db.enc`. What changed in
+the library since is lost, and files added since are in no item; builds before 117
+can take those files for unused space and remove them, so don't use those.
+
 `vault.json` and its copy hold the only keys to an encrypted vault. The app also
 keeps a copy of it outside the vault, in its own settings folder
 (`vault-headers/<vault_id>.json`): put that in the vault folder as `vault.json` if

@@ -336,7 +336,14 @@ pub(crate) fn report_activity(state: State<'_, Shared>, kind: String) {
 #[tauri::command]
 pub(crate) async fn save_now(state: State<'_, Shared>) -> Result<(), String> {
     let s = sess(state.inner())?;
-    blocking(move || if s.is_dirty() { s.save() } else { Ok(()) }).await
+    blocking(move || if s.is_dirty() || s.save_trouble().is_some() { s.save() } else { Ok(()) }).await
+}
+
+/// The library from before the upgrade can't be kept, and the person said to go on without it.
+#[tauri::command]
+pub(crate) async fn save_without_way_back(state: State<'_, Shared>) -> Result<(), String> {
+    let s = sess(state.inner())?;
+    blocking(move || s.save_without_way_back()).await
 }
 
 #[tauri::command]

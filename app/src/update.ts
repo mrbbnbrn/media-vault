@@ -70,7 +70,17 @@ export function tellUpdateNews() {
 
 // ---- words -------------------------------------------------------------------------------
 
-const OLD_LIBRARY = "An older version may not be able to open vaults this one has opened. They stay whole: with the newer version they open again.";
+/** From this build on, an older library that is put back is compared with the vault's files first (before: see README.txt). */
+const SAFE_TO_GO_BACK = 117;
+
+/** An older build that can't open a library of the newest form. */
+function oldLibrary(build: number | null): string {
+  const it = build == null ? 'That version' : `Build ${build}`;
+  return `${it} can’t open vaults that this version has opened. They stay whole, and open again when you come back to this version. ` +
+    (build != null && build >= SAFE_TO_GO_BACK
+      ? 'To use such a vault with the older version, its library from before the update has to be put back by hand: README.txt in the app’s folder says how, and what is lost.'
+      : 'Don’t put an older library back by hand for it: that version could remove files you added since.');
+}
 
 export interface UpdateWords {
   title: string;
@@ -89,7 +99,7 @@ export function updateWords(i: UpdateInfo): UpdateWords {
   }
   const rest = i.what.filter((w) => w !== 'Media Vault');
   const also = rest.length ? ` It also brings: ${rest.join(', ')}.` : '';
-  const warn = i.oldLibrary && i.step !== 'same' && i.step !== 'newer' ? OLD_LIBRARY : null;
+  const warn = i.oldLibrary && i.step !== 'same' && i.step !== 'newer' ? oldLibrary(i.build) : null;
   if (i.step === 'older') {
     const what = i.build == null ? `This is an older version than yours (build ${i.current}).` : `This is build ${i.build}, older than yours (${i.current}).`;
     return { title: 'Install an older version?', lead: what + also, warn, button: 'Install the older version', careful: true };
@@ -116,6 +126,6 @@ export function previousWords(s: UpdateStatus): { title: string; desc: string; b
     title: p.build == null ? 'Go back to the version before' : newer ? `Go to build ${p.build} again` : `Go back to build ${p.build}`,
     desc: 'The version from before the last update is kept in the app’s folder as “MediaVault (previous).exe”; the two change places. If a new version ever doesn’t open, start that file instead.',
     button: newer ? `Use build ${p.build}…` : 'Go back…',
-    warn: p.oldLibrary && !newer ? OLD_LIBRARY : null,
+    warn: p.oldLibrary && !newer ? oldLibrary(p.build) : null,
   };
 }

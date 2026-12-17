@@ -218,7 +218,8 @@ export const api = {
   tagItems: (ids: number[], tags: string[]) => call<[string, number[]][]>('tag_items', { ids, tags }),
   /** Returns the items that had the tag. */
   untagItems: (ids: number[], tag: string) => call<number[]>('untag_items', { ids, tag }),
-  tagFolder: (folder: number, tags: string[]) => call<void>('tag_folder', { folder, tags }),
+  /** Returns the tags it didn't have before. */
+  tagFolder: (folder: number, tags: string[]) => call<string[]>('tag_folder', { folder, tags }),
   untagFolder: (folder: number, tag: string) => call<void>('untag_folder', { folder, tag }),
   listNamed: <S,>(kind: NamedKind) => call<Named<S>[]>('list_named', { kind }),
   saveNamed: <S,>(kind: NamedKind, item: Named<S>) => call<number>('save_named', { kind, item }),
@@ -259,7 +260,7 @@ export const api = {
   cacheInfo: () => call<CacheInfo>('cache_info'),
   dataInfo: () => call<DataInfo>('data_info'),
   /** Delete face data or library backups; returns what happened. */
-  deleteData: (what: 'faces' | 'backups') => call<string>('delete_data', { what }),
+  deleteData: (what: 'faces' | 'backups' | 'backupsAndWayBack') => call<string>('delete_data', { what }),
   /** Delete what smart search (removed from the app) left in the library; returns the bytes freed. */
   smartDataDelete: () => call<number>('smart_data_delete'),
   /** The library backups the vault keeps, newest first. */
@@ -292,6 +293,7 @@ export const api = {
   straysLeave: () => call<void>('strays_leave'),
   /** Ctrl+S: write everything to disk now. */
   saveNow: () => call<void>('save_now'),
+  saveWithoutWayBack: () => call<void>('save_without_way_back'),
   /** Small remembered UI state for this vault (JSON text). */
   uiGet: (key: string) => call<string | null>('ui_get', { key }),
   uiSet: (key: string, value: string) => call<void>('ui_set', { key, value }),
@@ -915,6 +917,8 @@ export interface Merged {
   keptPeople?: number[];
   itemTags?: [number, number][];
   folderTags?: [number, number][];
+  /** Folders that are left out of the river and picks because one merged into them was. */
+  leftOut?: number[];
 }
 export interface TagInfo { name: string; color: string | null; items: number; folders: number }
 export interface TagUse { name: string; color: string | null; items: number[]; folders: number[] }

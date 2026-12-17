@@ -398,12 +398,34 @@ describe('3D preparing goes on after the vault was closed', { timeout: 60_000 },
     longVideos();
     await resumeLeft();
     // (Counted at once: the app may go down before anything is saved.)
-    expect([...starts.values()]).toEqual(['1']);
+    expect([...starts.values()]).toEqual([expect.stringMatching(/^\w+ 1$/)]);
+    const run = [...starts.values()][0].split(' ')[0];
+    // (The name is kept with the list.)
+    await written();
+    expect((JSON.parse(kept!) as { run: string }).run).toBe(run);
+    // An ordinary lock isn't the app going down: taken back, however often that happens with nothing finished.
     lock();
     await until(() => !prep3dState().running);
     dismiss(said()!.id);
-    kept = JSON.stringify({ videos: [{ c: choices, ids: [1] }], pictures: [] });
-    for (const k of starts.keys()) starts.set(k, '3');
+    expect(starts.size).toBe(0);
+    kept = JSON.stringify({ run, videos: [{ c: choices, ids: [1] }], pictures: [] });
+    await resumeLeft();
+    expect([...starts.values()]).toEqual([`${run} 1`]);
+    lock();
+    await until(() => !prep3dState().running);
+    dismiss(said()!.id);
+    expect(starts.size).toBe(0);
+    starts.set('mv-3d-starts', `${run} 3`);
+    // Another vault's list has nothing to do with it.
+    const mine = kept;
+    kept = JSON.stringify({ run: 'other', videos: [{ c: choices, ids: [2] }], pictures: [] });
+    await resumeLeft();
+    expect(prep3dState().running).toBe(true);
+    lock();
+    await until(() => !prep3dState().running);
+    dismiss(said()!.id);
+    kept = mine;
+    starts.set('mv-3d-starts', `${run} 3`);
     await resumeLeft();
     expect(said()!.actions!.map((a) => a.label)).toEqual(['Try again', 'Forget it']);
     expect(prep3dState().running).toBe(false);

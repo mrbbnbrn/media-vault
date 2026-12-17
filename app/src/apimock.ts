@@ -462,6 +462,8 @@ export const mock = {
         return null;
       case 'data_info':
         return { faces: 0, faceBytes: 0, clipItems: mockSmartData.items, clipBytes: mockSmartData.bytes, backups: mockBackups.length, backupBytes: mockBackups.reduce((n, b) => n + b.bytes, 0), libraryBytes: 0 };
+      case 'save_without_way_back':
+        return undefined;
       case 'smart_data_delete': {
         // The library shrinks by about what the analysis took.
         const freed = mockSmartData.items ? mockSmartData.bytes + 40_960 : 0;

@@ -117,7 +117,14 @@ fn bounded(most: Duration, what: &str, f: impl FnOnce() + Send + 'static) -> mps
 /// The last saves before a vault is let go. Two when needed: files replaced
 /// since the last save are removed after the first, which the second
 /// records. A save that fails is tried again after each of `waits`.
+///
+/// A vault that is only looked at because its upgraded library isn't saved
+/// yet (`SaveTrouble::ask`) is let go without a word: nothing of yours is lost.
 fn save_last(s: &Session, waits: &[Duration]) -> Result<(), String> {
+    if s.waits_for_yes() && !s.has_user_changes() {
+        let _ = s.save();
+        return Ok(());
+    }
     let mut tries = waits.iter();
     let mut good = 0;
     while s.is_dirty() && good < 2 {
@@ -140,7 +147,11 @@ fn let_go(app: Option<&AppHandle>, config_dir: &Path, s: Arc<Session>) {
     let saved = save_last(&s, &[Duration::from_secs(1), Duration::from_secs(3)]);
     diaglog::note(&format!(
         "lock: {} after {} ms; {}",
-        if saved.is_ok() { "everything saved" } else { "NOT SAVED" },
+        match &saved {
+            Ok(()) if s.waits_for_yes() => "not saved: the library from before the upgrade isn't kept yet (nothing was changed by hand)",
+            Ok(()) => "everything saved",
+            Err(_) => "NOT SAVED",
+        },
         t0.elapsed().as_millis(),
         s.save_summary()
     ));
@@ -354,11 +365,12 @@ enum Verdict {
     SaveFirst,
 }
 
-fn verdict(c: &mut Closing, unsaved: bool, now: Instant) -> Verdict {
+/// `quiet`: Windows is shutting down, nothing is asked about what runs.
+fn verdict(c: &mut Closing, unsaved: bool, quiet: bool, now: Instant) -> Verdict {
     if c.anyway {
         return Verdict::Close;
     }
-    if c.working && !c.stop_work && !c.saving {
+    if c.working && !c.stop_work && !quiet && !c.saving {
         match c.work_asked {
             // (Pressed twice quickly: the window hasn't drawn it yet.)
             Some(at) if !c.work_shown && now.saturating_duration_since(at) < DEAD_AFTER => return Verdict::Wait,
@@ -370,7 +382,7 @@ fn verdict(c: &mut Closing, unsaved: bool, now: Instant) -> Verdict {
             }
         }
     }
-    if !unsaved && !c.stop_work {
+    if !unsaved && !c.stop_work && !(quiet && c.working) {
         return Verdict::Close;
     }
     if c.saving {
@@ -406,10 +418,9 @@ pub fn close_requested(window: &Window) -> bool {
     let Some(s) = open else { return false };
     let (now, stop_work) = {
         let mut c = closing();
-        if shutting_down() {
-            c.stop_work = true;
-        }
-        (verdict(&mut c, s.is_dirty(), Instant::now()), c.stop_work)
+        // (Not kept in `c`: a shutdown can be called off, and then closing asks again.)
+        let quiet = shutting_down();
+        (verdict(&mut c, s.is_dirty(), quiet, Instant::now()), c.stop_work || quiet)
     };
     match now {
         Verdict::Close => false,
@@ -517,16 +528,28 @@ pub fn close_question_shown() {
 /// The question was answered: `anyway` closes without saving, otherwise the
 /// app stays open ("Try again" closes the window again, which saves first).
 #[tauri::command]
-pub fn close_answer(app: AppHandle, anyway: bool) {
-    {
+pub fn close_answer(app: AppHandle, state: State<'_, Shared>, anyway: bool) {
+    let running = {
         let mut c = closing();
+        let running = c.working || c.stop_work;
         (c.asked, c.shown) = (false, false);
         // (Staying open: closing later asks about what runs then, too.)
         (c.work_asked, c.work_shown, c.stop_work) = (None, false, false);
         c.anyway = anyway;
-    }
+        running
+    };
     if anyway && let Some(w) = app.get_webview_window("main") {
-        let _ = w.destroy();
+        if !running {
+            let _ = w.destroy();
+            return;
+        }
+        // What still runs gets its moment to remove half-written files here too.
+        let _ = w.hide();
+        let inner = state.inner().clone();
+        std::thread::spawn(move || {
+            end_work(&app, &inner);
+            let _ = w.destroy();
+        });
     }
 }
 
@@ -645,6 +668,35 @@ mod tests {
     }
 
     #[test]
+    fn only_looking_at_a_vault_that_waits_for_a_yes_is_let_go_without_a_word() {
+        let t = tempfile::tempdir().unwrap();
+        let cfg = t.path().join("settings");
+        std::fs::create_dir(&cfg).unwrap();
+        let s = vault(t.path());
+        let root = s.vault().root().to_path_buf();
+        s.db().pragma_update(None, "user_version", 22).unwrap();
+        s.save().unwrap();
+        s.close();
+        s.release();
+        drop(s);
+        let backups = root.join("meta-backups");
+        let _ = std::fs::remove_dir_all(&backups);
+        std::fs::write(&backups, b"in the way").unwrap();
+        let open = || Arc::new(session::unlock(root.to_str().unwrap(), "long enough pw").unwrap());
+        let s = open();
+        s.mark_dirty_soft();
+        s.close();
+        let_go(None, &cfg, s);
+        assert_eq!(unsaved(&cfg), None);
+        // Something changed by hand is told.
+        let s = open();
+        folder(&s, "New");
+        s.close();
+        let_go(None, &cfg, s);
+        assert!(unsaved(&cfg).is_some());
+    }
+
+    #[test]
     fn a_save_that_works_the_second_time_loses_nothing() {
         let t = tempfile::tempdir().unwrap();
         let s = vault(t.path());
@@ -682,15 +734,15 @@ mod tests {
     fn closing_asks_once_and_a_dead_window_can_always_be_closed() {
         let now = Instant::now();
         let mut c = Closing::default();
-        assert_eq!(verdict(&mut c, false, now), Verdict::Close, "nothing unsaved");
-        assert_eq!(verdict(&mut c, true, now), Verdict::SaveFirst);
-        assert_eq!(verdict(&mut c, true, now), Verdict::Wait, "pressed again while it saves");
+        assert_eq!(verdict(&mut c, false, false, now), Verdict::Close, "nothing unsaved");
+        assert_eq!(verdict(&mut c, true, false, now), Verdict::SaveFirst);
+        assert_eq!(verdict(&mut c, true, false, now), Verdict::Wait, "pressed again while it saves");
         // The save failed and the window shows the question; pressing X again saves again.
         (c.saving, c.asked, c.shown) = (false, true, true);
-        assert_eq!(verdict(&mut c, true, now), Verdict::SaveFirst);
+        assert_eq!(verdict(&mut c, true, false, now), Verdict::SaveFirst);
         // The window never showed it: it is dead, and the next X closes.
         (c.saving, c.asked, c.shown) = (false, true, false);
-        assert_eq!(verdict(&mut c, true, now), Verdict::Close);
+        assert_eq!(verdict(&mut c, true, false, now), Verdict::Close);
         assert!(c.anyway);
     }
 
@@ -699,30 +751,34 @@ mod tests {
         let t0 = Instant::now();
         let mut c = Closing { working: true, ..Closing::default() };
         // Also when everything is saved: an export changes nothing in the library.
-        assert_eq!(verdict(&mut c, false, t0), Verdict::AskWork);
-        assert_eq!(verdict(&mut c, false, t0 + Duration::from_millis(300)), Verdict::Wait, "a double click on X closes nothing");
+        assert_eq!(verdict(&mut c, false, false, t0), Verdict::AskWork);
+        assert_eq!(verdict(&mut c, false, false, t0 + Duration::from_millis(300)), Verdict::Wait, "a double click on X closes nothing");
         c.work_shown = true;
-        assert_eq!(verdict(&mut c, false, t0 + Duration::from_secs(60)), Verdict::AskWork, "still there: asked again");
+        assert_eq!(verdict(&mut c, false, false, t0 + Duration::from_secs(60)), Verdict::AskWork, "still there: asked again");
         c.work_shown = true;
         // "Close anyway": through the save, even with nothing unsaved (what runs is ended there).
         c.stop_work = true;
-        assert_eq!(verdict(&mut c, false, t0), Verdict::SaveFirst);
-        assert_eq!(verdict(&mut c, false, t0), Verdict::Wait);
+        assert_eq!(verdict(&mut c, false, false, t0), Verdict::SaveFirst);
+        assert_eq!(verdict(&mut c, false, false, t0), Verdict::Wait);
     }
 
     #[test]
     fn a_dead_window_with_work_running_still_closes_and_saves() {
         let t0 = Instant::now();
         let mut c = Closing { working: true, ..Closing::default() };
-        assert_eq!(verdict(&mut c, true, t0), Verdict::AskWork);
+        assert_eq!(verdict(&mut c, true, false, t0), Verdict::AskWork);
         // It never asked: closing again closes, but not without saving.
-        assert_eq!(verdict(&mut c, true, t0 + DEAD_AFTER), Verdict::SaveFirst);
+        assert_eq!(verdict(&mut c, true, false, t0 + DEAD_AFTER), Verdict::SaveFirst);
         assert!(!c.anyway);
     }
 
     #[test]
     fn nothing_is_asked_while_windows_shuts_down() {
-        let mut c = Closing { working: true, stop_work: true, ..Closing::default() };
-        assert_eq!(verdict(&mut c, true, Instant::now()), Verdict::SaveFirst);
+        let now = Instant::now();
+        let mut c = Closing { working: true, ..Closing::default() };
+        assert_eq!(verdict(&mut c, false, true, now), Verdict::SaveFirst, "what runs is still ended");
+        // The shutdown was called off and the window is still there: closing asks again.
+        c.saving = false;
+        assert_eq!(verdict(&mut c, true, false, now), Verdict::AskWork);
     }
 }

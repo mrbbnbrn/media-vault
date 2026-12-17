@@ -104,7 +104,7 @@ crates/vault-core/       the vault: crypto, packs, encrypted objects, SQLite sch
   src/known.rs           which pack files the library has seen (an older library never costs files)
   src/incoming.rs        big files that arrive slowly: sealed in incoming/<id>.part, then into a pack in one go
   src/stream.rs          chunked (1 MiB) streaming encryption, random-access reading
-  src/db.rs              library schema (SCHEMA_VERSION = 21) and in-place upgrades
+  src/db.rs              library schema (SCHEMA_VERSION = 23) and in-place upgrades
   src/export.rs          list and export items (used by vault-export)
   src/multipart.rs       reading split archives as one stream
   examples/make_demo_vault.rs   makes a test vault (used by CI)
@@ -251,7 +251,7 @@ FORMAT.md                    format description;  vault.lock  one writer at a ti
   Each object has its own key; content is AES-256-GCM in 1 MiB chunks.
 - **No other app may write into a vault.** Other apps exchange files with it only through the phone transfer.
 
-**The library database** (inside `meta.db.enc`; `crates/vault-core/src/db.rs`, `SCHEMA_VERSION = 21`)
+**The library database** (inside `meta.db.enc`; `crates/vault-core/src/db.rs`, `SCHEMA_VERSION = 23`)
 
 | Table | Fields worth knowing |
 |---|---|

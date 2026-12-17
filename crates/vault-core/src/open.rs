@@ -22,7 +22,8 @@ pub struct OpenLibrary {
     pub backup: Option<PathBuf>,
     /// What was wrong with the library file then.
     pub why: Option<String>,
-    /// Whether the library as it was opened was kept as a backup (see [`Vault::back_up_checked`]).
+    /// Whether the library as it was opened was kept as a backup (see
+    /// [`Vault::back_up_checked`] and, after an upgrade, [`Vault::keep_before_upgrade`]).
     pub kept: BackupMade,
     /// Whether library and pack files fit together.
     pub index: IndexCheck,
@@ -35,22 +36,38 @@ fn saved_version(bytes: &[u8]) -> Option<i64> {
 
 /// The library is sound as it was saved (so if it can't be opened, upgrading it is what failed).
 pub fn is_sound(bytes: &[u8]) -> bool {
-    let Ok(mut c) = Connection::open_in_memory() else { return false };
-    c.deserialize_read_exact(MAIN_DB, bytes, bytes.len(), true).is_ok()
-        && c.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0)).is_ok_and(|r| r == "ok")
+    sound(bytes).unwrap_or(false)
+}
+
+/// None: there is too little memory to tell.
+fn sound(bytes: &[u8]) -> Option<bool> {
+    let look = || -> Result<bool> {
+        let mut c = Connection::open_in_memory()?;
+        c.deserialize_read_exact(MAIN_DB, bytes, bytes.len(), true)?;
+        Ok(c.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))? == "ok")
+    };
+    match look() {
+        Ok(good) => Some(good),
+        Err(e) if e.is_out_of_memory() => None,
+        Err(_) => Some(false),
+    }
+}
+
+/// What a library copy that can't be loaded means. Made by a newer version,
+/// or too little memory: an older copy would only hide that (and lose what is
+/// newer), and the good one would be put aside as damaged.
+fn refused(e: Error, sound: impl FnOnce() -> Option<bool>) -> Refused {
+    if matches!(e, Error::UnsupportedVersion(_)) || e.is_out_of_memory() || sound() != Some(false) {
+        Refused::Stop(e)
+    } else {
+        Refused::Damaged(e)
+    }
 }
 
 fn open_copy(bytes: Zeroizing<Vec<u8>>, upgrading: &dyn Fn(usize)) -> std::result::Result<(Connection, usize, Option<i64>), Refused> {
     let from = saved_version(&bytes).filter(|v| *v < SCHEMA_VERSION);
     let size = bytes.len();
-    let conn = match db::load(&bytes) {
-        Ok(conn) => conn,
-        // Made by a newer version, or there is too little memory: an older
-        // copy would only hide that (and lose what is newer).
-        Err(e @ Error::UnsupportedVersion(_)) => return Err(Refused::Stop(e)),
-        Err(e) if is_sound(&bytes) => return Err(Refused::Stop(e)),
-        Err(e) => return Err(Refused::Damaged(e)),
-    };
+    let conn = db::load(&bytes).map_err(|e| refused(e, || sound(&bytes)))?;
     // Loaded: what was read from the file isn't needed next to it any more (an upgrade needs the room).
     drop(bytes);
     if from.is_some() {
@@ -63,8 +80,8 @@ fn open_copy(bytes: Zeroizing<Vec<u8>>, upgrading: &dyn Fn(usize)) -> std::resul
 
 /// Open the library. A copy that is damaged, by its seal or inside, is passed
 /// over for the newest backup that isn't. With the vault open for writing, a
-/// copy that passed is also kept as a backup, before anything (an upgrade!)
-/// is saved over it.
+/// copy that passed is also kept as a backup, before anything is saved over
+/// it. When it was upgraded, nothing is saved until that copy is there.
 pub fn open_library(v: &Vault) -> Result<OpenLibrary> {
     open_library_with(v, &|_| {})
 }
@@ -75,7 +92,27 @@ pub fn open_library(v: &Vault) -> Result<OpenLibrary> {
 pub fn open_library_with(v: &Vault, upgrading: &dyn Fn(usize)) -> Result<OpenLibrary> {
     let found = v.load_db_with(|b| open_copy(b, upgrading))?;
     let (conn, bytes, upgraded_from) = found.value;
-    let kept = v.back_up_checked(upgraded_from.is_some());
+    let kept = if upgraded_from.is_some() { v.keep_before_upgrade(found.backup.as_deref(), db::size(&conn)) } else { v.back_up_checked() };
     let index = v.adopt_library(&conn, false)?;
     Ok(OpenLibrary { conn, bytes, upgraded_from, backup: found.backup, why: found.why, kept, index })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_damage_is_a_reason_for_an_older_copy() {
+        let stops = |e: Error, sound: Option<bool>| matches!(refused(e, || sound), Refused::Stop(_));
+        let sqlite = |code: i32| Error::Db(rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None));
+        let broken = || Error::Corrupt("database check failed: …".into());
+        assert!(!stops(broken(), Some(false)));
+        assert!(!stops(sqlite(rusqlite::ffi::SQLITE_CORRUPT), Some(false)));
+        assert!(stops(broken(), Some(true)), "it is fine after all");
+        assert!(stops(broken(), None), "too little memory to tell");
+        assert!(stops(sqlite(rusqlite::ffi::SQLITE_NOMEM), Some(false)));
+        assert!(stops(Error::UnsupportedVersion(99), Some(false)));
+        assert_eq!(sound(b"not a library at all, but long enough to look at"), Some(false));
+        assert_eq!(sound(&db::serialize(&db::create_empty().unwrap()).unwrap()), Some(true));
+    }
 }

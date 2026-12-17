@@ -12,12 +12,20 @@ export function setUnsavedAsker(f: ((why: string) => void) | null) {
   ask = f;
 }
 
+const first = new Set<() => void>();
+/** Run `f` just before this window locks the vault (send what isn't sent yet; the lock doesn't wait for it). Returns how to take it off. */
+export function beforeLock(f: () => void): () => void {
+  first.add(f);
+  return () => void first.delete(f);
+}
+
 /**
  * Lock the vault. When the last changes can't be saved, nothing is locked and
  * the window asks first; `force` locks anyway. (The panic key and locking by
  * itself never ask.)
  */
 export async function lockVault(force = false): Promise<void> {
+  for (const f of [...first]) f();
   const why = await api.lock(force);
   if (why) {
     if (ask) ask(why);
@@ -31,6 +39,7 @@ function clock(ms: number): string {
 
 /** The red bar while saving doesn't work. */
 export function troubleText(t: SaveTrouble): string {
+  if (t.ask) return `${t.why} You can look around meanwhile. Put that right and try again, or go on without the old one.`;
   const kept = t.gone || /changes are kept/.test(t.why) ? '' : ' Your changes are kept while the app stays open, and saving is tried again by itself.';
   return `Nothing has been saved since ${clock(t.since)}. ${t.why}${kept}`;
 }

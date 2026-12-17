@@ -13,6 +13,15 @@ vi.mock('./api', () => ({
 
 import { lockVault, setUnsavedAsker, straysText, troubleText, unsavedText } from './locking';
 
+describe('an upgraded library whose old one can’t be kept', () => {
+  it('says why, and that there are two ways on', () => {
+    const t = troubleText({ since: 0, gone: false, ask: true, why: 'Nothing is saved yet, because …: The drive is nearly full.' });
+    expect(t).toContain('nearly full');
+    expect(t).toContain('go on without the old one');
+    expect(t).not.toContain('Nothing has been saved since');
+  });
+});
+
 describe('locking when the last changes cannot be saved', () => {
   beforeEach(() => {
     calls.length = 0;

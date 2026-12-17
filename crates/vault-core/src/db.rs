@@ -174,17 +174,24 @@ pub fn upgrade(conn: Connection) -> Result<Connection> {
     let from = version(&conn)?;
     migrate(&conn)?;
     // What v23 packed left its pages mostly empty: every save would go on writing those.
-    if from < 23 { compacted(conn) } else { Ok(conn) }
+    Ok(if from < 23 { compacted(conn) } else { conn })
+}
+
+/// What the library takes when it is saved, in bytes.
+pub fn size(conn: &Connection) -> u64 {
+    let n = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0).max(0) as u64;
+    n("PRAGMA page_count") * n("PRAGMA page_size")
 }
 
 /// The library without its empty space, in new memory of just its size (what
-/// a library took once it keeps, however much is deleted from it).
-pub fn compacted(conn: Connection) -> Result<Connection> {
+/// a library took once it keeps, however much is deleted from it). With too
+/// little memory for that it stays as big as it is.
+pub fn compacted(conn: Connection) -> Connection {
     if conn.execute_batch("VACUUM").is_err() {
-        return Ok(conn); // (too little memory: it stays as big as it is)
+        return conn;
     }
-    let bytes = conn.serialize(MAIN_DB)?;
-    open_bytes(&bytes)
+    let small = conn.serialize(MAIN_DB).ok().and_then(|bytes| open_bytes(&bytes).ok());
+    small.unwrap_or(conn)
 }
 
 /// Run one upgrade step as a whole: all of it, or (on any error) none of it.
