@@ -105,15 +105,17 @@ export function picturesCleared(r: PrepareRequest) {
 export function picturesOver(r: PrepareRequest) {
   if (pictures.delete(r)) write();
 }
-/** Stop was pressed: not started again by itself. */
+/** Stop was pressed: nothing of it starts again by itself, what was left from before neither. */
 export function forgetVideos() {
-  if (!videos.size) return;
+  if (!videos.size && !waiting?.videos.size) return;
   videos.clear();
+  waiting?.videos.clear();
   write();
 }
 export function forgetPictures() {
-  if (!pictures.size) return;
+  if (!pictures.size && !waiting?.pictures.length) return;
   pictures.clear();
+  waiting?.pictures.splice(0);
   write();
 }
 
@@ -140,7 +142,7 @@ export function gotOn() {
 
 // ---- after an unlock (resume3d.ts) ------------------------------------------------------------
 
-/** What is left from before (null: nothing). */
+/** What is left from before (null: nothing). Gets smaller when something of it is asked for again or stopped. */
 export async function leftFromBefore(): Promise<Asked3d | null> {
   await read();
   return waiting;

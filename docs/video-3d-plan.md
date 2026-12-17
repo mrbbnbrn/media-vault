@@ -213,3 +213,14 @@ tests, tsc. Rust compiled by CI only. Not tried in the real app yet. If it still
   the plain colour. Tag and way stay `_v2`, so nothing has to be prepared again. Player: the inside of the subject comes from
   the video's own frame (it was the 1024 px tile).
 - The Prepare window offers "Play it in 3D when it's ready" while 3D for GIFs and videos or the gentle motion is off.
+
+## 14. Going on after the vault was closed (2026-12, as built)
+
+- **Kept in the vault** (`asked3d.ts`, the encrypted setting `ui:prepare3d`): the videos and GIFs asked for with their
+  choices, one by one, and for pictures the request itself. Written when something is asked for, done, failed or
+  stopped; a lock or closing the app leaves it. Stop forgets it.
+- **After the next unlock** (`resume3d.ts`): once the library has shown, 20 s later, everything is put in the queue again
+  with its own choices, and a message says so, with "Don't". Items that are gone are left out. "Delete and prepare
+  again" for pictures deletes only once, also when it goes on later.
+- **Three starts without one finished piece** (counted in localStorage `mv-3d-starts`, a number only): it isn't started
+  by itself any more; the message offers "Try again" and "Forget it".

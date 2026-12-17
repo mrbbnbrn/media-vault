@@ -8,6 +8,7 @@ import { resetSpeeds } from './speeds3d';
 import { cleanChoices, packIndex, parseIndex, type TrackIndex } from './trackformat';
 import { prep3dState, prepare3d, setPrepSource, stopPrepare3d, stopPrepare3dOf, type Want3d } from './video3d';
 import { prepareInBackground, rebuildState, stopRebuild } from './prepare';
+import { leftFromBefore } from './asked3d';
 import { resumeLeft } from './resume3d';
 import { act, dismiss, messagesNow } from './messages';
 
@@ -357,6 +358,26 @@ describe('3D preparing goes on after the vault was closed', { timeout: 60_000 },
     expect(ids()).toEqual([1, 7, 8]);
     await resumeLeft();
     expect(prep3dState().queue.map((q) => q.id)).toEqual([7, 8]);
+  });
+
+  it('asked for again with other choices, or stopped, before it goes on: that counts', async () => {
+    kept = JSON.stringify({ videos: [{ c: choices, ids: [1, 2] }], pictures: [] });
+    source(30);
+    await leftFromBefore();
+    prepare3d([video(1)], { ...choices, every: 2 });
+    await resumeLeft();
+    await until(() => !prep3dState().running);
+    expect([indexOf(1)!.every, indexOf(2)!.every]).toEqual([2, 1]);
+    dismiss(said()!.id);
+    lock();
+    kept = JSON.stringify({ videos: [{ c: choices, ids: [3] }], pictures: [] });
+    await leftFromBefore();
+    stopPrepare3d();
+    await resumeLeft();
+    expect(prep3dState().running).toBe(false);
+    expect(said()).toBeUndefined();
+    await written();
+    expect(list()).toBeNull();
   });
 
   it('nothing of one vault gets into the next', async () => {

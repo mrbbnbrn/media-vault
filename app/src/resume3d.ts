@@ -46,11 +46,12 @@ export async function resumeLeft(gone: () => boolean = () => false): Promise<voi
   if (!left || gone()) return;
   const videos = await stillThere(left);
   if (gone()) return;
-  const n = videos.reduce((s, g) => s + g.items.length, 0);
+  const n = videos.reduce((s, g) => s + g.items.filter((it) => left.videos.has(it.id)).length, 0);
   if (!n && !left.pictures.length) return takeLeft('forget');
   const go = () => {
     takeLeft('start');
-    for (const g of videos) prepare3d(g.items, g.c);
+    // (Without what was asked for again or stopped meanwhile.)
+    for (const g of videos) prepare3d(g.items.filter((it) => left.videos.has(it.id)), g.c);
     for (const r of left.pictures) prepareInBackground(r);
   };
   const what = whatText(n, left);
