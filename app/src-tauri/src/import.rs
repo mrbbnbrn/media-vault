@@ -451,7 +451,8 @@ struct Tap<'a, R: Read> {
 impl<R: Read> Read for Tap<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.cancel.load(Ordering::SeqCst) || self.s.is_closed() {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+            // Not `Interrupted`: that means "try again", and io::copy would, for ever.
+            return Err(io::Error::other("cancelled"));
         }
         let n = self.inner.read(buf)?;
         if self.head.len() < HEAD_KEEP {
@@ -1621,6 +1622,115 @@ mod tests {
         fs::remove_file(t.path().join("Clips.7z.001")).unwrap();
         let s2 = inspect(&[t.path().join("Clips.7z.003").display().to_string()]);
         assert_eq!(s2.unsupported, 1, "missing first part is reported");
+    }
+
+    /// Run `f` on a thread of its own; fail instead of waiting for ever.
+    fn within<T: Send + 'static>(secs: u64, f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(Duration::from_secs(secs)).expect("it never ended")
+    }
+
+    /// Endless data; Cancel is pressed while the second piece is read.
+    struct CancelsItself {
+        cancel: std::sync::Arc<AtomicBool>,
+        reads: usize,
+    }
+
+    impl Read for CancelsItself {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.reads += 1;
+            if self.reads == 2 {
+                self.cancel.store(true, Ordering::SeqCst);
+            }
+            buf.fill(7);
+            Ok(buf.len())
+        }
+    }
+
+    #[test]
+    fn cancel_in_the_middle_of_a_file_ends_every_way_of_reading_it() {
+        use std::sync::Arc;
+        for way in 0..4 {
+            let out = within(60, move || {
+                let t = tempfile::tempdir().unwrap();
+                let s = vault(t.path());
+                let cancel = Arc::new(AtomicBool::new(false));
+                let bytes = AtomicU64::new(0);
+                let mut tap = Tap { inner: CancelsItself { cancel: cancel.clone(), reads: 0 }, head: Vec::new(), bytes: &bytes, cancel: &cancel, s: &s };
+                let v = s.vault();
+                match way {
+                    0 => v.add_object(ObjectKind::Media, &mut tap).map(|_| ()).map_err(|e| e.to_string()),
+                    1 => v.encrypt_to_memory(ObjectKind::Media, &mut tap, 50 << 20).map(|_| ()).map_err(|e| e.to_string()),
+                    2 => vault_core::stream::sha256_of(&mut tap).map(|_| ()).map_err(|e| e.to_string()),
+                    _ => io::copy(&mut tap, &mut io::sink()).map(|_| ()).map_err(|e| e.to_string()),
+                }
+            });
+            assert!(out.is_err(), "way {way}");
+        }
+    }
+
+    /// 60 files in a folder: small ones and (for tests) big ones.
+    fn sixty(dir: &Path) -> String {
+        let src = dir.join("Many");
+        fs::create_dir_all(&src).unwrap();
+        for i in 0..60usize {
+            fs::write(src.join(format!("f{i:02}.jpg")), vec![i as u8 + 1; [2000, 60_000, 400_000][i % 3]]).unwrap();
+        }
+        src.display().to_string()
+    }
+
+    #[test]
+    fn cancel_from_the_progress_of_several_files() {
+        let (r, rows, stored) = within(120, || {
+            let t = tempfile::tempdir().unwrap();
+            let s = vault(t.path());
+            let cancel = AtomicBool::new(false);
+            let r = run(&s, &job(vec![sixty(t.path())], None), &cancel, &mut |p| {
+                if p.done == 3 {
+                    cancel.store(true, Ordering::SeqCst);
+                }
+                std::thread::sleep(crate::throttle::GAP); // so that every file is told
+            });
+            let rows: i64 = s.db().query_row("SELECT COUNT(*) FROM media", [], |r| r.get(0)).unwrap();
+            let stored = s.vault().list_objects(ObjectKind::Media).unwrap().len();
+            (r, rows, stored)
+        });
+        assert!(r.cancelled && r.failed.is_empty(), "{r:?}");
+        assert_eq!((r.imported, rows, stored), (3, 3, 3), "what was added stays, and nothing half done");
+    }
+
+    #[test]
+    fn locking_during_an_import_lets_go_of_the_vault() {
+        use std::sync::Arc;
+        within(120, || {
+            let t = tempfile::tempdir().unwrap();
+            let s = Arc::new(vault(t.path()));
+            let paths = vec![sixty(t.path())];
+            let (tx, rx) = std::sync::mpsc::channel();
+            let s2 = s.clone();
+            let import = std::thread::spawn(move || {
+                run(&s2, &job(paths, None), &AtomicBool::new(false), &mut |p| {
+                    if p.done == 3 {
+                        let _ = tx.send(());
+                    }
+                    std::thread::sleep(crate::throttle::GAP);
+                })
+            });
+            rx.recv().unwrap();
+            // As "Lock" does it: close, save, let go of the vault.
+            s.close();
+            s.save().unwrap();
+            s.release();
+            let r = import.join().unwrap();
+            assert!(r.cancelled && r.imported < 60, "{r:?}");
+            // It can be opened again at once, with what was added until then.
+            let again = session::unlock(t.path().to_str().unwrap(), "long enough pw").unwrap();
+            let n: i64 = again.db().query_row("SELECT COUNT(*) FROM media", [], |r| r.get(0)).unwrap();
+            assert!((3..=r.imported as i64).contains(&n), "{n} of {}", r.imported);
+        });
     }
 
     #[test]
