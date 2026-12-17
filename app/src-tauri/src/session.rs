@@ -676,7 +676,10 @@ impl Session {
         // none while space is short (the save itself comes first).
         let room = crate::diskspace::has_room(&root, need * 2, 64 << 20);
         self.vault().set_backup_keep(backups_to_keep(crate::diskspace::free_bytes(&root)));
-        let made = self.vault().save_db_with(&bytes, room.then_some(BACKUP_EVERY)).map_err(|e| {
+        // (On a line of its own: `restore_first` asks for the vault again, and that
+        // would wait for ever behind someone who waits to change it.)
+        let made = self.vault().save_db_with(&bytes, room.then_some(BACKUP_EVERY));
+        let made = made.map_err(|e| {
             restore_first();
             SaveError { log: log_error(&e), text: format!("Couldn't save the library: {}", friendly(e)) }
         })?;
@@ -1053,6 +1056,33 @@ mod tests {
         let dir = s.vault().root().join("meta-backups");
         let parts = std::fs::read_dir(&dir).map(|d| d.flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".part")).count()).unwrap_or(0);
         assert_eq!(parts, 0, "no half-made copy is left");
+    }
+
+    /// A drive that fails while something waits to change the vault (locking does).
+    #[test]
+    fn a_failed_save_does_not_wait_for_itself() {
+        let t = tempfile::tempdir().unwrap();
+        let (s, _) = create(t.path().to_str().unwrap(), "V", "long enough pw", KdfParams::TEST_ONLY).unwrap();
+        std::fs::create_dir(s.vault().root().join("meta.db.enc.tmp")).unwrap();
+        let s = std::sync::Arc::new(s);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (s2, over) = (s.clone(), std::sync::Arc::new(AtomicBool::new(false)));
+        let over2 = over.clone();
+        std::thread::spawn(move || {
+            while !over2.load(Ordering::SeqCst) {
+                drop(s2.vault_mut());
+            }
+        });
+        std::thread::spawn(move || {
+            for _ in 0..300 {
+                s.mark_dirty();
+                assert!(s.save().is_err());
+            }
+            let _ = tx.send(());
+        });
+        let done = rx.recv_timeout(Duration::from_secs(60));
+        over.store(true, Ordering::SeqCst);
+        assert!(done.is_ok(), "the save and the one that waits stand still");
     }
 
     /// Files from the phone are saved as background work; when that fails,
