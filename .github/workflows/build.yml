@@ -2,6 +2,8 @@ name: build
 
 on:
   push:
+    # Work branches (wip/…) have their own quicker check (check.yml); only main builds releases.
+    branches: [main]
     # The video depth model's pack has its own workflow (videodepth.yml): changing only it builds no app.
     paths-ignore:
       - .github/workflows/videodepth.yml
