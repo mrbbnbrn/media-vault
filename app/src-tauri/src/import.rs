@@ -387,6 +387,11 @@ pub struct Report {
     pub cancelled: bool,
     pub bytes: u64,
     pub seconds: f64,
+    /// The new items, in the order they were added ("Show them", "Tag them" after the import).
+    pub ids: Vec<i64>,
+    /// How many folders the new items are in (not in a folder counts as one), and which it is when it is only one.
+    pub folders: usize,
+    pub folder: Option<i64>,
     /// New items the window can't show itself (HEIC, MOV…): a viewable copy of
     /// each is made after the import (viewable.rs).
     #[serde(skip)]
@@ -532,8 +537,8 @@ impl<R: Read> Read for Tap<'_, R> {
 }
 
 enum Added {
-    /// The new item, if the window can't show it itself (it gets a viewable copy).
-    New(Option<i64>),
+    /// The new item; `copy`: the window can't show it itself (it gets a viewable copy).
+    New { id: i64, copy: bool },
     Duplicate,
 }
 
@@ -630,14 +635,17 @@ fn insert_item(
     }
     drop(db);
     ctx.s.mark_dirty();
-    Ok(Added::New(cant_show.then_some(new)))
+    Ok(Added::New { id: new, copy: cant_show })
 }
 
 fn record(ctx: &mut Ctx, name: &str, r: Result<Added, String>) {
     match r {
-        Ok(Added::New(copy)) => {
+        Ok(Added::New { id, copy }) => {
             ctx.report.imported += 1;
-            ctx.report.need_copy.extend(copy);
+            ctx.report.ids.push(id);
+            if copy {
+                ctx.report.need_copy.push(id);
+            }
         }
         Ok(Added::Duplicate) => {
             ctx.report.duplicates += 1;
@@ -1182,6 +1190,9 @@ pub fn run(
     ctx.emit("", true);
     if !s.is_closed() {
         let _ = s.save();
+        let homes = library::homes_of(&s.db(), &ctx.report.ids).unwrap_or_default();
+        ctx.report.folders = homes.len();
+        ctx.report.folder = if let [(one, _)] = homes[..] { one } else { None };
     }
     ctx.report
 }
@@ -1917,6 +1928,7 @@ mod tests {
         assert_eq!((r.imported, r.failed.len(), last), (3, 0, Some((3, 3))), "{r:?}");
         let b = library::find_child(&s.db(), None, "Box").unwrap().unwrap();
         assert_eq!(names(&s, Some(b)), vec!["a.jpg", "empty.txt"]);
+        assert_eq!((r.ids.len(), r.folders, r.folder), (3, 2, None), "Box and Box/sub: {r:?}");
 
         let src = t.path().join("Docs");
         fs::create_dir_all(src.join("inner")).unwrap();
@@ -1929,11 +1941,18 @@ mod tests {
         let r = go();
         // Documents and empty files are told apart by name, pictures only by what is in them.
         assert_eq!((r.imported, r.duplicates, r.duplicate_names.clone()), (5, 1, vec!["y.jpg".to_string()]), "{r:?}");
+        // The new ones, by number, and where they all are (what was there already isn't among them).
+        let docs = library::find_child(&s.db(), None, "Docs").unwrap().unwrap();
+        assert_eq!((r.folders, r.folder), (1, Some(docs)));
+        let got: Vec<String> = r.ids.iter().map(|id| library::get_item(&s.db(), *id).unwrap().name).collect();
+        assert_eq!(got.len(), 5);
+        assert!(got.contains(&"x.jpg".to_string()) && !got.contains(&"y.jpg".to_string()), "{got:?}");
         #[cfg(unix)]
         assert!(r.failed.len() == 1 && r.failed[0].0.ends_with("back up") && r.failed[0].1.contains("link"), "{:?}", r.failed);
         // Again: all there already.
         let r = go();
         assert_eq!((r.imported, r.duplicates), (0, 6));
+        assert_eq!((r.ids.len(), r.folders, r.folder), (0, 0, None));
     }
 
     #[cfg(unix)]

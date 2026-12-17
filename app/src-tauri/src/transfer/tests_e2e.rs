@@ -334,6 +334,7 @@ fn pair_find_connect_and_transfer_both_ways() {
     assert_eq!((d["done"].as_u64(), d["cant"].as_u64()), (Some(1), Some(1)));
     assert_eq!(d["failed"].as_array().unwrap().len(), 1);
     let (got_id, data, folder) = stored(&s, "IMG_0001.HEIC").expect("stored");
+    assert_eq!(d["ids"], serde_json::json!([got_id]), "what arrived, by number");
     assert_eq!(data, a, "the same bytes arrive");
     assert!(stored(&s, "b.jpg").is_none());
     // Landing folder / Tatil / Bodrum 2026, folder tag on Tatil, item tag and favourite.
