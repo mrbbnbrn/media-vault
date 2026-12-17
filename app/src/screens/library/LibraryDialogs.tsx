@@ -136,6 +136,8 @@ export function ArchivePasswordDialog(props: { summary: DropSummary; onClose: ()
 
 export function ImportSummary({ r, onClose }: { r: ImportReport; onClose: () => void }) {
   const [more, setMore] = useState(false);
+  const [which, setWhich] = useState(false);
+  const had = r.duplicateNames ?? [];
   return (
     <div className="icard">
       <div className="row-between">
@@ -144,9 +146,14 @@ export function ImportSummary({ r, onClose }: { r: ImportReport; onClose: () => 
       </div>
       <div style={{ fontSize: 13, lineHeight: 1.6 }}>
         {r.imported.toLocaleString()} imported ({formatBytes(r.bytes)} in {Math.max(1, Math.round(r.seconds))} s)
-        {r.duplicates > 0 && <> · {r.duplicates} already in that folder</>}
+        {r.duplicates > 0 && <> · {r.duplicates} already in that folder{had.length > 0 && <> (<button type="button" className="link" aria-expanded={which} onClick={() => setWhich((x) => !x)}>{which ? 'hide' : 'which?'}</button>)</>}</>}
         {r.skippedCount > 0 && <> · {r.skippedCount} system files (like Thumbs.db) skipped</>}
       </div>
+      {which && (
+        <div className="faint" style={{ fontSize: 12, lineHeight: 1.5, overflowWrap: 'anywhere' }}>
+          {had.join(', ')}{r.duplicates > had.length && ` and ${(r.duplicates - had.length).toLocaleString()} more`}
+        </div>
+      )}
       {r.failed.length > 0 && (
         <div className="error" style={{ flexDirection: 'column', gap: 4 }}>
           {(more ? r.failed : r.failed.slice(0, 3)).map(([n, why], i) => <span key={i}>{n}: {why}</span>)}

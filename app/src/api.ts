@@ -7,7 +7,7 @@ import { noteCall, noteEvent } from './perf';
 import { open, save } from '@tauri-apps/plugin-dialog';
 export * from './apitypes';
 import type { CoverPos } from './coverframe';
-import type { FoldersProtected, KeptTrash } from './apitypes';
+import type { Copied, FoldersProtected, KeptTrash, ViewableAsked } from './apitypes';
 import type { RiverFace } from './riverplay';
 import { lockListeners, mockListeners, mockUpscaleListeners } from './mockbus';
 // The browser preview's stand-in for the backend: loaded only outside the app.
@@ -169,7 +169,7 @@ export const api = {
   promoteCopy: (old: number, next: number) => call<CopyLinks>('promote_copy', { old, new: next }),
   restoreLinks: (links: CopyLinks) => call<void>('restore_links', { links }),
   /** Real copies; 'copy-progress' [done, total] while it works. */
-  copyInto: (ids: number[], folders: number[], target: number | null) => call<{ items: number[]; folders: number[] }>('copy_into', { ids, folders, target }),
+  copyInto: (ids: number[], folders: number[], target: number | null) => call<Copied>('copy_into', { ids, folders, target }),
   mergePlan: (target: number, sources: number[]) => call<Item[][]>('merge_plan', { target, sources }),
   mergeFolders: (target: number, sources: number[], trash: number[]) => call<Merged>('merge_folders', { target, sources, trash }),
   unmergeFolders: (merged: Merged) => call<void>('unmerge_folders', { merged }),
@@ -209,6 +209,8 @@ export const api = {
   thumbFailed: (id: number, durationMs: number | null = null) => call<void>('thumb_failed', { id, durationMs }),
   /** The playable copy (JPEG / MP4) of an original received from the phone; null: none (any more). */
   playableCopy: (id: number) => call<number | null>('playable_copy', { id }),
+  /** "Make a viewable copy": of MOV, HEIC… items (a job: "viewable-progress", "viewable-done"; stop it with task "viewable"). */
+  makeViewable: (ids: number[]) => call<ViewableAsked>('make_viewable', { ids }),
 
   // import
   inspectDrop: (paths: string[]) => call<DropSummary>('inspect_drop', { paths }),
@@ -253,7 +255,7 @@ export const api = {
 
   // safety
   checkDamage: () => call<void>('check_damage'),
-  cancelTask: (task: 'check' | 'export' | 'share' | 'convert' | 'animation') => call<void>('cancel_task', { task }),
+  cancelTask: (task: 'check' | 'export' | 'share' | 'convert' | 'animation' | 'viewable') => call<void>('cancel_task', { task }),
   /** Wi-Fi transfer with the phone (transfer.ts keeps the shared state; events: transfer-status / -progress / -done). */
   transferStatus: () => call<TransferStatus>('transfer_status'),
   /** Pairing mode on for 2 minutes (starts listening if needed). */

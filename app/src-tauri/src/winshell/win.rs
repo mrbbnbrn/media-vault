@@ -17,7 +17,7 @@ use std::time::Duration;
 use tauri::{AppHandle, Manager};
 use windows::Win32::Foundation::{
     DATA_S_SAMEFORMATETC, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, DV_E_FORMATETC, DV_E_LINDEX,
-    E_FAIL, E_NOTIMPL, E_POINTER, GlobalFree, HANDLE, HGLOBAL, HWND, OLE_E_ADVISENOTSUPPORTED, S_FALSE, S_OK,
+    E_FAIL, E_NOTIMPL, E_POINTER, FILETIME, GlobalFree, HANDLE, HGLOBAL, HWND, OLE_E_ADVISENOTSUPPORTED, S_FALSE, S_OK,
     STG_E_ACCESSDENIED, STG_E_INVALIDFUNCTION, STG_E_READFAULT,
 };
 use windows::Win32::System::Com::{
@@ -38,7 +38,7 @@ use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::Shell::{
     CFSTR_FILECONTENTS, CFSTR_FILEDESCRIPTORW, CFSTR_PREFERREDDROPEFFECT, DragQueryFileW, FD_ATTRIBUTES, FD_FILESIZE,
-    FD_PROGRESSUI, FD_UNICODE, FILEDESCRIPTORW, FILEGROUPDESCRIPTORW, HDROP, SHCreateStdEnumFmtEtc, SHDoDragDrop,
+    FD_PROGRESSUI, FD_UNICODE, FD_WRITESTIME, FILEDESCRIPTORW, FILEGROUPDESCRIPTORW, HDROP, SHCreateStdEnumFmtEtc, SHDoDragDrop,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MessageBoxW,
@@ -172,6 +172,11 @@ fn descriptor_bytes(plan: &[VEntry]) -> Vec<u8> {
                     d.dwFlags |= FD_FILESIZE.0 as u32;
                     d.nFileSizeHigh = (size >> 32) as u32;
                     d.nFileSizeLow = size as u32;
+                }
+                // Its own date, not today's.
+                if let Some(t) = f.file_time() {
+                    d.dwFlags |= FD_WRITESTIME.0 as u32;
+                    d.ftLastWriteTime = FILETIME { dwLowDateTime: t as u32, dwHighDateTime: (t >> 32) as u32 };
                 }
             }
             None => d.dwFileAttributes = FILE_ATTRIBUTE_DIRECTORY,

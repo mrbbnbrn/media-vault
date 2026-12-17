@@ -1,18 +1,47 @@
-// Originals received from the phone in formats the window can't show (HEIC,
-// HEIF, AVIF, BMP, TIFF pictures; MOV, MKV, 3GP, AVI, TS … videos). They are
-// kept untouched as their own items, and a playable copy (JPEG / MP4) is made
-// next to them (transfer/playable.rs, the same lists). Tiles draw a calm
-// placeholder for them; the viewer offers to open the copy.
+// Originals in formats the window can't show itself (HEIC, HEIF, TIFF pictures;
+// MOV, MKV, 3GP, AVI, TS … videos), from the phone or added on this PC. They
+// are kept untouched as their own items, and a viewable copy (JPEG / MP4) is
+// made next to them (transfer/playable.rs, the same lists; viewable.rs). Tiles
+// draw a calm placeholder for them; the viewer offers to open the copy.
 
-const PICTURE_EXT = ['heic', 'heif', 'hif', 'avif', 'bmp', 'tif', 'tiff'];
+const PICTURE_EXT = ['heic', 'heif', 'hif', 'tif', 'tiff'];
 const VIDEO_EXT = ['mov', 'mkv', '3gp', '3g2', 'avi', 'ts', 'mts', 'm2ts', 'wmv', 'flv', 'mpg', 'mpeg'];
+/** The window shows these, but ones from the phone got a copy all the same (and no thumbnail of their own). */
+const COPIED_EXT = ['avif', 'bmp'];
+/** Pictures that older builds kept as plain files. */
+const PICTURE_NOW = ['jfif', 'jpe', 'apng'];
 
-/** An item the window can't show itself: an original from the phone (its copy is shown instead). */
-export function isPhoneOriginal(it: { kind: string; ext?: string | null; name?: string }): boolean {
-  const ext = (it.ext || extOf(it.name ?? '')).toLowerCase();
-  if (it.kind === 'image') return PICTURE_EXT.includes(ext);
+interface Named { kind: string; ext?: string | null; name?: string; thumb?: string | null; size?: number }
+
+const typeOf = (it: Named) => (it.ext || extOf(it.name ?? '')).toLowerCase();
+
+/** An item drawn as a placeholder: an original whose viewable copy is shown instead. */
+export function isPhoneOriginal(it: Named): boolean {
+  const ext = typeOf(it);
+  if (it.kind === 'image') return PICTURE_EXT.includes(ext) || (COPIED_EXT.includes(ext) && it.thumb === 'failed');
   if (it.kind === 'video') return VIDEO_EXT.includes(ext);
   return false;
+}
+
+/** "Make a viewable copy" makes sense for it: such an original, or one an older build kept as a plain file. */
+export function canMakeViewable(it: Named): boolean {
+  if (it.kind !== 'file') return isPhoneOriginal(it);
+  const ext = typeOf(it);
+  // A small .ts file is program code, not a recording.
+  if (ext === 'ts' && (it.size ?? 0) < 1_000_000) return false;
+  return [...PICTURE_EXT, ...VIDEO_EXT, ...COPIED_EXT, ...PICTURE_NOW].includes(ext);
+}
+
+/** What "Make a viewable copy" says ('' = nothing to say: the jobs ring shows it). */
+export function viewableText(a: { copying: number; shown: number; already: number; noTool: boolean }): string {
+  const n = (k: number, one: string, more: string) => `${k.toLocaleString()} ${k === 1 ? one : more}`;
+  const parts = [
+    a.shown > 0 && n(a.shown, 'file is an ordinary picture or video now', 'files are ordinary pictures and videos now'),
+    a.copying > 0 && `Making ${n(a.copying, 'viewable copy', 'viewable copies')} next to the original${a.copying === 1 ? '' : 's'}`,
+    a.already > 0 && n(a.already, 'already has a viewable copy', 'already have a viewable copy'),
+    a.noTool && "The video tool isn't installed, so no copies can be made",
+  ].filter(Boolean);
+  return parts.length ? `${parts.join('. ')}.` : 'There is nothing to make a viewable copy of.';
 }
 
 function extOf(name: string): string {

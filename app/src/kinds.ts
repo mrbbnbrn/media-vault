@@ -64,7 +64,8 @@ export const IMPORT_FILTERS = [
   { name: 'All files', extensions: ['*'] },
   {
     name: 'Pictures, videos, music, documents and .7z archives',
-    extensions: ['jpg', 'jpeg', 'png', 'webp', 'gif', 'mp4', 'm4v', 'webm', 'mp3', 'm4a', 'aac', 'flac', 'wav', 'ogg', 'oga', 'opus', 'weba',
+    extensions: ['jpg', 'jpeg', 'jpe', 'jfif', 'png', 'apng', 'webp', 'avif', 'bmp', 'gif', 'heic', 'heif', 'tif', 'tiff',
+      'mp4', 'm4v', 'webm', 'mov', 'mkv', 'avi', 'wmv', 'flv', 'mpg', 'mpeg', '3gp', 'mts', 'm2ts', 'mp3', 'm4a', 'aac', 'flac', 'wav', 'ogg', 'oga', 'opus', 'weba',
       'pdf', 'txt', 'md', 'log', 'csv', 'json', 'xml', 'srt', '7z', '001'],
   },
 ];

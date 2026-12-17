@@ -89,6 +89,7 @@ mod upscale;
 mod upscale_img;
 mod winshell;
 mod transfer; // Wi-Fi transfer with the phone (MVTP/1)
+mod viewable; // viewable copies of MOV, HEIC… files added on the PC
 mod windowstate;
 // "Why is this here?" for search results, and the slot machine's data.
 mod explain;
@@ -243,15 +244,10 @@ fn install_session(inner: &Shared, s: Session) -> SessionInfo {
 fn start_background(inner: Shared, s: Arc<Session>) {
     let s2 = s.clone();
     std::thread::spawn(move || {
-        let orphans = library::purge_trash(&s2.db(), library::TRASH_DAYS);
-        if let Ok(o) = orphans
-            && !o.media.is_empty()
-        {
-            s2.mark_dirty();
-            if s2.save().is_ok() {
-                import::remove_objects(&s2, &o);
-                cmd_library::reclaim_soon(inner.clone(), s2.clone());
-            }
+        match cmd_library::purge_old_trash(&s2) {
+            Ok(true) => cmd_library::reclaim_soon(inner.clone(), s2.clone()),
+            Ok(false) => {}
+            Err(x) => diaglog::note(&format!("the 30-day trash clean-up stopped: {x}")),
         }
         // Files kept for undoing rotations last time (the undo list is new now).
         let _ = rotate::clean_retired(&s2);
@@ -274,6 +270,8 @@ fn start_background(inner: Shared, s: Arc<Session>) {
         if let Ok(false) = vault_core::db::check_folder_stats(&s2.db()) {
             s2.mark_dirty();
         }
+        // Viewable copies the last lock cut short.
+        viewable::resume(&inner, &s2);
     });
     // The grid comes first: the heavy part (the face look-alike graphs) is
     // read just after, in the background, a batch at a time so the library
@@ -549,6 +547,7 @@ pub fn run() {
         })
         .setup(move |app| {
             transfer::set_app(app.handle().clone());
+            viewable::set_app(app.handle().clone());
             // The window starts hidden: put it back where it was, then show it.
             windowstate::restore(app.handle(), &inner.config_dir);
             // The panic key is a convenience; if another program owns the
@@ -701,6 +700,7 @@ pub fn run() {
             cmd_vault::cache_info,
             cmd_misc::ui_get,
             transfer::playable::playable_copy,
+            viewable::make_viewable,
             cmd_vault::save_now,
             cmd_vault::data_info,
             cmd_vault::delete_data,

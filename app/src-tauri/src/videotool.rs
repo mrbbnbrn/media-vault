@@ -790,6 +790,23 @@ pub fn run_convert(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(&ToolProgress),
 ) -> ConvertDone {
+    let done = convert_unsaved(s, tool_path, req, cancel, progress);
+    if !s.is_closed() && s.is_dirty() {
+        let _ = s.save();
+    }
+    done
+}
+
+/// `run_convert` without saving the library at the end (the changes are
+/// marked, so it is saved soon): for many small conversions, one call each.
+/// With `replace` each new item is saved before its original goes to the trash.
+pub fn convert_unsaved(
+    s: &Arc<Session>,
+    tool_path: &Path,
+    req: &ConvertRequest,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(&ToolProgress),
+) -> ConvertDone {
     let mut done = ConvertDone::default();
     let tool = match Tool::probe(tool_path) {
         Ok(t) => t,
@@ -835,7 +852,9 @@ pub fn run_convert(
             let duration = (!req.target.is_picture()).then_some(row.duration_ms).flatten();
             let new_id = save_result(s, row.folder, &name, &out, Some(row.id), None, duration)?;
             // Saved (encrypted) before anything else happens to the original.
-            s.save()?;
+            if req.replace {
+                s.save()?;
+            }
             Ok(new_id)
         })();
         match res {
@@ -866,9 +885,6 @@ pub fn run_convert(
             }
             Err(e) => done.error = Some(format!("The new items were saved, but the originals couldn't be moved to the trash ({e}).")),
         }
-    }
-    if !s.is_closed() && s.is_dirty() {
-        let _ = s.save();
     }
     done
 }

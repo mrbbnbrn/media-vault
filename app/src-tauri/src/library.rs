@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 pub type R<T> = Result<T, String>;
 
-use crate::util::sql_err as e;
+use crate::util::{Step, sql_err as e, whole};
 
 pub use crate::util::now_secs;
 
@@ -254,7 +254,7 @@ fn make_all_folders(conn: &Connection) -> R<Vec<FolderCard>> {
         }
     }
     // The newest and oldest item date of each folder's own items (sorting folders by date):
-    // two look-ups per folder in index media_folder_dates instead of reading every item.
+    // two look-ups per folder in index media_folder_newest instead of reading every item.
     let mut direct_dates: HashMap<i64, (i64, i64)> = HashMap::new();
     {
         const D: &str = "COALESCE(NULLIF(taken_at, 0), NULLIF(file_mtime, 0), imported_at)";
@@ -464,17 +464,20 @@ fn cover_face(conn: &Connection, media: i64, person: i64) -> Option<[f32; 4]> {
 /// For each person folder: the picture whose face is closest to that
 /// person's average face, preferring big, clear faces.
 /// What the person covers are worked out from, in a few cheap numbers: the
-/// named faces (and their names, hidden and automatic marks), the person
-/// folders, the trash and the items still without a thumbnail (a cover needs
-/// one). Other background work (fingerprints, scans that
-/// find no named faces) changes none of these, so the covers are kept.
+/// named faces (and their names, hidden and automatic marks; index
+/// faces_named), the person folders, and which items with a named face are in
+/// the trash or still without a thumbnail (a cover needs one). Other
+/// background work (thumbnails and fingerprints of everything else, scans that
+/// find no named faces) and deleting other things change none of these, so
+/// the covers are kept.
 fn person_covers_key(conn: &Connection) -> R<String> {
-    conn.query_row(
+    const NAMED: &str = "EXISTS(SELECT 1 FROM faces f WHERE f.media_id = m.id AND f.person_id IS NOT NULL)";
+    conn.query_row(&format!(
         "SELECT (SELECT COUNT(*) || ':' || IFNULL(MAX(id), 0) || ':' || IFNULL(SUM(person_id), 0) || ':' || IFNULL(SUM(auto), 0) || ':' || IFNULL(SUM(hidden), 0) \
                  FROM faces WHERE person_id IS NOT NULL) \
          || '/' || (SELECT IFNULL(group_concat(id), '') FROM folders WHERE person = 1 AND deleted_at IS NULL) \
-         || '/' || (SELECT COUNT(*) || ':' || IFNULL(MAX(deleted_at), 0) FROM media WHERE deleted_at IS NOT NULL) \
-         || '/' || (SELECT COUNT(*) FROM media WHERE thumb_object_id IS NULL)",
+         || '/' || (SELECT COUNT(*) || ':' || IFNULL(MAX(m.deleted_at), 0) FROM media m WHERE m.deleted_at IS NOT NULL AND {NAMED}) \
+         || '/' || (SELECT COUNT(*) FROM media m WHERE m.thumb_object_id IS NULL AND {NAMED})"),
         [],
         |r| r.get(0),
     )
@@ -503,14 +506,14 @@ fn make_person_covers(conn: &Connection) -> R<HashMap<i64, i64>> {
     let rows: Vec<Row> = conn
         .prepare(
             // At most 200 faces per person (confirmed ones first): people
-            // recognised in thousands of photos stay quick.
-            "SELECT person_id, media_id, w, score, descriptor FROM ( \
-               SELECT f.person_id, f.media_id, f.w, f.score, f.descriptor, \
-                      ROW_NUMBER() OVER (PARTITION BY f.person_id ORDER BY f.auto, f.id DESC) AS k \
-               FROM faces f JOIN media m ON m.id = f.media_id JOIN folders d ON d.id = f.person_id \
-               WHERE f.person_id IS NOT NULL AND m.deleted_at IS NULL AND d.person = 1 AND d.deleted_at IS NULL \
-               AND m.thumb_object_id IS NOT NULL AND m.thumb_object_id <> '' AND m.kind = 'image' AND f.hidden = 0) \
-             WHERE k <= 200",
+            // recognised in thousands of photos stay quick. Which faces comes
+            // first, then their fingerprints (2 KB each) are read for only those.
+            "WITH best AS (SELECT fid FROM ( \
+               SELECT f.id AS fid, ROW_NUMBER() OVER (PARTITION BY f.person_id ORDER BY f.auto, f.id DESC) AS k \
+               FROM faces f JOIN folders d ON d.id = f.person_id JOIN media m ON m.id = f.media_id \
+               WHERE f.person_id IS NOT NULL AND f.hidden = 0 AND d.person = 1 AND d.deleted_at IS NULL \
+               AND m.deleted_at IS NULL AND m.kind = 'image' AND IFNULL(m.thumb_object_id, '') <> '') WHERE k <= 200) \
+             SELECT f.person_id, f.media_id, f.w, f.score, f.descriptor FROM best JOIN faces f ON f.id = best.fid",
         )
         .map_err(e)?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
@@ -614,7 +617,11 @@ mod double_option {
 }
 
 pub fn descendants(conn: &Connection, roots: &[i64]) -> R<Vec<i64>> {
-    let mut out: Vec<i64> = roots.to_vec();
+    Ok(below(&children(conn)?, roots))
+}
+
+/// Every folder's subfolders (those in the trash too).
+fn children(conn: &Connection) -> R<HashMap<i64, Vec<i64>>> {
     let mut kids: HashMap<i64, Vec<i64>> = HashMap::new();
     let mut st = conn
         .prepare("SELECT id, parent_id FROM folders WHERE parent_id IS NOT NULL")
@@ -626,6 +633,12 @@ pub fn descendants(conn: &Connection, roots: &[i64]) -> R<Vec<i64>> {
         let (id, p) = row.map_err(e)?;
         kids.entry(p).or_default().push(id);
     }
+    Ok(kids)
+}
+
+/// These folders and everything below them.
+fn below(kids: &HashMap<i64, Vec<i64>>, roots: &[i64]) -> Vec<i64> {
+    let mut out: Vec<i64> = roots.to_vec();
     let mut seen: HashSet<i64> = out.iter().copied().collect();
     let mut i = 0;
     while i < out.len() {
@@ -638,7 +651,7 @@ pub fn descendants(conn: &Connection, roots: &[i64]) -> R<Vec<i64>> {
         }
         i += 1;
     }
-    Ok(out)
+    out
 }
 
 pub fn query_items(conn: &Connection, f: &ItemFilter) -> R<Vec<Item>> {
@@ -667,11 +680,9 @@ pub fn query_items(conn: &Connection, f: &ItemFilter) -> R<Vec<Item>> {
             parts.push("m.folder_id IS NULL".to_string());
         }
         if !folder_ids.is_empty() {
-            parts.push(format!(
-                "m.folder_id IN ({})",
-                vec!["?"; folder_ids.len()].join(",")
-            ));
-            args.extend(folder_ids.iter().map(|i| Value::Integer(*i)));
+            let (list, ids) = id_list(&folder_ids);
+            parts.push(format!("m.folder_id IN ({list})"));
+            args.extend(ids);
         }
         if parts.is_empty() {
             parts.push("0".into());
@@ -700,16 +711,14 @@ pub fn query_items(conn: &Connection, f: &ItemFilter) -> R<Vec<Item>> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        wh.push(format!("m.id IN ({})", vec!["?"; ids.len()].join(",")));
-        args.extend(ids.into_iter().map(Value::Integer));
+        let (list, ids) = id_list(&ids);
+        wh.push(format!("m.id IN ({list})"));
+        args.extend(ids);
     }
     for p in &f.people {
-        let inside = descendants(conn, &[*p])?;
-        wh.push(format!(
-            "(m.folder_id IN ({}) OR m.id IN (SELECT media_id FROM faces WHERE person_id = ?))",
-            vec!["?"; inside.len()].join(",")
-        ));
-        args.extend(inside.into_iter().map(Value::Integer));
+        let (list, inside) = id_list(&descendants(conn, &[*p])?);
+        wh.push(format!("(m.folder_id IN ({list}) OR m.id IN (SELECT media_id FROM faces WHERE person_id = ?))"));
+        args.extend(inside);
         args.push(Value::Integer(*p));
     }
     let sql = format!(
@@ -748,10 +757,9 @@ pub fn names_match(i: &Item, folded: &[String]) -> bool {
     folded.iter().all(|q| n.contains(q.as_str()))
 }
 
-/// Lower-case for searching: "İ", "I", "ı" and "i" all match each other.
-pub fn fold(s: &str) -> String {
-    s.to_lowercase().replace('\u{307}', "").replace('ı', "i")
-}
+/// Lower-case for searching ("İ", "I", "ı" and "i" all match each other):
+/// the same for names here and for tags in `search_by_tags`.
+pub use vault_core::db::fold;
 
 pub fn get_item(conn: &Connection, id: i64) -> R<Item> {
     conn.query_row(
@@ -768,7 +776,7 @@ pub fn get_item(conn: &Connection, id: i64) -> R<Item> {
 pub fn items_by_ids(conn: &Connection, ids: &[i64]) -> R<Vec<Item>> {
     let mut out = Vec::with_capacity(ids.len());
     for chunk in ids.chunks(500) {
-        let sql = format!("SELECT {ITEM_COLS} FROM media m WHERE m.deleted_at IS NULL AND m.id IN ({})", vec!["?"; chunk.len()].join(","));
+        let sql = format!("SELECT {ITEM_COLS} FROM media m WHERE m.deleted_at IS NULL AND m.id IN ({})", crate::util::placeholders(chunk.len()));
         let mut st = conn.prepare(&sql).map_err(e)?;
         let rows = st.query_map(params_from_iter(chunk.iter()), item_row).map_err(e)?;
         for r in rows {
@@ -791,7 +799,8 @@ pub fn check_name(name: &str) -> R<String> {
     Ok(n.to_string())
 }
 
-fn folder_exists(conn: &Connection, id: i64) -> R<bool> {
+/// There is such a folder and it isn't in the trash.
+pub(crate) fn folder_exists(conn: &Connection, id: i64) -> R<bool> {
     conn.query_row(
         "SELECT 1 FROM folders WHERE id = ? AND deleted_at IS NULL",
         [id],
@@ -892,7 +901,7 @@ pub fn check_item_name(name: &str) -> R<String> {
 /// Rename several folders and items at once. All or nothing: if one name
 /// doesn't work, nothing is renamed. Folders can swap names with each other.
 pub fn rename_many(conn: &Connection, folders: &[(i64, String)], items: &[(i64, String)]) -> R<()> {
-    let tx = conn.unchecked_transaction().map_err(e)?;
+    let tx = Step::begin(conn).map_err(e)?;
     // Out of the way first, so A → B and B → A works.
     for (id, _) in folders {
         tx.execute("UPDATE folders SET name = ?1 WHERE id = ?2", params![format!("\u{1}rename{id}"), id]).map_err(e)?;
@@ -950,29 +959,35 @@ pub struct Orphans {
 }
 
 /// Keep only the stored files no item uses any more (free copies share them).
-/// Call after the rows are gone.
+/// Call after the rows are gone. One pass over the library, however many
+/// files are asked about; if anything can't be read nothing is returned, so
+/// nothing is deleted.
 pub fn unused_only(conn: &Connection, o: Orphans) -> R<Orphans> {
-    let used = |id: &str| -> R<bool> {
-        conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM media WHERE object_id = ?1 OR thumb_object_id = ?1 OR preview_object_id = ?1 OR tiny_object_id = ?1) \
-             OR EXISTS(SELECT 1 FROM derived WHERE object_id = ?1)",
-            [id],
-            |r| r.get::<_, bool>(0),
-        )
-        .map_err(e)
+    let mut unused: HashSet<String> = o.media.iter().chain(&o.thumbs).filter(|x| !x.is_empty()).cloned().collect();
+    if !unused.is_empty() {
+        for (sql, columns) in [
+            ("SELECT object_id, thumb_object_id, preview_object_id, tiny_object_id FROM media", 4),
+            ("SELECT object_id FROM derived", 1),
+        ] {
+            let mut st = conn.prepare(sql).map_err(e)?;
+            let mut rows = st.query([]).map_err(e)?;
+            while let Some(r) = rows.next().map_err(e)? {
+                for k in 0..columns {
+                    if let rusqlite::types::ValueRef::Text(x) = r.get_ref(k).map_err(e)?
+                        && let Ok(x) = std::str::from_utf8(x)
+                    {
+                        unused.remove(x);
+                    }
+                }
+            }
+        }
+    }
+    // As asked, each file once.
+    let keep = |list: Vec<String>| -> Vec<String> {
+        let mut seen = HashSet::new();
+        list.into_iter().filter(|x| unused.contains(x) && seen.insert(x.clone())).collect()
     };
-    let mut out = Orphans::default();
-    for m in o.media {
-        if !used(&m)? && !out.media.contains(&m) {
-            out.media.push(m);
-        }
-    }
-    for t in o.thumbs {
-        if !used(&t)? && !out.thumbs.contains(&t) {
-            out.thumbs.push(t);
-        }
-    }
-    Ok(out)
+    Ok(Orphans { media: keep(o.media), thumbs: keep(o.thumbs) })
 }
 
 fn collect_orphans(conn: &Connection, where_sql: &str, args: &[Value]) -> R<Orphans> {
@@ -1021,7 +1036,7 @@ use crate::util::now_ms;
 pub(crate) fn next_stamp(conn: &Connection) -> R<i64> {
     let last: Option<i64> = conn
         .query_row(
-            "SELECT MAX(x) FROM (SELECT MAX(deleted_at) AS x FROM media UNION ALL SELECT MAX(deleted_at) FROM folders)",
+            "SELECT MAX(x) FROM (SELECT MAX(deleted_at) AS x FROM media WHERE deleted_at IS NOT NULL UNION ALL SELECT MAX(deleted_at) FROM folders)",
             [],
             |r| r.get(0),
         )
@@ -1039,7 +1054,7 @@ pub fn trash_folder(conn: &Connection, id: i64) -> R<i64> {
     let (ph, args) = id_list(&all);
     let mut a = vec![Value::Integer(stamp)];
     a.extend(args);
-    let tx = conn.unchecked_transaction().map_err(e)?;
+    let tx = Step::begin(conn).map_err(e)?;
     tx.execute(
         &format!(
             "UPDATE media SET deleted_at = ? WHERE deleted_at IS NULL AND folder_id IN ({ph})"
@@ -1054,6 +1069,29 @@ pub fn trash_folder(conn: &Connection, id: i64) -> R<i64> {
     .map_err(e)?;
     tx.commit().map_err(e)?;
     Ok(stamp)
+}
+
+/// Several folders to the trash, all of them or none. Returns how many items
+/// went with them.
+pub fn trash_folders(conn: &Connection, ids: &[i64]) -> R<i64> {
+    whole(conn, |conn| {
+        let mut stamps = HashSet::new();
+        let mut n = 0;
+        for &id in ids {
+            let gone: Option<i64> = conn
+                .query_row("SELECT deleted_at FROM folders WHERE id = ?", [id], |r| r.get(0))
+                .optional()
+                .map_err(e)?
+                .flatten();
+            if gone.is_some_and(|at| stamps.contains(&at)) {
+                continue; // it was inside one that just went
+            }
+            let stamp = trash_folder(conn, id)?;
+            stamps.insert(stamp);
+            n += conn.query_row("SELECT COUNT(*) FROM media WHERE deleted_at = ?", [stamp], |r| r.get::<_, i64>(0)).map_err(e)?;
+        }
+        Ok(n)
+    })
 }
 
 pub fn trash_items(conn: &Connection, ids: &[i64]) -> R<i64> {
@@ -1078,7 +1116,7 @@ pub fn restore_items(conn: &Connection, ids: &[i64]) -> R<usize> {
         return Ok(0);
     }
     let (ph, args) = id_list(ids);
-    let tx = conn.unchecked_transaction().map_err(e)?;
+    let tx = Step::begin(conn).map_err(e)?;
     let homeless = tx
         .execute(
             &format!(
@@ -1135,7 +1173,7 @@ pub fn extract_folder(conn: &Connection, id: i64) -> R<Extracted> {
         .query_row("SELECT parent_id FROM folders WHERE id = ? AND deleted_at IS NULL", [id], |r| r.get(0))
         .map_err(|_| "That folder doesn't exist any more.".to_string())?;
     let mut out = Extracted { parent, ..Default::default() };
-    let tx = conn.unchecked_transaction().map_err(e)?;
+    let tx = Step::begin(conn).map_err(e)?;
     let kids: Vec<(i64, String)> = tx
         .prepare("SELECT id, name FROM folders WHERE parent_id = ? AND deleted_at IS NULL ORDER BY name COLLATE NOCASE")
         .map_err(e)?
@@ -1173,7 +1211,7 @@ pub fn extract_folder(conn: &Connection, id: i64) -> R<Extracted> {
 /// Undo "Extract here": everything goes back inside the folder, renamed
 /// subfolders get their old names back.
 pub fn unextract_folder(conn: &Connection, id: i64, x: &Extracted) -> R<()> {
-    let tx = conn.unchecked_transaction().map_err(e)?;
+    let tx = Step::begin(conn).map_err(e)?;
     for f in &x.folders {
         tx.execute("UPDATE folders SET parent_id = ? WHERE id = ?", params![id, f]).map_err(e)?;
     }
@@ -1211,7 +1249,7 @@ pub fn restore_folder(conn: &Connection, id: i64) -> R<()> {
     let (ph, args) = id_list(&tree);
     let mut a = vec![Value::Integer(stamp)];
     a.extend(args);
-    let tx = conn.unchecked_transaction().map_err(e)?;
+    let tx = Step::begin(conn).map_err(e)?;
     tx.execute(
         "UPDATE folders SET parent_id = ?, name = ? WHERE id = ?",
         params![parent, name, id],
@@ -1268,8 +1306,9 @@ pub fn trash_view(conn: &Connection) -> R<TrashView> {
         .collect::<rusqlite::Result<_>>()
         .map_err(e)?;
     let mut folders = Vec::new();
+    let kids = children(conn)?;
     for (id, name, parent, stamp) in roots {
-        let tree = descendants(conn, &[id])?;
+        let tree = below(&kids, &[id]);
         let (ph, args) = id_list(&tree);
         let mut a = vec![Value::Integer(stamp)];
         a.extend(args);
@@ -1347,7 +1386,7 @@ pub fn delete_forever(conn: &Connection, ids: &[i64]) -> R<Orphans> {
     let (ph, args) = id_list(ids);
     let w = format!("id IN ({ph}) AND deleted_at IS NOT NULL");
     let orphans = collect_orphans(conn, &w, &args)?;
-    let tx = conn.unchecked_transaction().map_err(e)?;
+    let tx = Step::begin(conn).map_err(e)?;
     tx.execute(
         &format!("DELETE FROM media WHERE {w}"),
         params_from_iter(args),
@@ -1376,7 +1415,7 @@ pub fn delete_folder_forever(conn: &Connection, id: i64) -> R<Orphans> {
     a.extend(args.iter().cloned());
     let w = format!("deleted_at = ? AND folder_id IN ({ph})");
     let orphans = collect_orphans(conn, &w, &a)?;
-    let tx = conn.unchecked_transaction().map_err(e)?;
+    let tx = Step::begin(conn).map_err(e)?;
     tx.execute(&format!("DELETE FROM media WHERE {w}"), params_from_iter(a))
         .map_err(e)?;
     // Items deleted earlier on their own stay in the trash; they come back at the top level.
@@ -1406,9 +1445,30 @@ pub fn delete_folder_forever(conn: &Connection, id: i64) -> R<Orphans> {
     unused_only(conn, orphans)
 }
 
+/// Items and folders that aren't in the trash but whose folder is (it was
+/// deleted while files were still arriving in it) come to the top level, as
+/// when such a folder is deleted for good. Otherwise its row couldn't go.
+fn bring_out_of_trashed_folders(conn: &Connection) -> R<()> {
+    const TRASHED: &str = "(SELECT id FROM folders WHERE deleted_at IS NOT NULL)";
+    conn.execute(&format!("UPDATE media SET folder_id = NULL WHERE deleted_at IS NULL AND folder_id IN {TRASHED}"), []).map_err(e)?;
+    let folders: Vec<(i64, String)> = conn
+        .prepare(&format!("SELECT id, name FROM folders WHERE deleted_at IS NULL AND parent_id IN {TRASHED} ORDER BY id"))
+        .map_err(e)?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(e)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(e)?;
+    for (id, name) in folders {
+        let name = free_name(conn, None, &name, id)?;
+        conn.execute("UPDATE folders SET parent_id = NULL, name = ?1 WHERE id = ?2", params![name, id]).map_err(e)?;
+    }
+    Ok(())
+}
+
 pub fn empty_trash(conn: &Connection) -> R<Orphans> {
     let orphans = collect_orphans(conn, "deleted_at IS NOT NULL", &[])?;
-    let tx = conn.unchecked_transaction().map_err(e)?;
+    let tx = Step::begin(conn).map_err(e)?;
+    bring_out_of_trashed_folders(&tx)?;
     tx.execute("DELETE FROM media WHERE deleted_at IS NOT NULL", [])
         .map_err(e)?;
     tx.execute(
@@ -1422,17 +1482,26 @@ pub fn empty_trash(conn: &Connection) -> R<Orphans> {
     unused_only(conn, orphans)
 }
 
-/// Remove things that have been in the trash longer than `days`.
-pub fn purge_trash(conn: &Connection, days: i64) -> R<Orphans> {
-    let cutoff = now_ms() - days * 86_400_000;
+/// When things put in the trash now are old enough to go for good ([`TRASH_DAYS`]).
+pub fn purge_cutoff() -> i64 {
+    now_ms() - TRASH_DAYS * 86_400_000
+}
+
+/// A small part of the 30-day clean-up, so the library is never held long:
+/// up to `max` items put in the trash before `cutoff` (ms), and once there are
+/// none left, such folders. Returns the stored files nothing uses any more;
+/// None when there was nothing left to do.
+pub fn purge_some(conn: &Connection, cutoff: i64, max: usize) -> R<Option<Orphans>> {
     let ids: Vec<i64> = conn
-        .prepare("SELECT id FROM media WHERE deleted_at IS NOT NULL AND deleted_at < ?")
+        .prepare("SELECT id FROM media WHERE deleted_at IS NOT NULL AND deleted_at < ?1 ORDER BY deleted_at, id LIMIT ?2")
         .map_err(e)?
-        .query_map([cutoff], |r| r.get(0))
+        .query_map([cutoff, max as i64], |r| r.get(0))
         .map_err(e)?
         .collect::<rusqlite::Result<_>>()
         .map_err(e)?;
-    let mut o = delete_forever(conn, &ids)?;
+    if !ids.is_empty() {
+        return delete_forever(conn, &ids).map(Some);
+    }
     let old_roots: Vec<i64> = conn
         .prepare("SELECT id FROM folders WHERE deleted_at IS NOT NULL AND deleted_at < ?")
         .map_err(e)?
@@ -1440,13 +1509,16 @@ pub fn purge_trash(conn: &Connection, days: i64) -> R<Orphans> {
         .map_err(e)?
         .collect::<rusqlite::Result<_>>()
         .map_err(e)?;
+    let mut out = None;
     for f in old_roots {
+        // (A folder inside one that just went is gone already.)
         if let Ok(more) = delete_folder_forever(conn, f) {
+            let o = out.get_or_insert_with(Orphans::default);
             o.media.extend(more.media);
             o.thumbs.extend(more.thumbs);
         }
     }
-    Ok(o)
+    Ok(out)
 }
 
 // ---- folder look -----------------------------------------------------------------------
@@ -1528,11 +1600,14 @@ pub fn set_cover_frame(conn: &Connection, folder: i64, media: Option<i64>, pos: 
 
 // ---- items ---------------------------------------------------------------------------
 
+/// A list of ids for `… IN ({list})`, with its arguments. Any number of ids:
+/// they go in as one argument (SQLite takes at most 32,766 separate ones).
 pub fn id_list(ids: &[i64]) -> (String, Vec<Value>) {
-    (
-        crate::util::placeholders(ids.len()),
-        ids.iter().map(|i| Value::Integer(*i)).collect(),
-    )
+    match ids {
+        // One id stays a plain "= ?" for SQLite (one folder's items come sorted from an index).
+        [one] => ("?".into(), vec![Value::Integer(*one)]),
+        _ => ("SELECT value FROM json_each(?)".into(), vec![Value::Text(format!("[{}]", crate::util::id_list(ids)))]),
+    }
 }
 
 pub fn move_items(conn: &Connection, ids: &[i64], folder: Option<i64>) -> R<usize> {
@@ -1578,11 +1653,13 @@ pub fn set_weight(conn: &Connection, ids: &[i64], weight: f64) -> R<()> {
     }
     let (ph, mut args) = id_list(ids);
     args.insert(0, Value::Real(weight));
-    conn.execute(
-        &format!("UPDATE media SET weight = ? WHERE id IN ({ph})"),
-        params_from_iter(args),
-    )
-    .map_err(e)?;
+    crate::util::quietly(conn, |c| c.execute(&format!("UPDATE media SET weight = ? WHERE id IN ({ph})"), params_from_iter(args))).map_err(e)?;
+    Ok(())
+}
+
+/// Where a video was left off (None = from the start).
+pub fn set_resume(conn: &Connection, id: i64, ms: Option<i64>) -> R<()> {
+    crate::util::quietly(conn, |c| c.execute("UPDATE media SET resume_ms = ?1 WHERE id = ?2", params![ms.filter(|m| *m > 0), id])).map_err(e)?;
     Ok(())
 }
 
@@ -1596,18 +1673,32 @@ pub struct TagCount {
     pub folders: i64,
 }
 
+/// Every tag with how many items and folders have it (those in the trash don't count).
 pub fn all_tags(conn: &Connection) -> R<Vec<TagCount>> {
+    // Counted from the (few) items in the trash and taken off, so the items
+    // of every tag needn't be looked up each time a page opens.
+    let trashed: HashMap<i64, i64> = conn
+        .prepare(
+            "SELECT mt.tag_id, COUNT(*) FROM media m CROSS JOIN media_tags mt ON mt.media_id = m.id \
+             WHERE m.deleted_at IS NOT NULL GROUP BY mt.tag_id",
+        )
+        .map_err(e)?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(e)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(e)?;
     let mut st = conn
         .prepare(
             "SELECT t.name, (SELECT COUNT(*) FROM media_tags mt WHERE mt.tag_id = t.id), \
-             (SELECT COUNT(*) FROM folder_tags ft WHERE ft.tag_id = t.id) FROM tags t ORDER BY t.name COLLATE NOCASE",
+             (SELECT COUNT(*) FROM folder_tags ft JOIN folders f ON f.id = ft.folder_id WHERE ft.tag_id = t.id AND f.deleted_at IS NULL), \
+             t.id FROM tags t ORDER BY t.name COLLATE NOCASE",
         )
         .map_err(e)?;
     let v = st
         .query_map([], |r| {
             Ok(TagCount {
                 name: r.get(0)?,
-                items: r.get(1)?,
+                items: r.get::<_, i64>(1)? - trashed.get(&r.get::<_, i64>(3)?).copied().unwrap_or(0),
                 folders: r.get(2)?,
             })
         })
@@ -1646,40 +1737,38 @@ fn drop_unused_tags(conn: &Connection) -> R<()> {
 /// Returns, per tag, the items that didn't have it before (for undo).
 pub fn tag_items(conn: &Connection, ids: &[i64], tags: &[String]) -> R<Vec<(String, Vec<i64>)>> {
     let mut out = Vec::new();
+    let tx = Step::begin(conn).map_err(e)?;
     for t in tags.iter().filter_map(|t| clean_tag(t)) {
-        let tid = tag_id(conn, &t)?;
+        let tid = tag_id(&tx, &t)?;
         let mut added = Vec::new();
+        let mut st = tx.prepare_cached("INSERT OR IGNORE INTO media_tags(media_id, tag_id) VALUES (?, ?)").map_err(e)?;
         for id in ids {
-            let n = conn
-                .execute(
-                    "INSERT OR IGNORE INTO media_tags(media_id, tag_id) VALUES (?, ?)",
-                    [id, &tid],
-                )
-                .map_err(e)?;
-            if n > 0 {
+            if st.execute([id, &tid]).map_err(e)? > 0 {
                 added.push(*id);
             }
         }
         out.push((t, added));
     }
+    tx.commit().map_err(e)?;
     Ok(out)
 }
 
 /// Returns the items that had the tag (for undo).
 pub fn untag_items(conn: &Connection, ids: &[i64], tag: &str) -> R<Vec<i64>> {
     let mut had = Vec::new();
-    for id in ids {
-        let n = conn
-            .execute(
-                "DELETE FROM media_tags WHERE media_id = ? AND tag_id = (SELECT id FROM tags WHERE name = ?)",
-                params![id, tag.trim()],
-            )
+    let tx = Step::begin(conn).map_err(e)?;
+    {
+        let mut st = tx
+            .prepare_cached("DELETE FROM media_tags WHERE media_id = ? AND tag_id = (SELECT id FROM tags WHERE name = ?)")
             .map_err(e)?;
-        if n > 0 {
-            had.push(*id);
+        for id in ids {
+            if st.execute(params![id, tag.trim()]).map_err(e)? > 0 {
+                had.push(*id);
+            }
         }
     }
-    drop_unused_tags(conn)?;
+    drop_unused_tags(&tx)?;
+    tx.commit().map_err(e)?;
     Ok(had)
 }
 
@@ -2093,10 +2182,253 @@ mod tests {
             .unwrap();
         c.execute("UPDATE media SET deleted_at = 1000 WHERE id <> ?", [fresh])
             .unwrap();
-        let o = purge_trash(&c, TRASH_DAYS).unwrap();
+        let o = purge_some(&c, purge_cutoff(), 100).unwrap().unwrap();
         assert_eq!(o.media.len(), 1);
+        assert_eq!(purge_some(&c, purge_cutoff(), 100).unwrap(), None);
         assert_eq!(trash_view(&c).unwrap().total_items, 1);
         assert!(trash_view(&c).unwrap().folders.is_empty());
+    }
+
+    #[test]
+    fn several_folders_go_to_the_trash_together_or_not_at_all() {
+        let c = db::create_empty().unwrap();
+        let a = create_folder(&c, None, "A").unwrap();
+        let inner = create_folder(&c, Some(a), "Inner").unwrap();
+        let b = create_folder(&c, None, "B").unwrap();
+        let x = add(&c, "x", Some(inner), "image");
+        add(&c, "y", Some(b), "image");
+        assert!(trash_folders(&c, &[a, 999]).is_err());
+        assert_eq!(get_item(&c, x).unwrap().deleted_at, None, "nothing happened");
+        assert_eq!(all_folders(&c).unwrap().len(), 3);
+        // A folder inside another one of them goes with it.
+        assert_eq!(trash_folders(&c, &[a, inner, b]).unwrap(), 2);
+        assert!(all_folders(&c).unwrap().is_empty());
+        assert!(trash_folders(&c, &[a]).is_err(), "already there");
+    }
+
+    #[test]
+    fn old_trash_goes_a_small_part_at_a_time() {
+        let c = db::create_empty().unwrap();
+        let f = create_folder(&c, None, "Old").unwrap();
+        let sub = create_folder(&c, Some(f), "Sub").unwrap();
+        for i in 0..7 {
+            add(&c, &format!("{i}"), Some(if i % 2 == 0 { f } else { sub }), "image");
+        }
+        // An old folder that still holds something not in the trash: that comes out of it.
+        let odd = create_folder(&c, None, "Odd").unwrap();
+        trash_folder(&c, f).unwrap();
+        trash_folder(&c, odd).unwrap();
+        c.execute_batch("UPDATE folders SET deleted_at = 1000; UPDATE media SET deleted_at = 1000").unwrap();
+        let late = add(&c, "late", Some(odd), "image");
+        let keep = add(&c, "keep", None, "image");
+        let mut sizes = Vec::new();
+        while let Some(o) = purge_some(&c, purge_cutoff(), 3).unwrap() {
+            sizes.push(o.media.len());
+        }
+        assert_eq!(sizes, vec![3, 3, 1, 0], "items in parts of 3, then the folders");
+        let left: Vec<i64> = query_items(&c, &ItemFilter::default()).unwrap().iter().map(|i| i.id).collect();
+        assert_eq!(HashSet::from_iter(left), HashSet::from([late, keep]));
+        assert_eq!(get_item(&c, late).unwrap().folder_id, None);
+        assert_eq!(c.query_row("SELECT COUNT(*) FROM folders", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    }
+
+    /// Emptying the trash works after a folder was deleted while files were still arriving in it.
+    #[test]
+    fn empty_trash_with_live_things_in_a_trashed_folder() {
+        let c = db::create_empty().unwrap();
+        let f = create_folder(&c, None, "Trip").unwrap();
+        let gone = add(&c, "before", Some(f), "image");
+        trash_folder(&c, f).unwrap();
+        let late = add(&c, "late", Some(f), "image");
+        c.execute("INSERT INTO folders(parent_id, name, created_at) VALUES (?, 'Beach', 0)", [f]).unwrap();
+        let sub = c.last_insert_rowid();
+        let in_sub = add(&c, "in sub", Some(sub), "image");
+        // Its name is taken at the top level.
+        let beach = create_folder(&c, None, "beach").unwrap();
+        let o = empty_trash(&c).unwrap();
+        assert_eq!(o.media.len(), 1);
+        assert!(get_item(&c, gone).is_err());
+        assert_eq!(get_item(&c, late).unwrap().folder_id, None, "nothing that wasn't deleted is lost");
+        assert_eq!(get_item(&c, in_sub).unwrap().folder_id, Some(sub));
+        let cards = all_folders(&c).unwrap();
+        let names: Vec<(i64, Option<i64>, &str)> = cards.iter().map(|f| (f.id, f.parent_id, f.name.as_str())).collect();
+        assert!(names.contains(&(beach, None, "beach")) && names.contains(&(sub, None, "Beach (restored)")), "{names:?}");
+        assert_eq!(cards.len(), 2);
+    }
+
+    /// `unused_only` before it was one pass over the library: one question per file.
+    fn unused_one_by_one(conn: &Connection, o: &Orphans) -> Orphans {
+        let used = |id: &str| -> bool {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM media WHERE object_id = ?1 OR thumb_object_id = ?1 OR preview_object_id = ?1 OR tiny_object_id = ?1) \
+                 OR EXISTS(SELECT 1 FROM derived WHERE object_id = ?1)",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        let mut out = Orphans::default();
+        for (from, to) in [(&o.media, &mut out.media), (&o.thumbs, &mut out.thumbs)] {
+            for x in from {
+                if !used(x) && !to.contains(x) {
+                    to.push(x.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// Which stored files may go: the same answer as asking for each one, with
+    /// free copies, previews, tiny clips and 3D data that share files.
+    #[test]
+    fn unused_files_are_found_in_one_pass_and_never_one_in_use() {
+        let c = db::create_empty().unwrap();
+        let mut rng = crate::extras::Rng::new(11);
+        let mut pick = |n: u64| (rng.next() % n) as i64;
+        // Few different names, so files are shared a lot (and some by different roles).
+        for i in 1..=300i64 {
+            let name = |p: &str, n: i64| format!("{p}{n:03}");
+            let opt = |x: i64, s: String| match x {
+                0 => None,
+                1 => Some(String::new()),
+                _ => Some(s),
+            };
+            let (a, b, d, t) = (pick(150), pick(150), pick(150), pick(150));
+            let (kb, kd, kt) = (pick(6), pick(4), pick(4));
+            c.execute(
+                "INSERT INTO media(id, object_id, thumb_object_id, preview_object_id, tiny_object_id, kind, original_name, ext, size, sha256, imported_at, deleted_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'video', 'x', 'mp4', 1, 'h', 0, ?6)",
+                params![i, name("o", a), opt(kb, name("t", b)), opt(kd, name("p", d)), opt(kt, name("t", t)), (pick(2) == 0).then_some(5)],
+            )
+            .unwrap();
+            if pick(3) == 0 {
+                let object = if pick(5) == 0 { name("t", pick(150)) } else { name("d", pick(80)) };
+                c.execute("INSERT INTO derived VALUES (?1, 'depth', 'm', ?2, 's', 1, 0)", params![i, object]).unwrap();
+            }
+        }
+        let gone = collect_orphans(&c, "deleted_at IS NOT NULL", &[]).unwrap();
+        assert!(gone.media.len() > 100 && gone.thumbs.len() > 200);
+        c.execute("DELETE FROM media WHERE deleted_at IS NOT NULL", []).unwrap();
+        let want = unused_one_by_one(&c, &gone);
+        let got = unused_only(&c, gone.clone()).unwrap();
+        assert_eq!(got, want);
+        assert!(!got.media.is_empty() && got.media.len() < gone.media.len() && !got.thumbs.is_empty() && got.thumbs.len() < gone.thumbs.len());
+        // Asked with files still in use, an empty name and nothing at all.
+        let all = Orphans { media: vec!["o001".into(), "nobody".into(), "".into(), "nobody".into()], thumbs: vec!["nobody".into(), "d001".into()] };
+        assert_eq!(unused_only(&c, all.clone()).unwrap().media, vec!["nobody".to_string()]);
+        assert_eq!(unused_only(&c, all).unwrap().thumbs[0], "nobody");
+        assert_eq!(unused_only(&c, Orphans::default()).unwrap(), Orphans::default());
+        // A library that can't be read keeps everything.
+        c.execute_batch("ALTER TABLE derived RENAME TO elsewhere").unwrap();
+        assert!(unused_only(&c, gone).is_err());
+    }
+
+    #[test]
+    fn more_items_at_once_than_sqlite_takes_arguments() {
+        let c = db::create_empty().unwrap();
+        let f = create_folder(&c, None, "Big").unwrap();
+        let to = create_folder(&c, None, "To").unwrap();
+        c.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 33000) \
+             INSERT INTO media(id, object_id, folder_id, kind, original_name, ext, size, sha256, imported_at) \
+             SELECT i, 'o' || i, ?1, 'image', 'x', 'jpg', 1, 'h', i FROM n",
+            [f],
+        )
+        .unwrap();
+        let ids: Vec<i64> = (1..=33_000).collect();
+        set_favourite(&c, &ids, true).unwrap();
+        set_weight(&c, &ids, 2.0).unwrap();
+        tag_items(&c, &ids, &["all".into()]).unwrap();
+        let found = query_items(&c, &ItemFilter { tags: vec!["all".into()], favourites_only: true, ..Default::default() }).unwrap();
+        assert_eq!((found.len(), found[0].id, found[0].weight), (33_000, 33_000, 2.0));
+        assert_eq!(move_items(&c, &ids, Some(to)).unwrap(), 33_000);
+        trash_items(&c, &ids).unwrap();
+        assert_eq!(restore_items(&c, &ids).unwrap(), 0);
+        trash_items(&c, &ids).unwrap();
+        assert_eq!(delete_forever(&c, &ids).unwrap().media.len(), 33_000);
+        assert!(query_items(&c, &ItemFilter { folder: Some(Some(to)), ..Default::default() }).unwrap().is_empty());
+        // No ids at all, and one.
+        for ids in [vec![], vec![7]] {
+            let (list, args) = id_list(&ids);
+            let n: i64 = c.query_row(&format!("SELECT COUNT(*) FROM (SELECT 7 AS x) WHERE x IN ({list})"), params_from_iter(args), |r| r.get(0)).unwrap();
+            assert_eq!(n, ids.len() as i64);
+        }
+    }
+
+    #[test]
+    fn tag_counts_leave_the_trash_out() {
+        let c = db::create_empty().unwrap();
+        let f = create_folder(&c, None, "A").unwrap();
+        let (a, b) = (add(&c, "a", None, "image"), add(&c, "b", Some(f), "image"));
+        tag_items(&c, &[a, b], &["sea".into()]).unwrap();
+        tag_items(&c, &[a], &["sun".into()]).unwrap();
+        tag_folder(&c, f, &["sea".into()]).unwrap();
+        let counts = || all_tags(&c).unwrap().iter().map(|t| (t.name.clone(), t.items, t.folders)).collect::<Vec<_>>();
+        assert_eq!(counts(), vec![("sea".into(), 2, 1), ("sun".into(), 1, 0)]);
+        trash_folder(&c, f).unwrap();
+        assert_eq!(counts(), vec![("sea".into(), 1, 0), ("sun".into(), 1, 0)]);
+        trash_items(&c, &[a]).unwrap();
+        assert_eq!(counts(), vec![("sea".into(), 0, 0), ("sun".into(), 0, 0)]);
+        restore_items(&c, &[a]).unwrap();
+        assert_eq!(counts(), vec![("sea".into(), 1, 0), ("sun".into(), 1, 0)]);
+    }
+
+    #[test]
+    fn looking_at_things_keeps_the_folder_cards() {
+        let c = db::create_empty().unwrap();
+        let f = create_folder(&c, None, "A").unwrap();
+        let a = add(&c, "a", Some(f), "video");
+        let state = || crate::util::conn_state(&c);
+        let s = state();
+        crate::extras::mark_viewed(&c, a).unwrap();
+        set_resume(&c, a, Some(1500)).unwrap();
+        crate::extras::ui_set(&c, "last", "{}").unwrap();
+        set_weight(&c, &[a], 3.0).unwrap();
+        crate::similar::save(&c, a, "00ff", 1.0).unwrap();
+        assert_eq!(state(), s, "nothing a folder card shows");
+        let i = get_item(&c, a).unwrap();
+        assert_eq!((i.views, i.resume_ms, i.weight), (1, Some(1500), 3.0), "but it is all there");
+        set_resume(&c, a, Some(0)).unwrap();
+        assert_eq!(get_item(&c, a).unwrap().resume_ms, None);
+        // What a card does show still counts.
+        assert_eq!(all_folders(&c).unwrap()[0].items, 1);
+        trash_items(&c, &[a]).unwrap();
+        assert_ne!(state(), s);
+        assert_eq!(all_folders(&c).unwrap()[0].items, 0);
+    }
+
+    #[test]
+    fn a_persons_cover_follows_their_pictures() {
+        let c = db::create_empty().unwrap();
+        let alex = create_folder(&c, None, "Alex").unwrap();
+        let other = create_folder(&c, None, "Other").unwrap();
+        crate::faces::set_person(&c, alex, true).unwrap();
+        let face = |media: i64, w: f64, auto: i64| {
+            c.execute(
+                "INSERT INTO faces(media_id, frame_ms, x, y, w, h, score, descriptor, person_id, auto) VALUES (?1, 0, 0.1, 0.1, ?2, ?2, 0.9, ?3, ?4, ?5)",
+                params![media, w, vec![0u8; 512], alex, auto],
+            )
+            .unwrap();
+        };
+        let cover = || all_folders(&c).unwrap().into_iter().find(|f| f.id == alex).unwrap().cover;
+        let small = add(&c, "small", Some(other), "image");
+        let big = add(&c, "big", Some(other), "image");
+        c.execute("UPDATE media SET thumb_object_id = NULL WHERE id = ?", [big]).unwrap();
+        face(small, 0.1, 0);
+        face(big, 0.4, 1);
+        assert_eq!(cover(), Some(small), "the better one has no thumbnail yet");
+        c.execute("UPDATE media SET thumb_object_id = 'made' WHERE id = ?", [big]).unwrap();
+        assert_eq!(cover(), Some(big), "now it has");
+        trash_items(&c, &[big]).unwrap();
+        assert_eq!(cover(), Some(small));
+        restore_items(&c, &[big]).unwrap();
+        assert_eq!(cover(), Some(big));
+        // Other pictures come, get thumbnails and go: the covers aren't worked out again.
+        let key = person_covers_key(&c).unwrap();
+        let x = add(&c, "x", Some(other), "image");
+        c.execute("UPDATE media SET thumb_object_id = NULL WHERE id = ?", [x]).unwrap();
+        trash_items(&c, &[x]).unwrap();
+        assert_eq!(person_covers_key(&c).unwrap(), key);
     }
 
     #[test]

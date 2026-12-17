@@ -632,7 +632,10 @@ fn export_restores_names_folders_and_handles_awkward_names() {
     add_media(&conn, &v, "PHOTO.JPG", Some(alex), b"three"); // differs only by case
     add_media(&conn, &v, "CON.png", None, b"reserved");
     let big = pseudo_random(2_500_000, 5);
-    add_media(&conn, &v, "clip.mp4", Some(people), &big);
+    let clip = add_media(&conn, &v, "clip.mp4", Some(people), &big);
+    // The file's own date; without one the date taken.
+    conn.execute("UPDATE media SET file_mtime = 1500000000, taken_at = 1400000000 WHERE id = ?", [clip]).unwrap();
+    conn.execute("UPDATE media SET file_mtime = NULL, taken_at = 1300000000 WHERE original_name = 'CON.png'", []).unwrap();
     v.save_db(&db::serialize(&conn).unwrap()).unwrap();
     drop(v);
 
@@ -664,6 +667,11 @@ fn export_restores_names_folders_and_handles_awkward_names() {
     assert_eq!(got.len(), 3);
     assert_eq!(fs::read(out.join("People/clip.mp4")).unwrap(), big);
     assert_eq!(fs::read(out.join("_CON.png")).unwrap(), b"reserved");
+    let date = |p: &str| {
+        let m = fs::metadata(out.join(p)).unwrap().modified().unwrap();
+        m.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+    };
+    assert_eq!((date("People/clip.mp4"), date("_CON.png")), (1_500_000_000, 1_300_000_000));
 }
 
 #[test]
@@ -706,6 +714,18 @@ fn safe_names() {
     assert_eq!(export::safe_name("nul.txt"), "_nul.txt");
     assert_eq!(export::safe_name(""), "_");
     assert_eq!(export::safe_name("Ünïcödé 写真.png"), "Ünïcödé 写真.png");
+    // Too long: the name is cut, never the extension.
+    let units = |s: &str| s.encode_utf16().count();
+    let s = export::safe_name(&format!("{}.jpeg", "a".repeat(300)));
+    assert_eq!((units(&s), s.ends_with("a.jpeg")), (200, true));
+    let s = export::safe_name(&format!("{}.mp4", "😀".repeat(150))); // 2 units each
+    assert_eq!((units(&s), s.ends_with("😀.mp4")), (200, true));
+    let s = export::safe_name(&format!("{}. {}.png", "b".repeat(194), "c".repeat(50)));
+    assert_eq!(s, format!("{}.png", "b".repeat(194)), "no space or dot before the extension");
+    // What comes after the last dot of a sentence isn't an extension.
+    let s = export::safe_name(&format!("Dr. {}", "d".repeat(300)));
+    assert_eq!((units(&s), s.starts_with("Dr. ddd")), (200, true));
+    assert_eq!(export::safe_name(&"e".repeat(200)).len(), 200);
 }
 
 #[test]

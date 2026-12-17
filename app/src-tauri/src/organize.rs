@@ -12,7 +12,7 @@ use crate::faces;
 use crate::library::{self, Item, R};
 use crate::session::Session;
 
-use crate::util::sql_err as e;
+use crate::util::{Step, sql_err as e};
 
 /// The columns an item copy takes over (everything except id, object ids,
 /// folder, name, the trash and the copy link).
@@ -23,6 +23,14 @@ fn copy_tags(conn: &Connection, from: i64, to: i64) -> R<()> {
     conn.execute("INSERT OR IGNORE INTO media_tags(media_id, tag_id) SELECT ?2, tag_id FROM media_tags WHERE media_id = ?1", params![from, to])
         .map_err(e)?;
     Ok(())
+}
+
+/// The folder something is put in exists and isn't in the trash.
+fn still_there(conn: &Connection, folder: Option<i64>) -> R<()> {
+    match folder {
+        Some(f) if !library::folder_exists(conn, f)? => Err("The target folder no longer exists.".into()),
+        _ => Ok(()),
+    }
 }
 
 // ---- free copies ---------------------------------------------------------------------------
@@ -40,7 +48,8 @@ fn original_of(conn: &Connection, id: i64) -> R<i64> {
 /// "Free copy to…": new items in `folder` that share the stored files of
 /// `ids` (no extra space). Returns the new ids.
 pub fn free_copy(conn: &Connection, ids: &[i64], folder: Option<i64>) -> R<Vec<i64>> {
-    let tx = conn.unchecked_transaction().map_err(e)?;
+    still_there(conn, folder)?;
+    let tx = Step::begin(conn).map_err(e)?;
     let mut out = Vec::new();
     for &id in ids {
         let orig = original_of(&tx, id)?;
@@ -82,20 +91,20 @@ pub fn copies_of(conn: &Connection, id: i64) -> R<Vec<Item>> {
 
 /// Free copies (not in the trash) of these originals: (original, its copies).
 pub fn free_copies_of(conn: &Connection, originals: &[i64]) -> R<Vec<(i64, Vec<Item>)>> {
-    let mut out = Vec::new();
-    for &o in originals {
-        let ids: Vec<i64> = conn
-            .prepare("SELECT id FROM media WHERE copy_of = ? AND deleted_at IS NULL ORDER BY id")
-            .map_err(e)?
-            .query_map([o], |r| r.get(0))
-            .map_err(e)?
-            .collect::<rusqlite::Result<_>>()
-            .map_err(e)?;
-        if !ids.is_empty() {
-            out.push((o, ids.into_iter().map(|i| library::get_item(conn, i)).collect::<R<Vec<_>>>()?));
-        }
+    let (list, args) = library::id_list(originals);
+    let found: Vec<(i64, i64)> = conn
+        .prepare(&format!("SELECT copy_of, id FROM media WHERE copy_of IN ({list}) AND deleted_at IS NULL ORDER BY id"))
+        .map_err(e)?
+        .query_map(params_from_iter(args), |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(e)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(e)?;
+    let mut copies: HashMap<i64, Vec<Item>> = HashMap::new();
+    for (o, id) in found {
+        copies.entry(o).or_default().push(library::get_item(conn, id)?);
     }
-    Ok(out)
+    // In the order asked, each original once.
+    Ok(originals.iter().filter_map(|o| copies.remove(o).map(|c| (*o, c))).collect())
 }
 
 /// Links before a promotion, so it can be undone.
@@ -120,7 +129,7 @@ pub fn promote(conn: &Connection, old: i64, new: i64) -> R<Links> {
     if !before.iter().any(|(i, _)| *i == new) {
         return Err("That isn't a free copy of this item.".into());
     }
-    let tx = conn.unchecked_transaction().map_err(e)?;
+    let tx = Step::begin(conn).map_err(e)?;
     tx.execute("UPDATE media SET copy_of = ?1 WHERE object_id = ?2 AND id <> ?1", params![new, obj]).map_err(e)?;
     tx.execute("UPDATE media SET copy_of = NULL WHERE id = ?", [new]).map_err(e)?;
     tx.commit().map_err(e)?;
@@ -128,7 +137,7 @@ pub fn promote(conn: &Connection, old: i64, new: i64) -> R<Links> {
 }
 
 pub fn restore_links(conn: &Connection, links: &Links) -> R<()> {
-    let tx = conn.unchecked_transaction().map_err(e)?;
+    let tx = Step::begin(conn).map_err(e)?;
     for (id, c) in &links.items {
         tx.execute("UPDATE media SET copy_of = ? WHERE id = ?", params![c, id]).map_err(e)?;
     }
@@ -143,6 +152,8 @@ pub fn restore_links(conn: &Connection, links: &Links) -> R<()> {
 pub struct Copied {
     pub items: Vec<i64>,
     pub folders: Vec<i64>,
+    /// It stopped part way: why. What was copied until then stays (and can be undone).
+    pub error: Option<String>,
 }
 
 /// Re-encrypt a stored file as a new, independent one.
@@ -154,12 +165,14 @@ fn duplicate_object(s: &Session, kind: ObjectKind, hex: &str) -> Result<String, 
 }
 
 fn copy_one(s: &Session, id: i64, folder: Option<i64>) -> Result<i64, String> {
-    let (obj, thumb, preview, tiny): (String, Option<String>, Option<String>, Option<String>) = s
-        .db()
-        .query_row("SELECT object_id, thumb_object_id, preview_object_id, tiny_object_id FROM media WHERE id = ?", [id], |r| {
+    let (obj, thumb, preview, tiny): (String, Option<String>, Option<String>, Option<String>) = {
+        let db = s.db();
+        still_there(&db, folder)?;
+        db.query_row("SELECT object_id, thumb_object_id, preview_object_id, tiny_object_id FROM media WHERE id = ?", [id], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
         })
-        .map_err(e)?;
+        .map_err(e)?
+    };
     let new_obj = duplicate_object(s, ObjectKind::Media, &obj)?;
     let dup = |o: Option<String>| -> Option<String> {
         match o.as_deref() {
@@ -171,22 +184,40 @@ fn copy_one(s: &Session, id: i64, folder: Option<i64>) -> Result<i64, String> {
     let new_thumb = dup(thumb);
     let new_preview = dup(preview);
     let new_tiny = dup(tiny);
-    let db = s.db();
-    db.execute(
-        &format!(
-            "INSERT INTO media(object_id, thumb_object_id, preview_object_id, tiny_object_id, folder_id, original_name, {COPY_COLS}) \
-             SELECT ?2, ?3, ?4, ?6, ?5, original_name, {COPY_COLS} FROM media WHERE id = ?1"
-        ),
-        params![id, new_obj, new_thumb, new_preview, folder, new_tiny],
-    )
-    .map_err(e)?;
-    let new_id = db.last_insert_rowid();
-    copy_tags(&db, id, new_id)?;
-    Ok(new_id)
+    let made = (|| -> R<i64> {
+        let db = s.db();
+        // (It may have been deleted while the file was being copied.)
+        still_there(&db, folder)?;
+        let tx = Step::begin(&db).map_err(e)?;
+        tx.execute(
+            &format!(
+                "INSERT INTO media(object_id, thumb_object_id, preview_object_id, tiny_object_id, folder_id, original_name, {COPY_COLS}) \
+                 SELECT ?2, ?3, ?4, ?6, ?5, original_name, {COPY_COLS} FROM media WHERE id = ?1"
+            ),
+            params![id, new_obj, new_thumb, new_preview, folder, new_tiny],
+        )
+        .map_err(e)?;
+        let new_id = tx.last_insert_rowid();
+        copy_tags(&tx, id, new_id)?;
+        tx.commit().map_err(e)?;
+        Ok(new_id)
+    })();
+    if made.is_err() {
+        // Not recorded: the new stored files aren't left behind.
+        let v = s.vault();
+        let thumbs = [&new_thumb, &new_preview, &new_tiny].into_iter().flatten().map(|x| (ObjectKind::Thumbnail, x));
+        for (kind, x) in thumbs.chain([(ObjectKind::Media, &new_obj)]) {
+            if let Ok(x) = ObjectId::from_hex(x) {
+                let _ = v.delete_object(kind, &x);
+            }
+        }
+    }
+    made
 }
 
 /// Real copies of items and folders (with everything inside) into `target`.
-/// Folder names that are taken get " (2)". Undo = trash what was made.
+/// Folder names that are taken get " (2)". Undo = trash what was made. If it
+/// stops part way, what was made until then is returned with the reason.
 pub fn copy_into(s: &Session, ids: &[i64], folders: &[i64], target: Option<i64>, progress: &mut dyn FnMut(usize, usize)) -> Result<Copied, String> {
     // Refuse copying a folder into itself.
     if let Some(t) = target {
@@ -195,37 +226,63 @@ pub fn copy_into(s: &Session, ids: &[i64], folders: &[i64], target: Option<i64>,
             return Err("A folder can't be copied into itself.".into());
         }
     }
-    let total = {
+    let (total, bytes) = {
         let db = s.db();
-        let all = library::descendants(&db, folders)?;
-        let (ph, args) = library::id_list(&all);
-        let n: i64 = if all.is_empty() {
-            0
-        } else {
-            db.query_row(&format!("SELECT COUNT(*) FROM media WHERE deleted_at IS NULL AND folder_id IN ({ph})"), params_from_iter(args), |r| r.get(0))
-                .map_err(e)?
+        still_there(&db, target)?;
+        let count = |sql: &str, ids: &[i64]| -> R<(i64, i64)> {
+            let (list, args) = library::id_list(ids);
+            db.query_row(&format!("SELECT COUNT(*), IFNULL(SUM(size), 0) FROM media WHERE {sql} IN ({list})"), params_from_iter(args), |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(e)
         };
-        ids.len() + n as usize
+        let (_, own) = count("id", ids)?;
+        let (inside, below) = count("deleted_at IS NULL AND folder_id", &library::descendants(&db, folders)?)?;
+        (ids.len() + inside as usize, (own + below).max(0) as u64)
     };
+    // Not enough room: said before anything is copied.
+    if let Some(free) = crate::diskspace::free_bytes(s.vault().root())
+        && free < bytes.saturating_add(64 << 20)
+    {
+        return Err(format!(
+            "There isn't enough free space on the vault's drive to copy this: it needs about {}, and {} is free. A free copy takes no extra space.",
+            crate::diskspace::size_text(bytes),
+            crate::diskspace::size_text(free)
+        ));
+    }
     let mut out = Copied::default();
     let mut done = 0;
-    for &id in ids {
-        out.items.push(copy_one(s, id, target)?);
-        done += 1;
-        progress(done, total);
+    let all = (|| -> Result<(), String> {
+        for &id in ids {
+            if s.is_closed() {
+                return Err("The vault was locked.".into());
+            }
+            out.items.push(copy_one(s, id, target)?);
+            done += 1;
+            progress(done, total);
+        }
+        for &f in folders {
+            copy_folder(s, f, target, Some(&mut out.folders), &mut done, total, progress)?;
+        }
+        Ok(())
+    })();
+    if !out.items.is_empty() || !out.folders.is_empty() {
+        s.mark_dirty();
     }
-    for &f in folders {
-        copy_folder(s, f, target, &mut out, &mut done, total, progress)?;
+    match all {
+        Err(why) if out.items.is_empty() && out.folders.is_empty() => Err(why),
+        Err(why) => {
+            out.error = Some(if crate::diskspace::is_full_error(&why) { "The vault's drive is full.".into() } else { why });
+            Ok(out)
+        }
+        Ok(()) => Ok(out),
     }
-    s.mark_dirty();
-    Ok(out)
 }
 
+/// `made`: the copy of a chosen folder itself is noted there (what is inside goes with it).
 fn copy_folder(
     s: &Session,
     f: i64,
     parent: Option<i64>,
-    out: &mut Copied,
+    made: Option<&mut Vec<i64>>,
     done: &mut usize,
     total: usize,
     progress: &mut dyn FnMut(usize, usize),
@@ -243,8 +300,8 @@ fn copy_folder(
             .map_err(e)?;
         id
     };
-    if parent.is_none() || !out.folders.iter().any(|x| Some(*x) == parent) {
-        out.folders.push(new_f);
+    if let Some(made) = made {
+        made.push(new_f);
     }
     let (items, kids): (Vec<i64>, Vec<i64>) = {
         let db = s.db();
@@ -266,6 +323,9 @@ fn copy_folder(
     };
     let mut copied = Vec::with_capacity(items.len());
     for id in items {
+        if s.is_closed() {
+            return Err("The vault was locked.".into());
+        }
         copied.push((id, copy_one(s, id, Some(new_f))?));
         *done += 1;
         progress(*done, total);
@@ -273,7 +333,7 @@ fn copy_folder(
     // The copy keeps the banner (its own copy of the picture when that was copied too).
     crate::banner::copy(&s.db(), f, new_f, &copied)?;
     for k in kids {
-        copy_folder(s, k, Some(new_f), out, done, total, progress)?;
+        copy_folder(s, k, Some(new_f), None, done, total, progress)?;
     }
     Ok(())
 }
@@ -445,7 +505,7 @@ pub fn unmerge(conn: &Connection, m: &Merged) -> R<()> {
 
 /// Put these folders (siblings) in this order; returns the old order values.
 pub fn set_order(conn: &Connection, ids: &[i64]) -> R<Vec<(i64, i64)>> {
-    let tx = conn.unchecked_transaction().map_err(e)?;
+    let tx = Step::begin(conn).map_err(e)?;
     let mut before = Vec::new();
     for (k, id) in ids.iter().enumerate() {
         let old: i64 = tx.query_row("SELECT sort_order FROM folders WHERE id = ?", [id], |r| r.get(0)).map_err(e)?;
@@ -477,7 +537,8 @@ pub struct TagInfo {
 pub fn tag_list(conn: &Connection) -> R<Vec<TagInfo>> {
     conn.prepare(
         "SELECT t.name, t.color, (SELECT COUNT(*) FROM media_tags mt JOIN media m ON m.id = mt.media_id WHERE mt.tag_id = t.id AND m.deleted_at IS NULL), \
-         (SELECT COUNT(*) FROM folder_tags ft WHERE ft.tag_id = t.id) FROM tags t ORDER BY t.name COLLATE NOCASE",
+         (SELECT COUNT(*) FROM folder_tags ft JOIN folders f ON f.id = ft.folder_id WHERE ft.tag_id = t.id AND f.deleted_at IS NULL) \
+         FROM tags t ORDER BY t.name COLLATE NOCASE",
     )
     .map_err(e)?
     .query_map([], |r| Ok(TagInfo { name: r.get(0)?, color: r.get(1)?, items: r.get(2)?, folders: r.get(3)? }))
@@ -525,7 +586,7 @@ pub fn rename_tag(conn: &Connection, old: &str, new: &str) -> R<TagUse> {
         return Err("Give the tag a name.".into());
     }
     let (id, before) = tag_use(conn, old)?.ok_or("That tag doesn't exist any more.")?;
-    let tx = conn.unchecked_transaction().map_err(e)?;
+    let tx = Step::begin(conn).map_err(e)?;
     let other: Option<i64> = tx
         .query_row("SELECT id FROM tags WHERE name = ? COLLATE NOCASE AND id <> ?", params![new, id], |r| r.get(0))
         .optional()
@@ -545,7 +606,7 @@ pub fn rename_tag(conn: &Connection, old: &str, new: &str) -> R<TagUse> {
 
 pub fn delete_tag(conn: &Connection, name: &str) -> R<TagUse> {
     let (id, before) = tag_use(conn, name)?.ok_or("That tag doesn't exist any more.")?;
-    let tx = conn.unchecked_transaction().map_err(e)?;
+    let tx = Step::begin(conn).map_err(e)?;
     tx.execute("DELETE FROM media_tags WHERE tag_id = ?", [id]).map_err(e)?;
     tx.execute("DELETE FROM folder_tags WHERE tag_id = ?", [id]).map_err(e)?;
     tx.execute("DELETE FROM tags WHERE id = ?", [id]).map_err(e)?;
@@ -556,7 +617,7 @@ pub fn delete_tag(conn: &Connection, name: &str) -> R<TagUse> {
 /// Undo a delete or rename: the tag (with its colour) is back on exactly
 /// what had it. `current` = its name now (after a rename), if any.
 pub fn restore_tag(conn: &Connection, u: &TagUse, current: Option<&str>) -> R<()> {
-    let tx = conn.unchecked_transaction().map_err(e)?;
+    let tx = Step::begin(conn).map_err(e)?;
     if let Some(c) = current
         && let Some((cid, now)) = tag_use(&tx, c)?
     {
@@ -733,6 +794,76 @@ mod tests {
         assert_eq!(library::get_item(&c, a).unwrap().folder_id, Some(t_rome));
         let all = library::all_folders(&c).unwrap();
         assert_eq!(all.iter().find(|f| f.id == s_paris).unwrap().parent_id, Some(s));
+    }
+
+    #[test]
+    fn a_merge_and_its_undo_work_as_one_step() {
+        use crate::util::whole;
+        // (A person's folder too: the parts of a merge must not start a transaction of their own.)
+        let c = db::create_empty().unwrap();
+        let a = library::create_folder(&c, None, "A").unwrap();
+        let b = library::create_folder(&c, None, "B").unwrap();
+        faces::set_person(&c, a, true).unwrap();
+        faces::set_person(&c, b, true).unwrap();
+        for (p, name) in [(a, "Trips"), (b, "Trips"), (b, "Home")] {
+            let f = library::create_folder(&c, Some(p), name).unwrap();
+            add(&c, &format!("{name}{p}"), Some(f), &format!("o{p}{name}"), "x");
+        }
+        add(&c, "b1", Some(b), "ob", "y");
+        let state = || -> Vec<(i64, Option<i64>, bool)> {
+            c.prepare("SELECT id, folder_id, deleted_at IS NOT NULL FROM media UNION ALL SELECT -id, parent_id, deleted_at IS NOT NULL FROM folders ORDER BY 1")
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        let before = state();
+        let m = whole(&c, |c| merge(c, a, &[b], &[])).unwrap();
+        assert_ne!(state(), before);
+        assert!(library::all_folders(&c).unwrap().iter().all(|f| f.id != b));
+        whole(&c, |c| unmerge(c, &m)).unwrap();
+        assert_eq!(state(), before);
+    }
+
+    #[test]
+    fn nothing_is_put_in_a_deleted_folder_and_a_copy_can_stop_part_way() {
+        let t = tempfile::tempdir().unwrap();
+        let (s, _) = crate::session::create(t.path().to_str().unwrap(), "V", "long enough pw", vault_core::KdfParams::TEST_ONLY).unwrap();
+        let mk = |name: &str, n: usize| crate::import::add_bytes(&s, None, name, &vec![n as u8; n]).unwrap();
+        let ids: Vec<i64> = (1..=3).map(|k| mk(&format!("{k}.jpg"), 1000 * k)).collect();
+        let files = || s.vault().list_objects(ObjectKind::Media).unwrap().len();
+        let gone = library::create_folder(&s.db(), None, "Gone").unwrap();
+        library::trash_folder(&s.db(), gone).unwrap();
+        assert!(free_copy(&s.db(), &ids, Some(gone)).is_err());
+        assert!(copy_into(&s, &ids, &[], Some(gone), &mut |_, _| {}).is_err());
+        assert_eq!(files(), 3);
+        // The folder goes while files are copied into it: what was made stays in
+        // the list (for undo), and the file that couldn't be recorded is removed.
+        let into = library::create_folder(&s.db(), None, "Into").unwrap();
+        let out = copy_into(&s, &ids, &[], Some(into), &mut |done, _| {
+            if done == 2 {
+                library::trash_folder(&s.db(), into).unwrap();
+            }
+        })
+        .unwrap();
+        assert_eq!((out.items.len(), out.folders.len(), files()), (2, 0, 5));
+        assert!(out.error.is_some());
+        // Not enough room: refused before anything is copied.
+        {
+            let _turn = crate::diskspace::TEST_TURN.lock().unwrap_or_else(|e| e.into_inner());
+            crate::diskspace::set_test_free(s.vault().root(), Some(1 << 20));
+            let r = copy_into(&s, &ids, &[], None, &mut |_, _| {});
+            crate::diskspace::set_test_free(s.vault().root(), None);
+            assert!(r.unwrap_err().contains("free space"));
+        }
+        // A whole folder, with the folder inside it.
+        let top = library::create_folder(&s.db(), None, "Top").unwrap();
+        let inner = library::create_folder(&s.db(), Some(top), "Inner").unwrap();
+        crate::import::add_bytes(&s, Some(inner), "i.jpg", b"i").unwrap();
+        let out = copy_into(&s, &[], &[top], None, &mut |_, _| {}).unwrap();
+        assert_eq!((out.folders.len(), out.error), (1, None));
+        assert!(library::find_child(&s.db(), Some(out.folders[0]), "Inner").unwrap().is_some());
     }
 
     #[test]

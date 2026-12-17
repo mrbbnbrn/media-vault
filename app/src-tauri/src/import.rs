@@ -3,7 +3,7 @@
 //! Everything streams straight into the vault. Nothing decrypted is ever
 //! written to disk, including archive contents.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -18,8 +18,10 @@ use vault_core::{ObjectId, ObjectKind};
 
 use crate::library::{self, now_secs};
 use crate::session::Session;
+use crate::transfer::playable;
 
-pub const IMAGE_EXT: &[&str] = &["jpg", "jpeg", "png", "webp"];
+/// Pictures the web engine shows itself.
+pub const IMAGE_EXT: &[&str] = &["jpg", "jpeg", "jpe", "jfif", "png", "apng", "webp", "avif", "bmp"];
 pub const GIF_EXT: &[&str] = &["gif"];
 pub const VIDEO_EXT: &[&str] = &["mp4", "m4v", "webm"];
 /// Plain-text files shown as text (read-only).
@@ -65,21 +67,37 @@ pub fn is_animated_webp(head: &[u8]) -> bool {
         && head[20] & 0x02 != 0
 }
 
-/// The kind a file is stored as: what [`kind_by_ext`] says, else "audio" for
-/// music, else "file" (any other file: kept and exported, never opened).
+/// The kind a file is stored as: what [`kind_by_ext`] says; "image" or
+/// "video" for those the window can't show itself (HEIC, MOV…: kept as they
+/// are, with a viewable copy next to them, transfer/playable.rs); "audio" for
+/// music; else "file" (any other file: kept and exported, never opened).
 pub fn stored_kind(name: &str) -> &'static str {
     match kind_by_ext(name) {
         Some(k) => k,
-        None if AUDIO_EXT.contains(&ext_of(name).as_str()) => "audio",
-        None => "file",
+        None => match playable::needs_copy(&ext_of(name), "") {
+            Some(playable::Target::Jpg) => "image",
+            Some(_) => "video",
+            None if AUDIO_EXT.contains(&ext_of(name).as_str()) => "audio",
+            None => "file",
+        },
     }
 }
 
-fn kind_for(name: &str, head: &[u8]) -> &'static str {
-    match stored_kind(name) {
-        "image" if ext_of(name) == "webp" && is_animated_webp(head) => "gif",
-        k => k,
+/// [`stored_kind`], corrected by the file's first bytes.
+pub fn kind_for(name: &str, head: &[u8]) -> &'static str {
+    match (stored_kind(name), ext_of(name).as_str()) {
+        ("image", "webp") if is_animated_webp(head) => "gif",
+        // ".ts" is also what TypeScript source files are called.
+        ("video", "ts" | "mts" | "m2ts") if !is_transport_stream(head) => "file",
+        (k, _) => k,
     }
+}
+
+/// An MPEG transport stream (camera and TV recordings): packets of 188 bytes
+/// that each start with 0x47, in .m2ts / .mts with 4 bytes before each.
+fn is_transport_stream(head: &[u8]) -> bool {
+    let every = |first: usize, step: usize| (0..3).all(|k| head.get(first + k * step).is_none_or(|b| *b == 0x47));
+    (head.len() >= 188 && every(0, 188)) || (head.len() >= 192 && every(4, 192))
 }
 
 /// The thumbnail an item starts with: none to make ('') for other files (the
@@ -201,26 +219,43 @@ fn classify(paths: &[String], keep_archives: bool) -> (Vec<Source>, Vec<(String,
     (out, errors)
 }
 
-fn walk_files(dir: &Path) -> Vec<PathBuf> {
+/// Every file in a folder and its subfolders, and what had to be left out:
+/// (where, why). Links aren't followed (they can lead anywhere, also back up).
+fn walk_files(dir: &Path) -> (Vec<PathBuf>, Vec<(String, String)>) {
     let mut out = Vec::new();
+    let mut left_out = Vec::new();
+    let shown = |p: &Path| {
+        let top = dir.file_name().map(PathBuf::from).unwrap_or_default();
+        p.strip_prefix(dir).map(|r| if r.as_os_str().is_empty() { top.clone() } else { top.join(r) }).unwrap_or_else(|_| p.to_path_buf()).display().to_string()
+    };
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&d) else {
-            continue;
+        let rd = match std::fs::read_dir(&d) {
+            Ok(rd) => rd,
+            Err(e) => {
+                left_out.push((shown(&d), format!("this folder couldn't be opened, so nothing in it was added ({e})")));
+                continue;
+            }
         };
-        let mut entries: Vec<_> = rd.flatten().collect();
-        entries.sort_by_key(|e| e.file_name().to_string_lossy().to_lowercase());
-        for e in entries.into_iter().rev() {
-            match e.file_type() {
-                Ok(t) if t.is_dir() => stack.push(e.path()),
-                Ok(t) if t.is_file() => out.push(e.path()),
-                _ => {}
+        for e in rd {
+            let kind = e.and_then(|e| Ok((e.file_type()?, e.path())));
+            match kind {
+                Ok((t, p)) if t.is_dir() => stack.push(p),
+                Ok((t, p)) if t.is_file() => out.push(p),
+                Ok((t, p)) if t.is_symlink() => left_out.push((shown(&p), "a link to somewhere else, so it was left out".into())),
+                Ok((_, p)) => left_out.push((shown(&p), "not an ordinary file".into())),
+                Err(e) => left_out.push((shown(&d), format!("not everything in this folder could be read ({e})"))),
             }
         }
     }
-    out.reverse();
     out.sort_by_key(|p| p.to_string_lossy().to_lowercase());
-    out
+    left_out.sort();
+    (out, left_out)
+}
+
+/// A file inside an archive (an empty one has no data stream), not a folder.
+fn is_archived_file(e: &sevenz_rust2::ArchiveEntry) -> bool {
+    !e.is_directory && !e.is_anti_item
 }
 
 fn open_archive(
@@ -270,7 +305,7 @@ fn archive_info(first: &Path, parts: &[PathBuf]) -> ArchiveInfo {
                 .archive()
                 .files
                 .iter()
-                .filter(|f| f.has_stream && !is_junk(&f.name))
+                .filter(|f| is_archived_file(f) && !is_junk(&f.name))
                 .count();
         }
         // Encrypted file names: the contents can't be listed without the password.
@@ -297,7 +332,7 @@ pub fn inspect(paths: &[String]) -> DropSummary {
             }
             Source::Dir(d) => {
                 s.folders += 1;
-                for f in walk_files(&d) {
+                for f in walk_files(&d).0 {
                     if !is_junk(&f.to_string_lossy()) {
                         s.files += 1
                     } else {
@@ -343,6 +378,8 @@ pub struct Report {
     pub job: u64,
     pub imported: usize,
     pub duplicates: usize,
+    /// Which files were there already (the first 50, by name).
+    pub duplicate_names: Vec<String>,
     /// Files the system made by itself, like Thumbs.db (listed by name, first 50).
     pub skipped: Vec<String>,
     pub skipped_count: usize,
@@ -350,6 +387,10 @@ pub struct Report {
     pub cancelled: bool,
     pub bytes: u64,
     pub seconds: f64,
+    /// New items the window can't show itself (HEIC, MOV…): a viewable copy of
+    /// each is made after the import (viewable.rs).
+    #[serde(skip)]
+    pub need_copy: Vec<i64>,
 }
 
 pub struct Job {
@@ -376,10 +417,15 @@ struct Ctx<'a> {
     progress: &'a mut dyn FnMut(&Progress),
     /// The vault's drive is full: the import stops (with one message).
     full: bool,
+    /// Folders deleted while this import was adding files to them (said once
+    /// for each): the rest of their files are left out.
+    gone: HashSet<i64>,
 }
 
 /// What an import says when the vault's drive fills up.
 const FULL_NAME: &str = "Drive full";
+/// Why a file wasn't recorded: its folder went to the trash meanwhile.
+const FOLDER_GONE: &str = "its folder was deleted";
 const FULL_WHY: &str = "The vault's drive is full, so the import stopped here. Free up some space there and import the rest again (files already added stay).";
 
 impl Ctx<'_> {
@@ -399,6 +445,27 @@ impl Ctx<'_> {
             return true;
         }
         false
+    }
+
+    /// Was this folder deleted (put in the trash) since the import began?
+    /// Files must not be added to it: they would be neither there nor in the trash.
+    fn folder_gone(&mut self, folder: Option<i64>) -> bool {
+        let Some(f) = folder else { return false };
+        if !self.gone.contains(&f) && library::folder_exists(&self.s.db(), f).unwrap_or(true) {
+            return false;
+        }
+        self.note_gone(f);
+        true
+    }
+
+    fn note_gone(&mut self, f: i64) {
+        if self.gone.insert(f) {
+            let name: Option<String> = self.s.db().query_row("SELECT name FROM folders WHERE id = ?", [f], |r| r.get(0)).ok();
+            self.report.failed.push((
+                name.unwrap_or_else(|| "Folder".into()),
+                "That folder was deleted while files were being added to it, so the rest of its files were left out.".into(),
+            ));
+        }
     }
 
     fn emit(&mut self, current: &str, force: bool) {
@@ -451,7 +518,8 @@ struct Tap<'a, R: Read> {
 impl<R: Read> Read for Tap<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.cancel.load(Ordering::SeqCst) || self.s.is_closed() {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+            // Not `Interrupted`: that means "try again", and io::copy would, for ever.
+            return Err(io::Error::other("cancelled"));
         }
         let n = self.inner.read(buf)?;
         if self.head.len() < HEAD_KEEP {
@@ -464,7 +532,8 @@ impl<R: Read> Read for Tap<'_, R> {
 }
 
 enum Added {
-    New,
+    /// The new item, if the window can't show it itself (it gets a viewable copy).
+    New(Option<i64>),
     Duplicate,
 }
 
@@ -489,7 +558,7 @@ fn add_one(
             .add_object(ObjectKind::Media, &mut tap)
             .map_err(|e| e.to_string())?
     };
-    if is_duplicate(ctx, folder, &written.sha256_hex) {
+    if is_duplicate(ctx, folder, name, &tap.head, &written.sha256_hex) {
         let _ = ctx.s.vault().delete_object(ObjectKind::Media, &id);
         return Ok(Added::Duplicate);
     }
@@ -499,16 +568,25 @@ fn add_one(
     })
 }
 
-/// The same file (same SHA-256) already in this folder?
-fn is_duplicate(ctx: &Ctx, folder: Option<i64>, sha256_hex: &str) -> bool {
+/// The same file (same SHA-256) already in this folder? For ordinary files
+/// and text, and for empty files, only with the same name too: a folder of
+/// documents can well hold the same one under two names, and both matter.
+fn is_duplicate(ctx: &Ctx, folder: Option<i64>, name: &str, head: &[u8], sha256_hex: &str) -> bool {
+    let by_name = head.is_empty() || matches!(kind_for(name, head), "file" | "text");
     ctx.s
         .db()
         .query_row(
-            "SELECT 1 FROM media WHERE sha256 = ?1 AND IFNULL(folder_id, 0) = IFNULL(?2, 0) AND deleted_at IS NULL",
-            params![sha256_hex, folder],
+            "SELECT 1 FROM media WHERE sha256 = ?1 AND IFNULL(folder_id, 0) = IFNULL(?2, 0) AND deleted_at IS NULL \
+             AND (?3 IS NULL OR original_name = ?3 COLLATE NOCASE)",
+            params![sha256_hex, folder, by_name.then(|| display_name(name))],
             |_| Ok(()),
         )
         .is_ok()
+}
+
+/// A file's own name, without folders before it.
+fn display_name(name: &str) -> String {
+    Path::new(name).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| name.to_string())
 }
 
 /// Record a stored file as a new item in `folder`.
@@ -523,17 +601,19 @@ fn insert_item(
 ) -> Result<Added, String> {
     let kind = kind_for(name, head);
     let db = ctx.s.db();
-    let display = Path::new(name)
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| name.to_string());
+    if let Some(f) = folder
+        && !library::folder_exists(&db, f)?
+    {
+        return Err(FOLDER_GONE.into());
+    }
+    let display = display_name(name);
     // Date taken: pictures carry it near the start; a video whose header is
     // at the end is looked at later by the background pass (NULL = not yet).
     let ext = ext_of(name);
     let taken: Option<i64> =
         match crate::meta::media_date::<std::io::Cursor<&[u8]>>(&ext, head, None) {
             Some(t) => Some(t),
-            None if matches!(ext.as_str(), "mp4" | "m4v") && head.len() >= HEAD_KEEP => None,
+            None if matches!(ext.as_str(), "mp4" | "m4v" | "mov") && head.len() >= HEAD_KEEP => None,
             None => Some(0),
         };
     db.execute(
@@ -542,15 +622,29 @@ fn insert_item(
         params![id.to_hex(), folder, kind, display, ext, written.plaintext_len as i64, written.sha256_hex, now_secs(), taken, mtime, first_thumb(kind)],
     )
     .map_err(|e| e.to_string())?;
+    let new = db.last_insert_rowid();
+    let cant_show = playable::window_cant_show(&ext, kind);
+    if cant_show {
+        // (It is recorded already: if this fails, thumbnails are only tried in vain.)
+        let _ = playable::mark_unshowable(&db, new);
+    }
     drop(db);
     ctx.s.mark_dirty();
-    Ok(Added::New)
+    Ok(Added::New(cant_show.then_some(new)))
 }
 
 fn record(ctx: &mut Ctx, name: &str, r: Result<Added, String>) {
     match r {
-        Ok(Added::New) => ctx.report.imported += 1,
-        Ok(Added::Duplicate) => ctx.report.duplicates += 1,
+        Ok(Added::New(copy)) => {
+            ctx.report.imported += 1;
+            ctx.report.need_copy.extend(copy);
+        }
+        Ok(Added::Duplicate) => {
+            ctx.report.duplicates += 1;
+            if ctx.report.duplicate_names.len() < 50 {
+                ctx.report.duplicate_names.push(name.to_string());
+            }
+        }
         Err(_) if ctx.stopped() => {}
         Err(e) if ctx.note_full(&e) => {}
         Err(e) => ctx.report.failed.push((name.to_string(), e)),
@@ -664,6 +758,8 @@ enum Prepared {
     Ready(vault_core::Encrypted, Vec<u8>),
     /// Too big for memory: streamed in when its turn comes.
     Big,
+    /// Not read at all: its folder is gone.
+    Skipped,
     Failed(String),
 }
 
@@ -685,11 +781,18 @@ fn commit(ctx: &mut Ctx, job: &FileJob, p: Prepared) {
     if let Some(src) = &job.source {
         ctx.source = src.clone();
     }
+    if ctx.folder_gone(job.folder) {
+        // Said once for the folder.
+        ctx.done += 1;
+        ctx.emit(&job.name, false);
+        return;
+    }
     let r = match p {
+        Prepared::Skipped => return, // (its folder is gone: above)
         Prepared::Failed(e) => Err(e),
         Prepared::Big => add_big(ctx, job),
         Prepared::Ready(enc, head) => {
-            if is_duplicate(ctx, job.folder, &enc.written().sha256_hex) {
+            if is_duplicate(ctx, job.folder, &job.name, &head, &enc.written().sha256_hex) {
                 // Never stored at all.
                 Ok(Added::Duplicate)
             } else {
@@ -703,6 +806,13 @@ fn commit(ctx: &mut Ctx, job: &FileJob, p: Prepared) {
             }
         }
     };
+    if let (Err(e), Some(f)) = (&r, job.folder)
+        && e == FOLDER_GONE
+    {
+        ctx.note_gone(f); // it went just now
+        ctx.done += 1;
+        return;
+    }
     record(ctx, &job.name, r);
 }
 
@@ -720,9 +830,9 @@ fn add_big(ctx: &mut Ctx, job: &FileJob) -> Result<Added, String> {
     if same_size {
         let counted = AtomicU64::new(0);
         let f = File::open(&job.path).map_err(|e| e.to_string())?;
-        let tap = Tap { inner: f, head: Vec::new(), bytes: &counted, cancel: ctx.cancel, s: ctx.s };
-        let (hash, _) = vault_core::stream::sha256_of(tap).map_err(|e| e.to_string())?;
-        if is_duplicate(ctx, job.folder, &hash) {
+        let mut tap = Tap { inner: f, head: Vec::new(), bytes: &counted, cancel: ctx.cancel, s: ctx.s };
+        let (hash, _) = vault_core::stream::sha256_of(&mut tap).map_err(|e| e.to_string())?;
+        if is_duplicate(ctx, job.folder, &job.name, &tap.head, &hash) {
             ctx.bytes.fetch_add(job.size, Ordering::Relaxed);
             return Ok(Added::Duplicate);
         }
@@ -761,7 +871,9 @@ fn import_files(ctx: &mut Ctx, jobs: Vec<FileJob>) {
             // Hand out more work while there is room.
             while sent < jobs.len() && sent - next < workers * 3 && (in_flight < in_flight_limit() || sent == next) {
                 let size = jobs[sent].size;
-                if pooled(size) {
+                if jobs[sent].folder.is_some_and(|f| ctx.gone.contains(&f)) {
+                    waiting.insert(sent, Prepared::Skipped);
+                } else if pooled(size) {
                     if job_tx.send((sent, jobs[sent].path.clone(), size)).is_err() {
                         break;
                     }
@@ -773,7 +885,7 @@ fn import_files(ctx: &mut Ctx, jobs: Vec<FileJob>) {
             }
             // Store whatever is next in line, else wait for a worker.
             if let Some(p) = waiting.remove(&next) {
-                if pooled(jobs[next].size) {
+                if pooled(jobs[next].size) && !matches!(p, Prepared::Skipped) {
                     in_flight -= jobs[next].size;
                 }
                 commit(ctx, &jobs[next], p);
@@ -807,7 +919,9 @@ fn import_dir(ctx: &mut Ctx, target: Option<i64>, dir: &Path) {
     ctx.s.mark_dirty();
     let mut cache = HashMap::new();
     let mut jobs = Vec::new();
-    for f in walk_files(dir) {
+    let (files, left_out) = walk_files(dir);
+    ctx.report.failed.extend(left_out);
+    for f in files {
         if ctx.stopped() {
             return;
         }
@@ -878,8 +992,12 @@ fn import_archive(
         if ctx.stopped() {
             return Ok(false);
         }
-        if entry.is_directory || !entry.has_stream {
+        // (Empty files have no data stream, but they are files.)
+        if !is_archived_file(entry) {
             return Ok(true);
+        }
+        if ctx.folder_gone(base) {
+            return Ok(false); // the rest has nowhere to go
         }
         let full = entry.name.replace('\\', "/");
         let mut segs: Vec<String> = full
@@ -904,12 +1022,24 @@ fn import_archive(
                 return Ok(true);
             }
         };
+        if ctx.folder_gone(folder) {
+            ctx.done += 1;
+            io::copy(rd, &mut io::sink())?;
+            return Ok(true);
+        }
         let mtime = if entry.has_last_modified_date {
             secs_of(entry.last_modified_date.into())
         } else {
             None
         };
         let r = add_one(ctx, folder, &name, rd, mtime);
+        if let (Err(e), Some(f)) = (&r, folder)
+            && e == FOLDER_GONE
+        {
+            ctx.note_gone(f);
+            ctx.done += 1;
+            return Ok(true);
+        }
         if let Err(e) = &r
             && !ctx.stopped()
         {
@@ -964,6 +1094,7 @@ pub fn run(
         last_save: Instant::now(),
         progress,
         full: false,
+        gone: HashSet::new(),
     };
     // Count first so the progress bar is honest (and see how much room it needs).
     let size_of = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
@@ -975,7 +1106,7 @@ pub fn run(
                 1
             }
             Source::Dir(d) => {
-                let files = walk_files(d);
+                let files = walk_files(d).0;
                 need += files.iter().filter(|f| !is_junk(&f.to_string_lossy())).map(|f| size_of(f)).sum::<u64>();
                 files.len()
             }
@@ -985,7 +1116,7 @@ pub fn run(
                 let i = archive_info(first, parts);
                 if i.needs_password && i.media == 0 {
                     open_archive(parts, job.password.as_deref())
-                        .map(|r| r.archive().files.iter().filter(|f| f.has_stream).count())
+                        .map(|r| r.archive().files.iter().filter(|f| is_archived_file(f)).count())
                         .unwrap_or(0)
                 } else {
                     i.media
@@ -1063,7 +1194,12 @@ pub fn add_bytes(
     name: &str,
     bytes: &[u8],
 ) -> Result<i64, String> {
-    add_bytes_as(s, folder, name, bytes, kind_for(name, bytes))
+    let kind = kind_for(name, bytes);
+    let id = add_bytes_as(s, folder, name, bytes, kind)?;
+    if playable::window_cant_show(&ext_of(name), kind) {
+        let _ = playable::mark_unshowable(&s.db(), id);
+    }
+    Ok(id)
 }
 
 /// `add_bytes` with the kind chosen by the caller (files received from the
@@ -1430,7 +1566,8 @@ mod tests {
         }
         w.set_content_methods(methods);
         for (name, data) in files {
-            w.push_archive_entry(ArchiveEntry::new_file(name), Some(*data))
+            // (An empty file has no data stream in a .7z.)
+            w.push_archive_entry(ArchiveEntry::new_file(name), (!data.is_empty()).then_some(*data))
                 .unwrap();
         }
         w.finish().unwrap();
@@ -1621,6 +1758,244 @@ mod tests {
         fs::remove_file(t.path().join("Clips.7z.001")).unwrap();
         let s2 = inspect(&[t.path().join("Clips.7z.003").display().to_string()]);
         assert_eq!(s2.unsupported, 1, "missing first part is reported");
+    }
+
+    /// Run `f` on a thread of its own; fail instead of waiting for ever.
+    fn within<T: Send + 'static>(secs: u64, f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(Duration::from_secs(secs)).expect("it never ended")
+    }
+
+    /// Endless data; Cancel is pressed while the second piece is read.
+    struct CancelsItself {
+        cancel: std::sync::Arc<AtomicBool>,
+        reads: usize,
+    }
+
+    impl Read for CancelsItself {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.reads += 1;
+            if self.reads == 2 {
+                self.cancel.store(true, Ordering::SeqCst);
+            }
+            buf.fill(7);
+            Ok(buf.len())
+        }
+    }
+
+    #[test]
+    fn cancel_in_the_middle_of_a_file_ends_every_way_of_reading_it() {
+        use std::sync::Arc;
+        for way in 0..4 {
+            let out = within(60, move || {
+                let t = tempfile::tempdir().unwrap();
+                let s = vault(t.path());
+                let cancel = Arc::new(AtomicBool::new(false));
+                let bytes = AtomicU64::new(0);
+                let mut tap = Tap { inner: CancelsItself { cancel: cancel.clone(), reads: 0 }, head: Vec::new(), bytes: &bytes, cancel: &cancel, s: &s };
+                let v = s.vault();
+                match way {
+                    0 => v.add_object(ObjectKind::Media, &mut tap).map(|_| ()).map_err(|e| e.to_string()),
+                    1 => v.encrypt_to_memory(ObjectKind::Media, &mut tap, 50 << 20).map(|_| ()).map_err(|e| e.to_string()),
+                    2 => vault_core::stream::sha256_of(&mut tap).map(|_| ()).map_err(|e| e.to_string()),
+                    _ => io::copy(&mut tap, &mut io::sink()).map(|_| ()).map_err(|e| e.to_string()),
+                }
+            });
+            assert!(out.is_err(), "way {way}");
+        }
+    }
+
+    /// 60 files in a folder: small ones and (for tests) big ones.
+    fn sixty(dir: &Path) -> String {
+        let src = dir.join("Many");
+        fs::create_dir_all(&src).unwrap();
+        for i in 0..60usize {
+            fs::write(src.join(format!("f{i:02}.jpg")), vec![i as u8 + 1; [2000, 60_000, 400_000][i % 3]]).unwrap();
+        }
+        src.display().to_string()
+    }
+
+    #[test]
+    fn cancel_from_the_progress_of_several_files() {
+        let (r, rows, stored) = within(120, || {
+            let t = tempfile::tempdir().unwrap();
+            let s = vault(t.path());
+            let cancel = AtomicBool::new(false);
+            let r = run(&s, &job(vec![sixty(t.path())], None), &cancel, &mut |p| {
+                if p.done == 3 {
+                    cancel.store(true, Ordering::SeqCst);
+                }
+                std::thread::sleep(crate::throttle::GAP); // so that every file is told
+            });
+            let rows: i64 = s.db().query_row("SELECT COUNT(*) FROM media", [], |r| r.get(0)).unwrap();
+            let stored = s.vault().list_objects(ObjectKind::Media).unwrap().len();
+            (r, rows, stored)
+        });
+        assert!(r.cancelled && r.failed.is_empty(), "{r:?}");
+        assert_eq!((r.imported, rows, stored), (3, 3, 3), "what was added stays, and nothing half done");
+    }
+
+    #[test]
+    fn locking_during_an_import_lets_go_of_the_vault() {
+        use std::sync::Arc;
+        within(120, || {
+            let t = tempfile::tempdir().unwrap();
+            let s = Arc::new(vault(t.path()));
+            let paths = vec![sixty(t.path())];
+            let (tx, rx) = std::sync::mpsc::channel();
+            let s2 = s.clone();
+            let import = std::thread::spawn(move || {
+                run(&s2, &job(paths, None), &AtomicBool::new(false), &mut |p| {
+                    if p.done == 3 {
+                        let _ = tx.send(());
+                    }
+                    std::thread::sleep(crate::throttle::GAP);
+                })
+            });
+            rx.recv().unwrap();
+            // As "Lock" does it: close, save, let go of the vault.
+            s.close();
+            s.save().unwrap();
+            s.release();
+            let r = import.join().unwrap();
+            assert!(r.cancelled && r.imported < 60, "{r:?}");
+            // It can be opened again at once, with what was added until then.
+            let again = session::unlock(&s.info().path, "long enough pw").unwrap();
+            let n: i64 = again.db().query_row("SELECT COUNT(*) FROM media", [], |r| r.get(0)).unwrap();
+            assert!((3..=r.imported as i64).contains(&n), "{n} of {}", r.imported);
+        });
+    }
+
+    #[test]
+    fn a_folder_deleted_during_an_import_gets_nothing_more() {
+        let t = tempfile::tempdir().unwrap();
+        let s = vault(t.path());
+        // From a folder on disk…
+        let r = run(&s, &job(vec![sixty(t.path())], None), &AtomicBool::new(false), &mut |p| {
+            if p.done == 2 {
+                let many = library::find_child(&s.db(), None, "Many").unwrap().unwrap();
+                library::trash_folder(&s.db(), many).unwrap();
+            }
+            if p.done < 4 {
+                std::thread::sleep(crate::throttle::GAP);
+            }
+        });
+        assert_eq!((r.imported, r.failed.len(), r.cancelled), (2, 1, false), "{r:?}");
+        assert!(r.failed[0].0 == "Many" && r.failed[0].1.contains("deleted"), "{:?}", r.failed);
+        let live = |s: &Session| -> i64 { s.db().query_row("SELECT COUNT(*) FROM media WHERE deleted_at IS NULL", [], |r| r.get(0)).unwrap() };
+        assert_eq!((live(&s), s.vault().list_objects(ObjectKind::Media).unwrap().len()), (0, 2));
+        // …from an archive (only one of its folders is deleted)…
+        let arc = t.path().join("Box.7z");
+        make_7z(&arc, None, false, &[("a/1.jpg", b"1"), ("a/2.jpg", b"2"), ("b/3.jpg", b"3"), ("a/4.jpg", b"4")]);
+        let r = run(&s, &job(vec![arc.display().to_string()], None), &AtomicBool::new(false), &mut |p| {
+            if p.done == 1 {
+                let b = library::find_child(&s.db(), None, "Box").unwrap().unwrap();
+                let a = library::find_child(&s.db(), Some(b), "a").unwrap().unwrap();
+                library::trash_folder(&s.db(), a).unwrap();
+            }
+            std::thread::sleep(crate::throttle::GAP);
+        });
+        assert_eq!((r.imported, r.failed.len()), (2, 1), "{r:?}");
+        assert_eq!(live(&s), 1);
+        // …and the trash can still be emptied.
+        library::empty_trash(&s.db()).unwrap();
+        assert_eq!(live(&s), 1);
+    }
+
+    #[test]
+    fn empty_files_and_files_with_the_same_contents_are_kept() {
+        let t = tempfile::tempdir().unwrap();
+        let s = vault(t.path());
+        let arc = t.path().join("Box.7z");
+        make_7z(&arc, None, false, &[("a.jpg", b"1"), ("empty.txt", b""), ("sub/also empty.log", b"")]);
+        assert_eq!(inspect(&[arc.display().to_string()]).archives[0].media, 3);
+        let mut last = None;
+        let r = run(&s, &job(vec![arc.display().to_string()], None), &AtomicBool::new(false), &mut |p| last = Some((p.done, p.total)));
+        assert_eq!((r.imported, r.failed.len(), last), (3, 0, Some((3, 3))), "{r:?}");
+        let b = library::find_child(&s.db(), None, "Box").unwrap().unwrap();
+        assert_eq!(names(&s, Some(b)), vec!["a.jpg", "empty.txt"]);
+
+        let src = t.path().join("Docs");
+        fs::create_dir_all(src.join("inner")).unwrap();
+        for (name, data) in [("Offer.docx", "same"), ("Offer final.docx", "same"), ("a.txt", ""), ("b.txt", ""), ("x.jpg", "pic"), ("y.jpg", "pic")] {
+            fs::write(src.join(name), data).unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&src, src.join("inner/back up")).unwrap();
+        let go = || run(&s, &job(vec![src.display().to_string()], None), &AtomicBool::new(false), &mut |_| {});
+        let r = go();
+        // Documents and empty files are told apart by name, pictures only by what is in them.
+        assert_eq!((r.imported, r.duplicates, r.duplicate_names.clone()), (5, 1, vec!["y.jpg".to_string()]), "{r:?}");
+        #[cfg(unix)]
+        assert!(r.failed.len() == 1 && r.failed[0].0.ends_with("back up") && r.failed[0].1.contains("link"), "{:?}", r.failed);
+        // Again: all there already.
+        let r = go();
+        assert_eq!((r.imported, r.duplicates), (0, 6));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cant_be_opened_is_told() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let s = vault(t.path());
+        let src = t.path().join("Src");
+        fs::create_dir_all(src.join("private")).unwrap();
+        fs::write(src.join("a.jpg"), b"a").unwrap();
+        fs::write(src.join("private/b.jpg"), b"b").unwrap();
+        fs::set_permissions(src.join("private"), fs::Permissions::from_mode(0o000)).unwrap();
+        let readable = fs::read_dir(src.join("private")).is_ok(); // (root reads everything)
+        let r = run(&s, &job(vec![src.display().to_string()], None), &AtomicBool::new(false), &mut |_| {});
+        fs::set_permissions(src.join("private"), fs::Permissions::from_mode(0o755)).unwrap();
+        if !readable {
+            assert_eq!((r.imported, r.failed.len()), (1, 1), "{r:?}");
+            assert!(r.failed[0].0.contains("private") && r.failed[0].1.contains("couldn't be opened"));
+        }
+    }
+
+    #[test]
+    fn files_the_window_cant_show_are_pictures_and_videos_waiting_for_a_copy() {
+        let t = tempfile::tempdir().unwrap();
+        let s = vault(t.path());
+        let src = t.path().join("Cam");
+        fs::create_dir_all(&src).unwrap();
+        let mut ts = vec![0u8; 188 * 5];
+        ts.iter_mut().step_by(188).for_each(|b| *b = 0x47);
+        let files: [(&str, &[u8]); 10] = [
+            ("a.HEIC", b"heic"), ("b.mov", b"mov"), ("c.mkv", b"mkv"), ("d.jfif", b"\xff\xd8\xff"), ("e.avif", b"avif"), ("f.bmp", b"BM"),
+            ("g.ts", &ts), ("h.ts", b"export {}"), ("i.zip", b"PK"), ("j.tiff", b"II*\0"),
+        ];
+        for (name, data) in files {
+            fs::write(src.join(name), data).unwrap();
+        }
+        let r = run(&s, &job(vec![src.display().to_string()], None), &AtomicBool::new(false), &mut |_| {});
+        assert_eq!((r.imported, r.failed.len()), (10, 0));
+        let rows: Vec<(i64, String, String, Option<String>)> = s
+            .db()
+            .prepare("SELECT id, original_name, kind, thumb_object_id FROM media ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let want = [
+            ("a.HEIC", "image", true), ("b.mov", "video", true), ("c.mkv", "video", true), ("d.jfif", "image", false), ("e.avif", "image", false),
+            ("f.bmp", "image", false), ("g.ts", "video", true), ("h.ts", "file", false), ("i.zip", "file", false), ("j.tiff", "image", true),
+        ];
+        for ((id, name, kind, thumb), w) in rows.iter().zip(want) {
+            assert_eq!((name.as_str(), kind.as_str(), r.need_copy.contains(id)), w);
+            // Those and plain files are left alone by background work; the rest gets a thumbnail.
+            assert_eq!(thumb.is_none(), !w.2 && kind != "file", "{name}");
+        }
+        assert_eq!(r.need_copy.len(), 5);
+        // What opens straight from a folder on the PC: only what the window shows itself.
+        for (ext, kind) in [("jfif", Some("image")), ("jpe", Some("image")), ("apng", Some("image")), ("avif", Some("image")), ("bmp", Some("image")),
+            ("mov", None), ("heic", None), ("tif", None), ("mkv", None)] {
+            assert_eq!(kind_by_ext(&format!("x.{ext}")), kind, "{ext}");
+        }
     }
 
     #[test]

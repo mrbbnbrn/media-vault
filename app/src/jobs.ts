@@ -9,7 +9,7 @@ import { useSyncExternalStore } from 'react';
 import {
   api, inTauri, onEvent,
   type AnimationDone, type ConvertDone, type DamageReport, type ExportDone, type ExportProgress, type ImportProgress,
-  type ImportReport, type ShareDone, type StorageDone, type StorageProgress, type VideoToolProgress,
+  type ImportReport, type ShareDone, type StorageDone, type StorageProgress, type VideoToolProgress, type ViewableDone, type ViewableProgress,
 } from './api';
 
 export interface Job {
@@ -304,6 +304,18 @@ export function listenForJobs() {
     endJob('convert', {
       failed: !!d.error,
       summary: d.error ? 'Conversion failed' : d.cancelled ? 'Conversion stopped' : `Conversion finished: ${many(d.converted, 'item')}`,
+    }),
+  );
+  // Viewable copies of MOV, HEIC… files, after an import or asked for in the menu.
+  onEvent<ViewableProgress>('viewable-progress', (p) =>
+    updateJob('viewable', { done: p.done, total: p.total, fraction: p.fraction }, {
+      label: 'Making viewable copies', unit: 'files', long: true, cancel: () => api.cancelTask('viewable').catch(() => {}), cancelLabel: 'Stop',
+    }),
+  );
+  onEvent<ViewableDone>('viewable-done', (d) =>
+    endJob('viewable', {
+      failed: !!d.error,
+      summary: d.error ? 'Viewable copies stopped' : `${d.cancelled ? 'Viewable copies stopped' : 'Viewable copies finished'}: ${many(d.made, 'copy', 'copies')}`,
     }),
   );
   onEvent<AnimationDone>('animation-done', (d) =>

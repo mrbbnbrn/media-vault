@@ -178,17 +178,8 @@ pub fn delete_folder_previews(s: &Session, folders: &[i64]) -> Result<(usize, us
             )
             .map_err(e)?;
         // Only files nothing else points to any more.
-        let mut gone = Vec::new();
-        for o in objects {
-            let used: i64 = db
-                .query_row("SELECT COUNT(*) FROM media WHERE preview_object_id = ?1 OR tiny_object_id = ?1", [&o], |r| r.get(0))
-                .map_err(e)?;
-            if used == 0
-                && let Ok(id) = ObjectId::from_hex(&o)
-            {
-                gone.push(id);
-            }
-        }
+        let unused = crate::library::unused_only(&db, crate::library::Orphans { media: Vec::new(), thumbs: objects })?;
+        let gone: Vec<ObjectId> = unused.thumbs.iter().filter_map(|o| ObjectId::from_hex(o).ok()).collect();
         (videos, gone)
     };
     if videos == 0 {

@@ -5,6 +5,12 @@ use std::time::Duration;
 
 /// A library error as the window shows it.
 pub fn sql_err(err: rusqlite::Error) -> String {
+    // SQLite calls this "database or disk is full", but it is held in memory: not the drive's fault.
+    if err.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull) {
+        return "Library error: the library has grown to its largest size (2 GB), so nothing can be added. \
+                Deleting face data (Settings, Storage) makes room."
+            .into();
+    }
     format!("Library error: {err}")
 }
 
@@ -70,10 +76,87 @@ pub fn conn_token(conn: &rusqlite::Connection) -> u64 {
 
 /// Identifies the library's contents as they are now: changes whenever
 /// anything is written through this connection (every insert, update and
-/// delete, including those made by triggers).
+/// delete, including those made by triggers), except for [`quietly`] made
+/// changes.
 pub fn conn_state(conn: &rusqlite::Connection) -> (u64, u64) {
     let token = conn_token(conn);
-    (token, conn.total_changes())
+    let quiet = QUIET.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(t, _)| *t == token).map_or(0, |(_, n)| *n);
+    (token, conn.total_changes().saturating_sub(quiet))
+}
+
+/// Per connection (`conn_token`): how many of its changes were quiet ones.
+static QUIET: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+/// Run a small write that can't change a folder card or anybody's face name
+/// (a view count, where a video was left off, a remembered view, a duel, a
+/// fingerprint): `conn_state` stays as it was, so the folder cards kept in
+/// memory stay good. Only for such writes: a change that does show on a
+/// folder card, made in here, would leave the old card on screen.
+pub fn quietly<T>(conn: &rusqlite::Connection, f: impl FnOnce(&rusqlite::Connection) -> T) -> T {
+    let token = conn_token(conn);
+    let before = conn.total_changes();
+    let out = f(conn);
+    let made = conn.total_changes().saturating_sub(before);
+    if made > 0 {
+        let mut q = QUIET.lock().unwrap_or_else(|e| e.into_inner());
+        match q.iter_mut().find(|(t, _)| *t == token) {
+            Some((_, n)) => *n += made,
+            None => {
+                // One library is open at a time (tests use a few more).
+                if q.len() >= 64 {
+                    q.remove(0);
+                }
+                q.push((token, made));
+            }
+        }
+    }
+    out
+}
+
+/// Several changes that happen together or not at all. Works inside another
+/// one too (SQLite's own BEGIN doesn't): then it is a savepoint of the outer
+/// one. Nothing stays unless `commit` is called.
+pub struct Step<'c> {
+    conn: &'c rusqlite::Connection,
+    inner: bool,
+    open: bool,
+}
+
+impl<'c> Step<'c> {
+    pub fn begin(conn: &'c rusqlite::Connection) -> rusqlite::Result<Self> {
+        let inner = !conn.is_autocommit();
+        conn.execute_batch(if inner { "SAVEPOINT mv_step" } else { "BEGIN" })?;
+        Ok(Step { conn, inner, open: true })
+    }
+
+    pub fn commit(mut self) -> rusqlite::Result<()> {
+        self.conn.execute_batch(if self.inner { "RELEASE mv_step" } else { "COMMIT" })?;
+        self.open = false;
+        Ok(())
+    }
+}
+
+impl std::ops::Deref for Step<'_> {
+    type Target = rusqlite::Connection;
+    fn deref(&self) -> &rusqlite::Connection {
+        self.conn
+    }
+}
+
+impl Drop for Step<'_> {
+    fn drop(&mut self) {
+        if self.open {
+            let _ = self.conn.execute_batch(if self.inner { "ROLLBACK TO mv_step; RELEASE mv_step" } else { "ROLLBACK" });
+        }
+    }
+}
+
+/// Run `f` as one [`Step`]: if it fails, everything it changed is undone.
+pub fn whole<T>(conn: &rusqlite::Connection, f: impl FnOnce(&rusqlite::Connection) -> Result<T, String>) -> Result<T, String> {
+    let step = Step::begin(conn).map_err(sql_err)?;
+    let out = f(&step)?;
+    step.commit().map_err(sql_err)?;
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -93,6 +176,62 @@ mod tests {
         // A temporary table never reaches the saved library.
         let names: i64 = a.query_row("SELECT COUNT(*) FROM main.sqlite_master WHERE name = 'mv_conn_token'", [], |r| r.get(0)).unwrap();
         assert_eq!(names, 0);
+    }
+
+    #[test]
+    fn quiet_changes_dont_count() {
+        let a = rusqlite::Connection::open_in_memory().unwrap();
+        a.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (1), (2)").unwrap();
+        let s = conn_state(&a);
+        let n = quietly(&a, |c| c.execute("UPDATE t SET x = x + 1", []).unwrap());
+        assert_eq!((n, conn_state(&a)), (2, s));
+        // A quiet change doesn't hide a later one, nor one of another library.
+        a.execute("INSERT INTO t VALUES (9)", []).unwrap();
+        let later = conn_state(&a);
+        assert_ne!(later, s);
+        let b = rusqlite::Connection::open_in_memory().unwrap();
+        b.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (1)").unwrap();
+        let sb = conn_state(&b);
+        quietly(&a, |c| c.execute("DELETE FROM t", []).unwrap());
+        assert_eq!((conn_state(&a), conn_state(&b)), (later, sb));
+        b.execute("DELETE FROM t", []).unwrap();
+        assert_ne!(conn_state(&b), sb);
+    }
+
+    #[test]
+    fn a_step_is_undone_as_a_whole_also_inside_another() {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE t(x)").unwrap();
+        let all = || -> Vec<i64> { c.prepare("SELECT x FROM t ORDER BY x").unwrap().query_map([], |r| r.get(0)).unwrap().flatten().collect() };
+        let add = |c: &rusqlite::Connection, x: i64| c.execute("INSERT INTO t VALUES (?)", [x]).unwrap();
+        // The last of several parts fails: the first ones go too.
+        let r: Result<(), String> = whole(&c, |c| {
+            whole(c, |c| Ok(add(c, 1)))?;
+            add(c, 2);
+            whole(c, |c| {
+                add(c, 3);
+                Err("no".into())
+            })
+        });
+        assert_eq!((r, all(), c.is_autocommit()), (Err("no".to_string()), vec![], true));
+        // An inner part that fails and is put up with: only that one goes.
+        whole(&c, |c| {
+            add(c, 1);
+            let _ = whole(c, |c| -> Result<(), String> {
+                add(c, 2);
+                Err("no".into())
+            });
+            whole(c, |c| Ok(add(c, 3)))?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!((all(), c.is_autocommit()), (vec![1, 3], true));
+        // Left without commit: undone.
+        {
+            let s = Step::begin(&c).unwrap();
+            add(&s, 4);
+        }
+        assert_eq!((all(), c.is_autocommit()), (vec![1, 3], true));
     }
 
     #[test]

@@ -33,6 +33,8 @@ pub const PICTURE_EXT: &[&str] = &["heic", "heif", "hif", "avif", "bmp", "tif", 
 /// Phone / camera video formats the window can't play: an MP4 copy is made.
 pub const VIDEO_EXT: &[&str] = &["mov", "mkv", "3gp", "3g2", "avi", "ts", "mts", "m2ts", "wmv", "flv", "mpg", "mpeg"];
 
+/// The "name" in a list of failures when the video tool itself is the trouble.
+pub const TOOL_FAILED: &str = "Playable copies";
 /// Shown once when there is no video tool (no copies can be made).
 pub const NO_TOOL: &str = "The video tool isn't installed, so no playable copies were made. The originals are kept.";
 
@@ -51,6 +53,14 @@ pub fn needs_copy(ext: &str, kind: &str) -> Option<Target> {
     } else {
         None
     }
+}
+
+/// The window can't show an item with this extension and kind itself (HEIC,
+/// TIFF, MOV, MKV…): files of these kinds added on the PC get a viewable copy
+/// too (viewable.rs). Shorter than `needs_copy`'s list: the web engine shows AVIF
+/// and BMP itself, so on the PC they are ordinary pictures.
+pub fn window_cant_show(ext: &str, kind: &str) -> bool {
+    needs_copy(ext, kind).is_some() && import::kind_by_ext(&format!("x.{}", clean_ext(ext))).is_none()
 }
 
 /// The kind a received file is stored as: what a normal import would use, or
@@ -171,8 +181,17 @@ fn carry_over(conn: &Connection, original: i64, copy: i64) -> rusqlite::Result<(
 ///
 /// Returns how many copies were made and what went wrong (name, why). No
 /// video tool: no copies and a single entry saying so.
-#[allow(dead_code)] // called by the receive code (transfer)
 pub fn make_copies(s: &Arc<Session>, items: &[i64], cancel: &AtomicBool) -> (usize, Vec<(String, String)>) {
+    let out = make_copies_with(s, items, cancel, &mut |_| {});
+    if !s.is_closed() && s.is_dirty() {
+        let _ = s.save();
+    }
+    out
+}
+
+/// [`make_copies`], telling how far it is (0…1). The caller sees to saving the
+/// library (the changes are marked): not after every single copy.
+pub fn make_copies_with(s: &Arc<Session>, items: &[i64], cancel: &AtomicBool, progress: &mut dyn FnMut(f64)) -> (usize, Vec<(String, String)>) {
     let stop = || cancel.load(Ordering::SeqCst) || s.is_closed();
     let mut failed = Vec::new();
     if stop() {
@@ -201,19 +220,20 @@ pub fn make_copies(s: &Arc<Session>, items: &[i64], cancel: &AtomicBool) -> (usi
         return (0, failed);
     }
     let Some(tool) = videotool::tool_path() else {
-        failed.push(("Playable copies".to_string(), NO_TOOL.to_string()));
+        failed.push((TOOL_FAILED.to_string(), NO_TOOL.to_string()));
         return (0, failed);
     };
     let mut made = 0;
-    for (id, name, target) in todo {
+    let total = todo.len() as f64;
+    for (k, (id, name, target)) in todo.into_iter().enumerate() {
         if stop() {
             break;
         }
         let req = ConvertRequest { ids: vec![id], target, replace: false };
-        let done = videotool::run_convert(s, &tool, &req, cancel, &mut |_| {});
+        let done = videotool::convert_unsaved(s, &tool, &req, cancel, &mut |p| progress((k as f64 + p.fraction) / total));
         if let Some(e) = done.error {
             // The tool itself couldn't start: the same for every item.
-            failed.push(("Playable copies".to_string(), e));
+            failed.push((TOOL_FAILED.to_string(), e));
             break;
         }
         if done.cancelled {
@@ -230,9 +250,6 @@ pub fn make_copies(s: &Arc<Session>, items: &[i64], cancel: &AtomicBool) -> (usi
                 Err(e) => failed.push((name, e.to_string())),
             }
         }
-    }
-    if !s.is_closed() && s.is_dirty() {
-        let _ = s.save();
     }
     (made, failed)
 }
