@@ -227,10 +227,13 @@ impl Walk {
             self.no(format!("{} is offered, and isn't in the pack files", Self::name(x)));
         }
         for x in &self.there {
-            if !now.contains(x) && !self.dead.contains(x) && !self.dying.contains(x) && !kept.contains(x) && !offered.contains(x) {
+            if !now.contains(x) && !self.dead.contains(x) && !self.dying.contains(x) && !offered.contains(x) {
                 if !newest && self.once_deleted.contains(x) {
                     // (Deleted for good when that library was saved: it can't know that a backup brought it back later.)
                     self.dead.insert(x.clone());
+                    continue;
+                }
+                if kept.contains(x) {
                     continue;
                 }
                 self.no(format!("{} has no item, nobody deleted it, and it isn't offered", Self::name(x)));
@@ -645,7 +648,7 @@ fn whatever_happens_nothing_is_lost_1() {
 
 #[test]
 fn whatever_happens_nothing_is_lost_2() {
-    walk(100..103, 250);
+    walk(103..106, 250);
 }
 
 #[test]
