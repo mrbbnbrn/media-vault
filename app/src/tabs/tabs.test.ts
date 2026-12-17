@@ -38,6 +38,21 @@ describe('navigation per tab', () => {
 });
 
 describe('opening and closing', () => {
+  it('leaves a search with its filters in one go; Forward goes through it again', () => {
+    const search = (tags: string[], more = {}) => ({ kind: 'search', tags, names: [], people: [], ...more }) as unknown as LibView;
+    const isSearch = (v: LibView) => v.kind === 'search';
+    let s = navigate(initialTabs(), f(1));
+    s = navigate(s, search(['sun']));
+    s = refine(s, search(['sun'], { filter: { kinds: ['gif'] } }));
+    s = goBack(s, isSearch)!;
+    expect(act(s)).toBe(1);
+    s = goForward(s)!;
+    expect(activeTab(s).view).toEqual(search(['sun']));
+    s = goForward(s)!;
+    expect(activeTab(s).view.filter).toEqual({ kinds: ['gif'] });
+    expect(goBack(navigate(initialTabs(search(['a'])), search(['b'])), isSearch)).toBeNull();
+  });
+
   it('background tabs line up after the opener, in order', () => {
     let s = openTab(initialTabs(), f(5)); // [home, 5*]
     s = activate(s, s.tabs[0].id); // [home*, 5]

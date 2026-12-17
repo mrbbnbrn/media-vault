@@ -80,10 +80,13 @@ export function replaceView(s: TabsState, view: LibView): TabsState {
   return patchActive(s, (t) => ({ ...t, view }));
 }
 
-export function goBack(s: TabsState): TabsState | null {
+/** One step back, or with `past` to the last page that isn't one of those (null: there is none). Forward goes through all of them again. */
+export function goBack(s: TabsState, past: (v: LibView) => boolean = () => false): TabsState | null {
   const t = activeTab(s);
-  if (!t.back.length) return null;
-  return patchActive(s, () => ({ ...t, view: t.back[t.back.length - 1], back: t.back.slice(0, -1), fwd: [...t.fwd, t.view] }));
+  let i = t.back.length - 1;
+  while (i >= 0 && past(t.back[i])) i--;
+  if (i < 0) return null;
+  return patchActive(s, () => ({ ...t, view: t.back[i], back: t.back.slice(0, i), fwd: [...t.fwd, t.view, ...t.back.slice(i + 1).reverse()] }));
 }
 
 export function goForward(s: TabsState): TabsState | null {

@@ -40,7 +40,8 @@ export interface LibraryTabs {
   replace: (v: LibView) => void;
   /** The same page with another filter. */
   refine: (v: LibView) => void;
-  back: () => boolean;
+  /** `past`: over all pages like that (Esc leaves a search with its filters in one go). */
+  back: (past?: (v: LibView) => boolean) => boolean;
   forward: () => boolean;
   open: (v: LibView, background?: boolean) => void;
   newTab: () => void;
@@ -152,8 +153,8 @@ export function useLibraryTabs(vault: string | null): LibraryTabs {
     replace: (v) => void update((s) => replaceView(s, v)),
     refine: (v) => void update((s) => refine(s, v)),
     // Back and Forward put back what was selected there too (as switching tabs does).
-    back: () => update((s) => {
-      const n = goBack(s);
+    back: (past) => update((s) => {
+      const n = goBack(s, past);
       if (n && n !== s) armSelectionRestore();
       return n;
     }),

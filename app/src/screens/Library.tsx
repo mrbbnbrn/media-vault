@@ -234,7 +234,7 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
   frozen?: boolean;
   /** Another screen (Settings, Multi-screen) is open: this one isn't drawn at all and does nothing, until it shows again. */
   covered?: boolean;
-  history: { back: () => boolean; forward: () => boolean; canBack: boolean; canForward: boolean };
+  history: { back: (past?: (v: LibView) => boolean) => boolean; forward: () => boolean; canBack: boolean; canForward: boolean };
   /** Scroll to and highlight this item (after coming back from the viewer, "show in folder"). */
   reveal: { id: number; n: number } | null;
   /** Tabs (tabs/TabHost): open a view in a new background tab. */
@@ -3288,7 +3288,8 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
           onOpenFolder={openFolder}
           onEscape={() => {
             if (view.kind === 'search') {
-              if (!history.back()) setView({ kind: 'folders' });
+              // (Out of the search, also when a filter made it several steps.)
+              if (!history.back((v) => v.kind === 'search')) setView({ kind: 'folders' });
             }
           }} />
         <nav className={`row topbar${topEdit ? ' editing' : ''}`} style={{ gap: 8 }}>
