@@ -1,0 +1,251 @@
+##### npm ci
+
+added 127 packages in 4s
+##### npm ci: ok in 3 s
+##### window build (tsc + vite)
+
+> media-vault-ui@0.1.0 build
+> tsc -b && vite build
+
+[36mvite v7.3.7 [32mbuilding client environment for production...[36m[39m
+transforming...
+rendering chunks...
+[33m[plugin vite:reporter] 
+(!) /home/runner/work/media-vault/media-vault/app/node_modules/@tauri-apps/api/window.js is dynamically imported by /home/runner/work/media-vault/media-vault/app/src/jobs.ts but also statically imported by /home/runner/work/media-vault/media-vault/app/node_modules/@tauri-apps/api/webview.js, /home/runner/work/media-vault/media-vault/app/src/components/TitleBar.tsx, /home/runner/work/media-vault/media-vault/app/src/fullscreen.ts, /home/runner/work/media-vault/media-vault/app/src/previewgate.ts, dynamic import will not move module into another chunk.
+[39m
+computing gzip size...
+[2mdist/[22m[32mindex.html                                                   [39m[1m[2m    0.40 kB[22m[1m[22m[2m │ gzip:   0.27 kB[22m
+[2mdist/[22m[2massets/[22m[32mdecodeworker-DFbCBALv.js                              [39m[1m[2m    0.73 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32meditworker-CVfZ_gpP.js                                [39m[1m[2m    2.32 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mibm-plex-mono-vietnamese-500-normal-C8zxqsMH.woff     [39m[1m[2m    5.62 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mibm-plex-mono-vietnamese-400-normal-DDuiU_S-.woff     [39m[1m[2m    5.62 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mibm-plex-mono-cyrillic-ext-500-normal-BIfNGwUT.woff   [39m[1m[2m    5.77 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mibm-plex-mono-cyrillic-ext-400-normal-DMdlQ8Kv.woff   [39m[1m[2m    5.82 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mibm-plex-mono-vietnamese-400-normal-BulugwFq.woff2    [39m[1m[2m    5.87 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mibm-plex-mono-vietnamese-500-normal-DZ4AoWbu.woff2    [39m[1m[2m    6.04 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mibm-plex-sans-vietnamese-400-normal-fK1oJ5dG.woff     [39m[1m[2m    6.39 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mibm-plex-sans-vietnamese-600-normal-DgdngZtN.woff     [39m[1m[2m    6.58 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mibm-plex-sans-vietnamese-500-normal-BEb3_waV.woff     [39m[1m[2m    6.59 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mlookworker-DaqdcgtP.js                                [39m[1m[2m    6.59 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mibm-plex-mono-cyrillic-ext-400-normal-xuaO2J-f.woff2  [39m[1m[2m    6.91 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mibm-plex-mono-cyrillic-ext-500-normal-BqneJy0T.woff2  [39m[1m[2m    6.97 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mibm-plex-mono-cyrillic-400-normal-CEL4l2ZJ.woff       [39m[1m[2m    7.20 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mibm-plex-mono-cyrillic-500-normal-Ael50iVv.woff       [39m[1m[2m    7.21 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mlayerworker-sLewk-Zh.js                               [39m[1m[2m    7.63 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mibm-plex-sans-vietnamese-400-normal-DG4YqDda.woff2    [39m[1m[2m    8.20 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mibm-plex-mono-cyrillic-400-normal-BSMlKf0J.woff2      [39m[1m[2m    8.36 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mibm-plex-sans-vietnamese-500-normal-e4dixQRQ.woff2    [39m[1m[2m    8.42 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mibm-plex-sans-vietnamese-600-normal-DpPYBSTl.woff2    [39m[1m[2m    8.46 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mibm-plex-mono-cyrillic-500-normal-Bq9vWWag.woff2      [39m[1m[2m    8.46 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mibm-plex-sans-greek-400-normal-D9ESIMu3.woff          [39m[1m[2m    8.76 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mibm-plex-sans-greek-500-normal-CuWXN6rf.woff          [39m[1m[2m    9.15 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mibm-plex-sans-greek-600-normal-D-CqTdkO.woff          [39m[1m[2m    9.22 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mibm-plex-sans-greek-400-normal-_efipK4i.woff2         [39m[1m[2m    9.94 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mibm-plex-sans-cyrillic-ext-400-normal-Dsrv2Tcn.woff   [39m[1m[2m   10.29 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mibm-plex-sans-greek-600-normal-DzTrcv_p.woff2         [39m[1m[2m   10.37 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mibm-plex-sans-greek-500-normal-JMMifIXV.woff2         [39m[1m[2m   10.38 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mibm-plex-sans-cyrillic-ext-500-normal-DB5PtV2g.woff   [39m[1m[2m   10.59 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mibm-plex-sans-cyrillic-ext-600-normal-Bz0x94Yp.woff   [39m[1m[2m   10.62 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mibm-plex-mono-latin-ext-400-normal-D3D2R8hC.woff      [39m[1m[2m   11.77 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mibm-plex-mono-latin-ext-500-normal-CZ70TYgx.woff      [39m[1m[2m   11.77 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mibm-plex-sans-cyrillic-ext-400-normal-g30qAdWV.woff2  [39m[1m[2m   12.15 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mibm-plex-sans-cyrillic-ext-600-normal-DUMzJB7m.woff2  [39m[1m[2m   12.30 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mibm-plex-sans-cyrillic-ext-500-normal-Cs5J6C77.woff2  [39m[1m[2m   12.31 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mibm-plex-mono-latin-400-normal-CvHOgSBP.woff          [39m[1m[2m   13.14 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mibm-plex-mono-latin-500-normal-CB9ihrfo.woff          [39m[1m[2m   13.16 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mibm-plex-mono-latin-ext-400-normal-BmRBH3aV.woff2     [39m[1m[2m   13.35 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mibm-plex-mono-latin-ext-500-normal-CAhNIIs5.woff2     [39m[1m[2m   13.43 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mibm-plex-sans-cyrillic-400-normal-BTotfTJu.woff       [39m[1m[2m   13.51 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mibm-plex-sans-cyrillic-500-normal-ByOcLdNv.woff       [39m[1m[2m   13.86 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mibm-plex-sans-cyrillic-600-normal-BGq0mW3O.woff       [39m[1m[2m   13.89 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mibm-plex-sans-latin-ext-400-normal-RBey6euL.woff      [39m[1m[2m   14.36 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mibm-plex-mono-latin-400-normal-DMJ8VG8y.woff2         [39m[1m[2m   14.71 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mibm-plex-sans-latin-ext-500-normal-D0aIdm-b.woff      [39m[1m[2m   14.74 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mibm-plex-sans-latin-ext-600-normal-DIrixKbi.woff      [39m[1m[2m   14.77 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mibm-plex-sans-cyrillic-400-normal-DZqxrq2p.woff2      [39m[1m[2m   14.80 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mvideo3dworker-CEnG2ESJ.js                             [39m[1m[2m   14.84 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mibm-plex-mono-latin-500-normal-DSY6xOcd.woff2         [39m[1m[2m   14.89 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mibm-plex-sans-cyrillic-500-normal-CocWQlwt.woff2      [39m[1m[2m   15.00 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mibm-plex-sans-cyrillic-600-normal-71GNu3SW.woff2      [39m[1m[2m   15.04 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mibm-plex-sans-latin-ext-400-normal-C5H60-Va.woff2     [39m[1m[2m   15.98 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mibm-plex-sans-latin-ext-600-normal-DOrvGEcy.woff2     [39m[1m[2m   16.45 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mibm-plex-sans-latin-ext-500-normal-DakdToA3.woff2     [39m[1m[2m   16.46 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mibm-plex-sans-latin-400-normal-CYLoc0-x.woff          [39m[1m[2m   22.10 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mibm-plex-sans-latin-400-normal-CDDApCn2.woff2         [39m[1m[2m   22.59 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mibm-plex-sans-latin-600-normal-Cu4Hd6ag.woff          [39m[1m[2m   23.88 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mibm-plex-sans-latin-500-normal-BgVn5rGT.woff          [39m[1m[2m   23.92 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mibm-plex-sans-latin-500-normal-6ng42L7E.woff2         [39m[1m[2m   24.18 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mibm-plex-sans-latin-600-normal-CuJfVYMP.woff2         [39m[1m[2m   24.25 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[32mpdf.worker.min-CjEcRF4W.mjs                           [39m[1m[2m1,264.34 kB[22m[1m[22m
+[2mdist/[22m[2massets/[22m[35mPrepare3D-Bz4p034y.css                                [39m[1m[2m    0.74 kB[22m[1m[22m[2m │ gzip:   0.37 kB[22m
+[2mdist/[22m[2massets/[22m[35mViewer-B5E0GWVO.css                                   [39m[1m[2m    2.77 kB[22m[1m[22m[2m │ gzip:   1.06 kB[22m
+[2mdist/[22m[2massets/[22m[35msidebarwidth-qnp_YmjV.css                             [39m[1m[2m    3.77 kB[22m[1m[22m[2m │ gzip:   1.21 kB[22m
+[2mdist/[22m[2massets/[22m[35mMuseum-OBMSd_x2.css                                   [39m[1m[2m    5.92 kB[22m[1m[22m[2m │ gzip:   1.68 kB[22m
+[2mdist/[22m[2massets/[22m[35mLibrary-BYrr-l4O.css                                  [39m[1m[2m    6.73 kB[22m[1m[22m[2m │ gzip:   2.16 kB[22m
+[2mdist/[22m[2massets/[22m[35mMultiScreen-DTwKTyo-.css                              [39m[1m[2m    8.43 kB[22m[1m[22m[2m │ gzip:   2.34 kB[22m
+[2mdist/[22m[2massets/[22m[35mRiver-C3Kct1Fk.css                                    [39m[1m[2m   10.39 kB[22m[1m[22m[2m │ gzip:   2.89 kB[22m
+[2mdist/[22m[2massets/[22m[35mindex-Bz9Tp4K6.css                                    [39m[1m[2m  126.85 kB[22m[1m[22m[2m │ gzip:  24.27 kB[22m
+[2mdist/[22m[2massets/[22m[36mFaceTile-BFAK-9zA.js                                  [39m[1m[2m    0.81 kB[22m[1m[22m[2m │ gzip:   0.51 kB[22m
+[2mdist/[22m[2massets/[22m[36mMinFace-sCjEBSgR.js                                   [39m[1m[2m    0.90 kB[22m[1m[22m[2m │ gzip:   0.54 kB[22m
+[2mdist/[22m[2massets/[22m[36mmockfacecrops-Dc86oXHb.js                             [39m[1m[2m    1.10 kB[22m[1m[22m[2m │ gzip:   0.70 kB[22m
+[2mdist/[22m[2massets/[22m[36mfacesort-eXmnT4Mr.js                                  [39m[1m[2m    1.32 kB[22m[1m[22m[2m │ gzip:   0.70 kB[22m
+[2mdist/[22m[2massets/[22m[36mContactSheet-DFnGRSZA.js                              [39m[1m[2m    1.85 kB[22m[1m[22m[2m │ gzip:   0.88 kB[22m
+[2mdist/[22m[2massets/[22m[36mFaceWall-DNq_QmAQ.js                                  [39m[1m[2m    1.92 kB[22m[1m[22m[2m │ gzip:   1.03 kB[22m
+[2mdist/[22m[2massets/[22m[36mindex-exTpgKwx.js                                     [39m[1m[2m    2.31 kB[22m[1m[22m[2m │ gzip:   0.85 kB[22m
+[2mdist/[22m[2massets/[22m[36mlookworker-DteRuoDp.js                                [39m[1m[2m    2.82 kB[22m[1m[22m[2m │ gzip:   1.38 kB[22m
+[2mdist/[22m[2massets/[22m[36mfacecrops-Dwju5sKq.js                                 [39m[1m[2m    2.96 kB[22m[1m[22m[2m │ gzip:   1.49 kB[22m
+[2mdist/[22m[2massets/[22m[36mmockgrid-a7tYsioL.js                                  [39m[1m[2m    3.45 kB[22m[1m[22m[2m │ gzip:   1.66 kB[22m
+[2mdist/[22m[2massets/[22m[36mMemories-CJsINPEb.js                                  [39m[1m[2m    3.47 kB[22m[1m[22m[2m │ gzip:   1.58 kB[22m
+[2mdist/[22m[2massets/[22m[36mUpscaleCompare-B_le0Fsw.js                            [39m[1m[2m    3.50 kB[22m[1m[22m[2m │ gzip:   1.48 kB[22m
+[2mdist/[22m[2massets/[22m[36mPerfPanel-yPv20Jht.js                                 [39m[1m[2m    3.66 kB[22m[1m[22m[2m │ gzip:   1.48 kB[22m
+[2mdist/[22m[2massets/[22m[36mStatsView-4SEbszb2.js                                 [39m[1m[2m    3.75 kB[22m[1m[22m[2m │ gzip:   1.25 kB[22m
+[2mdist/[22m[2massets/[22m[36mkeyframes-DvKY_kc2.js                                 [39m[1m[2m    4.16 kB[22m[1m[22m[2m │ gzip:   1.98 kB[22m
+[2mdist/[22m[2massets/[22m[36mLookAlikes-CxJnkliU.js                                [39m[1m[2m    4.18 kB[22m[1m[22m[2m │ gzip:   1.82 kB[22m
+[2mdist/[22m[2massets/[22m[36mTagManager-jhVMbpVM.js                                [39m[1m[2m    4.21 kB[22m[1m[22m[2m │ gzip:   1.76 kB[22m
+[2mdist/[22m[2massets/[22m[36mBestFaces-CIEBF-U6.js                                 [39m[1m[2m    4.41 kB[22m[1m[22m[2m │ gzip:   1.98 kB[22m
+[2mdist/[22m[2massets/[22m[36mWhyHere-CXb0EKTq.js                                   [39m[1m[2m    4.91 kB[22m[1m[22m[2m │ gzip:   1.83 kB[22m
+[2mdist/[22m[2massets/[22m[36mSpeedRound-B9RlW4AP.js                                [39m[1m[2m    5.12 kB[22m[1m[22m[2m │ gzip:   1.98 kB[22m
+[2mdist/[22m[2massets/[22m[36mVaultGrowth-DsI7M8U4.js                               [39m[1m[2m    5.62 kB[22m[1m[22m[2m │ gzip:   2.40 kB[22m
+[2mdist/[22m[2massets/[22m[36mDuel-D_a-yR9J.js                                      [39m[1m[2m    5.82 kB[22m[1m[22m[2m │ gzip:   2.35 kB[22m
+[2mdist/[22m[2massets/[22m[36mConvertDialog-BvmoGi_6.js                             [39m[1m[2m    5.85 kB[22m[1m[22m[2m │ gzip:   2.24 kB[22m
+[2mdist/[22m[2massets/[22m[36mmockfaces-BTz_gcTf.js                                 [39m[1m[2m    6.13 kB[22m[1m[22m[2m │ gzip:   2.76 kB[22m
+[2mdist/[22m[2massets/[22m[36mOrganizeDialogs-DrU4ZG5N.js                           [39m[1m[2m    6.66 kB[22m[1m[22m[2m │ gzip:   2.27 kB[22m
+[2mdist/[22m[2massets/[22m[36mlayers-BQU2P42h.js                                    [39m[1m[2m    6.69 kB[22m[1m[22m[2m │ gzip:   2.67 kB[22m
+[2mdist/[22m[2massets/[22m[36mRenameDialog-DMG1A3SR.js                              [39m[1m[2m    6.96 kB[22m[1m[22m[2m │ gzip:   2.42 kB[22m
+[2mdist/[22m[2massets/[22m[36mDelete3DData-B_5jG853.js                              [39m[1m[2m    7.03 kB[22m[1m[22m[2m │ gzip:   2.84 kB[22m
+[2mdist/[22m[2massets/[22m[36mAnimationDialog-4h0TG16b.js                           [39m[1m[2m    7.21 kB[22m[1m[22m[2m │ gzip:   2.86 kB[22m
+[2mdist/[22m[2massets/[22m[36mQuickSort-BbzQ1_yG.js                                 [39m[1m[2m    7.34 kB[22m[1m[22m[2m │ gzip:   3.03 kB[22m
+[2mdist/[22m[2massets/[22m[36mSlotMachine-BzY6tLoV.js                               [39m[1m[2m    9.09 kB[22m[1m[22m[2m │ gzip:   3.72 kB[22m
+[2mdist/[22m[2massets/[22m[36mFaceTimelapse-kgpIb8Nl.js                             [39m[1m[2m    9.80 kB[22m[1m[22m[2m │ gzip:   4.12 kB[22m
+[2mdist/[22m[2massets/[22m[36mselftest-D1t1bnZL.js                                  [39m[1m[2m    9.91 kB[22m[1m[22m[2m │ gzip:   3.92 kB[22m
+[2mdist/[22m[2massets/[22m[36mmockdemo-DLFhGWcq.js                                  [39m[1m[2m   12.18 kB[22m[1m[22m[2m │ gzip:   4.65 kB[22m
+[2mdist/[22m[2massets/[22m[36mclips-BcPD-Pzf.js                                     [39m[1m[2m   12.83 kB[22m[1m[22m[2m │ gzip:   5.65 kB[22m
+[2mdist/[22m[2massets/[22m[36msidebarwidth-DAdm1bkZ.js                              [39m[1m[2m   14.01 kB[22m[1m[22m[2m │ gzip:   4.48 kB[22m
+[2mdist/[22m[2massets/[22m[36mPeople-D5fWrC2p.js                                    [39m[1m[2m   19.92 kB[22m[1m[22m[2m │ gzip:   6.45 kB[22m
+[2mdist/[22m[2massets/[22m[36mapimock-B1TwKrhC.js                                   [39m[1m[2m   23.84 kB[22m[1m[22m[2m │ gzip:   8.35 kB[22m
+[2mdist/[22m[2massets/[22m[36mRiver-BwphEqCU.js                                     [39m[1m[2m   37.21 kB[22m[1m[22m[2m │ gzip:  13.52 kB[22m
+[2mdist/[22m[2massets/[22m[36mDepth3D-CnFoVC0g.js                                   [39m[1m[2m   41.41 kB[22m[1m[22m[2m │ gzip:  14.63 kB[22m
+[2mdist/[22m[2massets/[22m[36mSettings-BeqneHQu.js                                  [39m[1m[2m   54.74 kB[22m[1m[22m[2m │ gzip:  15.40 kB[22m
+[2mdist/[22m[2massets/[22m[36mPrepare3D-CC1_LesT.js                                 [39m[1m[2m   97.37 kB[22m[1m[22m[2m │ gzip:  33.68 kB[22m
+[2mdist/[22m[2massets/[22m[36mMultiScreen-CEWKPMEf.js                               [39m[1m[2m  103.20 kB[22m[1m[22m[2m │ gzip:  36.11 kB[22m
+[2mdist/[22m[2massets/[22m[36mViewer-Tz__6PwZ.js                                    [39m[1m[2m  216.35 kB[22m[1m[22m[2m │ gzip:  73.65 kB[22m
+[2mdist/[22m[2massets/[22m[36mLibrary-D9P98mre.js                                   [39m[1m[2m  216.80 kB[22m[1m[22m[2m │ gzip:  70.66 kB[22m
+[2mdist/[22m[2massets/[22m[36mindex-I3G2UOvl.js                                     [39m[1m[2m  420.44 kB[22m[1m[22m[2m │ gzip: 134.59 kB[22m
+[2mdist/[22m[2massets/[22m[36mpdf-CUWRgxuq.js                                       [39m[1m[2m  436.58 kB[22m[1m[22m[2m │ gzip: 130.94 kB[22m
+[2mdist/[22m[2massets/[22m[36mMuseum-BGR921GU.js                                    [39m[1m[33m  661.20 kB[39m[22m[2m │ gzip: 175.10 kB[22m
+[33m
+(!) Some chunks are larger than 500 kB after minification. Consider:
+- Using dynamic import() to code-split the application
+- Use build.rollupOptions.output.manualChunks to improve chunking: https://rollupjs.org/configuration-options/#output-manualchunks
+- Adjust chunk size limit for this warning via build.chunkSizeWarningLimit.[39m
+##### window build (tsc + vite): ok in 23 s
+##### window tests
+
+> media-vault-ui@0.1.0 test
+> vitest run
+
+
+[1m[46m RUN [49m[22m [36mv3.2.7 [39m[90m/home/runner/work/media-vault/media-vault/app[39m
+
+
+[2m Test Files [22m [1m[32m77 passed[39m[22m[90m (77)[39m
+[2m      Tests [22m [1m[32m644 passed[39m[22m[2m | [22m[33m4 skipped[39m[90m (648)[39m
+[2m   Start at [22m 04:01:22
+[2m   Duration [22m 15.29s[2m (transform 3.00s, setup 0ms, collect 6.64s, tests 11.04s, environment 39ms, prepare 9.49s)[22m
+
+##### window tests: ok in 15 s
+##### clippy
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 17.83s
+##### clippy: ok in 18 s
+##### rust tests
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 44.65s
+     Running unittests src/lib.rs (target/debug/deps/media_vault_app-3953ce3365e79af9)
+
+running 391 tests
+test analyse::tests::real_pass ... ignored
+test bench_tests::bench_encrypt_decrypt_and_import ... ignored
+test bench_tests::bench_library_unlock_folders_faces ... ignored
+test bench_tests::bench_save_unlock_and_requests ... ignored
+test depth::tests::real_depth ... ignored
+test faceid::tests::real_faces ... ignored
+test faces::tests::real_people ... ignored
+test import::seed::seed_demo_vault ... ignored
+test inpaint::tests::real_inpaint ... ignored
+test inpaint::tests::real_models_together ... ignored
+test picture::tests::webp_quality_corpus ... ignored
+test protocol::tests::grid_load ... ignored
+test protocol::tests::seek_latency ... ignored
+test subject::tests::real_subject ... ignored
+test beats_music_tests::music_in_many_styles_and_levels_gives_steady_beats has been running for over 60 seconds
+test upscale::tests::real_upscale ... ignored
+
+test result: ok. 376 passed; 0 failed; 15 ignored; 0 measured; 0 filtered out; finished in 89.73s
+
+     Running unittests src/main.rs (target/debug/deps/MediaVault-6961e8ff2cce4b0d)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/deps/vault_core-2f1c0235cf88eafd)
+
+running 23 tests
+test stream::tests::parallel_and_one_at_a_time_agree_both_ways has been running for over 60 seconds
+
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 66.20s
+
+     Running tests/incoming_tests.rs (target/debug/deps/incoming_tests-0c62619727202f76)
+
+running 3 tests
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.70s
+
+     Running tests/multipart_tests.rs (target/debug/deps/multipart_tests-ae11411dfe3be18f)
+
+running 2 tests
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/nopassword_tests.rs (target/debug/deps/nopassword_tests-0ffa3893aca2cf94)
+
+running 7 tests
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.29s
+
+     Running tests/pack_tests.rs (target/debug/deps/pack_tests-dadc807a5109f0a0)
+
+running 8 tests
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.08s
+
+     Running tests/plain_tests.rs (target/debug/deps/plain_tests-f25cf55bb4d795e7)
+
+running 3 tests
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.92s
+
+     Running tests/vault_tests.rs (target/debug/deps/vault_tests-e34de46050121cbe)
+
+running 29 tests
+
+test result: ok. 29 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.18s
+
+     Running unittests src/main.rs (target/debug/deps/vault_export-df5964482332a860)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests media_vault_app
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests vault_core
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+##### rust tests: ok in 224 s
