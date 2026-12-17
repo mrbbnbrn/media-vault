@@ -165,7 +165,10 @@ pub fn open_window(app: &tauri::AppHandle) -> tauri::Result<()> {
         let b = tauri::WebviewWindowBuilder::from_config(app, w)?;
         #[cfg(windows)]
         let b = match private_engine(app, w.additional_browser_args.as_deref().unwrap_or_default()) {
-            Ok(env) => b.with_environment(env),
+            Ok(env) => {
+                crate::diaglog::note("web engine: crash reports are off");
+                b.with_environment(env)
+            }
             Err(e) => {
                 crate::diaglog::note(&format!("web engine: couldn't switch its crash reports off ({e})"));
                 b
@@ -185,6 +188,7 @@ fn private_engine(app: &tauri::AppHandle, args: &str) -> Result<webview2_com::Mi
     use webview2_com::Microsoft::Web::WebView2::Win32::*;
     use webview2_com::{CoreWebView2EnvironmentOptions, CreateCoreWebView2EnvironmentCompletedHandler};
     use windows::Win32::Foundation::{E_POINTER, E_UNEXPECTED};
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
     use windows::Win32::Globalization::{GetUserDefaultUILanguage, LCIDToLocaleName, LOCALE_ALLOW_NEUTRAL_NAMES, MAX_LOCALE_NAME};
     use windows::core::{HSTRING, PCWSTR};
 
@@ -196,6 +200,8 @@ fn private_engine(app: &tauri::AppHandle, args: &str) -> Result<webview2_com::Mi
     // SAFETY: the calls wry itself makes to start the engine, on the window's thread;
     // the strings live until the call returns.
     unsafe {
+        // (Already done on this thread: fine too.)
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         options.set_additional_browser_arguments(args.to_string());
         options.set_is_custom_crash_reporting_enabled(true);
         let mut lang = [0u16; MAX_LOCALE_NAME as usize];
