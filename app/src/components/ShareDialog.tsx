@@ -9,6 +9,7 @@ import { formatBytes } from '../theme';
 import { plural } from '../undo';
 import { Modal } from './Dialogs';
 import { LockIcon } from './Icons';
+import { MadeButton } from './MadeButton';
 
 const MiB = 1024 * 1024;
 
@@ -146,6 +147,7 @@ export function ShareDialog(props: { ids: number[]; folders: number[]; what: str
             </>
           )}
           <div className="row" style={{ justifyContent: 'flex-end', gap: 8 }}>
+            {!done.error && !done.cancelled && done.parts.length > 0 && <MadeButton what="share" label="Show the file" big />}
             <button type="button" className="btn btn-primary" onClick={close}>Close</button>
           </div>
         </div>
@@ -239,6 +241,9 @@ export function ShareTaskCards() {
           <span style={{ fontSize: 13 }}>
             {t.shareDone.error ?? (t.shareDone.cancelled ? 'Nothing was saved.' : `${doneText(t.shareDone)} · ${fileName(t.shareDone.parts[0] ?? '')}${t.shareDone.parts.length > 1 ? ` (+${t.shareDone.parts.length - 1} more parts)` : ''}`)}
           </span>
+          {!t.shareDone.error && !t.shareDone.cancelled && t.shareDone.parts.length > 0 && (
+            <div className="row" style={{ marginTop: 8 }}><MadeButton what="share" label="Show the file" /></div>
+          )}
         </div>
       )}
     </>

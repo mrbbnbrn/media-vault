@@ -68,7 +68,8 @@ export function BestFramesDialog(props: {
   /** How the viewer shows it turned (frames are saved the same way round). */
   rot: Quarter;
   onClose: () => void;
-  onMessage: (text: string) => void;
+  /** `made`: the new pictures' numbers, to open them. */
+  onMessage: (text: string, made?: number[]) => void;
   /** Saved: Ctrl+Z in the viewer may undo it. */
   onSaved?: () => void;
 }) {
@@ -184,7 +185,7 @@ export function BestFramesDialog(props: {
       const what = ids.length === 1 ? 'a frame' : plural(ids.length, 'frame');
       savedNextTo(ids, `${what} from “${item.name}”`);
       props.onSaved?.();
-      props.onMessage(`Saved ${what} next to the video${already ? ` (${already} ${already === 1 ? 'was' : 'were'} there already)` : ''} · Ctrl+Z undoes it`);
+      props.onMessage(`Saved ${what} next to the video${already ? ` (${already} ${already === 1 ? 'was' : 'were'} there already)` : ''} · Ctrl+Z undoes it`, ids);
     } else if (already) props.onMessage('Those frames are already next to the video');
     props.onClose();
   };

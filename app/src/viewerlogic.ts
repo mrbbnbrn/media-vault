@@ -135,3 +135,17 @@ export const SPEED_MAX = 3;
 export function clampSpeed(s: number): number {
   return Math.round(Math.min(SPEED_MAX, Math.max(SPEED_MIN, s)) * 100) / 100;
 }
+
+// ---- "Open it" ----------------------------------------------------------------------------------------
+
+/** A list with things made from it put in, each right after the one it was made from (or at the end). */
+export function withMade<T extends { key: string }>(items: T[], made: readonly { item: T; after: string }[]): T[] {
+  if (!made.length) return items;
+  const out = [...items];
+  for (const m of made) {
+    if (out.some((x) => x.key === m.item.key)) continue;
+    const i = out.findIndex((x) => x.key === m.after);
+    out.splice(i < 0 ? out.length : i + 1, 0, m.item);
+  }
+  return out;
+}

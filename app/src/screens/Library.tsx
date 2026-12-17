@@ -81,7 +81,7 @@ import { onVaultClosed } from '../vaultclosed';
 import { sorted, type Order } from '../playlist';
 import { saveAppConfig, setFaceBoxes, useFaceBoxes, useViewerPrefs } from '../prefs';
 import { formatBytes } from '../theme';
-import { arrivedIds, setArrivedHost } from '../arrived';
+import { arrivedIds, setArrivedHost, showAction } from '../arrived';
 import { dropFolderTag } from '../tagactions';
 import { toFolder } from '../words';
 import { clearRedo, clearUndo, isRedoKey, plural, pushUndo, redoLast, redoText, undoLast, useRedoTop, useUndoTop, type Did } from '../undo';
@@ -1390,11 +1390,11 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
     };
     const c = onEvent<ConvertDone>('convert-done', (d) => {
       if (d.created.length || d.replaced) arrived();
-      if (!resultShows('convert')) say(...convertText(d));
+      if (!resultShows('convert')) say(...convertText(d), showAction(d.created));
     });
     const an = onEvent<AnimationDone>('animation-done', (d) => {
       if (d.id != null) arrived();
-      if (!resultShows('animation')) say(...animationText(d));
+      if (!resultShows('animation')) say(...animationText(d), showAction(d.id != null ? [d.id] : []));
     });
     // Items that arrived from the phone are in the library now: the same as an import finishing.
     const offPhone = onTransferArrived(() => {

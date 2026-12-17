@@ -4,6 +4,7 @@
 
 import { errText } from '../text';
 import { useEffect, useRef, useState } from 'react';
+import { showMade } from '../arrived';
 import { api, onEvent, type ConvertDone, type ConvertTarget, type Item, type VideoToolInfo, type VideoToolProgress } from '../api';
 import { showsResult } from '../toolresults';
 import { plural } from '../undo';
@@ -133,6 +134,7 @@ export function ConvertDialog(props: {
           )}
         </div>
         <div className="row" style={{ justifyContent: 'flex-end' }}>
+          {done.created.length > 0 && <button type="button" className="btn" onClick={() => { props.onClose(); void showMade(done.created); }}>Show {done.created.length === 1 ? 'it' : 'them'}</button>}
           <button type="button" className="btn btn-primary" onClick={props.onClose}>Done</button>
         </div>
       </Modal>

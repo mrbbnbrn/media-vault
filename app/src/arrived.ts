@@ -1,7 +1,10 @@
 // What an import or the phone just brought in, and what its message offers for it:
 // "Show them" (a page with exactly those), "Tag them", "Quick sort".
 
-import { openLibraryView } from './folderlink';
+import { api } from './api';
+import { openFolder, openLibraryView } from './folderlink';
+import { say, type MessageAction } from './messages';
+import { errText } from './text';
 import { onVaultClosed } from './vaultclosed';
 
 /** The last few lots, by number (this unlock only: a page of them isn't kept with the tabs). */
@@ -29,6 +32,17 @@ export function setArrivedHost(h: Host | null) {
 export function showArrived(ids: number[]) {
   openLibraryView({ kind: 'arrived', lot: keepArrived(ids) });
 }
+/** Something the app just made: one is shown in its folder, several on a page of their own. */
+export async function showMade(ids: number[]) {
+  try {
+    const [one, ...more] = await api.itemsByIds(ids);
+    if (!one) say('It isn’t there any more.');
+    else if (more.length) showArrived(ids);
+    else openFolder(one.folderId, one.id);
+  } catch (e) {
+    say(errText(e), 'problem');
+  }
+}
 export function tagArrived(ids: number[]) {
   host?.tag(ids);
 }
@@ -37,5 +51,8 @@ export function sortArrived(ids: number[]) {
   openLibraryView(null);
   host?.sort(ids);
 }
+
+/** "Show" on a message about things just made (nothing made: no button). */
+export const showAction = (ids: number[]): MessageAction | undefined => (ids.length ? { label: 'Show', run: () => void showMade(ids) } : undefined);
 
 onVaultClosed(() => lots.clear());

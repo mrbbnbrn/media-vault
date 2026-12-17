@@ -3,7 +3,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { $, $$, button, calls, click, closeLibrary, folder, goToSoon, heading, inFolder, item, mockEmit, openLibrary, tiles, until, viewNow, world } from '../testing/libraryworld';
 import { event } from '../testing/fakepage';
-import { setViewOpener } from '../folderlink';
+import { setFolderOpener, setViewOpener } from '../folderlink';
 import { listenForTransfer } from '../transfer';
 import { rememberPlace } from '../viewmemory';
 import { cleanView } from '../tabs/tabs';
@@ -86,6 +86,28 @@ describe('after an import', () => {
     }
     expect(calls('ui_set').filter(([, a]) => a.key === 'last')).toEqual([]);
     expect(cleanView({ kind: 'arrived', lot: 1 })).toBeNull();
+  });
+});
+
+describe('made by the app', () => {
+  it('converting: “Show” opens the folder of the new one, or a page with all of them', async () => {
+    const opened: unknown[] = [];
+    setFolderOpener((id, one) => opened.push([id, one]));
+    await openLibrary({ kind: 'folders' });
+    const show = () => $$('.msg button').find((b) => b.textContent === 'Show');
+    const converted = { error: null, cancelled: false, failed: [], replaced: 0 };
+    mockEmit('convert-done', { ...converted, converted: 1, created: [21] });
+    await until(show);
+    await click(show());
+    await until(() => opened.length);
+    expect(opened).toEqual([[2, 21]]);
+    mockEmit('convert-done', { ...converted, converted: 2, created: [12, 21] });
+    await until(show);
+    await click(show());
+    await until(() => heading() === 'Just added' && tiles().length === 2);
+    mockEmit('convert-done', { ...converted, converted: 0, created: [] });
+    await until(() => $$('.msg-text').some((e) => e.textContent.includes('nothing was converted')));
+    expect(show()).toBeUndefined();
   });
 });
 
