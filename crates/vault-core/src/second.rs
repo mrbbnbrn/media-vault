@@ -360,9 +360,8 @@ fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 /// The header of a library file (hex): every save makes a new one. None: there is no such file.
 fn library_id(path: &Path) -> Option<String> {
-    let mut f = File::open(path).ok()?;
     let mut head = Vec::new();
-    f.by_ref().take(HEADER_LEN).read_to_end(&mut head).ok()?;
+    File::open(path).ok()?.take(HEADER_LEN).read_to_end(&mut head).ok()?;
     Some(hex::encode(head))
 }
 
