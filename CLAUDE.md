@@ -37,8 +37,13 @@ see "Sharing and networking" below before changing anything in it.
   ```
   In cloud sessions GitHub's GraphQL is blocked, so `gh release list` fails: use `gh api` (REST) as above. Failing Rust
   tests on CI show as annotations: `gh api repos/mrbbnbrn/media-vault/check-runs/<job id>/annotations`.
-- **Then tell the user** the build number. They update by downloading `MediaVault-app-windows.zip` from that release,
-  closing the app and unzipping it over their MediaVault folder.
+- **Then tell the user** the build number. They update by downloading `MediaVault-app-windows.zip` from that release and
+  picking it in Settings > About > Install an update… (builds before that button: close the app, unzip it over their
+  MediaVault folder). A new file next to MediaVault.exe has to be in `TOP_FILES` (`update.rs`) **one release before** it is
+  packed, or the older version refuses the zip.
+- **Work branches:** a push to `wip/<name>` runs `.github/workflows/check.yml` (compile, clippy, all tests; no release) and
+  sends its log back as the branch `ci/<name>-linux` / `-windows`. `bash tools/ci.sh [linux|windows]` pushes, waits and
+  prints it: git is enough (no `gh`, no Rust on the PC). Delete `wip/*` and `ci/*` when the work is in `main`.
 
 ---
 
@@ -96,6 +101,8 @@ crates/vault-core/       the vault: crypto, packs, encrypted objects, SQLite sch
   src/crypto.rs          AES-GCM seal/open, key wrapping, HKDF
   src/vault.rs           create/open/unlock a vault, add/read/delete objects
   src/pack.rs            ~1 GiB pack files holding many encrypted objects
+  src/known.rs           which pack files the library has seen (an older library never costs files)
+  src/incoming.rs        big files that arrive slowly: sealed in incoming/<id>.part, then into a pack in one go
   src/stream.rs          chunked (1 MiB) streaming encryption, random-access reading
   src/db.rs              library schema (SCHEMA_VERSION = 21) and in-place upgrades
   src/export.rs          list and export items (used by vault-export)
@@ -103,6 +110,8 @@ crates/vault-core/       the vault: crypto, packs, encrypted objects, SQLite sch
   examples/make_demo_vault.rs   makes a test vault (used by CI)
 crates/vault-export/     vault-export.exe: info / verify / export / dump-db without the app
 tools/reference_decrypt.py   independent Python decrypter written only from FORMAT.md (CI compares it)
+tools/ci.sh                  check a wip/ branch on GitHub and print the log
+tools/update-selftest.ps1    CI: the real app installs its own zip while it runs
 docs/transfer-protocol.md    MVTP/1 r2, the phone protocol (shared with the phone apps)
 docs/mvtp_ref.py             Python reference that regenerates and checks the protocol test vectors
 packaging/README.txt     the readme shipped next to MediaVault.exe
@@ -116,6 +125,10 @@ app/src-tauri/           Rust backend (crate media-vault-app, binary MediaVault)
   src/main.rs            entry point (mimalloc)
   src/lib.rs             setup, generate_handler! (every command), unlock/lock plumbing
   src/session.rs         the open vault: Session (db, vault, save, is_closed)
+  src/closing.rs         locking and closing: hide first, then save; what couldn't be saved is told
+  src/dbguard.rs         the library's lock: who holds it long goes into diagnostics.log
+  src/strays.rs          originals no item points to ("Recovered"), what an older library needs
+  src/headercopy.rs      a copy of each vault's header in the settings folder
   src/cmd_vault.rs       create/unlock/lock/recover/password commands
   src/cmd_library.rs     folders, items, tags, moves, trash
   src/cmd_media.rs       viewer-side commands (rotate, saves, conversions)
@@ -124,10 +137,13 @@ app/src-tauri/           Rust backend (crate media-vault-app, binary MediaVault)
   src/import.rs          importing files/folders/archives; supported extension lists
   src/protocol.rs        vault:// and local:// URL schemes: decrypted media streamed to the window, Range support
   src/config.rs          app settings (config.json), cleaned on load
+  src/update.rs, update/ installing a downloaded zip (app or packs), going back to the version before
+  src/viewable.rs        viewable JPG/MP4 copies of MOV, HEIC… added on the PC
+  src/util.rs            Step / whole (several changes or none), quietly (a write no list depends on)
   src/storage.rs         reclaiming space, compaction, storage reports
   src/videotool.rs       ffmpeg runs (input from the in-app server, output to stdout)
-  src/faces*.rs, faceid*.rs   face detection and recognition
-  src/depth.rs, subject.rs, inpaint.rs, upscale*.rs   ONNX models; gpuroom.rs shares the graphics card
+  src/faces*.rs, faceid*.rs   face detection and recognition; facescan.rs = what was asked to be scanned, progress, the end
+  src/depth.rs, subject.rs, inpaint.rs, upscale*.rs   ONNX models; gpuroom.rs + cardturn.rs share the graphics card
   src/derived.rs         saved depth maps, outlines, plates, videos' prepared 3D ("track") (encrypted)
   src/video3d.rs         prepared 3D for videos: ffmpeg decodes frames (+ exact times) for the window
   src/encryption.rs, plainfiles.rs   turning encryption on/off; vaults without encryption
@@ -159,6 +175,10 @@ app/src/                 React window
   track3d.ts, trackformat.ts   prepared 3D: saved format, finding it, TrackPlayer (frame-exact decoding)
   components/Prepare3D.tsx     "Prepare 3D" dialog + Settings → AI & 3D → Videos and GIFs
   (plan and as-built notes: docs/video-3d-plan.md)
+  vaultclosed.ts         onVaultClosed(fn): every cache that remembers something about the vault joins it
+  locking.ts             lockVault() (never api.lock() directly), what couldn't be saved
+  ml/facescan.ts, facesaid.ts, facesort.ts   asking for a face scan, its progress and offers
+  testing/, *.test.tsx   the real library screen and player in a pretend page
   messages.ts, text.ts, components/Dialogs.tsx, keylayers.ts, calm.ts, bgpace.ts, jobs.ts   shared helpers
   styles.css + styles/*.css   theme variables and styles
 ```
@@ -177,8 +197,8 @@ If the pinned toolchain can't be downloaded and the installed `stable` is 1.97.0
 **Checks before every commit** (all must pass)
 ```bash
 cd app && npx tsc --noEmit -p .                   # clean
-cd app && npx vitest run                          # ~586 window tests
-cd app/src-tauri && cargo test -q --lib           # ~340 backend tests; first build 10+ minutes
+cd app && npx vitest run                          # ~830 window tests (the whole-screen ones are tried again when the PC is busy)
+cd app/src-tauri && cargo test -q --lib           # ~500 backend tests; first build 10+ minutes
 cd app/src-tauri && cargo clippy -q --lib --tests # clean (CI uses -D warnings on the whole workspace)
 cargo test -q -p vault-core                       # from the repo root
 ```
@@ -219,7 +239,8 @@ draft until the Linux and Windows tests pass.
 ```
 vault.json, vault.json.bak   header: format, version, vault_id, kdf settings, wrapped master key slots
 meta.db.enc                  the SQLite library, encrypted as one object
-meta-backups/                up to 5 older library copies
+meta-backups/                older library copies by age (the newest few, one per day, one per week; up to 14)
+incoming/<id>.part           only while a big file arrives from the phone (encrypted); leftovers are removed
 packs/media-NNNNNN.pack      encrypted media (~1 GiB each; magic MVPK, entries MVPE)
 packs/thumbs-NNNNNN.pack     encrypted thumbnails, previews, derived data
 Files/                       only in a vault without encryption (version 4): ordinary files
@@ -310,8 +331,13 @@ Everything here follows `docs/transfer-protocol.md` (MVTP/1 r2). Summary:
 10. **UI:** dark only, teal accent `#2ec4b6`; plain, friendly English without jargon; messages through
     `say(text, 'note'|'done'|'problem')`; overlays use `useLayer` and check `layer.mine()`; long jobs show in the jobs
     ring, can be stopped and stop on lock; background refreshes go through `calm.ts`.
-11. **Removed on purpose, don't bring back:** smart search, Living subject, A light that stays put, Out of the frame.
-12. **Shell:** stop processes by exact pid (never `pkill -f` / `pgrep -f`); no `git reset --hard`; don't mass-reformat.
+11. **Removed on purpose, don't bring back:** smart search, Living subject, A light that stays put, Out of the frame, More
+    layers, Depth light.
+12. **Keys:** F = favourite everywhere, F11 = full screen. Text fields have `autoComplete="off"` (`textfields.test.ts`), and no
+    key typed into a field is ever logged.
+13. **The library:** small notes nothing depends on use `note_db` / `util::quietly`; background work never waits for the
+    graphics card or the library while locking (`try_db`).
+14. **Shell:** stop processes by exact pid (never `pkill -f` / `pgrep -f`); no `git reset --hard`; don't mass-reformat.
 
 ## 8. Notes, state and how to record changes
 
@@ -332,6 +358,23 @@ How to record changes:
   build only after "go" (small bug fixes right away); ask questions directly; push once per finished batch.
 
 ### Recent changes
+- 2026-12-17 (Claude Code on the user's PC; the user: "work on all of them"): **the big review, round 1** (a read-only review of
+  the whole app found 130 points; nine builders, three independent reviewers, then this release). What was built, by area
+  (as-built notes: `docs/review-2026-12.md`):
+  - **Faces:** "Scan for faces" always starts, puts what was asked first, shows one progress line and a result, survives
+    restarts and broken pictures; the models really run on the graphics card (640 x 640, one face at a time); sorting by
+    faces is one query; merging person folders merges the people; new setting Always / Only when I'm away / Paused.
+  - **Safety:** an older library never costs files; backups by age; a failed save is shown and told at the next start; the
+    panic key hides first; imports stop at once; video rotation changes the matrix in place; typed names aren't kept by
+    the web engine.
+  - **Speed:** indexes and one-pass clean-up for deletes, view notes no longer save the library, the window redraws only
+    what changed and the library stays alive under Settings and Multi-screen.
+  - **Viewer:** F / F11, zoom by double-click and drag, 1 = real pixels, speeds 0.25–3, volume keys, sharp resizing.
+  - **3D:** stills keep their full sharpness with Layered 3D; preparing overlaps its steps, honest times, half-precision
+    models (`-fp16` packs), one shared runtime pack (`tools\runtime`).
+  - **Phone:** big files no longer break off, Stop ends a batch, "Send to phone" waits for the phone (no wire change).
+  - **Updates:** Settings > About > Install an update…; build number in Settings and in the log.
+  - Not tried in the real app by the builders; seen in the browser demo: library, viewer, river, museum, 3D stills.
 - 2026-12-03 (Claude Code on the user's PC, asked by the user): **lock file renamed `.lock` -> `vault.lock`**
   (OneDrive refuses files named `.lock`; two vaults in the user's OneDrive showed "can't sync"). `vault-core`
   `LOCK_FILE` = `vault.lock`, `OLD_LOCK_FILE` = `.lock` still honoured: opening for writing refuses when an older
