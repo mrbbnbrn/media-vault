@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { clipBox, drawnRect, invert } from './flip';
-import { clampSpeed, facesAt, kenBurnsPath, nearestFrame, pairKey, pickPair, resumeStart, resumeValue } from './viewerlogic';
+import { clampSpeed, facesAt, kenBurnsPath, nearestFrame, pairKey, pickPair, resumeStart, resumeValue, speedKey, volumeStep } from './viewerlogic';
+import { normalize, SPEEDS, stepSpeed } from './presets';
 import { frameTimes } from './previews';
 
 describe('continue watching', () => {
@@ -96,5 +97,41 @@ describe('duel pairs', () => {
     expect(clampSpeed(0.1)).toBe(0.5);
     expect(clampSpeed(9)).toBe(3);
     expect(clampSpeed(1.25)).toBe(1.25);
+  });
+});
+
+describe('speed and volume keys', () => {
+  it('the speed goes one step at a time and stops at the ends', () => {
+    expect(stepSpeed(1, 1)).toBe(1.25);
+    expect(stepSpeed(1, -1)).toBe(0.75);
+    expect(stepSpeed(3, 1)).toBe(3);
+    expect(stepSpeed(0.25, -1)).toBe(0.25);
+    let s = 0.25;
+    for (let i = 0; i < 20; i++) s = stepSpeed(s, 1);
+    expect(s).toBe(3);
+    // Old saves keep theirs; anything else is normal speed.
+    for (const x of [0.5, 1, 2, ...SPEEDS]) expect(normalize({ speed: x }).speed).toBe(x);
+    expect(normalize({ speed: 7 }).speed).toBe(1);
+  });
+
+  it('[ and ] work with AltGr, and so do the keys at their place', () => {
+    const k = (o: object) => ({ key: '', code: '', ctrlKey: false, altKey: false, metaKey: false, shiftKey: false, ...o });
+    expect(speedKey(k({ key: '[', code: 'BracketLeft' }))).toBe(-1);
+    expect(speedKey(k({ key: ']', code: 'Digit9', ctrlKey: true, altKey: true }))).toBe(1);
+    expect(speedKey(k({ key: 'ü', code: 'BracketRight' }))).toBe(1);
+    expect(speedKey(k({ key: 'ü', code: 'BracketRight', ctrlKey: true }))).toBeNull();
+    expect(speedKey(k({ key: 'a', code: 'KeyA' }))).toBeNull();
+  });
+
+  it('the volume moves in steps of 5 % and lands on them', () => {
+    expect(volumeStep(0.5, 1)).toBe(0.55);
+    expect(volumeStep(0.5, -1)).toBe(0.45);
+    expect(volumeStep(0.52, 1)).toBe(0.55);
+    expect(volumeStep(0.52, -1)).toBe(0.5);
+    expect(volumeStep(1, 1)).toBe(1);
+    expect(volumeStep(0.03, -1)).toBe(0);
+    let v = 0;
+    for (let i = 0; i < 20; i++) v = volumeStep(v, 1);
+    expect(v).toBe(1);
   });
 });

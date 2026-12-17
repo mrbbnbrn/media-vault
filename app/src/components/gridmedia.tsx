@@ -4,6 +4,7 @@
 
 import { useEffect, useState } from 'react';
 import type { PlayItem } from '../media';
+import { emptyWhenGone } from '../videopool';
 
 /** At most this many videos play at once in these modes. */
 export const GRID_MAX_VIDEOS = 8;
@@ -35,7 +36,7 @@ export function GridMedia({ item, play, stopped, big }: { item: PlayItem; play: 
   if (item.kind === 'video') {
     if (play)
       return (
-        <video data-play src={item.src} muted loop autoPlay={!stopped} playsInline preload="auto"
+        <video ref={emptyWhenGone} data-play src={item.src} muted loop autoPlay={!stopped} playsInline preload="auto"
           onLoadedMetadata={(e) => {
             const v = e.currentTarget;
             if (Number.isFinite(v.duration) && v.duration > 6) v.currentTime = Math.random() * (v.duration - 5);
@@ -43,7 +44,7 @@ export function GridMedia({ item, play, stopped, big }: { item: PlayItem; play: 
       );
     if (item.thumb) return <img src={item.thumb} alt="" draggable={false} />;
     // No thumbnail (files on this PC): the video's own first frame.
-    return <video src={item.src} muted playsInline preload="metadata" />;
+    return <video ref={emptyWhenGone} src={item.src} muted playsInline preload="metadata" />;
   }
   if (item.kind === 'image' && !big && item.thumb) return <img src={item.thumb} alt="" draggable={false} />;
   if (item.kind === 'image' || item.kind === 'gif') return <img src={item.src} alt="" draggable={false} />;

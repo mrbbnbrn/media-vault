@@ -5,6 +5,8 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { PlayItem } from '../media';
+import { emptyWhenGone } from '../videopool';
+import { useHidden } from './gridmedia';
 import { ContextMenu } from './Dialogs';
 import { LockIcon } from './Icons';
 import { bestMatch, columnOrder, quantile, sortSlots } from '../colour';
@@ -77,6 +79,8 @@ export function Wall(props: { items: PlayItem[]; count: number; speed: 'calm' | 
   /** Colour flow: tiles sit next to ones of similar colour, a rainbow from left to right. */
   colour?: boolean }) {
   const { cols, rows } = wallGrid(props.count);
+  // Out of sight (minimised): nothing changes and nothing plays.
+  const paused = useHidden() || props.paused;
   const n = cols * rows;
   const [tiles, setTiles] = useState<Tile[]>([]);
   const gen = useRef(0);
@@ -145,7 +149,7 @@ export function Wall(props: { items: PlayItem[]; count: number; speed: 'calm' | 
   // Swap one random tile at a time.
   const perTile = WALL_SPEEDS.find((s) => s.id === props.speed)?.perTile ?? 9;
   useEffect(() => {
-    if (props.paused || tiles.length === 0) return;
+    if (paused || tiles.length === 0) return;
     const delay = ((perTile * 1000) / Math.max(1, tiles.length)) * (0.5 + Math.random());
     const t = setTimeout(() => {
       setTiles((cur) => {
@@ -165,12 +169,12 @@ export function Wall(props: { items: PlayItem[]; count: number; speed: 'calm' | 
       });
     }, delay);
     return () => clearTimeout(t);
-  }, [tiles, props.paused, perTile, props.items]);
+  }, [tiles, paused, perTile, props.items]);
 
   // Pause or resume the videos on the wall.
   useEffect(() => {
-    ref.current?.querySelectorAll('video').forEach((v) => (props.paused ? v.pause() : v.play().catch(() => {})));
-  }, [props.paused, tiles]);
+    ref.current?.querySelectorAll('video').forEach((v) => (paused ? v.pause() : v.play().catch(() => {})));
+  }, [paused, tiles]);
 
   // Only the first few videos (in wall order) actually play; locked ones always do (they count, but come first).
   const playing = useMemo(() => {
@@ -198,7 +202,7 @@ export function Wall(props: { items: PlayItem[]; count: number; speed: 'calm' | 
           {locked.has(t.item.key) && <span className="wall-lock" aria-label="Locked"><LockIcon size={13} /></span>}
           <div key={t.gen} className="wall-media">
             {t.item.kind === 'video' && playing.has(i) ? (
-              <video src={t.item.src} muted loop autoPlay={!props.paused} playsInline preload="auto"
+              <video ref={emptyWhenGone} src={t.item.src} muted loop autoPlay={!paused} playsInline preload="auto"
                 onLoadedMetadata={(e) => {
                   const v = e.currentTarget;
                   if (Number.isFinite(v.duration) && v.duration > 6) v.currentTime = Math.random() * (v.duration - 5);

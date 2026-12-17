@@ -13,6 +13,7 @@ import { createPortal } from 'react-dom';
 import { mediaUrl, thumbUrl, type Item } from '../api';
 import { enlargeBox, type Rect } from '../tilemaths';
 import { storedOnly } from '../kinds';
+import { emptyWhenGone } from '../videopool';
 
 interface Shown {
   item: Item;
@@ -138,7 +139,7 @@ export function AltEnlarge(props: { root: React.RefObject<HTMLDivElement | null>
         <img key={item.id} className={`full${isReady ? ' ready' : ''}`} src={mediaUrl(item.id)} alt="" draggable={false} decoding="async" onLoad={() => setReady(item.id)} />
       )}
       {item.kind === 'video' && (
-        <video key={item.id} className={`full${isReady ? ' ready' : ''}`} src={mediaUrl(item.id)} muted loop autoPlay playsInline preload="auto" onPlaying={() => setReady(item.id)} />
+        <video key={item.id} ref={emptyWhenGone} className={`full${isReady ? ' ready' : ''}`} src={mediaUrl(item.id)} muted loop autoPlay playsInline preload="auto" onPlaying={() => setReady(item.id)} />
       )}
     </div>,
     document.body,

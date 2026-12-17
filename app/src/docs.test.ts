@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { decodeText, TEXT_LIMIT } from './docs';
+import { describe, expect, it, vi } from 'vitest';
+import { decodeText, TEXT_LIMIT, drawPage, MAX_PAGE_PIXELS, pageScale } from './docs';
 
 const enc = (s: string) => new TextEncoder().encode(s);
 
@@ -34,5 +34,42 @@ describe('text decoding', () => {
     expect(r.truncated).toBe(true);
     expect(r.encoding).toBe('UTF-8');
     expect(r.text.length).toBe(TEXT_LIMIT - 1);
+  });
+});
+
+describe('drawing PDF pages', () => {
+  const a4 = { width: 595, height: 842 };
+
+  it('sharp at the screen\'s own pixels', () => {
+    expect(pageScale(a4, 1190, 1)).toBe(2);
+    expect(pageScale(a4, 1190, 1.5)).toBe(3);
+  });
+
+  it('never more than 16 million pixels, however far you zoom in', () => {
+    const k = pageScale(a4, 6600, 1.5);
+    expect(a4.width * k * a4.height * k).toBeLessThanOrEqual(MAX_PAGE_PIXELS * 1.001);
+    expect(a4.width * k * a4.height * k).toBeGreaterThan(MAX_PAGE_PIXELS * 0.99);
+  });
+
+  it('a page no longer wanted is stopped, and that is not an error', async () => {
+    let fail: (e: Error) => void = () => {};
+    const cancel = vi.fn(() => fail(new Error('cancelled')));
+    const page = { getViewport: ({ scale }: { scale: number }) => ({ width: 100 * scale, height: 200 * scale }), render: () => ({ promise: new Promise((_, no) => { fail = no; }), cancel }) };
+    const doc = { getPage: async () => page } as unknown as Parameters<typeof drawPage>[0];
+    vi.stubGlobal('window', { devicePixelRatio: 1 });
+    const canvas = { width: 0, height: 0, style: {} } as unknown as HTMLCanvasElement;
+    const job = drawPage(doc, 1, canvas, 300);
+    await new Promise((r) => setTimeout(r, 0));
+    expect([canvas.width, canvas.height]).toEqual([300, 600]);
+    job.cancel();
+    await job.done;
+    expect(cancel).toHaveBeenCalledTimes(1);
+    // Stopped before it began: nothing is drawn at all.
+    const c2 = { width: 1, height: 1, style: {} } as unknown as HTMLCanvasElement;
+    const j2 = drawPage(doc, 1, c2, 300);
+    j2.cancel();
+    await j2.done;
+    expect(c2.width).toBe(1);
+    vi.unstubAllGlobals();
   });
 });

@@ -1,7 +1,7 @@
 // Text and PDF support, all in memory. PDFs are drawn by the bundled PDF.js
 // (no dependency on a viewer installed in Windows).
 
-import type { PDFDocumentProxy } from 'pdfjs-dist';
+import type { PDFDocumentProxy, RenderTask } from 'pdfjs-dist';
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 
 /** Largest text shown at once; bigger files show the beginning. */
@@ -72,18 +72,46 @@ export async function openPdf(bytes: Uint8Array): Promise<PDFDocumentProxy> {
   }).promise;
 }
 
-/** Draw one page into a canvas at a given CSS width. */
-export async function renderPage(doc: PDFDocumentProxy, pageNo: number, canvas: HTMLCanvasElement, cssWidth: number): Promise<void> {
-  const page = await doc.getPage(pageNo);
-  const base = page.getViewport({ scale: 1 });
-  const dpr = window.devicePixelRatio || 1;
+/** The most pixels one page is drawn at (64 MB of memory): zoomed in further it is stretched, a little soft. */
+export const MAX_PAGE_PIXELS = 16_000_000;
+
+/** How big to draw a page of `base` size for a CSS width on a screen of `dpr`: sharp, up to MAX_PAGE_PIXELS. */
+export function pageScale(base: { width: number; height: number }, cssWidth: number, dpr: number, max = MAX_PAGE_PIXELS): number {
   const scale = (cssWidth / base.width) * dpr;
-  const vp = page.getViewport({ scale });
-  canvas.width = Math.round(vp.width);
-  canvas.height = Math.round(vp.height);
-  canvas.style.width = `${Math.round(vp.width / dpr)}px`;
-  canvas.style.height = `${Math.round(vp.height / dpr)}px`;
-  await page.render({ canvas, viewport: vp }).promise;
+  return Math.min(scale, Math.sqrt(max / (base.width * base.height)));
+}
+
+/** Draws one page into a canvas at a given CSS width. `cancel` stops it (another size is wanted, or it scrolled far away). */
+export function drawPage(doc: PDFDocumentProxy, pageNo: number, canvas: HTMLCanvasElement, cssWidth: number): { done: Promise<void>; cancel: () => void } {
+  let off = false;
+  let task: RenderTask | null = null;
+  const done = (async () => {
+    const page = await doc.getPage(pageNo);
+    if (off) return;
+    const base = page.getViewport({ scale: 1 });
+    const vp = page.getViewport({ scale: pageScale(base, cssWidth, window.devicePixelRatio || 1) });
+    canvas.width = Math.round(vp.width);
+    canvas.height = Math.round(vp.height);
+    canvas.style.width = `${Math.round(cssWidth)}px`;
+    canvas.style.height = `${Math.round((cssWidth * base.height) / base.width)}px`;
+    task = page.render({ canvas, viewport: vp });
+    await task.promise.catch((e) => {
+      if (!off) throw e;
+    });
+  })();
+  return {
+    done,
+    cancel: () => {
+      off = true;
+      task?.cancel();
+    },
+  };
+}
+
+/** A page that scrolled far away lets go of its pixels, and of what PDF.js kept to draw it. */
+export function forgetPage(doc: PDFDocumentProxy, pageNo: number, canvas: HTMLCanvasElement) {
+  canvas.width = canvas.height = 0;
+  doc.getPage(pageNo).then((p) => p.cleanup()).catch(() => {});
 }
 
 /** First page of a PDF as a thumbnail canvas. */

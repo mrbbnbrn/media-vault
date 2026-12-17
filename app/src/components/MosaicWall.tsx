@@ -6,7 +6,9 @@
 // the piece under the mouse. Double-click a piece to watch it alone.
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { onLocked } from '../api';
 import type { PlayItem } from '../media';
+import { emptyWhenGone } from '../videopool';
 import { pickWeighted } from './Wall';
 import {
   chooseMosaic, MOSAIC_MAX_VIDEOS, MOSAIC_SPEEDS, mosaicPace, mosaicRows, orderByColour, packMosaic, polish, swapPiece,
@@ -19,6 +21,8 @@ import './mosaic.css';
 
 /** Shapes measured when the media loaded (for files whose size the vault does not know). */
 const measured = new Map<string, number>();
+// (By item number: another vault's items have the same ones.)
+void onLocked(() => measured.clear()).catch(() => {});
 
 function aspectOf(i: PlayItem): number {
   const m = measured.get(i.key);
@@ -212,6 +216,9 @@ export function MosaicWall(props: {
   useEffect(() => {
     ref.current?.querySelectorAll<HTMLVideoElement>('video[data-play]').forEach((v) => (stopped ? v.pause() : v.play().catch(() => {})));
   }, [stopped, playing, pieces]);
+  useEffect(() => {
+    ref.current?.querySelectorAll<HTMLVideoElement>('video[data-play]').forEach((v) => { v.volume = Math.max(0, Math.min(1, props.volume)); });
+  }, [props.volume, playing, pieces]);
 
   const learnShape = (item: PlayItem, w: number, h: number) => {
     if (!w || !h) return;
@@ -237,7 +244,7 @@ export function MosaicWall(props: {
         return (
           <video data-play src={it.src} loop autoPlay={!stopped} playsInline preload="auto"
             muted={!(props.settings.sound && hover === p.uid && !stopped)}
-            ref={(v) => { if (v) v.volume = Math.max(0, Math.min(1, props.volume)); }}
+            ref={emptyWhenGone}
             onLoadedMetadata={(e) => {
               const v = e.currentTarget;
               learnShape(it, v.videoWidth, v.videoHeight);
@@ -246,7 +253,7 @@ export function MosaicWall(props: {
         );
       if (it.thumb) return <img src={it.thumb} alt="" draggable={false} />;
       // No thumbnail (files on this PC): the video's own first frame.
-      return <video src={it.src} muted playsInline preload="metadata" onLoadedMetadata={(e) => learnShape(it, e.currentTarget.videoWidth, e.currentTarget.videoHeight)} />;
+      return <video ref={emptyWhenGone} src={it.src} muted playsInline preload="metadata" onLoadedMetadata={(e) => learnShape(it, e.currentTarget.videoWidth, e.currentTarget.videoHeight)} />;
     }
     if (useThumb && it.kind === 'image' && it.thumb) return <img src={it.thumb} alt="" draggable={false} />;
     return <img src={it.src} alt="" draggable={false} onLoad={(e) => learnShape(it, e.currentTarget.naturalWidth, e.currentTarget.naturalHeight)} />;

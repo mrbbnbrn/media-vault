@@ -15,7 +15,7 @@ const KEY = 'slideshowFolders';
 export const MAX_FOLDERS = 300;
 
 export interface FolderShow {
-  /** The folder's own settings (sound left out: it has its own memory). */
+  /** The folder's own settings (folderKeeps: without the sound and the speed). */
   settings?: Partial<PlaybackSettings>;
   /** The item showing when the slideshow stopped (its key), to carry on from. */
   at?: string;
@@ -30,6 +30,15 @@ export function trimShows(store: ShowStore, max = MAX_FOLDERS): ShowStore {
   if (keys.length <= max) return store;
   const keep = keys.sort((a, b) => (store[b].t ?? 0) - (store[a].t ?? 0)).slice(0, max);
   return Object.fromEntries(keep.map((k) => [k, store[k]]));
+}
+
+/**
+ * What a folder keeps of the settings: not the sound (it has its own memory), and not the speed —
+ * one video watched in slow motion made every video of that folder play slowly months later.
+ */
+export function folderKeeps(s: Partial<PlaybackSettings>): Partial<PlaybackSettings> {
+  const { muted: _m, volume: _v, speed: _s, ...keep } = s;
+  return keep;
 }
 
 const RANDOM: Order[] = ['shuffle', 'random', 'weighted'];

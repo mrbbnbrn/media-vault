@@ -16,12 +16,15 @@ const ids = new Map<string, number>();
 
 /** These are the items being shown: the still pictures among them (vault items) can have saved maps. */
 export function notePictures(items: { kind: string; src: string; itemId?: number | null }[]) {
-  for (const it of items) if (it.kind === 'image' && it.itemId != null && it.src === mediaUrl(it.itemId)) ids.set(it.src, it.itemId);
+  for (const it of items) if (it.kind === 'image' && it.itemId != null && plain(it.src) === mediaUrl(it.itemId)) ids.set(plain(it.src), it.itemId);
 }
+
+/** The address without "?r=…" (a picture whose rotation was saved is read again under a new one; it is the same item). */
+const plain = (src: string) => src.split('?')[0];
 
 /** The vault item a picture's address belongs to (null: not a still picture in the vault, so nothing is saved). */
 export function savedId(src: string): number | null {
-  return ids.get(src) ?? null;
+  return ids.get(plain(src)) ?? null;
 }
 
 void onLocked(() => ids.clear()).catch(() => {});

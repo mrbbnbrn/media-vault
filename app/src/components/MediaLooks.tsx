@@ -466,8 +466,11 @@ export function MediaLooks(props: Props) {
       document.removeEventListener('visibilitychange', wake);
       c.removeEventListener('webglcontextlost', lost);
       // Give the graphics memory back straight away (many multi-screen windows may each have had one).
-      // (Not by losing the context: React may set this canvas up again.)
+      const gl = gs?.gl;
       if (gs) freeGl(gs);
+      // And the context itself, or after about 16 pictures the browser takes away the oldest one, which may
+      // be the 3D picture's. (Looked at a moment later: React may only be setting this canvas up again.)
+      if (gl) setTimeout(() => !c.isConnected && gl.getExtension('WEBGL_lose_context')?.loseContext(), 0);
       frame.width = trail.width = comp.width = 0;
     };
   }, []);

@@ -27,6 +27,26 @@ export function resumeStart(resumeMs: number | null | undefined, dur: number): n
   return at > 0 && !nearEnd(at, dur) ? at : 0;
 }
 
+// ---- volume and speed keys ------------------------------------------------------------------
+
+/** ↑ / ↓: the next 5 % step up or down. */
+export function volumeStep(volume: number, dir: 1 | -1): number {
+  const step = Math.round(volume * 20 * 1000) / 1000;
+  const next = dir > 0 ? Math.floor(step) + 1 : Math.ceil(step) - 1;
+  return Math.min(20, Math.max(0, next)) / 20;
+}
+
+/**
+ * Slower (−1) or faster (+1) for the [ and ] keys; null for any other key. On keyboards
+ * where [ ] need AltGr (Turkish, German), the two keys at that place work too (Ğ and Ü).
+ */
+export function speedKey(e: Pick<KeyboardEvent, 'key' | 'code' | 'ctrlKey' | 'altKey' | 'metaKey' | 'shiftKey'>): 1 | -1 | null {
+  if (e.key === '[') return -1;
+  if (e.key === ']') return 1;
+  if (e.ctrlKey || e.altKey || e.metaKey || e.shiftKey) return null;
+  return e.code === 'BracketLeft' ? -1 : e.code === 'BracketRight' ? 1 : null;
+}
+
 // ---- seek-bar previews ---------------------------------------------------------------------
 
 /** The preview clip frame closest to `t` seconds. */
