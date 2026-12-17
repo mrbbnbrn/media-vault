@@ -570,11 +570,16 @@ fn a_yes_helps_also_when_the_last_update_was_cut_at_its_very_end() {
     w.update_all();
     w.add_some(2);
     w.save();
-    let mut at = 0;
-    while w.update_until(at) && state(&w.copy())["next"].as_str() != Some(&head(&w.copy())) {
-        at += 1;
-    }
-    assert!(state(&w.copy())["next"].is_string(), "cut where it was meant to be");
+    let (before, token) = (w.dir.path().join("before"), w.token.borrow().clone());
+    copy_dir(&w.copy(), &before);
+    let cut = (0..1000).any(|at| {
+        fs::remove_dir_all(w.copy()).unwrap();
+        copy_dir(&before, &w.copy());
+        *w.token.borrow_mut() = token.clone();
+        w.update_until(at);
+        state(&w.copy())["next"].as_str() == Some(&head(&w.copy()))
+    });
+    assert!(cut, "cut where it was meant to be");
     w.delete(&ids[0]);
     w.save();
     let a = w.asks();
