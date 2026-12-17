@@ -432,6 +432,11 @@ impl PackStore {
         std::mem::take(&mut *locked(&self.changes))
     }
 
+    /// Index changes that aren't in the database yet.
+    pub fn has_changes(&self) -> bool {
+        !locked(&self.changes).is_empty()
+    }
+
     /// Put changes back if saving the database failed.
     pub fn restore_changes(&self, mut c: Vec<IndexChange>) {
         let mut ch = locked(&self.changes);
@@ -756,7 +761,9 @@ impl PackStore {
         };
         if end < size {
             // Cut off what an interrupted write (a power cut) left, and only that.
-            if end < known || self.needs_mending() || !unfinished(&mut file, end, size)? {
+            // (An older library doesn't know all that is in here until it was compared.)
+            let unsure = self.needs_mending() && self.is_older();
+            if end < known || unsure || !unfinished(&mut file, end, size)? {
                 return Ok(None);
             }
             file.set_len(end)?;

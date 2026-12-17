@@ -1847,6 +1847,38 @@ impl Vault {
         }
     }
 
+    /// vault.json and its copy are what they should be; one that is lost or
+    /// damaged is written again. Returns how many weren't.
+    pub fn mend_header_files(&self) -> Result<usize> {
+        self.require_write()?;
+        let want = serde_json::to_vec_pretty(&self.header)?;
+        let mut bad = 0;
+        for name in [HEADER_FILE, HEADER_BACKUP_FILE] {
+            let p = self.root.join(name);
+            match fs::read(&p) {
+                // (Another build may have laid it out differently: what it says counts.)
+                Ok(b) if serde_json::from_slice::<VaultHeader>(&b).ok().and_then(|h| serde_json::to_vec_pretty(&h).ok()).as_deref() == Some(&want[..]) => {}
+                Ok(_) => {
+                    atomic_write(&p, &want)?;
+                    bad += 1;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && self.root.is_dir() => {
+                    atomic_write(&p, &want)?;
+                    bad += 1;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(bad)
+    }
+
+    /// The library file on disk was found damaged (while the library itself
+    /// is open and fine): the next save puts it aside instead of keeping it
+    /// as a backup.
+    pub fn db_file_is_damaged(&self) {
+        self.db_damaged.store(true, Ordering::SeqCst);
+    }
+
     /// Check that a database file (the main one or a backup) decrypts.
     pub fn verify_db_file(&self, path: &Path) -> Result<()> {
         self.read_db_file(path).map(|_| ())

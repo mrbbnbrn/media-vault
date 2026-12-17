@@ -312,7 +312,9 @@ fn a_file_deleted_while_it_is_copied_stays_deleted_and_stopping_leaves_everythin
     let (v, lib) = open(&root);
     assert!(!lib.index.needs_mending, "{:?}", lib.index);
     for (i, id) in ids.iter().enumerate() {
-        assert_eq!(reads(&v, id, i), ![0, 1, 4, 8].contains(&i), "file {i}");
+        let kept = ![0, 1, 4, 8].contains(&i);
+        assert_eq!(v.packs().contains(id), kept, "file {i}");
+        assert!(!kept || reads(&v, id, i), "file {i}");
     }
 }
 
