@@ -83,6 +83,7 @@ mod util; // small helpers shared by many modules
 mod userbusy; // background work waits while you use the window
 mod diaglog; // diagnostics.log: steps and sizes only, written straight to disk
 mod crashguard; // the window's processes ending (a black window): load the page again
+mod cardturn; // whose turn it is on the graphics card: 3D, the upscaler, and a fair share for the face scan
 mod gpuroom; // the 3D models share the graphics card: one at a time, make room, back to the card
 // Thumbnail pages: a folder's thumbnails in a few encrypted objects (derived, a cache).
 mod thumbpages;

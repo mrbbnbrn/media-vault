@@ -470,6 +470,32 @@ pub(crate) fn polite_thread() {
     }
 }
 
+/// Back to the ordinary priority until this is dropped: a polite thread that
+/// has the graphics card would let everybody else wait for it.
+pub(crate) struct FullSpeed {
+    was_polite: bool,
+}
+
+pub(crate) fn full_speed() -> FullSpeed {
+    #[cfg(windows)]
+    // SAFETY: only changes the calling thread's own scheduling priority (it fails when the thread wasn't polite).
+    let was_polite = unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_END};
+        SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END) != 0
+    };
+    #[cfg(not(windows))]
+    let was_polite = false;
+    FullSpeed { was_polite }
+}
+
+impl Drop for FullSpeed {
+    fn drop(&mut self) {
+        if self.was_polite {
+            polite_thread();
+        }
+    }
+}
+
 fn workers() -> usize {
     std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).saturating_sub(1).clamp(1, 6)
 }

@@ -30,6 +30,7 @@ describe('the face scan in words', () => {
     // Going on, only slower.
     expect(line({ hold: 'video', done: 72 })).toContain('slower while a video plays');
     expect(scanRow(scan({ hold: 'hands' }), names).held).toBeNull();
+    expect(line({ hold: 'card', done: 72 })).toContain('slower while 3D or an upscale uses the graphics card · about');
   });
 
   it('names the place only when there is one to name', () => {

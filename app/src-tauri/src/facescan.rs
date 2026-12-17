@@ -299,7 +299,8 @@ pub struct State {
     /// About how long it still takes, once that can be said.
     pub seconds_left: Option<i64>,
     /// Why it waits or goes slowly: "paused" (the face scan), "pausedAll"
-    /// (all background work), "away" (only when you're away), "video", "showing", "hands".
+    /// (all background work), "away" (only when you're away), "card" (3D or the
+    /// upscaler uses the graphics card too), "video", "showing", "hands".
     pub hold: Option<&'static str>,
     /// "gpu" or "cpu", once faces were looked for.
     pub device: Option<String>,
@@ -329,7 +330,7 @@ pub fn state(s: &Session, allowed: Allowed, fresh: bool) -> R<State> {
         faces: part.faces,
         failed: part.failed,
         seconds_left: seconds_left(&part, if first.total > 0 { asked_left } else { waiting }),
-        hold: hold(allowed, userbusy::now(), waiting, asked_left),
+        hold: hold(allowed, userbusy::now(), crate::gpuroom::faces_held_up(), waiting, asked_left),
         device: info.device.filter(|_| info.device_known),
         problem: info.problem,
     })
@@ -339,7 +340,7 @@ fn seconds_left(p: &Part, left: i64) -> Option<i64> {
     (p.items >= 6 && p.worked > Duration::from_secs(1) && left > 0).then(|| (p.worked.as_secs_f64() / p.items as f64 * left as f64).round() as i64)
 }
 
-fn hold(a: Allowed, u: userbusy::Using, waiting: i64, asked: i64) -> Option<&'static str> {
+fn hold(a: Allowed, u: userbusy::Using, card: bool, waiting: i64, asked: i64) -> Option<&'static str> {
     if waiting == 0 {
         None
     } else if a.paused {
@@ -348,6 +349,8 @@ fn hold(a: Allowed, u: userbusy::Using, waiting: i64, asked: i64) -> Option<&'st
         Some("pausedAll")
     } else if a.asked_only && asked == 0 {
         Some("away")
+    } else if card {
+        Some("card")
     } else {
         // (What you asked for hardly waits for your hands.)
         u.why().filter(|w| asked == 0 || *w != "hands")
@@ -588,15 +591,17 @@ mod tests {
         let free = Allowed::default();
         let video = Using { video: true, ..Default::default() };
         let hands = Using { hands: true, ..Default::default() };
-        assert_eq!(hold(free, Using::default(), 10, 0), None);
-        assert_eq!(hold(Allowed { paused: true, ..free }, video, 10, 0), Some("paused"));
-        assert_eq!(hold(Allowed { paused: true, ..free }, video, 0, 0), None, "nothing waits: nothing to say");
-        assert_eq!(hold(free, Using { paused: true, ..Default::default() }, 10, 3), Some("pausedAll"));
+        assert_eq!(hold(free, Using::default(), false, 10, 0), None);
+        assert_eq!(hold(Allowed { paused: true, ..free }, video, true, 10, 0), Some("paused"));
+        assert_eq!(hold(Allowed { paused: true, ..free }, video, false, 0, 0), None, "nothing waits: nothing to say");
+        assert_eq!(hold(free, Using { paused: true, ..Default::default() }, false, 10, 3), Some("pausedAll"));
         let away = Allowed { asked_only: true, ..free };
-        assert_eq!(hold(away, Using::default(), 10, 0), Some("away"));
-        assert_eq!(hold(away, Using::default(), 10, 3), None, "what you asked for runs at once");
-        assert_eq!((hold(free, hands, 10, 0), hold(free, hands, 10, 3)), (Some("hands"), None));
-        assert_eq!(hold(free, video, 10, 3), Some("video"));
+        assert_eq!(hold(away, Using::default(), false, 10, 0), Some("away"));
+        assert_eq!(hold(away, Using::default(), false, 10, 3), None, "what you asked for runs at once");
+        assert_eq!((hold(free, hands, false, 10, 0), hold(free, hands, false, 10, 3)), (Some("hands"), None));
+        assert_eq!(hold(free, video, false, 10, 3), Some("video"));
+        assert_eq!((hold(free, video, true, 10, 3), hold(away, hands, true, 10, 3)), (Some("card"), Some("card")), "3D is being prepared");
+        assert_eq!(hold(free, hands, true, 0, 0), None);
     }
 
     #[test]
