@@ -1,5 +1,5 @@
 import { MessageStack } from './components/Messages';
-import { forgetMessages, say } from './messages';
+import { say } from './messages';
 import { forgetVault } from './vaultclosed';
 import { watchWindowErrors } from './diagwatch';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -118,7 +118,7 @@ export function App() {
   const [app, setApp] = useState<AppState | null>(null);
   const [screen, setScreen] = useState<Screen>({ name: 'start' });
   // Its messages go to the one message stack (messages.ts).
-  const setToast = (text: string | null, opts?: { afterLock?: boolean }) => { if (text) say(text, /fail|couldn|can't|error|retried/i.test(text) ? 'problem' : 'note', opts); };
+  const setToast = (text: string | null) => { if (text) say(text, /fail|couldn|can't|error|retried/i.test(text) ? 'problem' : 'note'); };
   /** "Lock anyway?": what would stop (keepopen.ts). */
   const [lockAsk, setLockAsk] = useState<string[] | null>(null);
   useEffect(() => {
@@ -252,7 +252,7 @@ export function App() {
     window.addEventListener('keydown', onAltKey);
     window.addEventListener('keyup', onAltKey);
     // If the library can't be saved, say so (changes are kept and retried).
-    const offSave = onEvent<string>('save-failed', (m) => setToast(`${m} Your changes are kept and saving is retried; don't close the app yet.`, { afterLock: true }));
+    const offSave = onEvent<string>('save-failed', (m) => setToast(`${m} Your changes are kept and saving is retried; don't close the app yet.`));
     startExternalDrops();
     const unlisten = onLocked((reason) => {
       stopAllPlaying();
@@ -269,9 +269,8 @@ export function App() {
       clearJobs();
       clearTasks();
       clearTransfer();
-      // Everything else that remembers something about this vault (vaultclosed.ts), its messages, and an open "Lock anyway?".
+      // Everything else that remembers something about this vault (vaultclosed.ts), and an open "Lock anyway?".
       forgetVault();
-      forgetMessages();
       setLockAsk(null);
       setToast(reason === 'manual' && !hadPassword.current ? 'Vault closed.' : LOCK_MESSAGES[reason] ?? 'Vault locked.');
       refresh().catch(() => {});

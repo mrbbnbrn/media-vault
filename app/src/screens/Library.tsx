@@ -681,7 +681,6 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
           setItems(t2.items);
         }
       }
-      setError(null);
     } catch (e) {
       setError(errText(e));
     } finally {
@@ -1268,7 +1267,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
       }
       if (view.kind === 'trash') setDialog({ t: 'forever', ids, folder: null, what: plural(ids.length, 'item') });
       else if (view.kind === 'lookalikes') setDialog({ t: 'deleteMany', folders: [], items: ids });
-      else trashItems(ids);
+      else trashItems(ids).catch((e) => setError(errText(e)));
     },
   };
 

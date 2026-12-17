@@ -16,8 +16,6 @@ export interface Message {
   id: number;
   text: string;
   kind: MessageKind;
-  /** Says nothing about what is in the vault, and still matters once it is locked (a save that failed). */
-  afterLock?: boolean;
 }
 
 let list: Message[] = [];
@@ -26,9 +24,9 @@ const subs = new Set<() => void>();
 const changed = () => subs.forEach((f) => f());
 
 /** Show a message; the same text again just moves it to the top instead of repeating it. Returns its id. */
-export function say(text: string, kind: MessageKind = 'note', opts: { afterLock?: boolean } = {}): number {
+export function say(text: string, kind: MessageKind = 'note'): number {
   const id = nextId++;
-  list = [{ id, text, kind, afterLock: opts.afterLock }, ...list.filter((m) => m.text !== text)].slice(0, 6);
+  list = [{ id, text, kind }, ...list.filter((m) => m.text !== text)].slice(0, 6);
   changed();
   return id;
 }
@@ -36,13 +34,6 @@ export function say(text: string, kind: MessageKind = 'note', opts: { afterLock?
 export function dismiss(id: number) {
   const before = list.length;
   list = list.filter((m) => m.id !== id);
-  if (list.length !== before) changed();
-}
-
-/** The vault locked: messages can name folders, people and phones, so they go with it. */
-export function forgetMessages() {
-  const before = list.length;
-  list = list.filter((m) => m.afterLock);
   if (list.length !== before) changed();
 }
 

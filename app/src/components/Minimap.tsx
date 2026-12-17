@@ -39,6 +39,7 @@ function MiniThumb({ it, rest, style }: { it: Item; rest: boolean; style: CSSPro
       const kept = held ? null : thumbCache.take(url);
       if (kept) show(url, kept);
     }
+    if (!held) setSrc(null); // (a copy let go of meanwhile can't show any more)
     const key = `mini ${small}`;
     if (!held && rest) {
       thumbQueue.want(key, PRIO, (signal) => {
