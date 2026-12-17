@@ -1673,7 +1673,8 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
   /** Everything shown here: the folder cards and the items (not the folder you are in). */
   function selectAll() {
     if (view.kind === 'lookalikes') return markAgain();
-    setSelFolders(new Set(inTrash ? [] : cards.map((f) => f.id)));
+    // (A filter is about the items: the folder cards hold things it hides.)
+    setSelFolders(new Set(inTrash || view.filter ? [] : cards.map((f) => f.id)));
     if (!gridView || !shown.length) return setSelected(new Set());
     setSelected(new Set(shown.map((i) => i.id)));
     setAnchor(shown[0].id);

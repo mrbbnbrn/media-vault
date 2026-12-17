@@ -2,7 +2,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { event, page } from '../testing/fakepage';
-import { $, $$, button, calls, click, closeLibrary, drag, folder, goTo, goToSoon, inFolder, item, key, openLibrary, selected, sleep, tile, tiles, until, world } from '../testing/libraryworld';
+import { $, $$, button, calls, click, closeLibrary, drag, folder, goTo, goToSoon, inFolder, item, key, openLibrary, selected, sleep, tile, tiles, undo, until, world } from '../testing/libraryworld';
 
 vi.setConfig({ testTimeout: 40_000 });
 const A = { kind: 'folder', id: 1 } as const;
@@ -122,6 +122,21 @@ describe('what left the page', () => {
     await key('Delete');
     await sleep(60);
     expect([...world.trash]).toEqual([second]);
+  });
+
+  it('Ctrl+A with a filter takes only the items it shows, not the folders with what it hides', async () => {
+    world.items = [item(11, 1, { kind: 'gif' }), item(12, 1), item(21, 2)];
+    world.folders = [folder(1, 'Alpha'), folder(2, 'Inside', 1)];
+    await openLibrary(A);
+    await click(button('Filter'));
+    await click($$('.filter-pick').find((x) => x.textContent === 'GIFs'));
+    await key('Escape');
+    await until(() => tiles().length === 1);
+    await key('a', { ctrlKey: true });
+    expect(selected()).toEqual([11]);
+    await key('Delete');
+    await until(() => world.trash.size);
+    expect([[...world.trash], $('[role=dialog]')]).toEqual([[11], null]);
   });
 
   const inQuickLook = () => $('.qlook-bar b')?.textContent;

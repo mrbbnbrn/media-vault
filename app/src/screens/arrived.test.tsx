@@ -1,7 +1,7 @@
 // After an import, or when things came from the phone: "Show them", "Tag them", "Quick sort" (arrived.ts).
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { $, $$, button, calls, click, closeLibrary, folder, goToSoon, heading, inFolder, item, mockEmit, openLibrary, tiles, until, viewNow, world } from '../testing/libraryworld';
+import { $, $$, button, calls, click, closeLibrary, cover, folder, goToSoon, heading, inFolder, item, mockEmit, openLibrary, tiles, until, viewNow, world } from '../testing/libraryworld';
 import { event } from '../testing/fakepage';
 import { setFolderOpener, setViewOpener } from '../folderlink';
 import { listenForTransfer } from '../transfer';
