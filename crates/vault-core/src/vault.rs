@@ -1382,6 +1382,8 @@ impl Vault {
         }
         let mut left = Vec::new();
         if to == "encrypted" {
+            // …and a damaged one that was put aside: in a vault without encryption it can be read by anyone.
+            self.remove_damaged(DB_FILE)?;
             // Nothing of ours may stay unencrypted: half-written files and files waiting in .new go;
             // anything else in Files/ isn't the vault's (it's left, and reported).
             fn walk(d: &Path, out: &mut Vec<PathBuf>) {
