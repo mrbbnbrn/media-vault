@@ -1,98 +1,15 @@
-// Smaller dialogs and cards the library opens: tagging items, an archive's
+// Smaller dialogs and cards the library opens: an archive's
 // password, the after-import summary, and choosing a folder cover.
 
 import { count, errText } from '../../text';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { api, mediaUrl, thumbUrl, type DropSummary, type FolderCard, type ImportReport, type Item, type Kind, type TagCount } from '../../api';
+import { api, mediaUrl, thumbUrl, type DropSummary, type FolderCard, type ImportReport, type Item, type Kind } from '../../api';
 import { Modal } from '../../components/Dialogs';
-import { CloseIcon } from '../../components/Icons';
 import { formatBytes } from '../../theme';
-import { plural, type Did } from '../../undo';
 import { emptyWhenGone } from '../../videopool';
 
 const COVER_PAGE = 600;
-
-export function TagItemsDialog(props: {
-  ids: number[]; all: TagCount[]; onClose: () => void; onDone: () => Promise<void>;
-  did: Did;
-}) {
-  const [own, setOwn] = useState<string[]>([]);
-  const [inherited, setInherited] = useState<[string, string][]>([]);
-  const [text, setText] = useState('');
-  const [err, setErr] = useState<string | null>(null);
-  const single = props.ids.length === 1;
-  const load = useCallback(async () => {
-    if (!single) return;
-    const t = await api.itemTags(props.ids[0]);
-    setOwn(t.own);
-    setInherited(t.inherited);
-  }, [props.ids, single]);
-  useEffect(() => { load(); }, [load]);
-  const add = async () => {
-    const list = text.split(',').map((t) => t.trim()).filter(Boolean);
-    if (!list.length) return;
-    try {
-      const added = await api.tagItems(props.ids, list);
-      const real = added.filter(([, ids]) => ids.length);
-      if (real.length)
-        props.did(`Tagged ${plural(new Set(real.flatMap(([, ids]) => ids)).size, 'item')} “${real.map(([t]) => t).join('”, “')}”`, async () => {
-          for (const [t, ids] of real) await api.untagItems(ids, t);
-        }, async () => {
-          for (const [t, ids] of real) await api.tagItems(ids, [t]);
-        });
-      setText('');
-      await load();
-      await props.onDone();
-    } catch (e) { setErr(String(e)); }
-  };
-  const remove = async (t: string) => {
-    const had = await api.untagItems(props.ids, t);
-    if (had.length) props.did(`Removed tag “${t}” from ${plural(had.length, 'item')}`, () => api.tagItems(had, [t]), () => api.untagItems(had, t));
-    await load();
-    await props.onDone();
-  };
-  return (
-    <Modal title={single ? 'Tags' : `Tag ${props.ids.length} items`} onClose={props.onClose}>
-      {single && (
-        <div className="stack" style={{ gap: 8 }}>
-          <div className="row" style={{ gap: 6 }}>
-            {own.length ? own.map((t) => (
-              <span key={t} className="chip">{t}<button type="button" aria-label={`Remove ${t}`} onClick={() => remove(t)}><CloseIcon size={11} /></button></span>
-            )) : <span className="faint">No tags of its own yet.</span>}
-          </div>
-          {inherited.length > 0 && (
-            <div className="faint" style={{ fontSize: 13 }}>
-              Also tagged through folders: {inherited.map(([t, f]) => `${t} (from ${f})`).join(', ')}
-            </div>
-          )}
-        </div>
-      )}
-      <form className="row" onSubmit={(e) => { e.preventDefault(); add(); }}>
-        <input className="input" style={{ flex: 1 }} list="known-tags" value={text} autoFocus aria-label="New tags"
-          placeholder="Add tags, separated by commas" onChange={(e) => setText(e.target.value)} />
-        <datalist id="known-tags">{props.all.map((t) => <option key={t.name} value={t.name} />)}</datalist>
-        <button type="submit" className="btn btn-primary">Add</button>
-      </form>
-      {!single && (
-        <form className="row" onSubmit={async (e) => {
-          e.preventDefault();
-          // (Kept: the event has let go of it by the time the tag is off.)
-          const form = e.currentTarget;
-          const t = (new FormData(form).get('rm') as string).trim();
-          if (t) { await remove(t); form.reset(); }
-        }}>
-          <input name="rm" className="input" style={{ flex: 1 }} list="known-tags" placeholder="Remove a tag from all of them" aria-label="Tag to remove" />
-          <button type="submit" className="btn">Remove</button>
-        </form>
-      )}
-      {err && <div className="error">{err}</div>}
-      <div className="row" style={{ justifyContent: 'flex-end' }}>
-        <button type="button" className="btn" onClick={props.onClose}>Done</button>
-      </div>
-    </Modal>
-  );
-}
 
 export function ArchivePasswordDialog(props: { summary: DropSummary; onClose: () => void; onImport: (pw: string) => Promise<void> }) {
   const [pw, setPw] = useState('');

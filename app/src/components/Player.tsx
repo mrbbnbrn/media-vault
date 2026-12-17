@@ -82,6 +82,7 @@ import { BestFramesDialog, BestFramesIcon } from './BestFrames';
 import { ShortcutsDialog } from './Shortcuts';
 import { DepthSettingsDialog } from './DepthSettings';
 import { InfoPanel, infoPanelWasOpen, rememberInfoPanel } from './InfoPanel';
+import { TagWindow } from './TagWindow';
 import { useUpscale } from './Upscale';
 import { BookmarksPanel, GifMakerDialog, Mp4CutDialog, PositionBar, preciseTime, ScalingMenu } from './VideoTools';
 import { ImageEditor } from './ImageEditor';
@@ -282,6 +283,13 @@ export function Player(props: PlayerProps) {
   const [infoOpen, setInfoOpen] = useState(() => infoAllowed && infoPanelWasOpen());
   /** Bumped when the item may have changed (an undo): the panel reads it again. */
   const [infoReload, setInfoReload] = useState(0);
+  /** The tag window (T), for this item. */
+  const [tagging, setTagging] = useState<{ ids: number[]; name: string } | null>(null);
+  /** Tags or a note changed here: the info panel reads them again, and the library loads again when the viewer closes. */
+  const itemEdited = () => {
+    setInfoReload((n) => n + 1);
+    noteItemsChanged();
+  };
   const toggleInfo = () => {
     const on = !infoOpen;
     setInfoOpen(on);
@@ -1994,6 +2002,8 @@ export function Player(props: PlayerProps) {
       else if (k === 'm') set({ muted: !sound.muted });
       else if (k === 'f' && !e.ctrlKey && !e.altKey && !e.metaKey) {
         if (!e.repeat) favouriteKey();
+      } else if (k === 't' && !e.ctrlKey && !e.altKey && !e.metaKey && infoAllowed && item?.itemId != null && props.onFavourite) {
+        if (!e.repeat) setTagging({ ids: [item.itemId], name: item.name });
       } else if (k === 'f11') {
         e.preventDefault();
         if (!e.repeat) props.onFullscreen?.();
@@ -2403,6 +2413,10 @@ export function Player(props: PlayerProps) {
             ...(!props.compact ? [{ label: 'Move to trash', hint: 'Delete', danger: true, sepBefore: true, onSelect: () => { setMenu(null); deleteCurrent(); } }] : []),
           ] : []),
         ]} />
+      )}
+      {tagging && (
+        <TagWindow ids={tagging.ids} name={tagging.name} did={pushUndo} onChanged={itemEdited} onClose={() => setTagging(null)}
+          onUndo={() => void undoHere()} onRedo={() => void redoHere()} />
       )}
       {resetAsk && (
         <ConfirmDialog title="Reset faces and scan again?" confirm="Reset and scan" danger

@@ -30,7 +30,14 @@ export const world = {
   /** Commands that fail, with the message. */
   fails: {} as Record<string, string>,
   protected: { favourites: 0, copies: 0, originals: 0, total: 0 } as FoldersProtected,
+  /** Tags: their colour, the items and the folders that have them. */
+  tags: {} as Record<string, { color: string | null; items: number[]; folders: number[] }>,
 };
+/** Tags nothing has any more are forgotten, with their colour (like in the vault). */
+const dropUnused = () => {
+  world.tags = Object.fromEntries(Object.entries(world.tags).filter(([, x]) => x.items.length || x.folders.length));
+};
+const tagged = (t: string) => (world.tags[t] ??= { color: null, items: [], folders: [] });
 export const calls = (cmd: string) => world.log.filter(([c]) => c === cmd);
 export const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 /** Lets React finish drawing, and what that started begin. */
@@ -65,7 +72,7 @@ function cards() {
     const items = world.items.filter((i) => i.folderId === f.id && alive(i)).length;
     return {
       ...f, path, depth: path.length, items, directItems: items, subfolders: world.folders.filter((x) => x.parentId === f.id).length, cover: null, coverKind: null,
-      tags: [], pinned: false, color: null, emoji: null, person: false, samples: [], note: null, createdAt: 1, bytes: 1, newest: 1, oldest: 1, coverFace: null, coverPos: null,
+      tags: Object.keys(world.tags).filter((t) => world.tags[t].folders.includes(f.id)), pinned: false, color: null, emoji: null, person: false, samples: [], note: null, createdAt: 1, bytes: 1, newest: 1, oldest: 1, coverFace: null, coverPos: null,
     };
   });
 }
@@ -118,7 +125,31 @@ mock.call = async (cmd: string, a: any) => {
       }
       case 'delete_forever': world.items = world.items.filter((i) => !a.ids.includes(i.id)); return a.ids.length;
       case 'folders_protected': return world.protected;
-      case 'tag_items': return a.tags.map((t: string) => [t, a.ids]);
+      case 'tag_items': return a.tags.map((t: string) => {
+        const fresh = a.ids.filter((id: number) => !tagged(t).items.includes(id));
+        tagged(t).items.push(...fresh);
+        return [t, fresh];
+      });
+      case 'untag_items': {
+        const had = a.ids.filter((id: number) => world.tags[a.tag]?.items.includes(id));
+        if (had.length) world.tags[a.tag].items = world.tags[a.tag].items.filter((id) => !had.includes(id));
+        dropUnused();
+        return had;
+      }
+      case 'tag_folder': for (const t of a.tags) if (!tagged(t).folders.includes(a.folder)) world.tags[t].folders.push(a.folder); return null;
+      case 'untag_folder':
+        if (world.tags[a.tag]) world.tags[a.tag].folders = world.tags[a.tag].folders.filter((id) => id !== a.folder);
+        dropUnused();
+        return null;
+      case 'set_tag_color': { const was = world.tags[a.name].color; world.tags[a.name].color = a.color; return was; }
+      case 'tag_list': return Object.entries(world.tags).map(([name, x]) => ({ name, color: x.color, items: x.items.length, folders: x.folders.length }));
+      case 'tags_of_items': {
+        const own = Object.entries(world.tags).map(([name, x]) => ({ name, color: x.color, items: x.items.filter((id) => a.ids.includes(id)).length }));
+        return { total: a.ids.length, own: own.filter((t) => t.items), inherited: [] };
+      }
+      case 'items_by_ids': return a.ids.map((id: number) => world.items.find((i) => i.id === id)).filter((i?: Item) => i && alive(i));
+      case 'set_weight': set(a.ids, { weight: a.weight }); return null;
+      case 'set_note': { const i = world.items.find((x) => x.id === a.id)!; const was = i.note; i.note = a.note || null; return was; }
       case 'storage_info': return { files: 1, totalBytes: 1, packFiles: 1, reclaimableBytes: 0, looseObjects: 0 };
       case 'get_state': return app;
       case 'faces_off_folders': case 'previews_off_folders': case 'faces_of_many': case 'free_copies_of': case 'suggest_folders': return [];
@@ -185,7 +216,7 @@ export function closeLibrary() {
   undo.clearUndo();
   forgetVault();
   for (let id = 0; id < 500; id++) dismiss(id);
-  Object.assign(world, { folders: [], items: [], log: [], wait: {}, fails: {}, protected: { favourites: 0, copies: 0, originals: 0, total: 0 } });
+  Object.assign(world, { folders: [], items: [], log: [], wait: {}, fails: {}, protected: { favourites: 0, copies: 0, originals: 0, total: 0 }, tags: {} });
   world.trash.clear();
 }
 

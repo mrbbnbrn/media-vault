@@ -9,7 +9,7 @@ import { SORTS, minimapLabel, KINDS, PREVIEWS, viewTitle, NO_SEARCH, foldName, s
 import { FolderCards } from './library/FolderCards';
 import { PinnedFolders, RailFolders, TreeFolders } from './library/FolderTree';
 import { useFolderActs, type FolderPlace } from './library/folderacts';
-import { TagItemsDialog, ArchivePasswordDialog, ImportSummary, CoverPicker } from './library/LibraryDialogs';
+import { ArchivePasswordDialog, ImportSummary, CoverPicker } from './library/LibraryDialogs';
 import { SearchBar } from './library/SearchBars';
 import { count, errText } from '../text';
 import { MESSAGE_SLOT } from '../components/Messages';
@@ -26,6 +26,7 @@ import type { Nav } from '../App';
 import { ActionBar, type BarAction } from '../components/ActionBar';
 import { ConfirmDialog, ContextMenu, Dropdown, Modal, PromptDialog, type MenuItem } from '../components/Dialogs';
 import { FolderPicker } from '../components/FolderPicker';
+import { TagWindow } from '../components/TagWindow';
 import { FolderLookDialog, FolderMark } from '../components/FolderLook';
 import { ChartIcon, ClockIcon, CloseIcon, DiceIcon, FolderIcon, GearIcon, GridIcon, HeartIcon, HelpIcon, ImportIcon, LeaveIcon, LockIcon, MoveIcon, PinIcon, ArrowIcon, ExportIcon, FaceIcon, PhoneIcon, PlayIcon, TwinIcon, ImagesIcon, NoteIcon, RailIcon, SortIcon, PlusIcon, RestoreIcon, SheetIcon, SparkleIcon, TagIcon, TrashIcon, UndoIcon, WeightIcon } from '../components/Icons';
 import { FaceSortOffer } from '../components/FaceSort';
@@ -80,6 +81,7 @@ import { onVaultClosed } from '../vaultclosed';
 import { sorted, type Order } from '../playlist';
 import { saveAppConfig, setFaceBoxes, useFaceBoxes, useViewerPrefs } from '../prefs';
 import { formatBytes } from '../theme';
+import { dropFolderTag } from '../tagactions';
 import { toFolder } from '../words';
 import { clearRedo, clearUndo, isRedoKey, plural, pushUndo, redoLast, redoText, undoLast, useRedoTop, useUndoTop, type Did } from '../undo';
 import { lazyPart } from '../lazypart';
@@ -909,6 +911,9 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
       } else if (e.key.toLowerCase() === 'f' && !e.ctrlKey && !e.altKey && !e.metaKey && !hiddenSel && keyActions.current.favourite(e.repeat)) {
         // (In the folder list F still jumps to a folder starting with F.)
         e.preventDefault();
+      } else if (e.key.toLowerCase() === 't' && !e.ctrlKey && !e.altKey && !e.metaKey && !hiddenSel && !e.repeat && keyActions.current.tags()) {
+        // (The same in the folder list: T goes to the T's.)
+        e.preventDefault();
       } else if (!e.altKey && !e.ctrlKey && !e.metaKey && e.key.startsWith('Arrow') && keyActions.current.cardArrow(e.key, e.shiftKey)) {
         e.preventDefault();
       } else if (e.altKey && e.key === 'ArrowUp') {
@@ -1186,16 +1191,6 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
     did(`Moved “${f.name}”`, () => api.moveFolder(f.id, f.parentId), () => api.moveFolder(f.id, parent));
     await reload({ quiet: true });
   };
-  const tagFolder = async (f: FolderCard, list: string[]) => {
-    const fresh = list.map((t) => t.trim().replace(/^#/, '')).filter((t) => t && !f.tags.some((x) => x.toLowerCase() === t.toLowerCase()));
-    await api.tagFolder(f.id, list);
-    if (fresh.length) did(`Tagged “${f.name}”`, async () => { for (const t of fresh) await api.untagFolder(f.id, t); }, () => api.tagFolder(f.id, fresh));
-    await reload({ quiet: true });
-  };
-  const untagFolder = (f: FolderCard, t: string) => act(async () => {
-    await api.untagFolder(f.id, t);
-    did(`Removed tag “${t}” from “${f.name}”`, () => api.tagFolder(f.id, [t]), () => api.untagFolder(f.id, t));
-  });
   const setPinned = (f: FolderCard, on: boolean) => act(async () => {
     await api.setPinned(f.id, on);
     did(on ? `Pinned “${f.name}”` : `Unpinned “${f.name}”`, () => api.setPinned(f.id, !on), () => api.setPinned(f.id, on));
@@ -1222,7 +1217,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
     selected, del: () => {}, selectAll: () => {}, selectNone: () => {}, back: () => {}, forward: () => {}, typeJump: (_k: string) => {},
     anySelected: () => false as boolean, openFolder: () => false as boolean, rename: () => {}, selectionHidden: () => false as boolean,
     cardArrow: (_k: string, _shift: boolean) => false as boolean, up: () => {},
-    clip: (_m: 'cut' | 'copy') => {}, paste: () => {}, favourite: (_held: boolean) => false as boolean,
+    clip: (_m: 'cut' | 'copy') => {}, paste: () => {}, favourite: (_held: boolean) => false as boolean, tags: () => false as boolean,
   });
   keyActions.current = {
     selected,
@@ -1269,6 +1264,13 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
       if (!selected.size || inTrash || inFolderList()) return false;
       if (!held) void setFav([...selected], ![...selected].every((id) => itemById(id)?.favourite));
       return true;
+    },
+    // T: the tags of what is selected (a folder: of everything inside it, like the bar's button).
+    tags: () => {
+      if (inTrash || inFolderList() || !keyActions.current.anySelected()) return false;
+      const t = mediaActions(folders.filter((f) => selFolders.has(f.id)), [...selected], null).find((a) => a.id === 'tags');
+      t?.run();
+      return !!t;
     },
     openFolder: () => {
       if (selected.size || selFolders.size !== 1) return false;
@@ -1763,7 +1765,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
       { label: bannerOf(f.id) ? 'Change banner…' : 'Set banner…', hint: 'wide, at the top', onSelect: () => setDialog({ t: 'banner', folder: f }) },
       !!bannerOf(f.id) && { label: 'Remove banner', onSelect: () => removeBanner(f) },
     ]),
-    { label: 'Add tag…', onSelect: () => setDialog({ t: 'folderTag', folder: f }) },
+    { label: 'Tags…', onSelect: () => setDialog({ t: 'folderTag', folder: f }) },
     { label: 'Note…', hint: f.note ? 'has a note' : undefined, onSelect: () => setDialog({ t: 'note', folder: true, id: f.id, name: f.name, note: f.note }) },
     group('Faces', [
       { label: 'Person folder', hint: 'face recognition', checked: f.person, onSelect: () => setPersonFolder(f, !f.person) },
@@ -2579,7 +2581,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
       { id: 'fav', sepBefore: true, label: itemsOnly ? (allFav ? 'Remove from favourites' : 'Add to favourites') : 'Favourite everything inside',
         barLabel: allFav ? 'Unfavourite' : 'Favourite', icon: <HeartIcon size={14} />, bar: true,
         run: itemsOnly ? () => setFav(ids, !allFav) : onAll((list) => setFav(list.map((i) => i.id), !list.every((i) => i.favourite))) },
-      { id: 'tags', label: `Tags…${inside}`, barLabel: 'Tag…', icon: <TagIcon />, bar: true, title: nF ? 'Tags every item inside the selected folders too' : undefined,
+      { id: 'tags', label: `Tags…${inside}`, hint: 'T', barLabel: 'Tag…', icon: <TagIcon />, bar: true, title: nF ? 'Tags every item inside the selected folders too (T)' : 'Tags of what is selected (T)',
         run: itemsOnly ? () => setDialog({ t: 'tagItems', ids }) : onAll((list) => setDialog({ t: 'tagItems', ids: list.map((i) => i.id) })) },
       { id: 'weight', label: `Weight…${inside}`, hint: one ? `now ${one.weight}` : undefined, barLabel: 'Weight…', icon: <WeightIcon />, bar: true,
         run: itemsOnly ? () => setDialog({ t: 'weight', ids, current: one?.weight ?? itemById(ids[0])?.weight ?? 1 }) : onAll((list) => setDialog({ t: 'weight', ids: list.map((i) => i.id), current: list[0].weight ?? 1 })) },
@@ -3262,7 +3264,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
               <div className="row" style={{ gap: 6 }}>
                 {folder.tags.map((t) => (
                   <span key={t} className="chip">{t}
-                    <button type="button" aria-label={`Remove tag ${t}`} onClick={() => untagFolder(folder, t)}><CloseIcon size={11} /></button>
+                    <button type="button" aria-label={`Remove tag ${t}`} onClick={() => act(() => dropFolderTag(folder, t, undefined, did))}><CloseIcon size={11} /></button>
                   </span>
                 ))}
                 <button type="button" className="chip dashed" onClick={() => setDialog({ t: 'folderTag', folder })}>+ tag folder</button>
@@ -3506,6 +3508,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
             go(next?.id ?? null);
             trashRef.current(it.id, () => {}).then((ok) => { if (!ok) go(it.id); }, () => go(it.id));
           }}
+          onTags={view.kind === 'trash' ? undefined : (it) => setDialog({ t: 'tagItems', ids: [it.id] })}
           onUndo={() => void undo()} onRedo={() => void redo()} />
       )}
 
@@ -3514,15 +3517,15 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
           onSubmit={(name) => newFolder(dialog.parent, name)} />
       )}
       {dialog?.t === 'folderTag' && (
-        <PromptDialog title={`Tag “${dialog.folder.name}”`} label="Tags (separate with commas)" confirm="Add"
-          hint="Everything inside this folder, including subfolders, counts as tagged." onClose={() => setDialog(null)}
-          onSubmit={(v) => tagFolder(dialog.folder, v.split(','))} />
+        <TagWindow folder={folders.find((f) => f.id === dialog.folder.id) ?? dialog.folder} did={did} onClose={() => setDialog(null)}
+          onChanged={() => void reload({ quiet: true })} onUndo={() => void undo()} onRedo={() => void redo()} />
       )}
       {dialog?.t === 'look' && (
         <FolderLookDialog folder={dialog.folder} onClose={() => setDialog(null)} onSave={(c, e) => setLook(dialog.folder, c, e)} />
       )}
       {dialog?.t === 'tagItems' && (
-        <TagItemsDialog ids={dialog.ids} all={tags} onClose={() => setDialog(null)} onDone={() => reload({ quiet: true })} did={did} />
+        <TagWindow ids={dialog.ids} name={dialog.ids.length === 1 ? itemById(dialog.ids[0])?.name : undefined} did={did} onClose={() => setDialog(null)}
+          onChanged={() => void reload({ quiet: true })} onUndo={() => void undo()} onRedo={() => void redo()} />
       )}
       {dialog?.t === 'weight' && (
         <PromptDialog title={`Weight for ${dialog.ids.length} item${dialog.ids.length > 1 ? 's' : ''}`} label="Weight" type="number"
