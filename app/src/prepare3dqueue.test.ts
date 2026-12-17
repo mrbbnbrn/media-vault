@@ -269,6 +269,11 @@ describe('3D preparing goes on after the vault was closed', { timeout: 60_000 },
   let kept: string | null;
   let gone: Set<number>;
   let starts: Map<string, string>;
+  /** Videos that are still being prepared whenever the test looks (a minute and more each). */
+  const longVideos = () => {
+    source(40_000);
+    finishMs = 2;
+  };
   const lock = () => { for (const f of lockListeners) f('manual' as never); };
   const list = () => (kept ? JSON.parse(kept) as { videos: { c: { lift: boolean }; ids: number[] }[]; pictures: { what: string; again?: boolean }[] } : null);
   const ids = () => (list()?.videos ?? []).flatMap((g) => g.ids).sort();
@@ -302,10 +307,10 @@ describe('3D preparing goes on after the vault was closed', { timeout: 60_000 },
     await written();
     expect(list()).toBeNull();
     // Locked part way: the one done is out, the one begun and the one waiting stay.
-    source(300);
-    finishMs = 5;
+    source(100);
     prepare3d([video(3), video(4), video(5)], choices);
     await until(() => prep3dState().current?.id === 4);
+    finishMs = 100; // (it stays with this one)
     await written();
     lock();
     await until(() => !prep3dState().running);
@@ -330,8 +335,7 @@ describe('3D preparing goes on after the vault was closed', { timeout: 60_000 },
   });
 
   it("Stop and “Don't” forget it, a lock doesn't", async () => {
-    source(400);
-    finishMs = 3;
+    longVideos();
     prepare3d([video(1), video(2), video(3)], choices);
     await written();
     expect(ids()).toEqual([1, 2, 3]);
@@ -351,8 +355,7 @@ describe('3D preparing goes on after the vault was closed', { timeout: 60_000 },
 
   it("asked for something new before it goes on: what was left isn't lost", async () => {
     kept = JSON.stringify({ videos: [{ c: choices, ids: [7, 8] }], pictures: [] });
-    source(400);
-    finishMs = 3;
+    longVideos();
     prepare3d([video(1)], choices);
     await written();
     expect(ids()).toEqual([1, 7, 8]);
@@ -381,8 +384,7 @@ describe('3D preparing goes on after the vault was closed', { timeout: 60_000 },
   });
 
   it('nothing of one vault gets into the next', async () => {
-    source(400);
-    finishMs = 3;
+    longVideos();
     prepare3d([video(1)], choices);
     lock();
     kept = null; // another vault
@@ -393,8 +395,7 @@ describe('3D preparing goes on after the vault was closed', { timeout: 60_000 },
 
   it('after three starts that got nowhere it only offers to go on', async () => {
     kept = JSON.stringify({ videos: [{ c: choices, ids: [1] }], pictures: [] });
-    source(400);
-    finishMs = 3;
+    longVideos();
     await resumeLeft();
     // (Counted at once: the app may go down before anything is saved.)
     expect([...starts.values()]).toEqual(['1']);

@@ -7,10 +7,13 @@
 // does closing the window (closing.rs, which hears here whether one runs).
 
 import { api } from './api';
+import { runsOnItsOwn } from './asked3d';
 import { jobList, onJobs, type Job } from './jobs';
 import { lockVault } from './locking';
 import { onVaultClosed } from './vaultclosed';
 
+/** 3D preparing. */
+const IN_3D = /^(video3d|prepare-3d)/;
 /** The jobs that keep the vault open (by their id in jobs.ts), and what becomes of each when the vault closes. Background analysis isn't one. */
 const LONG: [RegExp, string][] = [
   [/^import-/, "What's in already stays. The rest isn't added: add the same files again later, the ones already there are skipped."],
@@ -25,7 +28,7 @@ const LONG: [RegExp, string][] = [
   [/^check/, 'The check ends without a result. Start it again when you like.'],
   [/^storage/, 'Nothing gets lost. What is not done yet can be started again later.'],
   [/^encryption/, 'Nothing gets lost. It goes on by itself the next time the vault is open.'],
-  [/^(video3d|prepare-3d)/, "What's done stays. The rest goes on by itself the next time the vault is open."],
+  [IN_3D, "What's done stays. The rest goes on by itself the next time the vault is open."],
 ];
 
 export interface LongJob {
@@ -37,10 +40,10 @@ export interface LongJob {
   after: string;
 }
 
-/** What you started that is running now: locking or closing would stop it. */
+/** What you started that is running now: locking or closing would stop it. (3D preparing that went on by itself after an unlock isn't in it.) */
 export function longJobs(): LongJob[] {
   return jobList().flatMap((job) => {
-    const after = job.endedAt || job.held ? undefined : LONG.find(([id]) => id.test(job.id))?.[1];
+    const after = job.endedAt || job.held || (IN_3D.test(job.id) && runsOnItsOwn()) ? undefined : LONG.find(([id]) => id.test(job.id))?.[1];
     return after ? [{ id: job.id, label: job.label, job, after }] : [];
   });
 }

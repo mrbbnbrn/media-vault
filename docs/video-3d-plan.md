@@ -224,3 +224,5 @@ tests, tsc. Rust compiled by CI only. Not tried in the real app yet. If it still
   again" for pictures deletes only once, also when it goes on later.
 - **Three starts without one finished piece** (counted in localStorage `mv-3d-starts`, a number only): it isn't started
   by itself any more; the message offers "Try again" and "Forget it".
+- **The auto-lock** isn't held back by preparing that went on by itself (it is by what you asked for this time), and
+  locking or closing doesn't ask about it: it goes on the next time again.

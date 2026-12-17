@@ -6,7 +6,7 @@
 // graphics card that brings the app down, say), it only offers to go on.
 
 import { api, type Item } from './api';
-import { leftFromBefore, startsSoFar, takeLeft, type Asked3d } from './asked3d';
+import { leftFromBefore, startOnItsOwn, startsSoFar, takeLeft, type Asked3d } from './asked3d';
 import { say } from './messages';
 import { prepareInBackground, stopRebuild } from './prepare';
 import type { Video3dChoices } from './trackformat';
@@ -62,7 +62,7 @@ export async function resumeLeft(gone: () => boolean = () => false): Promise<voi
     ]);
     return;
   }
-  go();
+  startOnItsOwn(go);
   say(`3D preparing goes on where it stopped: ${what}.`, 'note', { label: "Don't", run: () => {
     if (gone()) return;
     stopPrepare3d();

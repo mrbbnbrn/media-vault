@@ -81,9 +81,27 @@ function write() {
   }, EVERY_MS);
 }
 
+/**
+ * What runs was started by the app itself after an unlock, and nothing was asked for since: it doesn't
+ * hold back the auto-lock, and locking or closing doesn't ask about it (keepopen.ts). Nothing is lost
+ * by it: it goes on the next time again.
+ */
+let ownStart = false;
+let onItsOwn = false;
+export const runsOnItsOwn = () => onItsOwn;
+export function startOnItsOwn(start: () => void) {
+  ownStart = true;
+  try {
+    start();
+  } finally {
+    ownStart = false;
+  }
+}
+
 // ---- the jobs (video3d.ts, prepare.ts) ------------------------------------------------------
 
 export function askedVideo(id: number, c: Video3dChoices) {
+  onItsOwn = ownStart;
   waiting?.videos.delete(id);
   videos.set(id, c);
   write();
@@ -93,6 +111,7 @@ export function videoOver(id: number) {
   if (videos.delete(id)) write();
 }
 export function askedPictures(r: PrepareRequest) {
+  onItsOwn = ownStart;
   pictures.set(r, r);
   write();
 }
@@ -160,6 +179,7 @@ void onLocked(() => {
   timer = null;
   reading = null;
   waiting = null;
+  onItsOwn = false;
   videos.clear();
   pictures.clear();
 }).catch(() => {});

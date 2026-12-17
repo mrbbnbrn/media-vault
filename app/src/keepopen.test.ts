@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const told: boolean[] = [];
-vi.mock('./api', () => ({ api: { closeWork: async (on: boolean) => void told.push(on), lock: async () => null }, inTauri: false, onEvent: async () => () => {} }));
+vi.mock('./api', () => ({ api: { closeWork: async (on: boolean) => void told.push(on), lock: async () => null }, inTauri: false, onEvent: async () => () => {}, onLocked: async () => () => {} }));
 
+import { askedVideo, startOnItsOwn } from './asked3d';
 import { beginJob, clearJobs, endJob, updateJob } from './jobs';
 import { longJobs, requestLock, setLockAsker, watchForClose } from './keepopen';
 
@@ -28,6 +29,17 @@ describe('what asks before the window closes', () => {
     for (const id of ['thumbs', 'previews', 'faces', 'analyse', 'fingerprints', 'sharpen']) start(id);
     expect(longJobs()).toEqual([]);
     expect(told).toEqual([false]);
+  });
+
+  it("isn't 3D preparing that went on by itself, until you ask for more", () => {
+    startOnItsOwn(() => {
+      askedVideo(1, {} as never);
+      start('video3d');
+    });
+    start('export');
+    expect(longJobs().map((j) => j.id)).toEqual(['export']);
+    askedVideo(2, {} as never);
+    expect(longJobs().map((j) => j.id)).toEqual(['video3d', 'export']);
   });
 
   it('is told to the backend at the start and at every change, once', () => {
