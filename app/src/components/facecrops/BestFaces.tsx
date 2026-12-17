@@ -56,7 +56,17 @@ export default function BestFaces(props: {
     if (!need.length) return;
     let alive = true;
     stopped.current = false;
-    measureFaces(need, { stopped: () => !alive || stopped.current, progress: (done, total) => alive && setProgress({ done, total }) })
+    let drawn = 0;
+    const progress = (done: number, total: number) => {
+      if (!alive) return;
+      setProgress({ done, total });
+      // The best so far, about once a second (not at every picture: they would jump about).
+      if (done && Date.now() - drawn > 1000) {
+        drawn = Date.now();
+        setTick((t) => t + 1);
+      }
+    };
+    measureFaces(need, { stopped: () => !alive || stopped.current, progress })
       .catch((e) => alive && setError(errText(e)))
       .finally(() => {
         if (alive) {

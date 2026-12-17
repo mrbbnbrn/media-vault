@@ -47,12 +47,15 @@ export async function measureFaces(ids: number[], opts: { stopped?: () => boolea
   const total = ids.length;
   let done = out.size;
   opts.progress?.(done, total);
-  const chunk = opts.chunk ?? 16;
+  const chunk = opts.chunk ?? 48;
   const job = `faces-${++jobN}`;
   // Finer progress inside a chunk, from the backend.
   let base = done;
-  const un = await onEvent<{ job: string; done: number; total: number }>('face-measure-progress', (p) => {
-    if (p.job === job) opts.progress?.(Math.min(total, base + p.done), total);
+  const un = await onEvent<{ job: string; done: number; total: number; measured?: FaceMeasure[] }>('face-measure-progress', (p) => {
+    if (p.job !== job) return;
+    // Known already, so the best so far can be shown.
+    for (const m of p.measured ?? []) measured.set(m.id, m);
+    opts.progress?.(Math.min(total, base + p.done), total);
   });
   // Stopping in the middle of a chunk: the backend stops after the picture it is on.
   const watch = setInterval(() => {
