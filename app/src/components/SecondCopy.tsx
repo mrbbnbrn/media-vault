@@ -94,6 +94,7 @@ export function SecondCopySection() {
         )
       ) : (
         <>
+          {status.notPossible && <div className="info">{status.notPossible}</div>}
           <CopyCard status={status} copy={copy} run={run} />
           {choosing}
           <CopySettings copy={copy} run={run} />

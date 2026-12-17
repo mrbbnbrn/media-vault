@@ -910,8 +910,9 @@ fn look_after(inner: &Shared, s: &Arc<Session>, w: &mut Watch) -> Option<Said> {
             return match ended {
                 Ok(End::Done(x)) => {
                     w.done = true;
-                    // All well: the page shows it, nothing is said.
-                    Some(if x.error { x } else { Said::default() })
+                    // All well, or nothing that wasn't said before: the page shows it.
+                    let news = load(s).is_some_and(|now| (now.lost, &now.healed) != (st.lost, &st.healed));
+                    Some(if x.error && news { x } else { Said::default() })
                 }
                 Ok(End::Stopped) => {
                     w.done = true;
@@ -933,7 +934,7 @@ fn look_after(inner: &Shared, s: &Arc<Session>, w: &mut Watch) -> Option<Said> {
         }
         if !st.said_missing {
             note(s, |st| (st.said_missing, st.reminded_at) = (true, now));
-            return Some(Said::ok("The second copy's drive isn't connected. It is updated when it is."));
+            return Some(Said::ok("The second copy's drive isn't connected. It is updated when it is.").with("open"));
         }
     }
     if held {

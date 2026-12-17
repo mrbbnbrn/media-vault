@@ -249,6 +249,16 @@ impl State {
             ..State::default()
         }
     }
+
+    /// Cut short just before a pack was moved aside: the one under its name is
+    /// still the copy's own, not one of the update.
+    fn forget_what_never_moved(&mut self, packs: &Path) {
+        let never: Vec<String> = self.moved.iter().filter(|(_, to)| !packs.join(to).is_file()).map(|(name, _)| name.clone()).collect();
+        for name in never {
+            self.moved.remove(&name);
+            self.fresh.remove(&name);
+        }
+    }
 }
 
 /// None: there is none, or it can't be read any more (what it noted is then found out again).
@@ -325,9 +335,9 @@ pub(crate) fn settle(root: &Path, master: &Key) -> Result<()> {
     if here.is_some() && here == state.next && opens(&main, master) {
         return Ok(());
     }
-    // Only those that were really moved (and noted so: the names of the others may be taken in a moment).
+    // (Noted before anything is renamed: the names of those that weren't moved may be taken in a moment.)
     let packs = root.join(PACK_DIR);
-    state.moved.retain(|_, to| packs.join(to).is_file());
+    state.forget_what_never_moved(&packs);
     write_whole(&root.join(STATE_FILE), &serde_json::to_vec_pretty(&state)?)?;
     undo_moves(&packs, &mut state)?;
     write_whole(&root.join(STATE_FILE), &serde_json::to_vec_pretty(&state)?)?;
@@ -731,9 +741,8 @@ impl Job<'_> {
         if here.is_some() && here != self.state.library && !self.how.go_on {
             return Ok(Outcome::Asks(Ask::Changed));
         }
-        // (Cut short before the pack was moved, or before there was anything in it.)
         let packs = self.dir.join(PACK_DIR);
-        self.state.moved.retain(|_, to| packs.join(to).is_file());
+        self.state.forget_what_never_moved(&packs);
         self.state.fresh.retain(|name| self.state.moved.contains_key(name) || packs.join(name).is_file());
         if here.is_some() {
             match read_library(&main, &self.src.master) {
