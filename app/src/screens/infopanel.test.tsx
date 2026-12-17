@@ -15,8 +15,10 @@ beforeEach(() => {
   world.tags = { sea: { color: '#123456', items: [11], folders: [] }, sun: { color: null, items: [12], folders: [] } };
 });
 let root: { unmount: () => void } | null = null;
-afterEach(() => {
+afterEach(async () => {
   root?.unmount();
+  root = null;
+  await new Promise((r) => setTimeout(r, 20)); // (a note saved on leaving belongs to this test)
   closeLibrary();
 });
 
@@ -106,8 +108,10 @@ describe('the info panel', () => {
     const { forgetVault } = await import('../vaultclosed');
     await open();
     write(note(), 'half a sentence');
+    await new Promise((r) => setTimeout(r, 30));
     void lockVault().catch(() => {});
-    await until(() => noteOf(11) === 'half a sentence');
+    await new Promise((r) => setTimeout(r, 200)); // (well before it would be saved by itself)
+    expect(noteOf(11)).toBe('half a sentence');
     write(note(), 'half a sentence more');
     // (What App does when it hears of a lock.)
     world.fails.set_note = 'The vault is locked.';
