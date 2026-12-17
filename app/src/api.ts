@@ -272,7 +272,8 @@ export const api = {
   // share as encrypted .7z: "share-progress" (ShareProgress), then "share-done" (ShareDone)
   share7zStart: (request: ShareRequest) => call<void>('share_7z_start', { request }),
   engineInfo: () => call<EngineInfo>('engine_info'),
-  engineStarted: () => call<void>('engine_started'),
+  /** The page is up; returns a message to show first, if there is one (the window had failed). */
+  engineStarted: () => call<string | null>('engine_started'),
   engineRetry: () => call<void>('engine_retry'),
 
   // faces
