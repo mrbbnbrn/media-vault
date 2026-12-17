@@ -633,7 +633,7 @@ export function Player(props: PlayerProps) {
     const st = stageSize();
     setRect(null);
     setZoom((z) => zoomTo(z, real, st.w / 2, st.h / 2, st, real));
-    if (real > MAX_ZOOM) setFlash('Zoomed in as far as it goes');
+    setFlash(real > MAX_ZOOM ? 'Zoomed in as far as it goes' : 'Real size: 100 % of its own pixels · 0 fits it again');
   };
   const lastClick = useRef({ t: 0, x: 0, y: 0 });
 

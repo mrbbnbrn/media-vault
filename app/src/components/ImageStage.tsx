@@ -139,10 +139,17 @@ export function ImageStage(props: Props) {
     const dw = t.w * k;
     const dh = t.h * k;
     const z = p.zoom;
-    const x = (z.x + z.s * (W - dw) / 2) * dpr;
-    const y = (z.y + z.s * (H - dh) / 2) * dpr;
-    const w = z.s * dw * dpr;
-    const h = z.s * dh * dpr;
+    let x = (z.x + z.s * (W - dw) / 2) * dpr;
+    let y = (z.y + z.s * (H - dh) / 2) * dpr;
+    let w = z.s * dw * dpr;
+    let h = z.s * dh * dpr;
+    // At 100 % each of its pixels falls on exactly one of the screen's (half a pixel off, all of them would blur).
+    if (Math.abs(w - t.w) < 0.5) {
+      x = Math.round(x);
+      y = Math.round(y);
+      w = t.w;
+      h = t.h;
+    }
     // The picture's own (unturned) drawn size.
     const iw = r % 2 ? h : w;
     const ih = r % 2 ? w : h;
