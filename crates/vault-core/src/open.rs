@@ -34,7 +34,7 @@ fn saved_version(bytes: &[u8]) -> Option<i64> {
 }
 
 /// The library is sound as it was saved (so if it can't be opened, upgrading it is what failed).
-fn is_sound(bytes: &[u8]) -> bool {
+pub fn is_sound(bytes: &[u8]) -> bool {
     let Ok(mut c) = Connection::open_in_memory() else { return false };
     c.deserialize_read_exact(MAIN_DB, bytes, bytes.len(), true).is_ok()
         && c.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0)).is_ok_and(|r| r == "ok")
