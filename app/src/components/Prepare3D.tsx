@@ -9,7 +9,6 @@ import { onSavedChange, savedChanged } from '../derived';
 import { saveViewerPrefs, viewerPrefs } from '../prefs';
 import { formatBytes } from '../theme';
 import { plural } from '../undo';
-import { errText } from '../text';
 import { needsOutline, type Video3dChoices } from '../track3d';
 import { aboutTime, cleanChoices, estimate3d, existing3d, lastChoices, prepare3d, rememberChoices, setupFor, stopPrepare3d, trackChanged, usePrep3d, VIDEO3D_SIZES, type Setup, type Want3d } from '../video3d';
 import { WORDS_3D as W, withNote } from '../threedwords';
@@ -232,6 +231,24 @@ export function Prepare3DDialog(props: { what: string; items: Want3d[]; initial?
   );
 }
 
+/** "Delete all 3D data for videos and GIFs?" (here and in Free up space). */
+export function DeleteVideo3D({ count, bytes, onClose, onDone }: { count: number; bytes: number; onClose: () => void; onDone: (text: string) => void }) {
+  return (
+    <ConfirmDialog title="Delete all 3D data for videos and GIFs?" confirm="Delete" danger onClose={onClose}
+      onConfirm={async () => {
+        stopPrepare3d();
+        const n = await api.derivedClear('track');
+        trackChanged();
+        savedChanged();
+        onDone(`Deleted the prepared 3D (${plural(n, 'saved piece')}, ${formatBytes(bytes)}).`);
+      }}>
+      The prepared 3D of {plural(count, 'video or GIF', 'videos and GIFs')} ({formatBytes(bytes)}) will be deleted. This can't be undone:
+      they play without 3D until you prepare them again (which takes as long as the first time). Your videos and GIFs don't change,
+      and the pictures' 3D data stays.
+    </ConfirmDialog>
+  );
+}
+
 /** Settings → AI & 3D → Videos and GIFs. */
 export function Video3DSection() {
   const prep = usePrep3d();
@@ -279,26 +296,7 @@ export function Video3DSection() {
         <span className="faint" style={{ fontSize: 12 }}>Only the videos' and GIFs' prepared 3D; the pictures' 3D data stays. Your videos and GIFs don't change.</span>
       </div>
       {note && <div className="faint" style={{ fontSize: 12, marginTop: 4 }}>{note}</div>}
-      {ask && (
-        <ConfirmDialog title="Delete all 3D data for videos and GIFs?" confirm="Delete" danger onClose={() => setAsk(false)}
-          onConfirm={async () => {
-            try {
-              stopPrepare3d();
-              const n = await api.derivedClear('track');
-              trackChanged();
-              savedChanged();
-              setNote(`Deleted the prepared 3D (${plural(n, 'saved piece')}, ${formatBytes(bytes)}).`);
-              load();
-            } catch (e) {
-              setNote(errText(e));
-            }
-            setAsk(false);
-          }}>
-          The prepared 3D of {plural(count, 'video or GIF', 'videos and GIFs')} ({formatBytes(bytes)}) will be deleted. This can't be undone:
-          they play without 3D until you prepare them again (which takes as long as the first time). Your videos and GIFs don't change,
-          and the pictures' 3D data stays.
-        </ConfirmDialog>
-      )}
+      {ask && <DeleteVideo3D count={count} bytes={bytes} onClose={() => setAsk(false)} onDone={(text) => { setNote(text); load(); }} />}
     </>
   );
 }

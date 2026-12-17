@@ -143,6 +143,7 @@ export function DepthModelChoice(props: { value?: ViewerSettings; onChange?: (pa
             </label>
           ))}
         </div>
+        <span className="faint" style={{ fontSize: 12 }}>How big a picture the model gets to see. High finds finer edges.</span>
         {inUse && !inUse.available && <span className="faint" style={{ fontSize: 12 }}>Needs a depth model installed first.</span>}
         {inUse?.available && !inUse.dynamic && (
           <span className="faint" style={{ fontSize: 12 }}>{inUse.modelName ?? 'This model'} always works at one size ({inUse.inputSide ?? 518} px), so there's no detail choice.</span>

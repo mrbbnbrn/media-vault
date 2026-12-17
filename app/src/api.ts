@@ -278,7 +278,7 @@ export const api = {
   // safety
   checkDamage: () => call<void>('check_damage'),
   lastCheck: () => call<LastCheck | null>('last_check'),
-  cancelTask: (task: 'check' | 'export' | 'share' | 'convert' | 'animation' | 'viewable') => call<void>('cancel_task', { task }),
+  cancelTask: (task: 'storage' | 'check' | 'export' | 'share' | 'convert' | 'animation' | 'viewable') => call<void>('cancel_task', { task }),
   /** Wi-Fi transfer with the phone (transfer.ts keeps the shared state; events: transfer-status / -progress / -done). */
   transferStatus: () => call<TransferStatus>('transfer_status'),
   /** Pairing mode on for 2 minutes (starts listening if needed). */

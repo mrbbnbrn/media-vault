@@ -913,6 +913,7 @@ export function DepthSection(props: { viewer: ViewerSettings; setViewer: (patch:
         </div>
       ))}
       <h3 style={{ margin: '14px 0 8px', fontSize: 14 }}>Depth model</h3>
+      <p className="muted" style={{ margin: '0 0 8px', lineHeight: 1.6 }}>Works out how near or far each part of a picture is. Everything in 3D uses it.</p>
       <DepthModelChoice value={props.viewer} onChange={props.setViewer} speedTests />
       <h3 style={{ margin: '18px 0 4px', fontSize: 14 }}>Subject outline model</h3>
       <p className="muted" style={{ margin: '0 0 8px', lineHeight: 1.6 }}>

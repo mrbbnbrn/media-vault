@@ -5,6 +5,7 @@ import { useEffect, useRef, useState } from 'react';
 import { api, thumbUrl, type Item, type Stats } from '../api';
 import { formatBytes } from '../theme';
 import { count } from '../text';
+import { openSettings } from '../settingslink';
 import { GrowthChart } from './VaultGrowth';
 
 const KIND_NAMES: Record<string, string> = { image: 'Pictures', gif: 'GIFs', video: 'Videos', text: 'Text files', pdf: 'PDFs', audio: 'Music', file: 'Other files' };
@@ -34,6 +35,7 @@ export function StatsView(props: { onOpenFolder: (id: number | null) => void; on
         <Tile label="Times viewed" value={count(s.totalViews)} title="Most viewed, further down this page" onClick={() => viewed.current?.scrollIntoView({ block: 'start', behavior: 'smooth' })} />
         <Tile label="In the trash" value={s.trashItems ? `${count(s.trashItems)} · ${formatBytes(s.trashBytes)}` : '0'} title="Open the trash" onClick={() => props.onGo('trash')} />
       </div>
+      <div><button type="button" className="link" title="What takes the room in this vault, and what may go" onClick={() => openSettings('space')}>Free up space…</button></div>
 
       <div className="stats-cols">
         <section className="spanel">
