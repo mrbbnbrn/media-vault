@@ -187,3 +187,102 @@ describe('first', () => {
     expect(p.prev()?.name).toBe('a2.jpg');
   });
 });
+
+describe('taking an item out, and putting it back (delete and undo in the viewer)', () => {
+  const many = Array.from({ length: 10 }, (_, i) => mk(`f${i}`, i));
+  const round = (p: Playlist, n: number) => Array.from({ length: n }, () => p.next()!.key);
+
+  it('a shuffle goes on with its round: nothing seen comes again, Previous still works', () => {
+    const p = new Playlist(many, 'shuffle', 'all', undefined, seeded(7));
+    const seen = [p.current()!.key, ...round(p, 5)];
+    const gone = seen[5];
+    const next = p.peek(1)[0].key;
+    expect(p.remove(gone)!.key).toBe(next);
+    expect(p.length).toBe(9);
+    expect(p.index()).toBe(5);
+    // What is left of the round: the ones not seen yet, each once.
+    const rest = [p.current()!.key, ...round(p, 3)];
+    expect(new Set([...seen, ...rest]).size).toBe(10);
+    // And the next round doesn't bring the deleted one back.
+    expect(round(p, 9)).not.toContain(gone);
+  });
+
+  it('Previous goes back to what was shown before the deleted one', () => {
+    for (const order of ['shuffle', 'random', 'weighted'] as const) {
+      const p = new Playlist(many, order, 'off', undefined, seeded(3));
+      const a = p.current()!.key;
+      const b = p.next()!.key;
+      p.remove(b);
+      expect(p.current()!.key).not.toBe(b);
+      expect(p.prev()!.key, order).toBe(a);
+    }
+  });
+
+  it('undo shows it again, and the one shown meanwhile comes next', () => {
+    for (const order of ['shuffle', 'random', 'weighted', 'nameAsc'] as const) {
+      const p = new Playlist(many, order, 'all', undefined, seeded(5));
+      p.next();
+      const gone = p.current()!.key;
+      const back = p.peekBack(1)[0].key;
+      const then = p.remove(gone)!.key;
+      expect(p.insert(gone, many)!.key, order).toBe(gone);
+      expect(p.length).toBe(10);
+      expect(p.next()!.key, order).toBe(then);
+      p.prev();
+      if (order === 'shuffle' || order === 'nameAsc') expect(p.prev()!.key, order).toBe(back);
+    }
+  });
+
+  it('at the end, the one before shows; the last one leaves nothing', () => {
+    const p = new Playlist(items, 'nameAsc', 'all', 'b2.jpg');
+    expect(p.remove('b2.jpg')!.key).toBe('a10.jpg');
+    p.remove('a10.jpg');
+    p.remove('a2.jpg');
+    expect(p.current()).toBeNull();
+    expect(p.next()).toBeNull();
+  });
+
+  it('one that is not showing leaves the one on screen alone', () => {
+    const p = new Playlist(items, 'nameAsc', 'all', 'b2.jpg');
+    expect(p.remove('a2.jpg')!.key).toBe('b2.jpg');
+    expect(p.index()).toBe(1);
+    const r = new Playlist(many, 'random', 'all', 'f5', seeded(3));
+    const ahead = r.peek(3).map((x) => x.key);
+    const out = many.find((x) => x.key !== 'f5' && !ahead.includes(x.key))!.key;
+    expect(r.remove(out)!.key).toBe('f5');
+    expect(r.peek(3).map((x) => x.key)).toEqual(ahead);
+  });
+
+  it('weight 0 for everything left: nothing more to play, no endless search', () => {
+    const p = new Playlist([mk('a', 0, 1, 1), mk('b', 0, 1, 0)], 'weighted');
+    expect(p.remove('a')).toBeNull();
+  });
+});
+
+describe('the ends', () => {
+  it('with repeat off, Next at the end and Previous at the start do nothing', () => {
+    const p = new Playlist(items, 'nameAsc', 'off', 'b2.jpg');
+    expect(p.next()).toBeNull();
+    expect(p.current()?.key).toBe('b2.jpg');
+    const q = new Playlist(items, 'nameAsc', 'off');
+    expect(q.prev()).toBeNull();
+    expect(q.current()?.key).toBe('a2.jpg');
+    const r = new Playlist(items, 'random', 'all', 'a2.jpg');
+    expect(r.prev()).toBeNull();
+    expect(r.current()?.key).toBe('a2.jpg');
+  });
+});
+
+describe('upcoming', () => {
+  it('in order: from the next one on', () => {
+    expect(new Playlist(items, 'nameAsc', 'all', 'a10.jpg').upcoming().map((x) => x.key)).toEqual(['b2.jpg', 'a2.jpg']);
+  });
+
+  it('weighted random: the whole list at once, without choosing it ahead', () => {
+    let asked = 0;
+    const list = Array.from({ length: 20_000 }, (_, i) => mk(`n${i}`, i));
+    const p = new Playlist(list, 'weighted', 'all', 'n0', () => (asked++, 0.5));
+    expect(p.upcoming()).toHaveLength(20_000);
+    expect(asked).toBe(0);
+  });
+});

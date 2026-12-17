@@ -8,7 +8,7 @@ import { makePreviewStrip, tinyPieces } from './previews';
 import { makeVideoPreviews } from './tinyclip';
 import { api, inTauri, localUrl, mediaUrl, onEvent, previewUrl, thumbUrl, tinyUrl, type DamageReport, type ExportDone, type Kind, type LocalItem } from './api';
 import { animationMs, makeThumb } from './media';
-import { decodeText, fetchBytes, openPdf, renderPage } from './docs';
+import { decodeText, fetchBytes, openPdf, drawPage } from './docs';
 import { captureVideoFrame, makeGif } from './clips';
 import { checkFaceEngine, faceBackend, scanItem } from './ml/facescan';
 
@@ -91,7 +91,7 @@ async function checkPdf(src: string): Promise<string> {
   const doc = await openPdf(await fetchBytes(src));
   try {
     const c = document.createElement('canvas');
-    await renderPage(doc, 1, c, 300);
+    await drawPage(doc, 1, c, 300).done;
     if (!c.width || !c.height) throw new Error('page did not render');
     return `${doc.numPages} pages, page 1 drawn at ${c.width}×${c.height}`;
   } finally {

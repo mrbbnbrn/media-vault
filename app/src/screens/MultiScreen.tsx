@@ -11,7 +11,7 @@ import { ErrorBoundary } from '../components/ErrorBoundary';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { open } from '@tauri-apps/plugin-dialog';
 import { onlyShown } from '../kinds';
-import { api, inTauri, type FolderCard, type Named, type TagCount } from '../api';
+import { api, inTauri, onLocked, type FolderCard, type Named, type TagCount } from '../api';
 import type { Nav } from '../App';
 import { Dropdown, FolderPicker, Modal, PromptDialog } from '../components/Dialogs';
 import {
@@ -35,7 +35,10 @@ import { buildShapes, type ShapePanel, GRID_LAYOUTS, layoutDef, MAX_PANELS, SHAP
 import { fitRectInShape } from '../shapefit';
 import { SettingsMenu } from './Viewer';
 import { useLayer } from '../keylayers';
-import { freeEntry, freeSnapshot, restoreFree, type FreeSnapshot } from '../customLayouts';
+import { say } from '../messages';
+import { favouriteWithUndo, weightWithUndo } from '../vieweractions';
+import { pushUndo, undoLast } from '../undo';
+import { freeEntry, freeSnapshot, restoreFree, setFreeLayouts, type FreeSnapshot } from '../customLayouts';
 import { LayoutEditor, MyLayoutsMenu, useFreeLayouts, type EditTarget } from '../components/LayoutEditor';
 
 export type Source =
@@ -52,6 +55,8 @@ interface Panel {
   items: PlayItem[];
   startKey?: string;
   error?: string;
+  /** Bumps whenever something is chosen for this panel (a panel that ran into a problem starts afresh then). */
+  chosen?: number;
 }
 
 interface WallState {
@@ -159,11 +164,18 @@ let nextId = 1;
 const blank = (settings?: PlaybackSettings): Panel => ({ id: nextId++, source: null, settings: settings ?? withSound(DEFAULT_PLAYBACK), items: [] });
 const blankWall = (): WallState => ({ source: null, items: [], count: 20, speed: 'normal' });
 
-/** Panels survive leaving and coming back during this session (not saved to disk). */
-let remembered: { layout: string; panels: Panel[]; master: number; wall: WallState } | null = null;
+/**
+ * Panels survive leaving and coming back while this vault is open (not saved to disk). They name
+ * folders and hold items by their number, so they go when it locks and never show in another vault.
+ */
+let remembered: { vault: string; layout: string; panels: Panel[]; master: number; wall: WallState } | null = null;
 let rememberedMosaic: MosaicSettings = DEFAULT_MOSAIC;
 let rememberedBreathe: BreatheSettings = DEFAULT_BREATHE;
 let rememberedGrids: GridModes = DEFAULT_GRID_MODES;
+void onLocked(() => {
+  remembered = null;
+  setFreeLayouts([]);
+}).catch(() => {});
 
 /** Small picture of a layout for the layout menu. */
 function LayoutThumb({ id }: { id: string }) {
@@ -182,19 +194,21 @@ function LayoutThumb({ id }: { id: string }) {
 }
 
 export function MultiScreen({ nav, onBack, vault }: { nav: Nav; onBack: () => void; vault: boolean }) {
-  const [layout, setLayout] = useState(remembered?.layout ?? (vault ? '4' : '1'));
+  const vaultPath = nav.app.session?.path ?? '';
+  const [was] = useState(() => (remembered?.vault === vaultPath ? remembered : null));
+  const [layout, setLayout] = useState(was?.layout ?? (vault ? '4' : '1'));
   const [panels, setPanels] = useState<Panel[]>(() => {
-    const p = remembered?.panels ?? [];
+    const p = was?.panels ?? [];
     return [...p, ...Array.from({ length: Math.max(0, MAX_PANELS - p.length) }, () => blank())];
   });
-  const [wall, setWall] = useState<WallState>(remembered?.wall ?? blankWall());
+  const [wall, setWall] = useState<WallState>(was?.wall ?? blankWall());
   const [mosaic, setMosaicState] = useState<MosaicSettings>(rememberedMosaic);
   const setMosaic = (patch: Partial<MosaicSettings>) => setMosaicState((m) => (rememberedMosaic = { ...m, ...patch }));
   const [breathe, setBreatheState] = useState<BreatheSettings>(rememberedBreathe);
   const setBreathe = (patch: Partial<BreatheSettings>) => setBreatheState((b) => (rememberedBreathe = { ...b, ...patch }));
   const [grids, setGridsState] = useState<GridModes>(rememberedGrids);
   const setGrids = (patch: Partial<GridModes>) => setGridsState((g) => (rememberedGrids = { ...g, ...patch }));
-  const [master, setMaster] = useState(remembered?.master ?? 0.8);
+  const [master, setMaster] = useState(was?.master ?? 0.8);
   const [masterMuted, setMasterMuted] = useState(false);
   const [allPaused, setAllPaused] = useState(false);
   const [focus, setFocus] = useState(0);
@@ -229,8 +243,8 @@ export function MultiScreen({ nav, onBack, vault }: { nav: Nav; onBack: () => vo
   const n = isWall ? 0 : def.count;
 
   useEffect(() => {
-    remembered = { layout, panels, master, wall };
-  }, [layout, panels, master, wall]);
+    remembered = { vault: vaultPath, layout, panels, master, wall };
+  }, [layout, panels, master, wall]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (!vault) return;
@@ -259,7 +273,7 @@ export function MultiScreen({ nav, onBack, vault }: { nav: Nav; onBack: () => vo
         setWall((w) => ({ ...w, source: src, items, error: items.length ? undefined : 'No pictures, GIFs or videos there.' }));
         return;
       }
-      setPanels((ps) => ps.map((p, i) => (i === idx ? { ...p, source: src, items: r.items, startKey: r.startKey, error: r.items.length ? undefined : 'Nothing to play there.' } : p)));
+      setPanels((ps) => ps.map((p, i) => (i === idx ? { ...p, source: src, items: r.items, startKey: r.startKey, chosen: (p.chosen ?? 0) + 1, error: r.items.length ? undefined : 'Nothing to play there.' } : p)));
     } catch (e) {
       if (idx === 'wall') setWall((w) => ({ ...w, error: errText(e) }));
       else update(idx, { error: errText(e) });
@@ -313,18 +327,43 @@ export function MultiScreen({ nav, onBack, vault }: { nav: Nav; onBack: () => vo
   };
   const toggleSolo = (i: number) => (solo === i ? exitSolo() : solo == null ? enterSolo(i) : undefined);
 
+  // ---- one tile of a wall on its own ----
+  /** Deleted while watching alone: they leave the wall when it shows again (the player there keeps its place meanwhile). */
+  const wallGone = useRef(new Set<string>());
+  const closeWallSolo = () => {
+    setWallSolo(null);
+    const gone = wallGone.current;
+    if (!gone.size) return;
+    wallGone.current = new Set();
+    setWall((w) => ({ ...w, items: w.items.filter((x) => !gone.has(x.key)) }));
+  };
+
+  /** Ctrl+Z: the last change (a favourite here, a deleted layout, or something in the library). */
+  const undoHere = async () => {
+    if (!vault) return;
+    try {
+      const label = await undoLast();
+      if (!label) return void say('Nothing to undo');
+      say(`Undone: ${label}`, 'done');
+      handles.current.slice(0, n).forEach((h) => h?.undone());
+    } catch (e) {
+      say(`Couldn't undo: ${errText(e)}`, 'problem');
+    }
+  };
+
   const changeLayout = (id: string) => {
     if (solo != null) exitSolo();
-    setWallSolo(null);
+    closeWallSolo();
     setLayout(id);
     const d = id === 'wall' || id === 'mosaic' || id === 'breathe' || isGridMode(id) ? null : layoutDef(id);
     if (d) setFocus((f) => Math.min(f, d.count - 1));
   };
 
-  // Keyboard: Space pause all, 1–9 choose a panel, ←/→ and M act on it, F clean full screen, Esc.
+  // Keyboard: Space pause all, 1–9 choose a panel, ←/→, M and F (favourite) act on it, F11 clean full screen,
+  // Ctrl+Z undo, Esc.
   // Backspace, Alt+← and the mouse's back button go back, like everywhere.
   const backNow = () => {
-    if (wallSolo) setWallSolo(null);
+    if (wallSolo) closeWallSolo();
     else if (solo != null) exitSolo();
     else if (clean) toggleClean();
     else onBack();
@@ -338,6 +377,11 @@ export function MultiScreen({ nav, onBack, vault }: { nav: Nav; onBack: () => vo
       if (wallSolo) return; // the player on top has the keyboard
       if (!layer.mine()) return; // a menu or dialog on top has it
       const k = e.key.toLowerCase();
+      if ((e.ctrlKey || e.metaKey) && k === 'z' && !e.shiftKey) {
+        e.preventDefault();
+        void undoHere();
+        return;
+      }
       if (k === 'backspace' || (e.altKey && k === 'arrowleft')) {
         e.preventDefault();
         backNow();
@@ -348,8 +392,12 @@ export function MultiScreen({ nav, onBack, vault }: { nav: Nav; onBack: () => vo
       else if (k === 'arrowright') handles.current[focus]?.next();
       else if (k === 'arrowleft') handles.current[focus]?.prev();
       else if (k === 'm') handles.current[focus]?.toggleMute();
-      else if (k === 'f') toggleClean();
-      else if (k === 'escape') {
+      else if (k === 'f' && !e.ctrlKey && !e.altKey && !e.metaKey) {
+        if (!e.repeat && !isWall) handles.current[focus]?.favourite();
+      } else if (k === 'f11') {
+        e.preventDefault();
+        if (!e.repeat) toggleClean();
+      } else if (k === 'escape') {
         if (solo != null) exitSolo();
         else if (clean) toggleClean();
         else onBack();
@@ -410,8 +458,19 @@ export function MultiScreen({ nav, onBack, vault }: { nav: Nav; onBack: () => vo
     { label: 'Edit layout…', sepBefore: true, onSelect: () => openEditor() },
     { label: 'Save this layout…', onSelect: () => setSaving(true), disabled: !vault },
     ...layouts.map((l) => ({ label: `Delete “${l.name}”`, danger: true, onSelect: async () => {
-      if (l.id != null) await api.deleteNamed('layout', l.id);
-      setLayouts(await api.listNamed<LayoutSettings>('layout'));
+      if (l.id == null) return;
+      const list = async () => setLayouts(await api.listNamed<LayoutSettings>('layout'));
+      try {
+        await api.deleteNamed('layout', l.id);
+        pushUndo(`Deleted the layout “${l.name}”`, async () => {
+          await api.saveNamed('layout', { id: null, name: l.name, settings: l.settings });
+          await list();
+        });
+        say(`Deleted the layout “${l.name}” · Ctrl+Z brings it back`, 'done');
+        await list();
+      } catch (e) {
+        say(`Couldn't delete the layout: ${errText(e)}`, 'problem');
+      }
     } })),
   ], [layouts, vault, free.list, layout, stage]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -463,10 +522,12 @@ export function MultiScreen({ nav, onBack, vault }: { nav: Nav; onBack: () => vo
   const applyToAll = (from: number, parts: ApplyPart[]) => {
     const src = panels[from];
     const patch = pickSettings(src.settings, parts);
-    setPanels((all) => all.map((p, j) => (j < n && j !== from ? { ...p, settings: { ...p.settings, ...patch } } : p)));
-    if (parts.includes('source') && src.source) {
-      for (let j = 0; j < n; j++) if (j !== from) assign(j, src.source);
-    }
+    // The same things to show, as this panel found them (the library isn't asked again for every window).
+    const show = parts.includes('source') && src.source;
+    setPanels((all) => all.map((p, j) => (j < n && j !== from ? {
+      ...p, settings: { ...p.settings, ...patch },
+      ...(show ? { source: src.source, items: src.items, startKey: src.startKey, error: src.error, chosen: (p.chosen ?? 0) + 1 } : {}),
+    } : p)));
   };
 
   const shapes = useMemo(() => (def.kind === 'shape' && !isWall ? buildShapes(def.id, stage.w, stage.h) : []), [def, isWall, stage.w, stage.h]);
@@ -477,7 +538,7 @@ export function MultiScreen({ nav, onBack, vault }: { nav: Nav; onBack: () => vo
     if (p.source && p.items.length)
       return (
         // A panel that fails while drawing shows a note instead of taking the whole window down.
-        <ErrorBoundary key={`${p.startKey}`} name="a multi-screen panel" fallback={<div className="muted" style={{ padding: 16 }}>This panel ran into a problem. Choose what to show again.</div>}>
+        <ErrorBoundary key={p.chosen ?? 0} name="a multi-screen panel" fallback={<div className="muted" style={{ padding: 16 }}>This panel ran into a problem. Choose what to show again.</div>}>
         <Player
           ref={(h) => { handles.current[i] = h; }}
           items={p.items}
@@ -493,6 +554,7 @@ export function MultiScreen({ nav, onBack, vault }: { nav: Nav; onBack: () => vo
           bare={shaped && !alone}
           clean={clean}
           controlsOnMouse={controlsOnMouse}
+          onFavourite={vault ? favouriteWithUndo : undefined}
           activityId={`panel-${p.id}`}
           title={<span className="chip-dark ellipsis">{n > 1 ? `${i + 1} · ` : ''}{sourceLabel(p.source)}</span>}
           panelExtra={
@@ -688,7 +750,7 @@ export function MultiScreen({ nav, onBack, vault }: { nav: Nav; onBack: () => vo
             )}
             {vault && <Dropdown label="Layouts ▾" items={layoutItems} />}
             <button type="button" className="btn btn-sm btn-primary" onClick={toggleClean}>
-              <FullscreenIcon size={15} /> {clean ? 'Leave full screen' : 'Clean full screen'} <span className="kbd-sm">F</span>
+              <FullscreenIcon size={15} /> {clean ? 'Leave full screen' : 'Clean full screen'} <span className="kbd-sm">F11</span>
             </button>
             <button type="button" className="btn btn-sm" onClick={() => (solo != null ? exitSolo() : clean ? toggleClean() : onBack())}>
               {solo != null ? 'All panels' : clean ? 'Exit full screen' : vault ? 'Back to library' : 'Close player'} <span className="kbd-sm">Esc</span>
@@ -740,10 +802,12 @@ export function MultiScreen({ nav, onBack, vault }: { nav: Nav; onBack: () => vo
           )}
           {wallSolo && (
             <div className="wall-solo">
-              <ErrorBoundary name="the wall's viewer" onError={() => setWallSolo(null)}>
+              <ErrorBoundary name="the wall's viewer" onError={closeWallSolo}>
               <Player items={wall.items} startKey={wallSolo.key} settings={panels[0].settings} onSettings={(s) => update(0, { settings: s })}
-                keys activityId="wall-solo" onClose={() => setWallSolo(null)}
-                title={<button type="button" className="btn btn-sm glass" onClick={() => setWallSolo(null)}><CloseIcon size={12} /> Back to the {gridMode ? GRID_MODE_INFO[gridMode].back : isMosaic ? 'mosaic' : isBreathe ? 'slideshow' : 'wall'}</button>} />
+                keys activityId="wall-solo" onClose={closeWallSolo} undoAll={vault} clean={clean} onFullscreen={toggleClean}
+                onFavourite={vault ? favouriteWithUndo : undefined} onWeight={vault ? weightWithUndo : undefined}
+                onGone={(it, gone) => void (gone ? wallGone.current.add(it.key) : wallGone.current.delete(it.key))}
+                title={<button type="button" className="btn btn-sm glass" onClick={closeWallSolo}><CloseIcon size={12} /> Back to the {gridMode ? GRID_MODE_INFO[gridMode].back : isMosaic ? 'mosaic' : isBreathe ? 'slideshow' : 'wall'}</button>} />
               </ErrorBoundary>
             </div>
           )}

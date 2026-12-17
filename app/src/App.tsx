@@ -95,6 +95,8 @@ export interface ViewerRoute {
   overLibrary?: boolean;
   /** A folder's slideshow: its own settings and where you stopped are remembered. */
   place?: ShowPlace | null;
+  /** Opened by "Random journey": on to the next one. */
+  another?: () => void;
 }
 
 export interface Nav {
@@ -403,7 +405,7 @@ export function App() {
           <Viewer nav={nav} items={viewerRoute.items} startKey={viewerRoute.startKey} title={viewerRoute.title} auto={viewerRoute.auto} order={viewerRoute.order}
             fromRect={viewerRoute.fromRect} kenBurns={viewerRoute.kenBurns} titleCard={viewerRoute.titleCard} speedRound={viewerRoute.speedRound}
             person={viewerRoute.person}
-            place={viewerRoute.place}
+            place={viewerRoute.place} another={viewerRoute.another}
             mini={isMini}
             onBack={(last, close) => {
               setMini(null);

@@ -1,6 +1,7 @@
 // Full viewer / slideshow for a list of items. Also shown as the small mini
 // player in a corner of the library, and as the speed round.
 
+import { errText } from '../text';
 import { ECHO_LOOKS, echoLook, MIRROR_LOOKS, mirrorLook } from '../looks';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
@@ -8,15 +9,17 @@ import { api, type Named } from '../api';
 import type { Nav } from '../App';
 import { BeatStatusLine } from '../components/BeatStatus';
 import { Dropdown, PromptDialog } from '../components/Dialogs';
-import { BackIcon } from '../components/Icons';
+import { BackIcon, DiceIcon } from '../components/Icons';
 import { Player, type PlayerHandle } from '../components/Player';
 import { lazyPart } from '../lazypart';
 import { drawnRect, type Box } from '../flip';
 import { animOn, copyImage, growGhost, OPEN_MS, snapshotViewer, sourceElement, viewerMediaReady } from '../viewerflip';
-import { noteItemsChanged, type PlayItem } from '../media';
+import type { PlayItem } from '../media';
+import { favouriteWithUndo, weightWithUndo } from '../vieweractions';
 import { pushUndo } from '../undo';
+import { say } from '../messages';
 import { sorted, type Order } from '../playlist';
-import { loadShows, peekShows, resumeAt, updateShow, type FolderShow } from '../slideshowmemory';
+import { folderKeeps, loadShows, peekShows, resumeAt, updateShow, type FolderShow } from '../slideshowmemory';
 import { DEFAULT_PLAYBACK, depthToCarryOver, normalize, type PlaybackSettings } from '../presets';
 import { TRANSITIONS } from '../transitions';
 import { saveViewerPrefs, useViewerPrefs, viewerPrefs, withSound } from '../prefs';
@@ -37,7 +40,6 @@ function withoutSound(s: PlaybackSettings): Partial<PlaybackSettings> {
   const { muted: _m, volume: _v, ...keep } = s;
   return keep;
 }
-const sameKeep = (s: PlaybackSettings) => JSON.stringify(withoutSound(s));
 
 /** A folder's slideshow: its own settings and where you stopped are remembered (slideshowmemory.ts). */
 export interface ShowPlace {
@@ -88,6 +90,8 @@ export function Viewer(props: {
   person?: number | null;
   /** The folder being shown: its own slideshow settings and where you stopped are remembered. */
   place?: ShowPlace | null;
+  /** Opened by "Random journey": on to another random item. */
+  another?: () => void;
 }) {
   const current = useRef<PlayItem | null>(null);
   const player = useRef<PlayerHandle>(null);
@@ -119,7 +123,11 @@ export function Viewer(props: {
   const followSort = (s: PlaybackSettings) => (props.order && !RANDOM_ORDERS.includes(s.order) ? { ...s, order: props.order } : s);
   /** The usual settings (folders without their own, and everywhere else). */
   const usual = () => followSort(withSound(lastPlayback()));
-  const fromFolder = (own: Partial<PlaybackSettings>) => followSort(withSound(normalize(own)));
+  // (The speed is never a folder's own: folderKeeps.)
+  const fromFolder = (own: Partial<PlaybackSettings>) => followSort(withSound(normalize({ ...own, speed: lastPlayback().speed })));
+  /** What is remembered: for this folder, or as the usual settings. */
+  const keeps = place ? folderKeeps : withoutSound;
+  const sameKeep = (s: PlaybackSettings) => JSON.stringify(keeps(s));
   // ---- this folder's memory (begin) ----
   const [store0] = useState(() => (place ? peekShows(vaultKey) : null));
   const entry0 = place && store0 ? store0[place.key] : undefined;
@@ -182,10 +190,29 @@ export function Viewer(props: {
     setOwn(false);
     setPresetName(null);
   };
-  /** This folder's settings become the usual ones too. */
+  /** This folder's settings become the usual ones too (not the speed it plays at just now: that is never a folder's own). */
   const makeUsual = () => {
-    lastSettings = settings;
-    void saveViewerPrefs({ lastPlayback: withoutSound(settings) });
+    const next = { ...settings, speed: lastPlayback().speed };
+    lastSettings = next;
+    void saveViewerPrefs({ lastPlayback: withoutSound(next) });
+  };
+  /** Said once, the first time a change makes this folder differ: that it is kept for this folder. */
+  const [keptChip, setKeptChip] = useState(false);
+  useEffect(() => {
+    if (!keptChip) return;
+    const t = setTimeout(() => setKeptChip(false), 9000);
+    return () => clearTimeout(t);
+  }, [keptChip]);
+  /** "Use everywhere": the usual settings from now on; the folder needs none of its own then. */
+  const useEverywhere = () => {
+    if (!place) return;
+    makeUsual();
+    if (saveTimer) clearTimeout(saveTimer);
+    saveTimer = null;
+    updateShow(vaultKey, place.key, { settings: undefined });
+    setOwn(false);
+    setKeptChip(false);
+    say('These are your usual viewer settings now. Folders with their own keep those.', 'done');
   };
   // ---- this folder's memory (end) ----
   const [presets, setPresets] = useState<Named<PlaybackSettings>[]>([]);
@@ -207,9 +234,12 @@ export function Viewer(props: {
     const k = sameKeep(settings);
     if (k === savedKeep.current) return;
     savedKeep.current = k;
-    const keep = withoutSound(settings);
+    const keep = keeps(settings);
     if (!place) lastSettings = settings;
-    else setOwn(true);
+    else {
+      if (!own && !props.mini) setKeptChip(true);
+      setOwn(true);
+    }
     if (saveTimer) clearTimeout(saveTimer);
     saveTimer = setTimeout(() => {
       saveTimer = null;
@@ -305,9 +335,20 @@ export function Viewer(props: {
     { label: 'Save current settings as preset…', onSelect: () => setSaving(true) },
     ...(presetName ? [{ label: `Delete “${presetName}”`, danger: true, onSelect: async () => {
       const p = presets.find((x) => x.name === presetName);
-      if (p?.id != null) await api.deleteNamed('preset', p.id);
       setPresetName(null);
-      setPresets(await api.listNamed<PlaybackSettings>('preset'));
+      if (p?.id == null) return;
+      const list = async () => setPresets(await api.listNamed<PlaybackSettings>('preset'));
+      try {
+        await api.deleteNamed('preset', p.id);
+        pushUndo(`Deleted the preset “${p.name}”`, async () => {
+          await api.saveNamed('preset', { id: null, name: p.name, settings: p.settings });
+          await list();
+        });
+        say(`Deleted the preset “${p.name}” · Ctrl+Z brings it back`, 'done');
+        await list();
+      } catch (e) {
+        say(`Couldn't delete the preset: ${errText(e)}`, 'problem');
+      }
     } }] : []),
   ];
 
@@ -318,29 +359,6 @@ export function Viewer(props: {
       </div>
     );
   }
-
-  // Favourite and weight from the viewer: saved, undoable with Ctrl+Z (here and in the
-  // library), and the library shows them when the viewer closes (noteItemsChanged).
-  const setFavourite = async (it: PlayItem, on: boolean) => {
-    if (it.itemId == null) return;
-    const id = it.itemId;
-    await api.setFavourite([id], on);
-    noteItemsChanged();
-    pushUndo(on ? `Added “${it.name}” to favourites` : `Removed “${it.name}” from favourites`, async () => {
-      await api.setFavourite([id], !on);
-      noteItemsChanged();
-    });
-  };
-  const setWeight = async (it: PlayItem, w: number, was: number) => {
-    if (it.itemId == null) return;
-    const id = it.itemId;
-    await api.setWeight([id], w);
-    noteItemsChanged();
-    pushUndo(`Weight of “${it.name}” set to ${w}`, async () => {
-      await api.setWeight([id], was);
-      noteItemsChanged();
-    });
-  };
 
   return (
     <div ref={rootRef} className={`viewer${clean ? ' clean' : ''}${mini ? ' mini' : ''}${opening ? ' opening' : ''}`}>
@@ -383,17 +401,26 @@ export function Viewer(props: {
         }
         topRight={
           <>
+            {props.another && !mini && (
+              <button type="button" className="btn btn-sm glass" title="Random journey: jump to another random item in a random folder" onClick={props.another}><DiceIcon size={14} /> Another one</button>
+            )}
             {vault && <Dropdown className="btn btn-sm glass" label={`Preset: ${presetName ?? 'custom'} ▾`} items={presetItems} />}
             <SettingsMenu s={settings} set={(p) => { setSettings({ ...settings, ...p }); setPresetName(null); }}
               place={place ? { name: place.name, own, onUsual: toUsual, onMakeUsual: makeUsual } : undefined} />
           </>
         }
-        onFavourite={vault ? (it, on) => setFavourite(it, on) : undefined}
-        onWeight={vault ? (it, w, was) => setWeight(it, w, was) : undefined}
+        onFavourite={vault ? favouriteWithUndo : undefined}
+        onWeight={vault ? weightWithUndo : undefined}
         onFullscreen={toggleClean}
         undoAll={vault && !mini}
       />}
-      {resumeChip && resumeKey && !mini && !card && (
+      {keptChip && place && own && !mini && !card && (
+        <div className="resume-chip" role="status">
+          Kept for “{place.name}” ·{' '}
+          <button type="button" className="link" onClick={useEverywhere} title="Make these your usual settings, for every folder without its own">Use everywhere</button>
+        </div>
+      )}
+      {resumeChip && resumeKey && !mini && !card && !keptChip && (
         <div className="resume-chip" role="status">
           Carried on where you stopped ·{' '}
           <button type="button" className="link" onClick={() => { player.current?.restart(); setResumeChip(false); }}>Start from the beginning</button>
@@ -479,7 +506,7 @@ function PlaybackDialog({ s, set, onClose, place }: { s: PlaybackSettings; set: 
                 </span>
               </>
             ) : (
-              <span className="faint">Using the usual settings. Anything you change here is kept for <b>{place.name}</b> only.</span>
+              <span className="faint">Using the usual settings. Anything you change here is kept for <b>{place.name}</b> only (not the sound and the speed).</span>
             )}
           </div>
         )}

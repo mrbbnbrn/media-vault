@@ -2,8 +2,10 @@
 // by the full viewer, each multi-screen panel, and the player outside the vault.
 //
 // Mouse: wheel = next / previous (scrolls inside text and PDF; moves around a zoomed picture), Ctrl+wheel =
-// zoom, drag = draw a rectangle (click inside it to zoom to it, outside to
-// dismiss), right-drag = move the zoomed picture, 0 = reset zoom.
+// zoom, double-click = 2x there and back, drag = draw a rectangle (click inside it to zoom to it, outside to
+// dismiss); zoomed in, drag moves the picture (Shift+drag draws the rectangle; right-drag moves too).
+// 0 = as it fits, 1 = real size, ↑/↓ = volume (videos and music), [ ] = speed (videos),
+// F = favourite, F11 = full screen.
 // Videos: ←/→ jump (Shift = bigger jump), Ctrl+←/→ one frame, Ctrl+Space /
 // Shift+Space next / previous item, A/B/X loop, K bookmark, S save frame.
 // R / Shift+R rotate right / left (still pictures: in the picture editor, E;
@@ -13,13 +15,18 @@
 
 import { GifBar } from './GifBar';
 import { errText } from '../text';
+import { say } from '../messages';
+import { savedNextTo } from '../vieweractions';
+import { videoInto } from '../videopool';
+import { useHidden } from './gridmedia';
 import { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState, type ReactNode, type Ref } from 'react';
 import { setPlaying as reportPlaying } from '../activity';
 import { copyName, isPhoneOriginal, typeBadge } from '../phoneoriginal';
-import { extOfName, storedOnly } from '../kinds';
+import { extOfName, savedVolume, saveVolume, storedOnly } from '../kinds';
 import { AudioView, FileView } from './StoredItems';
-import { api, previewUrl, type Bookmark, type FaceBox, type ViewerSettings } from '../api';
+import { api, previewUrl, type Bookmark, type FaceBox, type SavedCopy, type ViewerSettings } from '../api';
 import { beatStatusText, useBeatSync } from '../beats';
+import { clampZoom, isZoomed, MAX_ZOOM, NO_ZOOM, realScale, zoomBy, zoomPercent, zoomTo, zoomToRect } from '../viewerzoom';
 import { clipBox, cssFit, type Box } from '../flip';
 import { BlurBackdrop } from './BlurBackdrop';
 import { lookMenuItems, MediaLooks } from './MediaLooks';
@@ -28,12 +35,12 @@ import { kickFaceScanner } from '../ml/facescan';
 import { saveWay, turn, turnBox, turnedRect, turnedSize, turnedStyle, turnLabel, type Quarter } from '../rotation';
 import { RotateNote, saveRotation, savedText } from '../rotatesave';
 import { peekUndo, pushUndo, undoLast, type UndoEntry } from '../undo';
-import { facesAt, kenBurnsPath, resumeStart, resumeValue } from '../viewerlogic';
+import { facesAt, kenBurnsPath, resumeStart, resumeValue, speedKey, volumeStep } from '../viewerlogic';
 import { noteResume } from '../resumebus';
 import { captureVideoFrame, derivedName } from '../clips';
 import { formatTime, kickThumbnails, noteItemsChanged, type PlayItem } from '../media';
 import { ORDERS, Playlist, type Order, type Repeat } from '../playlist';
-import { gifShowMs, SPEEDS, type PlaybackSettings } from '../presets';
+import { gifShowMs, SPEEDS, stepSpeed, type PlaybackSettings } from '../presets';
 import { beatFilled, clockFrac, gifSegments, newClock, remainingWait, videoFrac, type RingInfo } from '../slidering';
 import { SlideRing } from './SlideRing';
 import { rememberSound, saveViewerPrefs, setFaceBoxes, unmuteVolume, useViewerPrefs } from '../prefs';
@@ -93,8 +100,12 @@ export interface PlayerHandle {
   next: () => void;
   prev: () => void;
   toggleMute: () => void;
+  /** The F key: the current item becomes a favourite, or stops being one. */
+  favourite: () => void;
   /** Where the current picture / video is drawn on screen (null if unknown). */
   mediaRect: () => Box | null;
+  /** Something was undone outside this player: hearts and weights show as they are now. */
+  undone: () => void;
   /** Back to the first item of the order. */
   restart: () => void;
 }
@@ -141,6 +152,8 @@ export interface PlayerProps {
   /** The item's folder for the info panel (e.g. its name, as a link). */
   folderOf?: (item: PlayItem) => React.ReactNode;
   onCurrent?: (item: PlayItem | null) => void;
+  /** An item was deleted here (or came back with an undo: `gone` false). */
+  onGone?: (item: PlayItem, gone: boolean) => void;
   /** While the slideshow runs: each item it shows; null when it has reached the end (repeat off). */
   onSlideshowAt?: (item: PlayItem | null) => void;
   /** Shrink into the mini player (button and M). */
@@ -161,6 +174,18 @@ export interface PlayerProps {
 }
 
 const WEIGHTS = [0, 0.5, 1, 2, 3, 5, 10];
+/** A picture that never gets on screen can't hold a slideshow longer than this (ms). */
+const SHOW_WAIT_MS = 10_000;
+/** The very first press of F in this window's memory (F was full screen before). */
+function firstFavouriteKey(): boolean {
+  try {
+    if (localStorage.getItem('mv-f-is-favourite')) return false;
+    localStorage.setItem('mv-f-is-favourite', '1');
+    return true;
+  } catch {
+    return false;
+  }
+}
 const NO_LOOP = { a: null, b: null } as { a: number | null; b: number | null };
 
 export function Player(props: PlayerProps) {
@@ -168,9 +193,11 @@ export function Player(props: PlayerProps) {
   const prefs = useViewerPrefs();
   const listRef = useRef<Playlist<PlayItem> | null>(null);
   const [cur, setCur] = useState<PlayItem | null>(null);
-  const [tick, setTick] = useState(0); // bumps when the same item restarts
+  const [again, setAgain] = useState(0); // bumps when the same item stays for another turn (its time starts over)
   const [paused, setPaused] = useState(false);
   const [slideshow, setSlideshow] = useState(!!props.autoSlideshow);
+  /** Bumps when the only song there is plays again. */
+  const [audioAgain, setAudioAgain] = useState(0);
   const [overrides, setOverrides] = useState<Record<string, Partial<PlayItem>>>({});
   const [failedHere, setFailed] = useState(false);
   const [imgInfo, setImgInfo] = useState<ImageInfo | null>(null);
@@ -188,6 +215,7 @@ export function Player(props: PlayerProps) {
   const [time, setTime] = useState({ at: 0, dur: 0 });
   const [controls, setControls] = useState(true);
   const videoRef = useRef<HTMLVideoElement>(null);
+  const videoHere = useMemo(() => videoInto(videoRef), []);
   const imgRef = useRef<ImageStageHandle>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const hideTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -195,7 +223,7 @@ export function Player(props: PlayerProps) {
   const frameDur = useRef(0);
   const wasPaused = useRef(false);
   const stageRef = useRef<HTMLDivElement>(null);
-  const [zoom, setZoom] = useState({ s: 1, x: 0, y: 0 });
+  const [zoom, setZoom] = useState(NO_ZOOM);
   const [docZoom, setDocZoom] = useState(1);
   const [rect, setRect] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
   const [drawing, setDrawing] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
@@ -217,8 +245,13 @@ export function Player(props: PlayerProps) {
   const lastWheel = useRef(0);
   const lastWheelStep = useRef(0);
   const wheelAcc = useRef(0);
-  const zoomed = zoom.s > 1.001;
-  const halted = paused || !!props.hold;
+  const zoomed = isZoomed(zoom);
+  /** Bigger than it fits: there is something to move around in. */
+  const zoomedIn = zoom.s > 1.001;
+  // Out of sight (minimised…): pictures wait, so nothing is opened, counted as viewed or moved on
+  // that nobody sees. Videos and music go on (you may be listening).
+  const hidden = useHidden();
+  const halted = paused || !!props.hold || (hidden && !!cur && cur.kind !== 'video' && cur.kind !== 'audio');
   const mini = !!props.mini;
   const [vidSize, setVidSize] = useState<{ w: number; h: number } | null>(null);
   const [stageWH, setStageWH] = useState({ w: 0, h: 0 });
@@ -305,7 +338,7 @@ export function Player(props: PlayerProps) {
 
   // A new item starts unzoomed, without a loop.
   useEffect(() => {
-    setZoom({ s: 1, x: 0, y: 0 });
+    setZoom(NO_ZOOM);
     setRect(null);
     setDrawing(null);
     setLoop(NO_LOOP);
@@ -320,15 +353,18 @@ export function Player(props: PlayerProps) {
     setMenu(null);
     setRot(0);
     scanToken.current += 1;
-  }, [item?.key]);
+    // Pausing one video (or stepping through it, or a window that paused it) doesn't pause the next
+    // one. A slideshow you paused stays paused.
+    if (!slideshow) setPaused(false);
+  }, [item?.key]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Counts as viewed after a couple of seconds on screen (main viewer only).
   useEffect(() => {
-    if (!props.keys || item?.itemId == null) return;
+    if (!props.keys || item?.itemId == null || hidden) return;
     const id = item.itemId;
     const t = setTimeout(() => api.markViewed(id).catch(() => {}), 2000);
     return () => clearTimeout(t);
-  }, [item?.key, props.keys]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [item?.key, props.keys, hidden]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Bookmarks of the current video.
   const loadBookmarks = useCallback(() => {
@@ -353,21 +389,44 @@ export function Player(props: PlayerProps) {
   const gone = useRef(new Set<string>());
   /** How many were deleted here (the "N of total" count and the edges leave them out). */
   const [goneCount, setGoneCount] = useState(0);
+  /** Deletes still on their way (the same one is never sent twice; an undo waits for them). */
+  const deleting = useRef(new Map<string, Promise<void>>());
+  /** The list without what was deleted here. */
+  const notGone = () => props.items.filter((x) => !gone.current.has(x.key));
+  /** It leaves the list; the next one shows if it was on screen. */
+  const takeOut = (p: Playlist<PlayItem>, key: string) => {
+    gone.current.add(key);
+    const now = p.remove(key);
+    setGoneCount(gone.current.size);
+    if (!p.length) return props.onClose?.();
+    setFailed(false);
+    setCur(now);
+  };
   const deleteCurrent = () => {
     const p = listRef.current;
     const c = p?.current();
-    if (!p || !c || c.itemId == null) return;
-    trashFromViewer(c.itemId).then((ok) => {
-      if (!ok || listRef.current !== p) return;
-      gone.current.add(c.key);
-      const rest = props.items.filter((x) => !gone.current.has(x.key));
-      if (!rest.length) return props.onClose?.();
-      const nextKey = p.peek(1).find((x) => !gone.current.has(x.key))?.key ?? p.peekBack(1).find((x) => !gone.current.has(x.key))?.key;
-      p.setItems(rest, nextKey);
-      setCur(p.current());
-      setGoneCount(gone.current.size);
+    if (!p || !c || c.itemId == null || deleting.current.has(c.key) || gone.current.has(c.key)) return;
+    let after: string | null | undefined;
+    // On to the next one as soon as it is sure that it goes, not once the library has finished.
+    const moveOn = () => {
+      if (after !== undefined || listRef.current !== p) return;
+      takeOut(p, c.key);
+      after = p.current()?.key ?? null;
+    };
+    const run = trashFromViewer(c.itemId, moveOn).then((ok) => {
+      if (!ok) return;
+      moveOn();
+      props.onGone?.(c, true);
       setFlash(props.undoAll ? 'Moved to the trash · Ctrl+Z undoes it' : 'Moved to the trash · Ctrl+Z in the library undoes it');
-    });
+    }, (e) => {
+      // Not deleted: back in its place (and on screen again, unless you have gone on meanwhile).
+      if (after !== undefined && listRef.current === p && gone.current.delete(c.key)) {
+        setGoneCount(gone.current.size);
+        setCur(p.insert(c.key, notGone(), (p.current()?.key ?? null) === after));
+      }
+      say(`Couldn't delete “${c.name}”: ${errText(e)}`, 'problem');
+    }).finally(() => deleting.current.delete(c.key));
+    deleting.current.set(c.key, run);
   };
   const go = useCallback((dir: 'next' | 'prev', auto = false, how?: { effect: Effect; fromPx: number }) => {
     const p = listRef.current;
@@ -376,9 +435,11 @@ export function Player(props: PlayerProps) {
     travel.current = dir;
     const n = dir === 'next' ? p.next(auto) : p.prev();
     if (n === null) {
-      // End of the list with repeat off.
-      setSlideshow(false);
-      if (auto) slideshowAt.current?.(null);
+      // The end of the list (or its start) with repeat off: what shows stays.
+      if (auto) {
+        setSlideshow(false);
+        slideshowAt.current?.(null);
+      } else if (before) setFlash(dir === 'next' ? 'This is the last one (repeat is off)' : 'This is the first one');
       return;
     }
     beatMark.current();
@@ -388,12 +449,9 @@ export function Player(props: PlayerProps) {
     }
     setFailed(false);
     if (n.key === before) {
-      setTick((t) => t + 1);
-      const v = videoRef.current;
-      if (v) {
-        v.currentTime = 0;
-        v.play().catch(() => {});
-      }
+      // The only one there is: a picture or GIF just stays for another turn (no blink), videos and music play again.
+      setAgain((t) => t + 1);
+      vh.current.again();
     }
     setCur(n);
   }, []);
@@ -415,11 +473,18 @@ export function Player(props: PlayerProps) {
   const beatDriving = beatOn && !beat.silent && !zoomed;
   const slideClock = useRef(newClock()); // time to next slide
 
+  /** A picture or GIF that has been drawn (everything else shows by itself). */
+  const onScreen = !isPicture || failed || (!!imgInfo && shownKey === item?.key);
   // Pictures and GIFs advance on a timer while the slideshow runs.
   useEffect(() => {
     if (!item || !slideshow || halted || zoomed) return;
     if (beatDriving && !failed) return;
     if (keepOne && !failed) return;
+    if (!onScreen) {
+      // Not drawn yet (a big photo, a busy library): its time starts once it is on screen.
+      const t = setTimeout(() => go('next', true), SHOW_WAIT_MS);
+      return () => clearTimeout(t);
+    }
     let ms = 0;
     if (failed) ms = 1500;
     else if (item.kind === 'image' || item.kind === 'text' || item.kind === 'pdf' || item.kind === 'file') ms = s.imageSeconds * 1000;
@@ -429,7 +494,7 @@ export function Player(props: PlayerProps) {
     } else return;
     // ---- time to next slide (begin): the time already shown carries over a pause ----
     const c = slideClock.current;
-    const key = `${item.key}:${tick}`;
+    const key = `${item.key}:${again}`;
     if (c.key !== key) Object.assign(c, newClock(), { key });
     c.ms = ms;
     c.segments = item.kind === 'gif' && !failed && imgInfo ? gifSegments(s, imgInfo.loopMs) : 1;
@@ -441,7 +506,7 @@ export function Player(props: PlayerProps) {
       c.since = null;
     };
     // ---- time to next slide (end) ----
-  }, [item?.key, tick, slideshow, halted, zoomed, failed, imgInfo, s.imageSeconds, s.gifLoops, s.gifMaxSeconds, go, beatDriving, keepOne]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [item?.key, again, slideshow, halted, zoomed, failed, onScreen, imgInfo, s.imageSeconds, s.gifLoops, s.gifMaxSeconds, go, beatDriving, keepOne]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Very short video stays (under 2 s, down to 0.1 s): checked often, not only when the player reports its time.
   useEffect(() => {
@@ -455,20 +520,20 @@ export function Player(props: PlayerProps) {
       go('next', true);
     }, 25);
     return () => clearInterval(t);
-  }, [item?.key, tick, slideshow, halted, beatDriving, keepOne, s.videoMaxSeconds, go]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [item?.key, again, slideshow, halted, beatDriving, keepOne, s.videoMaxSeconds, go]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // ---- time to next slide (begin): what the ring by the Slideshow button shows ----
   const ringOn = prefs.slideRing !== false && slideshow && !mini && !props.compact;
   const beatBase = useRef(0);
   useEffect(() => {
     beatBase.current = beat.pulse;
-  }, [item?.key, tick]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [item?.key, again]); // eslint-disable-line react-hooks/exhaustive-deps
   const ringNow = useRef<() => RingInfo | null>(() => null);
   ringNow.current = () => {
     if (!item || (keepOne && !failed)) return null;
     if (beatDriving && !failed) return { mode: 'beat', every: beat.every, filled: beatFilled(beat.pulse, beatBase.current, beat.every), running: !halted };
     const c = slideClock.current;
-    if (c.key === `${item.key}:${tick}` && c.ms > 0) return { mode: 'time', frac: clockFrac(c, performance.now()), running: c.since != null, segments: c.segments };
+    if (c.key === `${item.key}:${again}` && c.ms > 0) return { mode: 'time', frac: clockFrac(c, performance.now()), running: c.since != null, segments: c.segments };
     const v = videoRef.current;
     if (isVideo && v && (loop.a == null || loop.b == null)) {
       const f = videoFrac(v.currentTime, videoStart.current, v.duration, s.videoMaxSeconds);
@@ -492,7 +557,9 @@ export function Player(props: PlayerProps) {
     const t = setTimeout(() => {
       const fwd = travel.current === 'next';
       const near = [...(fwd ? p.peek(2) : p.peekBack(2)), ...(fwd ? p.peekBack(1) : p.peek(1))].filter((x) => x.key !== item.key);
-      preloadPictures(near.map((x) => ({ src: x.src, kind: x.kind, size: x.width && x.height ? { w: x.width, h: x.height } : null })));
+      const dpr = window.devicePixelRatio || 1;
+      const box = stageWH.w > 0 && stageWH.h > 0 ? { w: Math.round(stageWH.w * dpr), h: Math.round(stageWH.h * dpr), fit: s.fit } : undefined;
+      preloadPictures(near.map((x) => ({ src: x.src, kind: x.kind, size: x.width && x.height ? { w: x.width, h: x.height } : null })), box);
       warmVideos(near.filter((x) => x.kind === 'video').map((x) => x.src));
     }, isPicture ? 30 : 400);
     return () => clearTimeout(t);
@@ -537,7 +604,11 @@ export function Player(props: PlayerProps) {
       a.cancel();
       kbAnim.current = null;
     };
-  }, [item?.key, tick, kenBurns]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [item?.key, kenBurns]); // eslint-disable-line react-hooks/exhaustive-deps
+  // The same picture stays for another turn: it drifts back the way it came.
+  useEffect(() => {
+    if (again) kbAnim.current?.reverse();
+  }, [again]);
   useEffect(() => {
     const a = kbAnim.current;
     if (!a) return;
@@ -552,28 +623,19 @@ export function Player(props: PlayerProps) {
     const r = stageRef.current?.getBoundingClientRect();
     return r ? { left: r.left, top: r.top, w: r.width, h: r.height } : { left: 0, top: 0, w: 1, h: 1 };
   };
-  const clampZoom = (z: { s: number; x: number; y: number }) => {
-    const { w, h } = stageSize();
-    const sc = Math.min(64, Math.max(1, z.s));
-    if (sc <= 1.001) return { s: 1, x: 0, y: 0 };
-    // Keep at least part of the picture on screen.
-    return { s: sc, x: Math.min(w * 0.5, Math.max(w * 0.5 - w * sc, z.x)), y: Math.min(h * 0.5, Math.max(h * 0.5 - h * sc, z.y)) };
+  /** The zoom at which one picture pixel is one screen pixel (null while the size isn't known). */
+  const realNow = useRef<number | null>(null);
+  const zoomAt = (px: number, py: number, factor: number) => setZoom((z) => zoomBy(z, factor, px, py, stageSize(), realNow.current));
+  /** 1: the picture's own pixels, around the middle. */
+  const realSize = () => {
+    const real = realNow.current;
+    if (real == null) return;
+    const st = stageSize();
+    setRect(null);
+    setZoom((z) => zoomTo(z, real, st.w / 2, st.h / 2, st, real));
+    setFlash(real > MAX_ZOOM ? 'Zoomed in as far as it goes' : 'Real size: 100 % of its own pixels · 0 fits it again');
   };
-  const zoomAt = (px: number, py: number, factor: number) =>
-    setZoom((z) => {
-      const ns = Math.min(64, Math.max(1, z.s * factor));
-      const k = ns / z.s;
-      return clampZoom({ s: ns, x: px - (px - z.x) * k, y: py - (py - z.y) * k });
-    });
-  const zoomToRect = (r: { x: number; y: number; w: number; h: number }) =>
-    setZoom((z) => {
-      const { w, h } = stageSize();
-      const k = Math.min(w / r.w, h / r.h);
-      const ns = Math.min(64, z.s * k);
-      const cx = (r.x + r.w / 2 - z.x) / z.s;
-      const cy = (r.y + r.h / 2 - z.y) / z.s;
-      return clampZoom({ s: ns, x: w / 2 - ns * cx, y: h / 2 - ns * cy });
-    });
+  const lastClick = useRef({ t: 0, x: 0, y: 0 });
 
   // Wheel needs a non-passive listener so Ctrl+wheel doesn't zoom the whole window.
   useEffect(() => {
@@ -581,6 +643,7 @@ export function Player(props: PlayerProps) {
     if (!el) return;
     const onWheel = (e: WheelEvent) => {
       if (mini) return; // the page behind scrolls
+      if ((e.target as HTMLElement).closest?.('.audio-view')) return; // the music player: its volume, its position (never the next song)
       const doc = isDoc;
       if (e.ctrlKey) {
         e.preventDefault();
@@ -595,11 +658,11 @@ export function Player(props: PlayerProps) {
       if (doc) return; // scroll inside the text / PDF
       e.preventDefault();
       // Zoomed in: the wheel moves around the picture (Shift = sideways) instead of changing it.
-      if (zoom.s > 1.001) {
+      if (zoomedIn) {
         const k = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? 800 : 1;
         const dx = (e.shiftKey ? e.deltaY : e.deltaX) * k;
         const dy = (e.shiftKey ? 0 : e.deltaY) * k;
-        setZoom((z) => clampZoom({ s: z.s, x: z.x - dx, y: z.y - dy }));
+        setZoom((z) => clampZoom({ s: z.s, x: z.x - dx, y: z.y - dy }, stageSize()));
         return;
       }
       // Every notch of a mouse wheel moves one item; touchpads (many small
@@ -631,7 +694,7 @@ export function Player(props: PlayerProps) {
     if (e.button === 2) {
       // Right button: move the zoomed picture.
       panMoved.current = false;
-      if (!zoomed) return;
+      if (!zoomedIn) return;
       let lx = e.clientX;
       let ly = e.clientY;
       const move = (ev: PointerEvent) => {
@@ -640,7 +703,7 @@ export function Player(props: PlayerProps) {
         if (Math.abs(dx) + Math.abs(dy) > 0) panMoved.current = true;
         lx = ev.clientX;
         ly = ev.clientY;
-        setZoom((z) => clampZoom({ ...z, x: z.x + dx, y: z.y + dy }));
+        setZoom((z) => clampZoom({ ...z, x: z.x + dx, y: z.y + dy }, stageSize()));
       };
       const up = () => {
         target.removeEventListener('pointermove', move);
@@ -654,22 +717,39 @@ export function Player(props: PlayerProps) {
     // ---- swiping (begin): sideways beside the picture, or in the wide strips at the far left / right ----
     const zone = swipeOn ? edgeZoneAt(x0, st.w) : null;
     const pic = drawn ? onPicture(x0, y0, clipBox(drawn, st.w, st.h)) : false;
-    const swipeHere = swipeOn && !rect && (!pic || (zone != null && !depthByMouse));
+    // (Shift: always the rectangle.)
+    const swipeHere = swipeOn && !rect && !e.shiftKey && (!pic || (zone != null && !depthByMouse));
+    const moves = zoomedIn && !e.shiftKey;
     const layer = txRef.current;
     const t0 = performance.now();
     let follow = 0;
     // ---- swiping (end) ----
-    let mode: 'click' | 'rect' | 'swipe' = 'click';
+    let mode: 'click' | 'rect' | 'swipe' | 'move' = 'click';
+    let lastX = x0;
+    let lastY = y0;
     const move = (ev: PointerEvent) => {
       const x1 = ev.clientX - st.left;
       const y1 = ev.clientY - st.top;
       if (mode === 'click') {
         const dist = Math.hypot(x1 - x0, y1 - y0);
-        if (swipeHere && isSideways(x1 - x0, y1 - y0)) {
+        if (moves) {
+          if (dist < 4) return;
+          mode = 'move';
+          target.style.cursor = 'grabbing';
+          setRect(null);
+        } else if (swipeHere && isSideways(x1 - x0, y1 - y0)) {
           mode = 'swipe';
           tx.stop();
         } else if (dist >= (swipeHere ? DRAG_START : 6)) mode = 'rect';
         else return;
+      }
+      if (mode === 'move') {
+        const dx = x1 - lastX;
+        const dy = y1 - lastY;
+        lastX = x1;
+        lastY = y1;
+        setZoom((z) => clampZoom({ ...z, x: z.x + dx, y: z.y + dy }, st));
+        return;
       }
       if (mode === 'swipe') {
         // The item follows the mouse a bit.
@@ -687,6 +767,10 @@ export function Player(props: PlayerProps) {
       const x1 = ev.clientX - st.left;
       const y1 = ev.clientY - st.top;
       setDrawing(null);
+      if (mode === 'move') {
+        target.style.cursor = '';
+        return;
+      }
       if (mode === 'swipe') {
         const end = ev.type === 'pointercancel' ? 'back' : swipeEnd(x1 - x0, y1 - y0, performance.now() - t0, st.w);
         if (layer) layer.style.transform = '';
@@ -710,11 +794,19 @@ export function Player(props: PlayerProps) {
       }
       if (rect) {
         const inside = x1 >= rect.x && x1 <= rect.x + rect.w && y1 >= rect.y && y1 <= rect.y + rect.h;
-        if (inside) zoomToRect(rect);
+        if (inside) setZoom((z) => zoomToRect(z, rect, st));
         setRect(null);
-      } else if (item.kind === 'video' || (item.kind === 'gif' && !slideshow)) {
-        setPaused((p) => !p);
+        return;
       }
+      if (ev.type === 'pointercancel') return;
+      // A double click: 2x at the mouse, and back. (In multi-screen it shows that window alone.)
+      const now = performance.now();
+      const was = lastClick.current;
+      const twice = !props.compact && !props.bare && !failed && now - was.t < 350 && Math.hypot(x1 - was.x, y1 - was.y) < 8;
+      lastClick.current = twice ? { t: 0, x: 0, y: 0 } : { t: now, x: x1, y: y1 };
+      // (The second click of a double click puts play / pause back as it was.)
+      if (item.kind === 'video' || (item.kind === 'gif' && !slideshow)) setPaused((p) => !p);
+      if (twice && (isPicture || isVideo)) setZoom((z) => (isZoomed(z) ? NO_ZOOM : zoomTo(z, 2, x1, y1, st)));
     };
     target.addEventListener('pointermove', move);
     target.addEventListener('pointerup', up);
@@ -734,11 +826,14 @@ export function Player(props: PlayerProps) {
     if (z !== edgeHover) setEdgeHover(z);
   };
 
+  // Music has its own volume (many keep videos muted): while a song shows, the same buttons and keys work on that.
+  const [song, setSong] = useState(() => ({ volume: savedVolume(), muted: false }));
+  const sound = isAudio ? song : s;
   // Video element follows play/pause, speed and volume.
-  const volume = Math.max(0, Math.min(1, s.volume * (props.masterVolume ?? 1)));
+  const volume = Math.max(0, Math.min(1, sound.volume * (props.masterVolume ?? 1)));
   // Slideshow videos stay quiet while beat sync listens (so they don't confuse it).
-  const beatQuiet = slideshow && s.beatSync && !keepOne;
-  const muted = s.muted || !!props.masterMuted || beatQuiet;
+  const beatQuiet = slideshow && s.beatSync && !keepOne && !isAudio;
+  const muted = sound.muted || !!props.masterMuted || beatQuiet;
   useEffect(() => {
     const v = videoRef.current;
     if (!v) return;
@@ -813,11 +908,13 @@ export function Player(props: PlayerProps) {
 
   // ---- continue watching: long videos opened by hand remember where you were ----
   const lastPos = useRef<{ id: number; at: number; dur: number; saved: number | null | undefined } | null>(null);
-  const saveResume = useCallback(() => {
+  const saveResume = useCallback((leaving = true) => {
     const p = lastPos.current;
     if (!p) return;
     const ms = resumeValue(p.at, p.dur);
     if (ms === p.saved) return;
+    // While it plays: only every 15 s of the video (each one is a change to the library).
+    if (!leaving && ms != null && p.saved != null && Math.abs(ms - p.saved) < 15_000) return;
     p.saved = ms;
     api.setResume(p.id, ms).catch(() => {});
     noteResume(p.id, ms);
@@ -827,7 +924,7 @@ export function Player(props: PlayerProps) {
   }, [props.items]);
   useEffect(() => {
     if (!isVideo || halted || slideshow) return;
-    const t = setInterval(saveResume, 5000);
+    const t = setInterval(() => saveResume(false), 5000);
     return () => clearInterval(t);
   }, [isVideo, halted, slideshow, saveResume, item?.key]);
   // On leaving the video (another item, or closing the viewer).
@@ -841,6 +938,8 @@ export function Player(props: PlayerProps) {
     return () => clearTimeout(t);
   }, [resumed]);
 
+  /** "Videos start at a random point": never so late that their time would be cut short. */
+  const randomStart = (d: number) => Math.random() * Math.max(0, d - Math.min(s.videoMaxSeconds > 0 ? s.videoMaxSeconds : 30, d / 2));
   const onVideoMeta = () => {
     const v = videoRef.current;
     if (!v) return;
@@ -853,8 +952,7 @@ export function Player(props: PlayerProps) {
       start = back;
       setResumed(back);
     } else if (s.videoRandomStart && d > 10) {
-      const window = Math.min(s.videoMaxSeconds > 0 ? s.videoMaxSeconds : 30, d / 2);
-      start = Math.random() * Math.max(0, d - window);
+      start = randomStart(d);
     }
     v.currentTime = start;
     videoStart.current = start;
@@ -901,6 +999,17 @@ export function Player(props: PlayerProps) {
     }
   };
 
+  /** The same video or song plays again (a list of one). */
+  const onAgain = () => {
+    const v = videoRef.current;
+    if (!v) return setAudioAgain((n) => n + 1);
+    const d = Number.isFinite(v.duration) ? v.duration : 0;
+    const start = s.videoRandomStart && d > 10 ? randomStart(d) : 0;
+    v.currentTime = start;
+    videoStart.current = start;
+    v.play().catch(() => {});
+  };
+
   // The video element is memoised; its handlers always reach this render's state.
   const onVideoShown = () => item && setShownKey(item.key);
   // Timing panel (perf.ts): opening the viewer, and each next item, until it shows.
@@ -914,8 +1023,8 @@ export function Player(props: PlayerProps) {
     if (cur.kind === 'text' || cur.kind === 'pdf' || storedOnly(cur.kind)) return shownStep();
     if (!stepRunning('Open picture')) beginStep('Next item', cur.kind);
   }, [cur?.key]); // eslint-disable-line react-hooks/exhaustive-deps
-  const vh = useRef({ meta: onVideoMeta, time: onVideoTime, end: onVideoEnd, shown: onVideoShown });
-  vh.current = { meta: onVideoMeta, time: onVideoTime, end: onVideoEnd, shown: () => { shownStep(); onVideoShown(); } };
+  const vh = useRef({ meta: onVideoMeta, time: onVideoTime, end: onVideoEnd, shown: onVideoShown, again: onAgain });
+  vh.current = { meta: onVideoMeta, time: onVideoTime, end: onVideoEnd, shown: () => { shownStep(); onVideoShown(); }, again: onAgain };
 
   // ---- where the picture is drawn (face boxes, the grow / shrink animation) ------------------
 
@@ -930,6 +1039,8 @@ export function Player(props: PlayerProps) {
   const natural = isPicture && imgInfo ? { w: imgInfo.width, h: imgInfo.height } : isVideo ? vidSize : null;
   // Turned, the fit uses the turned shape.
   const drawn: Box | null = natural && stageWH.w > 0 && !failed ? turnedRect(stageWH.w, stageWH.h, natural.w, natural.h, s.fit, rot, zoom) : null;
+  realNow.current = natural && stageWH.w > 0 && !failed
+    ? realScale(turnedSize(natural, rot).w, turnedRect(stageWH.w, stageWH.h, natural.w, natural.h, s.fit, rot).width, window.devicePixelRatio || 1) : null;
   // Fit / Original size in a shaped panel: the media goes in the biggest rectangle inside the shape.
   const sizeHint = natural ?? (item?.width && item.height && (isPicture || isVideo) ? { w: item.width, h: item.height } : null);
   const fitAspect = sizeHint ? (() => { const t = turnedSize(sizeHint, rot); return t.w / t.h; })() : 0;
@@ -965,7 +1076,9 @@ export function Player(props: PlayerProps) {
     }
     return any ? c : null;
   };
-  const tx = useItemTransition({ layer: txRef, snapshot, itemKey: item?.key, ready: !item || failed || isDoc || storedOnly(item.kind) || shownKey === item.key });
+  /** What is current has been drawn (or can't be). */
+  const itemShown = !item || failed || isDoc || storedOnly(item.kind) || shownKey === item.key;
+  const tx = useItemTransition({ layer: txRef, snapshot, itemKey: item?.key, ready: itemShown });
   const lastEffect = useRef<Effect | null>(null);
   txStart.current = (dir, how) => {
     if (mini) return;
@@ -981,7 +1094,7 @@ export function Player(props: PlayerProps) {
     if (tx.start(effect, dir === 'next' ? 1 : -1, ms, how?.fromPx ?? 0, spot) && !how) lastEffect.current = effect;
   };
   // ---- swiping between items (swipe.ts) ----
-  const swipeOn = prefs.swipeNav !== false && !mini && !props.compact && !props.bare && !zoomed && !isDoc && !!item && !editing;
+  const swipeOn = prefs.swipeNav !== false && !mini && !props.compact && !props.bare && !zoomedIn && !isDoc && !!item && !editing;
   const canGo = (dir: Side) => {
     const i = listRef.current?.index() ?? -1;
     const n = props.items.length - goneCount;
@@ -1076,7 +1189,7 @@ export function Player(props: PlayerProps) {
 
   // The offline AI upscaler (still pictures in the vault, full viewer only).
   const up = useUpscale({ item, enabled: inVault && item?.kind === 'image' && !props.compact && !props.bare && !mini && !failed,
-    keys: !!props.keys, onMessage: setFlash, onStart: () => setPaused(true) });
+    keys: !!props.keys, onMessage: setFlash, onSaved: () => { lastTurn.current = peekUndo(); }, onStart: () => setPaused(true) });
   const upLayer = useRef<HTMLDivElement>(null);
 
   // ---- 3D photos (begin): gentle depth parallax for still pictures ----------------------------
@@ -1268,9 +1381,8 @@ export function Player(props: PlayerProps) {
   useEffect(() => {
     if (!idleOn) return;
     const list = () => {
-      const p = listRef.current;
       // From the picture on screen onwards (in random orders, the list as it is).
-      const next = p ? p.peek(props.items.length) : [];
+      const next = listRef.current?.upcoming() ?? [];
       const all = next.length ? next : props.items;
       return all.filter((x) => x.kind === 'image').map((x) => x.src);
     };
@@ -1317,6 +1429,12 @@ export function Player(props: PlayerProps) {
     saveViewerPrefs(patch);
     setFlash(text);
   };
+  /** Something made from this item was saved next to it: the folder shows it later, and Ctrl+Z right here takes it away again. */
+  const saved = (r: SavedCopy, name: string, where: string) => {
+    savedNextTo(r.reused ? [] : [r.id], `“${name}”`);
+    if (!r.reused) lastTurn.current = peekUndo();
+    setFlash(r.reused ? 'The very same one is already in this folder' : `Saved “${name}” ${where} · Ctrl+Z undoes it`);
+  };
   /** Saves the subject cut out at full size (a PNG with a transparent background) next to the original; Ctrl+Z undoes it. */
   const [savingSubject, setSavingSubject] = useState(false);
   const saveSubject = async () => {
@@ -1332,11 +1450,7 @@ export function Player(props: PlayerProps) {
       if (!mask) throw new Error('No clear subject found in this picture.');
       const blob = await subjectPng(it.src, mask);
       const name = derivedName(it.name, null, 'png', 'subject');
-      const id = await api.addFileBytes(it.folderId, name, new Uint8Array(await blob.arrayBuffer()));
-      kickThumbnails();
-      pushUndo(`Saved “${name}”`, () => api.deleteItems([id]));
-      lastTurn.current = peekUndo();
-      setFlash(`Saved “${name}” next to the original (Ctrl+Z undoes it)`);
+      saved(await api.addCopyBytes(it.itemId!, name, new Uint8Array(await blob.arrayBuffer())), name, 'next to the original');
     } catch (e) {
       setFlash(`Couldn't save the subject: ${errText(e)}`);
     } finally {
@@ -1370,11 +1484,7 @@ export function Player(props: PlayerProps) {
       }
       const bytes = wiggleGif(cap.views, cap.w, cap.h, wiggleOptions(prefs));
       const name = derivedName(it.name, null, 'gif', 'wiggle');
-      const id = await api.addFileBytes(it.folderId, name, bytes);
-      kickThumbnails();
-      pushUndo(`Saved “${name}”`, () => api.deleteItems([id]));
-      lastTurn.current = peekUndo();
-      setFlash(`Saved “${name}” (${(bytes.length / 1e6).toFixed(1)} MB) in this folder · Ctrl+Z undoes it`);
+      saved(await api.addCopyBytes(it.itemId!, name, bytes, cap.w, cap.h), name, `(${(bytes.length / 1e6).toFixed(1)} MB) in this folder`);
     } catch (e) {
       setFlash(`Couldn't save the wiggle: ${errText(e)}`);
     } finally {
@@ -1549,9 +1659,7 @@ export function Player(props: PlayerProps) {
         name = derivedName(item.name, null, 'png', `frame ${gifFrame.index + 1}`);
       }
       if (!blob) throw new Error('Nothing to save yet.');
-      await api.addFileBytes(item.folderId, name, new Uint8Array(await blob.arrayBuffer()));
-      kickThumbnails();
-      setFlash(`Saved “${name}” in this folder`);
+      saved(await api.addCopyBytes(item.itemId, name, new Uint8Array(await blob.arrayBuffer())), name, 'in this folder');
     } catch (e) {
       setFlash(`Couldn't save the frame: ${errText(e)}`);
     }
@@ -1564,7 +1672,7 @@ export function Player(props: PlayerProps) {
     if (!canTurn) return;
     const next = turn(rot, by);
     setRot(next);
-    setZoom({ s: 1, x: 0, y: 0 });
+    setZoom(NO_ZOOM);
     setRect(null);
     setFlash(next ? `${turnLabel(next)}${inVault ? ' · Save rotation keeps it' : ''}` : 'Back the right way round');
   };
@@ -1633,6 +1741,8 @@ export function Player(props: PlayerProps) {
    */
   const undoHere = async () => {
     let label: string | null;
+    // A delete still on its way is what you want back.
+    await Promise.allSettled([...deleting.current.values()]);
     try {
       label = await undoLast();
     } catch (e) {
@@ -1645,6 +1755,10 @@ export function Player(props: PlayerProps) {
       return;
     }
     setFlash(`Undone: ${label}`);
+    await afterUndo(label);
+  };
+  /** After an undo (here or in multi-screen): what came back shows again, what went away leaves, hearts and weights follow. */
+  const afterUndo = async (label: string | null) => {
     noteItemsChanged(); // the library loads again when the viewer closes
     setInfoReload((n) => n + 1);
     const p = listRef.current;
@@ -1657,18 +1771,18 @@ export function Player(props: PlayerProps) {
     }));
     if (listRef.current !== p) return;
     const patch: Record<string, Partial<PlayItem>> = {};
-    let back: string | null = null;
-    let left = false;
+    const back: string[] = [];
+    const left: string[] = [];
     for (const x of looked) {
       if (!x?.full) continue;
       const inTrash = x.full.deletedAt != null;
       if (gone.current.has(x.key) && !inTrash) {
         gone.current.delete(x.key);
-        back = x.key;
+        back.push(x.key);
       } else if (!gone.current.has(x.key) && inTrash) {
         // Undoing took it away (e.g. a copy made here): it leaves the list like a delete.
         gone.current.add(x.key);
-        left = true;
+        left.push(x.key);
       }
       patch[x.key] = { favourite: x.full.favourite, weight: x.full.weight };
       x.it.weight = x.full.weight; // the play order uses it right away
@@ -1678,18 +1792,28 @@ export function Player(props: PlayerProps) {
       for (const [k, v] of Object.entries(patch)) n[k] = { ...n[k], ...v };
       return n;
     });
-    if (back || left) {
-      const rest = props.items.filter((x) => !gone.current.has(x.key));
-      if (!rest.length) return props.onClose?.();
-      // The item that came back shows again.
-      p.setItems(rest, back ?? (now && !gone.current.has(now.key) ? now.key : rest[0].key));
-      setCur(p.current());
+    if (back.length || left.length) {
+      for (const k of left) p.remove(k);
+      // What came back shows again; everything else of the round stays as it was.
+      for (const k of back) p.insert(k, notGone());
       setGoneCount(gone.current.size);
-      if (back) setFlash(`Undone: ${label} · it's back`);
+      if (!p.length) return props.onClose?.();
+      setFailed(false);
+      setCur(p.current());
+      for (const x of looked) if (x && (back.includes(x.key) || left.includes(x.key))) props.onGone?.(x.it, left.includes(x.key));
+      if (back.length && label) setFlash(`Undone: ${label} · it's back`);
     }
   };
 
   const set = (patch: Partial<PlaybackSettings>) => {
+    if (isAudio && ('muted' in patch || 'volume' in patch)) {
+      const off = patch.muted ?? song.muted;
+      const v = patch.volume ?? song.volume;
+      const next = { muted: off, volume: off || 'volume' in patch ? v : unmuteVolume(v) };
+      setSong(next);
+      saveVolume(next.volume);
+      return;
+    }
     const next = { ...s, ...patch };
     // Turning sound on at volume 0 starts at 20%. (Dragging the slider itself to 0 stays 0.)
     if (patch.muted === false && !('volume' in patch)) next.volume = unmuteVolume(next.volume);
@@ -1704,14 +1828,28 @@ export function Player(props: PlayerProps) {
     }
   };
   const cycleRepeat = () => set({ repeat: ({ off: 'all', all: 'one', one: 'off' } as Record<Repeat, Repeat>)[s.repeat] });
-  const cycleSpeed = () => set({ speed: SPEEDS[(SPEEDS.indexOf(s.speed) + 1) % SPEEDS.length] });
+  const changeSpeed = (speed: number) => {
+    set({ speed });
+    setFlash(speed === 1 ? 'Normal speed' : `Speed ${speed}×`);
+  };
+  /** ↑ / ↓: a step louder or softer. */
+  const changeVolume = (dir: 1 | -1) => {
+    if (beatQuiet) return setFlash('Slideshow videos stay muted while the slideshow follows the beat');
+    const v = volumeStep(sound.volume, dir);
+    // Louder turns the sound on; softer leaves it off.
+    const off = dir > 0 ? false : sound.muted;
+    set({ volume: v, muted: off });
+    setFlash(`Volume ${Math.round(v * 100)} %${off ? ' (muted)' : ''}`);
+  };
 
   useImperativeHandle(props.ref, () => ({
     setPaused: (p: boolean) => setPaused(p),
     isPaused: () => paused,
     next: () => go('next'),
     prev: () => go('prev'),
-    toggleMute: () => set({ muted: !s.muted }),
+    toggleMute: () => set({ muted: !sound.muted }),
+    favourite: () => favouriteKey(),
+    undone: () => void afterUndo(null),
     restart: () => {
       const p = listRef.current;
       const first = p?.first();
@@ -1816,10 +1954,21 @@ export function Player(props: PlayerProps) {
       } else if (k === '?') setHelp(true);
       else if (k === 'i' && infoAllowed && !e.ctrlKey && !e.altKey && !e.metaKey) toggleInfo();
       else if (k === 'm' && props.onMinimize && !e.shiftKey && !e.ctrlKey) props.onMinimize();
-      else if (k === 'm') set({ muted: !s.muted });
-      else if (k === 'f') props.onFullscreen?.();
-      else if (k === '0') {
-        setZoom({ s: 1, x: 0, y: 0 });
+      else if (k === 'm') set({ muted: !sound.muted });
+      else if (k === 'f' && !e.ctrlKey && !e.altKey && !e.metaKey) {
+        if (!e.repeat) favouriteKey();
+      } else if (k === 'f11') {
+        e.preventDefault();
+        if (!e.repeat) props.onFullscreen?.();
+      } else if ((k === 'arrowup' || k === 'arrowdown') && (isVideo || isAudio) && !e.ctrlKey && !e.altKey && !e.shiftKey) {
+        e.preventDefault();
+        changeVolume(k === 'arrowup' ? 1 : -1);
+      } else if (isVideo && speedKey(e)) changeSpeed(stepSpeed(s.speed, speedKey(e)!));
+      else if (k === '1' && !e.ctrlKey && !e.altKey && !e.metaKey) {
+        if (isDoc) setDocZoom(1);
+        else realSize();
+      } else if (k === '0') {
+        setZoom(NO_ZOOM);
         setDocZoom(1);
       } else if (k === '+' || k === '=' || k === '-') {
         const f = k === '-' ? 1 / 1.25 : 1.25;
@@ -1830,11 +1979,12 @@ export function Player(props: PlayerProps) {
         }
       } else if (k === 'delete' && inVault && !e.ctrlKey && !e.altKey && !e.shiftKey && !props.compact) {
         e.preventDefault();
-        deleteCurrent();
+        // Held down, it would go on through the folder; and never one you haven't seen yet.
+        if (!e.repeat && itemShown) deleteCurrent();
       } else if (k === 'escape' && bmOpen) setBmOpen(false);
       else if (k === 'escape' && (rect || zoomed)) {
         setRect(null);
-        setZoom({ s: 1, x: 0, y: 0 });
+        setZoom(NO_ZOOM);
       } else if (k === 'escape' || k === 'backspace') props.onClose?.();
       else return;
       poke();
@@ -1849,7 +1999,7 @@ export function Player(props: PlayerProps) {
   const orderItems = ORDERS.map((o) => ({ label: o.label, hint: o.hint, checked: o.id === s.order, onSelect: () => set({ order: o.id as Order }) }));
   const showUi = controls && allowControls;
   const anim = s.transition === 'fade' ? 'fade-in' : undefined;
-  const pixelVideo = !prefs.smoothZoom && zoomed;
+  const pixelVideo = !prefs.smoothZoom && zoomedIn;
   // Shows the playable copy here when it is in the list being viewed; otherwise says where it is.
   const openPhoneCopy = (id: number) => {
     const key = `v${id}`;
@@ -1861,8 +2011,8 @@ export function Player(props: PlayerProps) {
     } else setFlash(`Its playable copy, ${item ? copyName(item) : 'a copy'}, is in the same folder.`);
   };
   // The music player's buttons reach this render's state (it is memoised below).
-  const audioActs = useRef({ go: (_d: 'next' | 'prev', _auto?: boolean) => {}, pause: (_p: boolean) => {} });
-  audioActs.current = { go: (d, auto) => go(d, auto), pause: (p) => setPaused(p) };
+  const audioActs = useRef({ go: (_d: 'next' | 'prev', _auto?: boolean) => {}, pause: (_p: boolean) => {}, sound: (_p: { volume?: number; muted?: boolean }) => {} });
+  audioActs.current = { go: (d, auto) => go(d, auto), pause: (p) => setPaused(p), sound: (x) => set(x) };
   const media = useMemo(() => {
     if (!item) return null;
     if (phoneOrig)
@@ -1890,7 +2040,7 @@ export function Player(props: PlayerProps) {
       );
     if (item.kind === 'video')
       return (
-        <video key={item.key} ref={videoRef} className={`media ${anim ?? ''}`}
+        <video key={item.key} ref={videoHere} className={`media ${anim ?? ''}`}
           style={{ objectFit: cssFit(s.fit), imageRendering: pixelVideo ? 'pixelated' : undefined, ...turnedStyle(rot, stageWH.w, stageWH.h) }}
           src={item.src} autoPlay={!halted} crossOrigin="anonymous" loop={keepOne}
           playsInline preload="auto" onLoadedMetadata={() => vh.current.meta()} onTimeUpdate={() => vh.current.time()} onEnded={() => vh.current.end()}
@@ -1898,7 +2048,8 @@ export function Player(props: PlayerProps) {
       );
     if (item.kind === 'audio')
       return (
-        <AudioView key={item.key} src={item.src} name={item.name} ext={extOfName(item.name)} paused={halted}
+        <AudioView key={item.key} src={item.src} name={item.name} ext={extOfName(item.name)} paused={halted} again={audioAgain}
+          volume={volume} muted={muted} onVolume={(v) => audioActs.current.sound({ volume: v, muted: false })} onMuted={(m) => audioActs.current.sound({ muted: m })}
           onPausedChange={(p) => audioActs.current.pause(p)} onPrev={() => audioActs.current.go('prev')} onNext={() => audioActs.current.go('next')}
           onEnded={() => audioActs.current.go('next', true)} onError={() => setFailed(true)} />
       );
@@ -1906,16 +2057,23 @@ export function Player(props: PlayerProps) {
     if (item.kind === 'text') return <TextView key={item.key} src={item.src} zoom={docZoom} onError={() => setFailed(true)} />;
     if (item.kind === 'pdf') return <PdfView key={item.key} src={item.src} zoom={docZoom} onError={() => setFailed(true)} />;
     return null;
-  }, [item?.key, item?.src, failed, phoneCopy, s.fit, s.transition, tick, docZoom, pixelVideo, keepOne, rot, rot ? stageWH.w : 0, rot ? stageWH.h : 0, isAudio && halted]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [item?.key, item?.src, failed, phoneCopy, s.fit, s.transition, audioAgain, docZoom, pixelVideo, keepOne, rot, rot ? stageWH.w : 0, rot ? stageWH.h : 0, isAudio && halted, isAudio ? volume : 0, isAudio && muted]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const fav = item?.favourite ?? false;
-  const toggleFavourite = () => {
+  /** F: favourite. It used to be full screen, so the first time it says where that went. */
+  const favouriteKey = () => {
+    const first = firstFavouriteKey();
+    if (!item) return;
+    if (item.itemId == null || !props.onFavourite) setFlash(first ? 'F marks favourites (of things in the vault) · full screen is F11' : 'Only things in the vault can be favourites');
+    else toggleFavourite(first ? ' · full screen is F11 now' : '');
+  };
+  const toggleFavourite = (also = '') => {
     if (!item || !props.onFavourite) return;
     const it = item;
     const on = !fav;
     touched.current.add(it.key);
     setOverrides((o) => ({ ...o, [it.key]: { ...o[it.key], favourite: on } }));
-    Promise.resolve(props.onFavourite(it, on)).then(() => setFlash(on ? 'Added to favourites · Ctrl+Z undoes it' : 'Removed from favourites · Ctrl+Z undoes it')).catch((e) => {
+    Promise.resolve(props.onFavourite(it, on)).then(() => setFlash(`${on ? 'Added to' : 'Removed from'} favourites${also || ' · Ctrl+Z undoes it'}`)).catch((e) => {
       setOverrides((o) => ({ ...o, [it.key]: { ...o[it.key], favourite: !on } }));
       setFlash(`Couldn't change the favourite: ${errText(e)}`);
     });
@@ -1981,7 +2139,7 @@ export function Player(props: PlayerProps) {
           onClick={() => setPaused((p) => !p)}>{halted ? <PlayIcon size={14} /> : <PauseIcon size={14} />}</button>
         <button type="button" className="pbtn" aria-label="Next" title="Next" onClick={() => go('next')}><NextIcon size={14} /></button>
         <button type="button" className="pbtn" aria-label={muted ? 'Sound on' : 'Mute'} title={muted ? 'Sound on' : 'Mute'}
-          onClick={() => set({ muted: !s.muted })}>{muted ? <MuteIcon size={14} /> : <SoundIcon size={14} />}</button>
+          onClick={() => set({ muted: !sound.muted })}>{muted ? <MuteIcon size={14} /> : <SoundIcon size={14} />}</button>
         <span className="p-mini-name ellipsis">{item?.name}</span>
         <button type="button" className="pbtn" aria-label="Back to the full view" title="Back to the full view" onClick={props.mini.onExpand}><ExpandIcon size={14} /></button>
         <button type="button" className="pbtn" aria-label="Close the mini player" title="Close" onClick={props.mini.onClose}><CloseIcon size={12} /></button>
@@ -2014,13 +2172,10 @@ export function Player(props: PlayerProps) {
     ...(faceCapable ? [{ label: 'Face boxes', hint: 'boxes around faces', checked: prefs.faceBoxes, onSelect: () => setFaceBoxes(!prefs.faceBoxes) }] : []),
   ];
 
+  const speedItems = (): MenuItem[] => SPEEDS.map((sp) => ({ label: `${sp}×`, hint: sp === 1 ? 'normal' : undefined, checked: sp === s.speed, onSelect: () => changeSpeed(sp) }));
   const speedButton = (
-    <div role="group" aria-label="Playback speed" className="seg">
-      {SPEEDS.map((sp) => (
-        <button key={sp} type="button" className={sp === s.speed ? 'on' : ''}
-          onClick={() => set({ speed: sp })}>{sp === 1 ? '1×' : `${sp}×`}</button>
-      ))}
-    </div>
+    <Dropdown up className={`btn btn-sm glass${s.speed !== 1 ? ' accent-soft' : ''}`} label={`${s.speed}× ▾`} ariaLabel={`Playback speed: ${s.speed}×`}
+      title="Playback speed ([ slower, ] faster)" items={speedItems} />
   );
 
   const timedTools = (isVideo || isGif) && !failed && (
@@ -2074,7 +2229,7 @@ export function Player(props: PlayerProps) {
         <BlurBackdrop key={item.key} kind={isVideo ? 'video' : isGif ? 'gif' : 'image'} src={item.src} thumb={item.thumb} video={videoRef} running={!halted} />
       )}
       <div ref={stageRef} style={area ? { left: area.x, top: area.y, width: area.w, height: area.h } : undefined}
-        className={`stage${area ? ' fit-area' : ''}${isDoc ? ' doc' : ''}${zoomed ? ' zoomed' : ''}${tx.film ? ' tx-film' : ''}${edgeHover ? ' at-edge' : ''}`} onPointerDown={onStagePointerDown}
+        className={`stage${area ? ' fit-area' : ''}${isDoc ? ' doc' : ''}${zoomedIn ? ' zoomed' : ''}${tx.film ? ' tx-film' : ''}${edgeHover ? ' at-edge' : ''}`} onPointerDown={onStagePointerDown}
         onPointerMove={onStageHover} onPointerLeave={() => edgeHover && setEdgeHover(null)}
         onContextMenu={(e) => {
           e.preventDefault();
@@ -2089,7 +2244,7 @@ export function Player(props: PlayerProps) {
           <div ref={txRef} className="tx-layer">
           <div ref={kbRef} className="kb-layer">
             {isPicture && item && !failed ? (
-              <ImageStage key={item.key + tick} ref={imgRef} src={item.src} kind={isGif ? 'gif' : 'image'} name={item.name} fit={s.fit} zoom={zoom} rot={rot}
+              <ImageStage key={item.key} ref={imgRef} src={item.src} kind={isGif ? 'gif' : 'image'} name={item.name} fit={s.fit} zoom={zoom} rot={rot}
                 size={item.width && item.height ? { w: item.width, h: item.height } : null}
                 prefs={prefs} paused={halted} className={anim}
                 onInfo={(i) => { shownStep(); setImgInfo(i); setShownKey(item.key); }} onFrame={(i, n) => setGifFrame({ index: i, count: n })}
@@ -2098,7 +2253,7 @@ export function Player(props: PlayerProps) {
               <div className="zoom-layer" style={{ transform: `translate(${zoom.x}px, ${zoom.y}px) scale(${zoom.s})` }}>{media}</div>
             )}
             {lookBox && item && drawn && (
-              <MediaLooks key={`look:${item.key}:${tick}`} mirror={lookMirror} echo={lookEcho} rot={rot} W={stageWH.w} H={stageWH.h} area={lookBox}
+              <MediaLooks key={`look:${item.key}`} mirror={lookMirror} echo={lookEcho} rot={rot} W={stageWH.w} H={stageWH.h} area={lookBox}
                 running={!halted} live={isVideo || animated}
                 source={() => {
                   if (isVideo) return videoRef.current ? { el: videoRef.current, box: drawn } : null;
@@ -2110,7 +2265,7 @@ export function Player(props: PlayerProps) {
             )}
             {/* 3D photos (begin) */}
             {depth3d && item && depthNatural && (
-              <Depth3D key={`3d:${item.key}:${tick}:${depthByMouse ? 'mouse' : 'motion'}:${depthModelKey}:${depthMotion || !subjectOn ? 'depth' : 'flat'}`} src={item.src} natural={depthNatural} fit={s.fit}
+              <Depth3D key={`3d:${item.key}:${depthByMouse ? 'mouse' : 'motion'}:${depthModelKey}:${depthMotion || !subjectOn ? 'depth' : 'flat'}`} src={item.src} natural={depthNatural} fit={s.fit}
                 subject={subjectOn ? { lift: depthLift ? effectAmount(prefs.depthLiftAmount) : 0 } : look && look.lift > 0 ? { lift: look.lift } : undefined}
                 subjectModel={subjectModelKey} depth={depthMotion || !subjectOn}
                 layers={layersHere ? {
@@ -2166,9 +2321,9 @@ export function Player(props: PlayerProps) {
         )}
       </div>
       {!mini && (zoomed || (isDoc && Math.abs(docZoom - 1) > 0.01)) && (
-        <button type="button" className="zoom-badge" onClick={() => { setZoom({ s: 1, x: 0, y: 0 }); setDocZoom(1); }}
-          title="Reset zoom (0)">
-          {Math.round((isDoc ? docZoom : zoom.s) * 100)}%{!isDoc && !prefs.smoothZoom ? ' · crisp' : ''} · Reset
+        <button type="button" className="zoom-badge" onClick={() => { setZoom(NO_ZOOM); setDocZoom(1); }}
+          title={isDoc ? 'Reset zoom (0)' : 'How big it is drawn, in % of its own pixels (1 = 100 %) · click to fit it again (0)'}>
+          {isDoc ? Math.round(docZoom * 100) : zoomPercent(zoom, realNow.current)}%{!isDoc && !prefs.smoothZoom ? ' · crisp' : ''} · Reset
         </button>
       )}
       {up.bar}
@@ -2207,7 +2362,7 @@ export function Player(props: PlayerProps) {
           ] : []),
           // The same actions as the library's right-click menu (tags, move, rename, share…).
           ...(inVault && item?.itemId != null ? [
-            ...(props.onFavourite ? [{ label: fav ? 'Remove from favourites' : 'Add to favourites', sepBefore: true, onSelect: () => { setMenu(null); toggleFavourite(); } }] : []),
+            ...(props.onFavourite ? [{ label: fav ? 'Remove from favourites' : 'Add to favourites', hint: 'F', sepBefore: true, onSelect: () => { setMenu(null); toggleFavourite(); } }] : []),
             ...libMenu.map((m, k) => (k === 0 ? { ...m, sepBefore: false } : m)),
             ...(!props.compact ? [{ label: 'Move to trash', hint: 'Delete', danger: true, sepBefore: true, onSelect: () => { setMenu(null); deleteCurrent(); } }] : []),
           ] : []),
@@ -2245,7 +2400,7 @@ export function Player(props: PlayerProps) {
             )}
             {item?.itemId != null && props.onFavourite && (
               <button type="button" className={`btn btn-icon glass${fav ? ' accent' : ''}`} aria-label={fav ? 'Remove from favourites' : 'Add to favourites'}
-                aria-pressed={fav} onClick={toggleFavourite}><HeartIcon filled={fav} size={18} /></button>
+                title={fav ? 'Remove from favourites (F)' : 'Add to favourites (F)'} aria-pressed={fav} onClick={() => toggleFavourite()}><HeartIcon filled={fav} size={18} /></button>
             )}
             {props.topRight}
             {infoAllowed && (
@@ -2269,7 +2424,7 @@ export function Player(props: PlayerProps) {
             <span className="chip-dark mono">{item ? `${item.kind.toUpperCase()}${item.kind === 'video' && s.speed !== 1 ? ` ${s.speed}×` : ''}` : ''}</span>
           </div>
           <button type="button" className={`p-sound${muted ? '' : ' on'}`} aria-label={muted ? 'Muted — click to turn sound on' : 'Sound on — click to mute'}
-            onClick={() => set({ muted: !s.muted })}>{muted ? <MuteIcon /> : <SoundIcon />}</button>
+            onClick={() => set({ muted: !sound.muted })}>{muted ? <MuteIcon /> : <SoundIcon />}</button>
           <div className="p-bottom">
             {timeline}
             <div className="row" style={{ gap: 6 }}>
@@ -2283,7 +2438,7 @@ export function Player(props: PlayerProps) {
                 ariaLabel={`Order: ${orderLabel}`} title={`Order: ${orderLabel}`} label={<ShuffleIcon size={14} />} items={orderItems} />
               <button type="button" className={`pbtn${s.repeat !== 'off' ? ' on' : ''}`} aria-label={`Repeat: ${s.repeat}`} title={`Repeat: ${s.repeat}`}
                 onClick={cycleRepeat}><RepeatIcon size={14} />{s.repeat === 'one' && <small>1</small>}</button>
-              <button type="button" className="pbtn mono" aria-label="Playback speed" title="Speed (videos)" onClick={cycleSpeed}>{s.speed}×</button>
+              <Dropdown up className="pbtn mono" ariaLabel={`Playback speed: ${s.speed}×`} title="Speed (videos)" label={`${s.speed}×`} items={speedItems} />
               <input type="range" min={0} max={1} step={0.01} value={s.volume} aria-label="Volume" className="vol"
                 onChange={(e) => set({ volume: Number(e.target.value), muted: false })} />
               {props.panelExtra}
@@ -2362,10 +2517,10 @@ export function Player(props: PlayerProps) {
               <ScalingMenu prefs={prefs} up className="pbtn lg wide" first={viewMenu} />
               <button type="button" className="pbtn lg" aria-label={muted ? `Unmute (${muteKey})` : `Mute (${muteKey})`}
                 title={beatQuiet ? 'Slideshow videos stay muted while the slideshow follows the beat' : muted ? `Unmute (${muteKey})` : `Mute (${muteKey})`}
-                onClick={() => set({ muted: !s.muted })}>
+                onClick={() => set({ muted: !sound.muted })}>
                 {muted ? <MuteIcon /> : <SoundIcon />}
               </button>
-              <input type="range" min={0} max={1} step={0.01} value={s.volume} aria-label="Volume" className="vol"
+              <input type="range" min={0} max={1} step={0.01} value={sound.volume} aria-label="Volume" title={isVideo || isAudio ? 'Volume (↑ / ↓)' : 'Volume'} className="vol"
                 onChange={(e) => set({ volume: Number(e.target.value), muted: false })} />
               {props.onMinimize && (
                 <button type="button" className="pbtn lg" aria-label="Mini player (M)" title="Mini player: keep watching in a corner while you browse (M)" onClick={props.onMinimize}>
@@ -2373,7 +2528,7 @@ export function Player(props: PlayerProps) {
                 </button>
               )}
               {props.onFullscreen && (
-                <button type="button" className="pbtn lg" aria-label="Clean full screen (F)" title="Clean full screen (F)" onClick={props.onFullscreen}>
+                <button type="button" className="pbtn lg" aria-label="Clean full screen (F11)" title="Clean full screen (F11)" onClick={props.onFullscreen}>
                   <FullscreenIcon />
                 </button>
               )}
@@ -2381,20 +2536,14 @@ export function Player(props: PlayerProps) {
           </div>
         </div>
       )}
-      {gifMaker && item && isVideo && (
-        <GifMakerDialog name={item.name} src={item.src} folder={item.folderId} at={time.at} dur={time.dur} loop={loop}
+      {gifMaker && item && isVideo && item.itemId != null && (
+        <GifMakerDialog itemId={item.itemId} name={item.name} src={item.src} at={time.at} dur={time.dur} loop={loop}
           videoWidth={videoRef.current?.videoWidth ?? 480} onClose={() => setGifMaker(false)}
-          onSaved={(n) => { kickThumbnails(); noteItemsChanged(); lastTurn.current = peekUndo(); setFlash(`Saved “${n}” in this folder · Ctrl+Z undoes it`); }} />
+          onSaved={(r, n) => saved(r, n, 'in this folder')} />
       )}
       {mp4Cut && item && isVideo && item.itemId != null && (
         <Mp4CutDialog itemId={item.itemId} name={item.name} at={time.at} dur={time.dur} loop={loop} onClose={() => setMp4Cut(false)}
-          onSaved={(n, reused) => {
-            kickThumbnails();
-            noteItemsChanged();
-            setFlash(reused ? `“${n}” was already in this folder` : `Saved “${n}” in this folder · Ctrl+Z undoes it`);
-            // Ctrl+Z right here in the viewer takes it away again (like a saved rotation).
-            if (!reused) lastTurn.current = peekUndo();
-          }} />
+          onSaved={(r, n) => saved(r, n, 'in this folder')} />
       )}
       {editing && item && canEdit && (
         <ImageEditor key={item.key} item={item} startQuarter={editing.quarter} onClose={() => setEditing(null)}

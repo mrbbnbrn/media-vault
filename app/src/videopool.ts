@@ -5,6 +5,35 @@
 // as many players as there are video tiles on screen — there is no small
 // fixed limit — and lets go of spare ones when it is far bigger than needed.
 
+/**
+ * The `ref` of a <video> on the page: once it has left, it lets go of its file and its
+ * decoder at once, instead of whenever memory is next tidied up (hours of multi-screen
+ * would keep dozens). Looked at a moment later: React may only be setting it up again.
+ */
+export function emptyWhenGone(v: Pick<HTMLVideoElement, 'isConnected' | 'pause' | 'removeAttribute' | 'load'> | null): (() => void) | undefined {
+  if (!v) return undefined;
+  return () => {
+    setTimeout(() => {
+      if (v.isConnected) return;
+      v.pause();
+      v.removeAttribute('src');
+      v.load();
+    }, 0);
+  };
+}
+
+/** The same, for a <video> other code reaches through `ref`. Keep the result (a new one each render would set it again every time). */
+export function videoInto(ref: { current: HTMLVideoElement | null }) {
+  return (v: HTMLVideoElement | null) => {
+    ref.current = v;
+    const empty = emptyWhenGone(v);
+    return () => {
+      if (ref.current === v) ref.current = null;
+      empty?.();
+    };
+  };
+}
+
 export interface PoolPlayer {
   src: string;
   paused: boolean;

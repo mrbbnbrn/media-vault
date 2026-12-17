@@ -9,7 +9,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { copyName, isPhoneOriginal, typeBadge } from '../phoneoriginal';
 import { mediaUrl, thumbUrl, type Item } from '../api';
 import { useViewerPrefs } from '../prefs';
-import { cachedPicture, holdPicture, loadPicture, preloadPictures, viewerOpened, type Picture } from '../picturecache';
+import { cachedPicture, holdPicture, loadPicture, preloadPictures, viewerOpened, windowBox, type Picture } from '../picturecache';
 import { peekUndo } from '../undo';
 import { ArrowIcon, CloseIcon, FolderIcon, HeartIcon, PlayIcon } from './Icons';
 import { globalKey, useLayer } from '../keylayers';
@@ -105,7 +105,7 @@ export function QuickLook(props: {
       }
       // Still pictures only (GIFs play as they are).
       const pics = near.filter((x) => x.kind === 'image');
-      preloadPictures(pics.map((x) => ({ src: mediaUrl(x.id), kind: x.kind, size: sizeOf(x) })));
+      preloadPictures(pics.map((x) => ({ src: mediaUrl(x.id), kind: x.kind, size: sizeOf(x) })), windowBox());
     }, 60);
     return () => clearTimeout(t);
   }, [it?.id, props.items]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -167,7 +167,7 @@ const sizeOf = (x: Item) => (x.width && x.height ? { w: x.width, h: x.height } :
 function QuickPicture({ item }: { item: Item }) {
   const src = mediaUrl(item.id);
   const [pic, setPic] = useState<Picture | null>(() => {
-    const c = cachedPicture(src);
+    const c = cachedPicture(src, windowBox());
     return c && !('gif' in c) ? c : null;
   });
   const [failed, setFailed] = useState(false);
@@ -176,7 +176,7 @@ function QuickPicture({ item }: { item: Item }) {
     let live = true;
     // Kept while it is on screen.
     const release = holdPicture(src);
-    loadPicture(src, 'image', sizeOf(item)).then(
+    loadPicture(src, 'image', sizeOf(item), windowBox()).then(
       (v) => live && ('gif' in v ? setFailed(true) : setPic(v)),
       () => live && setFailed(true),
     );

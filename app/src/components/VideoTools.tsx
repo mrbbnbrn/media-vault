@@ -4,7 +4,7 @@
 
 import { errText } from '../text';
 import { useEffect, useRef, useState } from 'react';
-import { api, onEvent, type Bookmark, type CutDone, type ViewerSettings, type VideoToolProgress } from '../api';
+import { api, onEvent, type Bookmark, type CutDone, type SavedCopy, type ViewerSettings, type VideoToolProgress } from '../api';
 import { derivedName, GIF_MAX_FRAMES, GIF_MAX_SECONDS, makeGif } from '../clips';
 import { formatTime } from '../media';
 import { saveViewerPrefs } from '../prefs';
@@ -14,7 +14,6 @@ import { DepthSettingsDialog } from './DepthSettings';
 import { depthPack } from '../depth';
 import { COLS, framePosition, ROWS } from '../previews';
 import { nearestFrame } from '../viewerlogic';
-import { pushUndo } from '../undo';
 
 
 /** Seconds with tenths: 83.46 → "1:23.4" */
@@ -137,15 +136,16 @@ export function BookmarksPanel(props: {
 }
 
 export function GifMakerDialog(props: {
+  itemId: number;
   name: string;
   src: string;
-  folder: number | null;
   at: number;
   dur: number;
   loop: { a: number | null; b: number | null };
   videoWidth: number;
   onClose: () => void;
-  onSaved: (name: string) => void;
+  /** (The viewer does the rest: vieweractions.ts.) */
+  onSaved: (saved: SavedCopy, name: string) => void;
 }) {
   const fromLoop = props.loop.a != null && props.loop.b != null;
   const [start, setStart] = useState(fromLoop ? Math.min(props.loop.a!, props.loop.b!) : props.at);
@@ -168,10 +168,7 @@ export function GifMakerDialog(props: {
     try {
       const bytes = await makeGif(props.src, { start, end: Math.min(end, start + GIF_MAX_SECONDS), fps, width }, (done, total) => setBusy({ done, total }), abort.current.signal);
       const name = derivedName(props.name, start, 'gif', 'clip');
-      const id = await api.addFileBytes(props.folder, name, bytes);
-      // Ctrl+Z takes it away again (to the trash).
-      pushUndo(`Saved “${name}”`, () => api.deleteItems([id]));
-      props.onSaved(name);
+      props.onSaved(await api.addCopyBytes(props.itemId, name, bytes), name);
       props.onClose();
     } catch (e) {
       if ((e as Error).name !== 'AbortError') setErr(errText(e));
@@ -229,8 +226,8 @@ export function Mp4CutDialog(props: {
   dur: number;
   loop: { a: number | null; b: number | null };
   onClose: () => void;
-  /** `reused`: the very same MP4 was already in the folder. */
-  onSaved: (name: string, reused: boolean) => void;
+  /** `reused`: the very same MP4 was already in the folder. (The viewer does the rest: vieweractions.ts.) */
+  onSaved: (saved: SavedCopy, name: string) => void;
 }) {
   const fromLoop = props.loop.a != null && props.loop.b != null;
   const [start, setStart] = useState(fromLoop ? Math.min(props.loop.a!, props.loop.b!) : props.at);
@@ -262,9 +259,7 @@ export function Mp4CutDialog(props: {
         setBusy(null);
         if (d.cancelled) return;
         if (d.error || d.id == null) return setErr(d.error ?? "The MP4 wasn't made.");
-        const id = d.id;
-        if (!d.reused) pushUndo(`Saved “${d.name}”`, () => api.deleteItems([id]));
-        props.onSaved(d.name, d.reused);
+        props.onSaved({ id: d.id, reused: d.reused }, d.name);
         props.onClose();
       }),
     ]);

@@ -14,6 +14,7 @@ import {
   frameScale, oldestFrame, playingVideos, type BeatHit, type BreatheSettings,
 } from '../breathe';
 import type { PlayItem } from '../media';
+import { videoInto } from '../videopool';
 import { BeatStatusLine } from './BeatStatus';
 import { BlurBackdrop } from './BlurBackdrop';
 import { Dropdown } from './Dialogs';
@@ -230,19 +231,20 @@ export function BreatheShow(props: {
 
 function SlideView(props: { slide: Slide; entering: boolean; play: boolean; muted: boolean; volume: number; stopped: boolean }) {
   const v = useRef<HTMLVideoElement>(null);
+  const vRef = useMemo(() => videoInto(v), []);
   const it = props.slide.item;
   const video = it.kind === 'video';
   const still = video && !props.play && !!it.thumb;
   let media: ReactNode;
   if (video && !still)
     media = props.play ? (
-      <video ref={v} data-play src={it.src} loop autoPlay={!props.stopped} playsInline preload="auto" muted={props.muted}
+      <video ref={vRef} data-play src={it.src} loop autoPlay={!props.stopped} playsInline preload="auto" muted={props.muted}
         onLoadedMetadata={(e) => {
           const el = e.currentTarget;
           el.volume = Math.max(0, Math.min(1, props.volume));
           if (Number.isFinite(el.duration) && el.duration > 8) el.currentTime = Math.random() * (el.duration - 6);
         }} />
-    ) : <video ref={v} src={it.src} muted playsInline preload="metadata" />;
+    ) : <video ref={vRef} src={it.src} muted playsInline preload="metadata" />;
   else media = <img src={still ? it.thumb! : it.src} alt="" draggable={false} />;
   useEffect(() => {
     if (v.current) v.current.volume = Math.max(0, Math.min(1, props.volume));

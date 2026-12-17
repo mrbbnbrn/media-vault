@@ -7,15 +7,16 @@
 // which also gives pause, single-frame steps and A–B loops. Engines without
 // ImageDecoder fall back to a plain <img>.
 //
-// Big photos are decoded off the main thread at about screen size, and the
-// whole picture only once you zoom in past that (picturecache.ts, which also
-// keeps the last few decoded and the next ones decoded ahead of time).
+// Big photos are decoded off the main thread at about the size they are shown
+// at, again when the box grows (full screen, a panel on its own), and the whole
+// picture only once you zoom in past that (picturecache.ts, which also keeps
+// the last few decoded and the next ones decoded ahead of time).
 //
 // Everything stays in memory; nothing is written to disk.
 
 import { useEffect, useImperativeHandle, useRef, useState, type Ref } from 'react';
 import { animationMs } from '../media';
-import { cachedPicture, fullPicture, holdPicture, loadPicture, resizedPicture, type Picture } from '../picturecache';
+import { bigEnough, cachedPicture, fullPicture, holdPicture, loadPicture, resizedPicture, resizeOffThread, type Picture, type ShownBox } from '../picturecache';
 import type { ViewerSettings } from '../api';
 import { turnedSize, turnedStyle, turnMatrix, type Quarter } from '../rotation';
 import { cssFit, fitScale, type Fit } from '../flip';
@@ -93,12 +94,14 @@ export function ImageStage(props: Props) {
 
   // What is drawn: a still bitmap, or the current GIF frame.
   const still = useRef<ImageBitmap | null>(null);
-  /** The decoded picture `still` comes from (owned by the picture cache unless `ownStill`). */
+  /** The decoded picture `still` comes from (the picture cache's: never closed here). */
   const picture = useRef<Picture | null>(null);
-  const ownStill = useRef(false);
-  /** The whole picture, decoded once zoomed in past the screen-sized copy. */
+  /** The whole picture, decoded once zoomed in past that copy. */
   const full = useRef<ImageBitmap | null>(null);
   const fullAsked = useRef<Promise<void> | null>(null);
+  /** It couldn't be decoded (no memory just then): not asked again before this time. */
+  const fullAgainAt = useRef(0);
+  const growTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const stillSrc = () => full.current ?? still.current;
   const frame = useRef<VideoFrameLike | null>(null);
   const hq = useRef<{ w: number; h: number; bmp: ImageBitmap } | null>(null);
@@ -115,6 +118,8 @@ export function ImageStage(props: Props) {
     const src: CanvasImageSource | null = frame.current ?? stillSrc();
     const { w: nw, h: nh } = natural.current;
     if (!c || !src || !nw || !nh) return;
+    // A picture let go of meanwhile (width 0) can't be drawn; what the canvas shows stays.
+    if (typeof ImageBitmap !== 'undefined' && src instanceof ImageBitmap && src.width === 0) return;
     const p = propsRef.current;
     const dpr = window.devicePixelRatio || 1;
     const W = c.clientWidth;
@@ -134,29 +139,37 @@ export function ImageStage(props: Props) {
     const dw = t.w * k;
     const dh = t.h * k;
     const z = p.zoom;
-    const x = (z.x + z.s * (W - dw) / 2) * dpr;
-    const y = (z.y + z.s * (H - dh) / 2) * dpr;
-    const w = z.s * dw * dpr;
-    const h = z.s * dh * dpr;
+    let x = (z.x + z.s * (W - dw) / 2) * dpr;
+    let y = (z.y + z.s * (H - dh) / 2) * dpr;
+    let w = z.s * dw * dpr;
+    let h = z.s * dh * dpr;
+    // At 100 % each of its pixels falls on exactly one of the screen's (half a pixel off, all of them would blur).
+    if (Math.abs(w - t.w) < 0.5) {
+      x = Math.round(x);
+      y = Math.round(y);
+      w = t.w;
+      h = t.h;
+    }
     // The picture's own (unturned) drawn size.
     const iw = r % 2 ? h : w;
     const ih = r % 2 ? w : h;
     const shrinking = iw < nw - 0.5;
-    // Zoomed in past what the screen-sized copy holds: decode the whole picture (off the main thread).
+    // More pixels than this copy holds: a bigger copy when the box grew, the whole picture when zoomed in.
     const pic = picture.current;
-    if (pic && !pic.full && !full.current && !fullAsked.current && still.current && iw > still.current.width * 1.05) loadFull();
+    if (pic && !pic.full && !full.current && still.current && iw > still.current.width * 1.05) {
+      if (z.s <= 1.001) growSoon();
+      else if (!fullAsked.current && performance.now() >= fullAgainAt.current) void loadFull();
+    }
     const smooth = shrinking ? p.prefs.smoothFit : p.prefs.smoothZoom;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, cw, ch);
     ctx.imageSmoothingEnabled = smooth;
     ctx.imageSmoothingQuality = 'high';
-    // A picture let go of meanwhile (width 0) is not drawn: drawing it would throw and take the viewer down.
-    if (still.current && still.current.width === 0 && !frame.current) return;
     const pre = hq.current;
     const preFits = !!pre && Math.abs(pre.w - iw) < 1.5 && Math.abs(pre.h - ih) < 1.5;
     // Between screen size and full size, until the sharp resample (made in the worker) is there:
-    // the screen-sized copy, a little soft, rather than shrinking the whole big picture here.
-    const img: CanvasImageSource = !frame.current && full.current && still.current && shrinking && smooth && !preFits && iw <= 8192 && ih <= 8192 ? still.current : src;
+    // the smaller copy, a little soft, rather than shrinking the whole big picture here.
+    const img: CanvasImageSource = !frame.current && full.current && still.current?.width && shrinking && smooth && !preFits && iw <= 8192 && ih <= 8192 ? still.current : src;
     try {
       if (shrinking && smooth && pre && preFits && !frame.current) {
         // Whole pixels, so the resampled picture stays sharp.
@@ -186,7 +199,7 @@ export function ImageStage(props: Props) {
     // Shown only once it holds a picture: a new, still-empty canvas can flash white for a frame on some graphics cards.
     if (c.style.visibility) c.style.visibility = '';
     // A high-quality resample for this size is made once the zoom settles.
-    // (Only from a source with at least that many pixels: blowing up the screen-sized copy gains nothing.)
+    // (Only from a source with at least that many pixels: blowing up the smaller copy gains nothing.)
     const base = stillSrc();
     if (shrinking && smooth && !frame.current && base && base.width >= iw - 1 && !preFits) scheduleHq(iw, ih);
   };
@@ -198,11 +211,10 @@ export function ImageStage(props: Props) {
       const bmp = stillSrc();
       if (!bmp || w < 1 || h < 1 || w > 8192 || h > 8192) return;
       try {
-        // From the whole picture: resampled in the worker, from the file (a 50 MP resample here would freeze the window).
+        // In the worker either way (here it would stop the window for a moment); from the file when
+        // the whole picture is there (copying all its pixels over would take longer).
         const pic = picture.current;
-        const r = pic && bmp === full.current
-          ? await resizedPicture(pic, w, h)
-          : await createImageBitmap(bmp, { resizeWidth: Math.round(w), resizeHeight: Math.round(h), resizeQuality: 'high' });
+        const r = pic && bmp === full.current ? await resizedPicture(pic, w, h) : await resizeOffThread(bmp, w, h);
         if (!r) return;
         if (stillSrc() !== bmp) return r.close();
         hq.current?.bmp.close();
@@ -214,6 +226,37 @@ export function ImageStage(props: Props) {
     }, 140);
   };
 
+  /** The box it is shown in now, for the picture cache. */
+  const shownBox = (): ShownBox | undefined => {
+    const el = boxRef.current;
+    if (!el?.clientWidth || !el.clientHeight) return undefined;
+    const dpr = window.devicePixelRatio || 1;
+    return { w: Math.round(el.clientWidth * dpr), h: Math.round(el.clientHeight * dpr), fit: propsRef.current.fit, turned: (propsRef.current.rot ?? 0) % 2 === 1 };
+  };
+  /** The box grew past this copy: one for the new box, once the size has settled. */
+  const growSoon = () => {
+    if (growTimer.current) clearTimeout(growTimer.current);
+    growTimer.current = setTimeout(() => {
+      growTimer.current = null;
+      const pic = picture.current;
+      const box = shownBox();
+      if (!pic || !box || bigEnough(pic, box)) return;
+      loadPicture(pic.src, 'image', pic.natural, box).then(
+        (got) => !('gif' in got) && picture.current === pic && got !== pic && use(got),
+        () => {
+          /* this copy stays, a little soft */
+        },
+      );
+    }, 120);
+  };
+  /** Draw this decoded picture from now on. */
+  const use = (pic: Picture) => {
+    picture.current = pic;
+    still.current = pic.bmp;
+    natural.current = pic.natural;
+    draw();
+  };
+
   /** Decode the whole picture once (it is drawn from then on); resolves when it is there or failed. */
   const loadFull = (): Promise<void> => {
     const pic = picture.current;
@@ -222,7 +265,7 @@ export function ImageStage(props: Props) {
     fullAsked.current = fullPicture(pic)
       .then((bmp) => {
         if (!bmp) return;
-        if (picture.current !== pic) return bmp.close();
+        if (picture.current?.src !== pic.src || full.current) return bmp.close();
         full.current = bmp;
         // A resample made from the smaller copy is redone from the whole picture.
         hq.current?.bmp.close();
@@ -230,7 +273,10 @@ export function ImageStage(props: Props) {
         draw();
       })
       .catch(() => {
-        /* the screen-sized copy stays */
+        // The smaller copy stays; asked again a little later, if it is still needed then.
+        if (picture.current?.src !== pic.src) return;
+        fullAsked.current = null;
+        fullAgainAt.current = performance.now() + 2000;
       });
     return fullAsked.current;
   };
@@ -261,8 +307,15 @@ export function ImageStage(props: Props) {
     const gen = st.gen;
     const unhold = holdPicture(props.src);
     (async () => {
-      const got = await loadPicture(props.src, props.kind, props.kind === 'image' ? props.size : null);
-      if (cancelled) return;
+      // A smaller copy that is there already (another window's) shows until the right one is decoded.
+      const have = props.kind === 'image' ? cachedPicture(props.src) : undefined;
+      const info = (p: Picture) => props.onInfo?.({ width: p.natural.w, height: p.natural.h, frames: 0, loopMs: 0 });
+      if (have && !('gif' in have)) {
+        use(have);
+        info(have);
+      }
+      const got = await loadPicture(props.src, props.kind, props.kind === 'image' ? props.size : null, shownBox());
+      if (cancelled || got === have) return;
       if ('gif' in got) {
         const bytes = got.bytes;
         const loopMs = animationMs(bytes);
@@ -296,30 +349,25 @@ export function ImageStage(props: Props) {
         draw();
         schedule(first.image.duration);
       } else {
-        // Kept by the picture cache (shared with going back and forth), unless it was forgotten meanwhile.
-        ownStill.current = cachedPicture(props.src) !== got;
-        picture.current = got;
-        still.current = got.bmp;
-        natural.current = got.natural;
-        props.onInfo?.({ width: got.natural.w, height: got.natural.h, frames: 0, loopMs: 0 });
-        draw();
+        use(got);
+        if (!have) info(got);
       }
-    })().catch(() => !cancelled && props.onError?.());
+    })().catch(() => !cancelled && !picture.current && props.onError?.());
     return () => {
       cancelled = true;
-      unhold();
       st.gen += 1;
       clearTimeout(st.timer);
       if (hqTimer.current) clearTimeout(hqTimer.current);
+      if (growTimer.current) clearTimeout(growTimer.current);
       frame.current?.close();
       frame.current = null;
-      if (ownStill.current) still.current?.close();
       still.current = null;
-      ownStill.current = false;
       picture.current = null;
+      unhold();
       full.current?.close();
       full.current = null;
       fullAsked.current = null;
+      fullAgainAt.current = 0;
       hq.current?.bmp.close();
       hq.current = null;
       decoder.current?.close();
@@ -405,6 +453,7 @@ export function ImageStage(props: Props) {
     capture: async () => {
       // At full size: decode the whole picture first if only the screen-sized copy is there.
       if (!frame.current && !full.current && picture.current && !picture.current.full) await loadFull();
+      if (!frame.current && !full.current && picture.current && !picture.current.full) return null; // (never a small copy blown up)
       const src: CanvasImageSource | null = frame.current ?? stillSrc();
       const { w, h } = natural.current;
       if (!src || !w || !h) return null;

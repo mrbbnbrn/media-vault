@@ -17,8 +17,8 @@ import {
   api, inTauri, onUpscale, upscaledUrl,
   type UpscaleDone, type UpscaleModel, type UpscaleProgress, type UpscalerInfo,
 } from '../api';
-import { kickThumbnails, type PlayItem } from '../media';
-import { pushUndo } from '../undo';
+import type { PlayItem } from '../media';
+import { savedNextTo } from '../vieweractions';
 import { factorText, fivePoints, MODELS, modelLabel, NO_PACK, savedModel, saveModel, upscaleFactor } from '../upscale';
 import { mockUpscaled } from '../upscalecompare';
 import { CloseIcon, SparkleIcon } from './Icons';
@@ -65,6 +65,8 @@ export function useUpscale(o: {
   keys: boolean;
   /** Short messages ("Saved …"). */
   onMessage: (text: string) => void;
+  /** A result was saved (Ctrl+Z in the viewer can take it away again). */
+  onSaved?: () => void;
   /** Called when an upscale starts (the slideshow waits). */
   onStart?: () => void;
 }): UpscaleView {
@@ -229,8 +231,8 @@ export function useUpscale(o: {
       const s = await api.upscaleSave(r.token);
       r.saved = s.name;
       setPhase({ ...phase });
-      kickThumbnails();
-      pushUndo(`Saved “${s.name}”`, () => api.deleteItems([s.id]));
+      savedNextTo([s.id], `“${s.name}”`);
+      oRef.current.onSaved?.();
       oRef.current.onMessage(`Saved “${s.name}” next to the original (Ctrl+Z undoes it)`);
     } catch (e) {
       oRef.current.onMessage(`Couldn't save: ${errText(e)}`);

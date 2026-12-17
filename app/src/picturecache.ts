@@ -1,11 +1,13 @@
 // Decoded pictures for the viewer, in memory only.
 //
 //  - Decoding happens off the main thread (createImageBitmap), straight to
-//    about the size of the screen, so a 50-megapixel photo opens without
-//    freezing the window and costs ~15 MB to keep instead of ~200 MB. The
-//    decrypted file stays alongside, so the full picture can be decoded
-//    (again off the main thread) once you zoom in past what the screen copy
-//    holds.
+//    about the size it is shown at (the viewer's box, or one multi-screen
+//    panel's), so a 50-megapixel photo opens without freezing the window and
+//    costs ~10 MB to keep instead of ~200 MB. The decrypted file stays
+//    alongside, so the full picture can be decoded (again off the main
+//    thread) once you zoom in past what that copy holds.
+//  - A copy too small for a bigger box is decoded again. Only this cache ever
+//    closes a bitmap, and never one somebody draws (holdPicture).
 //  - The last few pictures stay decoded (going back and forth is instant),
 //    and the viewer decodes the next ones ahead of time (preload()).
 //  - Everything is let go when the last viewer closes, the vault locks, a
@@ -16,10 +18,12 @@
 // only wrapped in a Blob for the moment of decoding.
 
 import { onLocked } from './api';
+import { fitScale, type Fit } from './flip';
 import { onItemsChanged } from './media';
 
 export interface Picture {
-  /** What to draw: a screen-sized copy, or the whole picture if it is small. */
+  src: string;
+  /** What to draw: a copy about as big as it is shown, or the whole picture if it is small. */
   bmp: ImageBitmap;
   /** The picture's real size (pixels, turned as the file says). */
   natural: { w: number; h: number };
@@ -72,12 +76,18 @@ export class Lru<V> {
     if (old) {
       this.map.delete(k);
       this.total -= old.cost;
-      if (old.v !== v) this.release(old.v);
+      if (old.v !== v) this.lend(k, old.v);
     }
     this.map.set(k, { v, cost });
     this.total += cost;
     // Never the one just added: whoever decoded it is about to draw it.
     this.trim(this.maxEntries, this.maxCost, k);
+  }
+
+  /** Not (or no longer) kept: let go of it, but only once nobody draws this picture any more. */
+  lend(k: string, v: V) {
+    if (this.held.has(k)) this.retired.set(k, [...(this.retired.get(k) ?? []), v]);
+    else this.release(v);
   }
 
   delete(k: string) {
@@ -139,11 +149,9 @@ export class Lru<V> {
   clear() {
     for (const k of [...this.map.keys()]) {
       const e = this.map.get(k)!;
-      if (this.held.has(k)) {
-        this.map.delete(k);
-        this.total -= e.cost;
-        this.retired.set(k, [...(this.retired.get(k) ?? []), e.v]);
-      } else this.delete(k);
+      this.map.delete(k);
+      this.total -= e.cost;
+      this.lend(k, e.v);
     }
     this.wanted.clear();
   }
@@ -183,26 +191,52 @@ const cache = new Lru<Value>(
 const inflight = new Map<string, Promise<Value>>();
 let generation = 0;
 
+/** Where a picture is shown: the box in device pixels, how it fills it, and whether it is turned on its side there. */
+export interface ShownBox {
+  w: number;
+  h: number;
+  fit: Fit;
+  turned?: boolean;
+}
+interface Size {
+  w: number;
+  h: number;
+}
+
+/** A little more than is shown, so a small zoom stays sharp without the whole picture. */
+const HEADROOM = 1.25;
+
+/** How big a picture of real size `size` is drawn in `box`, against its own pixels (1 = all of them; never more). */
+function shownScale(size: Size, box: ShownBox, fit: Fit = box.fit): number {
+  const [w, h] = box.turned ? [size.h, size.w] : [size.w, size.h];
+  return Math.min(1, fitScale(box.w, box.h, w, h, fit === 'cover' ? 'cover' : 'contain'));
+}
+
 /**
- * The size to decode to for a picture of real size `size` shown in a box
- * of `box` device pixels: just enough to fill the box (as "cover" would),
- * never larger than the picture. Null = decode as it is.
+ * The size to decode to for a picture of real size `size` shown in `box`:
+ * what is drawn there plus a little headroom, never more than filling the box
+ * takes. Null = decode as it is.
  */
-export function displayScale(size: { w: number; h: number } | null | undefined, box: { w: number; h: number }): number | null {
+export function displayScale(size: Size | null | undefined, box: ShownBox): number | null {
   if (!size || size.w <= 0 || size.h <= 0 || box.w <= 0 || box.h <= 0) return null;
-  const k = Math.max(box.w / size.w, box.h / size.h);
-  // Not worth a reduced copy for pictures barely bigger than the screen.
+  const k = Math.min(shownScale(size, box) * HEADROOM, shownScale(size, box, 'cover'));
+  // Not worth a reduced copy for pictures barely bigger than the box.
   return k >= 0.8 ? null : k;
 }
 
-/** What the viewer's picture box is in device pixels (the whole screen in the full viewer). */
-export function screenBox(): { w: number; h: number } {
-  if (typeof window === 'undefined') return { w: 1920, h: 1080 };
-  const dpr = window.devicePixelRatio || 1;
-  const w = Math.max(window.innerWidth, window.screen?.width ?? 0);
-  const h = Math.max(window.innerHeight, window.screen?.height ?? 0);
-  return { w: Math.round(w * dpr), h: Math.round(h * dpr) };
+/** Is this decoded copy big enough for `box`? */
+export function bigEnough(p: { bmp: { width: number }; natural: Size; full: boolean }, box: ShownBox): boolean {
+  return p.full || p.bmp.width >= p.natural.w * shownScale(p.natural, box) - 2;
 }
+
+/** The whole window, for a picture that isn't in a viewer yet. */
+export function windowBox(): ShownBox {
+  if (typeof window === 'undefined') return { w: 1920, h: 1080, fit: 'contain' };
+  const dpr = window.devicePixelRatio || 1;
+  return { w: Math.round(window.innerWidth * dpr), h: Math.round(window.innerHeight * dpr), fit: 'contain' };
+}
+/** The box the full viewer showed pictures in last: the next pictures are made ready for it, also from the grid. */
+let usualBox: ShownBox | null = null;
 
 // ---- decoding in a worker (decodeworker.ts) ---------------------------------------------
 
@@ -309,6 +343,30 @@ export async function bitmapOffThread(src: string, w: number, h: number): Promis
   }
 }
 
+/**
+ * `bmp` sharply resized to `w` × `h`, in the worker (a high-quality resize takes a
+ * while, and here it would stop the window). `bmp` itself stays as it is.
+ */
+export async function resizeOffThread(bmp: ImageBitmap, w: number, h: number): Promise<ImageBitmap> {
+  const resizeWidth = Math.max(1, Math.round(w));
+  const resizeHeight = Math.max(1, Math.round(h));
+  const wk = decoder();
+  if (wk) {
+    const id = ++jobId;
+    try {
+      const r = await new Promise<Decoded>((ok, fail) => {
+        jobs.set(id, { ok, fail });
+        wk.postMessage({ id, bmp, resizeWidth, resizeHeight }); // (a copy travels)
+      });
+      if (r.bmp) return r.bmp;
+    } catch {
+      jobs.delete(id);
+      // Below, here.
+    }
+  }
+  return createImageBitmap(bmp, { resizeWidth, resizeHeight, resizeQuality: 'high' });
+}
+
 async function bitmapHere(bytes: Uint8Array<ArrayBuffer>, resizeWidth?: number, resizeHeight?: number): Promise<ImageBitmap> {
   const blob = new Blob([bytes]);
   const opts: ImageBitmapOptions = { imageOrientation: 'from-image' };
@@ -328,54 +386,66 @@ async function fetchBytes(src: string, signal?: AbortSignal): Promise<Uint8Array
   return new Uint8Array(await r.arrayBuffer());
 }
 
-async function decode(src: string, kind: 'image' | 'gif', size: { w: number; h: number } | null | undefined): Promise<Value> {
-  const fetched = await fetchBytes(src);
-  if (kind === 'gif') return { gif: true, bytes: fetched };
-  const k = displayScale(size, screenBox());
-  if (k == null || !size) {
-    const { bmp } = await bitmapOf(fetched);
-    return { bmp, natural: { w: bmp.width, h: bmp.height }, full: true, bytes: null };
+async function decode(src: string, kind: 'image' | 'gif', size: Size | null | undefined, box: ShownBox): Promise<Value> {
+  let bytes = await fetchBytes(src);
+  if (kind === 'gif') return { gif: true, bytes };
+  let known = size;
+  let more = 1;
+  // (Twice at most. The known size may be the other way round, turned by the file's orientation tag; or
+  // the engine counted the width before turning it upright, and the copy came out too small.)
+  for (let round = 0; round < 2; round++) {
+    const k = displayScale(known, box);
+    if (k == null || !known || k * more >= 1) break;
+    const r = await bitmapOf(bytes, Math.max(1, Math.round(known.w * k * more)));
+    bytes = r.bytes;
+    const a = r.bmp.width / r.bmp.height;
+    const like = (s: Size) => Math.abs(a - s.w / s.h) < 0.02 * a;
+    const natural: Size | null = like(known) ? known : like({ w: known.h, h: known.w }) ? { w: known.h, h: known.w } : null;
+    const p: Picture | null = natural && { src, bmp: r.bmp, natural, full: false, bytes };
+    if (p && bigEnough(p, box)) return p;
+    const got = r.bmp.width;
+    r.bmp.close();
+    if (!natural) break;
+    if (natural === known) more = (natural.w * shownScale(natural, box) * 1.02) / got;
+    known = natural;
   }
-  const { bmp, bytes } = await bitmapOf(fetched, Math.max(1, Math.round(size.w * k)));
-  // The known size may be the other way round (turned by the file's orientation tag).
-  const a = bmp.width / bmp.height;
-  const natural = Math.abs(a - size.w / size.h) < 0.02 * a ? size : Math.abs(a - size.h / size.w) < 0.02 * a ? { w: size.h, h: size.w } : null;
-  if (!natural) {
-    // The size we were told is wrong: decode the whole picture to be sure.
-    bmp.close();
-    const { bmp: full } = await bitmapOf(bytes);
-    return { bmp: full, natural: { w: full.width, h: full.height }, full: true, bytes: null };
-  }
-  return { bmp, natural, full: false, bytes };
+  // The size we were told is of no use: the whole picture, to be sure.
+  const { bmp } = await bitmapOf(bytes);
+  return { src, bmp, natural: { w: bmp.width, h: bmp.height }, full: true, bytes: null };
 }
 
-async function decodeRetrying(src: string, kind: 'image' | 'gif', size: { w: number; h: number } | null | undefined) {
+async function decodeRetrying(src: string, kind: 'image' | 'gif', size: Size | null | undefined, box: ShownBox) {
   try {
-    return await decode(src, kind, size);
+    return await decode(src, kind, size, box);
   } catch (e) {
     // Out of memory? Let go of everything not on screen and try once more.
     if (!cache.size) throw e;
     cache.dropUnheld();
-    return await decode(src, kind, size);
+    return await decode(src, kind, size, box);
   }
 }
 
-/** A picture (or a GIF's bytes), from memory if it is there, else fetched and decoded. */
-export function loadPicture(src: string, kind: 'image' | 'gif', size?: { w: number; h: number } | null): Promise<Value> {
+const fine = (v: Value, box: ShownBox) => 'gif' in v || bigEnough(v, box);
+
+/**
+ * A picture big enough for `box` (or a GIF's bytes), from memory if it is there, else fetched
+ * and decoded. Hold it (holdPicture) before asking, and for as long as you draw it: the cache
+ * alone closes bitmaps, and one nobody holds may go at any time.
+ */
+export function loadPicture(src: string, kind: 'image' | 'gif', size?: Size | null, box: ShownBox = usualBox ?? windowBox()): Promise<Value> {
   hookUp();
   const have = cache.get(src);
-  if (have) return Promise.resolve(have);
+  if (have && fine(have, box)) return Promise.resolve(have);
   const running = inflight.get(src);
-  if (running) return running;
+  // (Asked for by somebody with a smaller box? Then once more, bigger.)
+  if (running) return running.then((v) => (fine(v, box) ? v : loadPicture(src, kind, size, box)));
   const gen = generation;
-  const p = decodeRetrying(src, kind, size).then(
+  const p = decodeRetrying(src, kind, size, box).then(
     (v) => {
       inflight.delete(src);
-      if (gen !== generation) {
-        // Forgotten meanwhile (locked, file changed): hand it over once, keep nothing.
-        return v;
-      }
-      cache.set(src, v, costOf(v));
+      // Forgotten meanwhile (locked, file changed): only for whoever waits for it right now.
+      if (gen !== generation) cache.lend(src, v);
+      else cache.set(src, v, costOf(v));
       return v;
     },
     (e) => {
@@ -387,9 +457,10 @@ export function loadPicture(src: string, kind: 'image' | 'gif', size?: { w: numb
   return p;
 }
 
-/** Already decoded? (No fetch.) */
-export function cachedPicture(src: string): Value | undefined {
-  return cache.get(src);
+/** Already decoded? (No fetch.) With `box`: and big enough for it. */
+export function cachedPicture(src: string, box?: ShownBox): Value | undefined {
+  const v = cache.get(src);
+  return v && box && !fine(v, box) ? undefined : v;
 }
 
 /** The whole picture at full resolution (the caller owns it and closes it). */
@@ -399,27 +470,21 @@ export function fullPicture(p: Picture): Promise<ImageBitmap | null> {
 
 /**
  * The picture decoded afresh at exactly w × h (a sharp resample for a zoom
- * between screen size and full size), made in the worker from the file
+ * between the kept copy and full size), made in the worker from the file
  * rather than from the whole decoded picture, so the window never stalls.
- * Null if the file isn't kept (or is busy being decoded).
  */
 export function resizedPicture(p: Picture, w: number, h: number): Promise<ImageBitmap | null> {
   return fromBytes(p, Math.max(1, Math.round(w)), Math.max(1, Math.round(h)));
 }
 
 async function fromBytes(p: Picture, w?: number, h?: number): Promise<ImageBitmap | null> {
-  if (p.full || !p.bytes) return null;
-  // The bytes are lent to the worker meanwhile; nobody else reads them.
+  if (p.full) return null;
+  // The bytes are lent to the worker meanwhile; whoever else asks just then reads the file again.
   const lent = p.bytes;
   p.bytes = null;
-  try {
-    const r = await bitmapOf(lent, w, h);
-    p.bytes = r.bytes;
-    return r.bmp;
-  } catch (e) {
-    p.bytes = lent.byteLength ? lent : null;
-    throw e;
-  }
+  const r = await bitmapOf(lent ?? (await fetchBytes(p.src)), w, h);
+  p.bytes ??= r.bytes;
+  return r.bmp;
 }
 
 /** The viewer draws this one: it stays while drawn. */
@@ -433,16 +498,19 @@ let preloadToken = 0;
 /**
  * Decode these ahead of time, one after the other, nearest first (pictures
  * and GIFs; anything else is skipped). Replaces the previous wish list.
+ * `box`: the viewer's, when it is the one asking (the grid's go for the same).
  */
-export function preloadPictures(list: { src: string; kind: string; size?: { w: number; h: number } | null }[]) {
+export function preloadPictures(list: { src: string; kind: string; size?: Size | null }[], box?: ShownBox) {
   hookUp();
+  if (box) usualBox = box;
+  const at = box ?? usualBox ?? windowBox();
   const want = list.filter((x) => x.kind === 'image' || x.kind === 'gif');
   cache.want(want.map((x) => x.src));
   const token = ++preloadToken;
   (async () => {
     for (const x of want) {
       if (token !== preloadToken) return;
-      await loadPicture(x.src, x.kind as 'image' | 'gif', x.size).catch(() => {});
+      await loadPicture(x.src, x.kind as 'image' | 'gif', x.size, at).catch(() => {});
     }
   })();
 }

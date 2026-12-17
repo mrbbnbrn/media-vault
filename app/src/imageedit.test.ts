@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   adjustPixels, anySeeThrough, apply, aspectRatio, dragCrop, editMatrix, editedName, fitAspect, frameSize, FULL, invert, isRotationOnly, isUnchanged,
-  NO_ADJUST, NO_EDIT, outputSize, savedFormat, straightenScale, turnEdit, type Edit,
+  NO_ADJUST, NO_EDIT, outputSize, savedFormat, sharpScales, straightenScale, turnEdit, type Edit,
 } from './imageedit';
 
 const close = (a: number[], b: number[], eps = 1e-6) => a.forEach((v, i) => expect(v).toBeCloseTo(b[i], -Math.log10(eps)));
@@ -157,6 +157,45 @@ describe('light and colour', () => {
     adjustPixels(edge, 4, 3, { ...NO_ADJUST, sharpness: 100 });
     expect(edge[4 * 4 + 4]).toBeLessThan(50); // the dark side of the edge gets darker
     expect(edge[4 * 4 + 8]).toBeGreaterThan(200);
+  });
+
+  it('is as sharp in the saved copy as in the preview', () => {
+    // A picture of soft vertical stripes, 480 px wide, previewed at 80 px.
+    const [W, H, K] = [480, 48, 6];
+    const draw = (w: number, h: number, at: (x: number) => number) => {
+      const px = new Uint8ClampedArray(w * h * 4);
+      for (let i = 0; i < w * h; i++) px.set([at(i % w), at(i % w), at(i % w), 255], i * 4);
+      return px;
+    };
+    const stripe = (x: number) => 128 + 60 * Math.sin((x / 36) * 2 * Math.PI);
+    const small = draw(W / K, H / K, (x) => stripe(x * K + (K - 1) / 2));
+    const scales = sharpScales(W / K, W);
+    expect(scales).toEqual({ preview: 1, saved: K });
+    // How strong the stripes are in the middle row, away from the edges.
+    const swing = (px: Uint8ClampedArray, w: number, h: number) => {
+      const row = Array.from({ length: w }, (_, x) => px[(Math.floor(h / 2) * w + x) * 4]).slice(Math.ceil(w / 4), Math.floor((w * 3) / 4));
+      return Math.max(...row) - Math.min(...row);
+    };
+    const a = { ...NO_ADJUST, sharpness: 100 };
+    const before = swing(small, W / K, H / K);
+    adjustPixels(small, W / K, H / K, a, scales.preview);
+    const preview = swing(small, W / K, H / K);
+    const saved = draw(W, H, stripe);
+    adjustPixels(saved, W, H, a, scales.saved);
+    expect(preview).toBeGreaterThan(before + 20);
+    expect(Math.abs(swing(saved, W, H) - preview)).toBeLessThan((preview - before) * 0.35);
+    // (Three pixels in both, as it was: hardly anything in the copy.)
+    const old = draw(W, H, stripe);
+    adjustPixels(old, W, H, a);
+    expect(swing(old, W, H) - 120).toBeLessThan(5);
+    // A small picture shown enlarged: the preview reaches as far as the copy will.
+    expect(sharpScales(800, 200)).toEqual({ preview: 4, saved: 1 });
+  });
+
+  it('a wide sharpen on a tiny or thin picture stays inside it', () => {
+    const thin = new Uint8ClampedArray(300 * 3 * 4).fill(90);
+    adjustPixels(thin, 300, 3, { ...NO_ADJUST, sharpness: 100 }, 9);
+    expect(thin.every((v) => v === 90)).toBe(true);
   });
 });
 

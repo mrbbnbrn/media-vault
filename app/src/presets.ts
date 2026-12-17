@@ -89,7 +89,12 @@ export const DEFAULT_PLAYBACK: PlaybackSettings = {
   depth3d: false,
 };
 
-export const SPEEDS = [0.5, 1, 2];
+export const SPEEDS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3];
+/** The next speed up or down (stays at the ends). */
+export function stepSpeed(speed: number, dir: 1 | -1): number {
+  const next = dir > 0 ? SPEEDS.find((x) => x > speed + 1e-6) : [...SPEEDS].reverse().find((x) => x < speed - 1e-6);
+  return next ?? SPEEDS[dir > 0 ? SPEEDS.length - 1 : 0];
+}
 
 export function normalize(p: Partial<PlaybackSettings> | null | undefined): PlaybackSettings {
   const s = { ...DEFAULT_PLAYBACK, ...(p ?? {}) };
