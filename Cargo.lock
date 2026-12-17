@@ -2539,6 +2539,7 @@ dependencies = [
  "jpeg-encoder",
  "libwebp-sys",
  "mimalloc",
+ "moxcms",
  "ort",
  "p256",
  "png 0.18.1",
