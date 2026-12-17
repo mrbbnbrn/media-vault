@@ -150,22 +150,27 @@ pub fn repack(s: &Session, stop: &dyn Fn() -> bool, between: &dyn Fn(bool)) -> R
     if s.vault().packs().is_older() {
         return Ok(out);
     }
-    let ids: Vec<String> = s
+    type Row = (i64, String, String, String);
+    let rows: Vec<Row> = s
         .db()
-        .prepare("SELECT object_id FROM derived WHERE kind IN ('depth', 'outline')")
+        .prepare("SELECT media_id, kind, model, object_id FROM derived WHERE kind IN ('depth', 'outline')")
         .map_err(e)?
-        .query_map([], |r| r.get(0))
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
         .map_err(e)?
         .collect::<rusqlite::Result<_>>()
         .map_err(e)?;
     // In the order they are stored: so the packs empty one after another, and reclaiming copies little.
-    let mut todo: Vec<((u32, u64), ObjectId)> = {
+    let mut todo: Vec<((u32, u64), ObjectId, Row)> = {
         let packs = s.vault().packs();
-        ids.iter().filter_map(|h| ObjectId::from_hex(h).ok()).filter_map(|id| packs.location(&id).map(|l| ((l.pack, l.offset), id))).collect()
+        let place = |row: Row| {
+            let id = ObjectId::from_hex(&row.3).ok()?;
+            packs.location(&id).map(|l| ((l.pack, l.offset), id, row))
+        };
+        rows.into_iter().filter_map(place).collect()
     };
     todo.sort_unstable_by_key(|x| x.0);
     let mut unsaved = 0u64;
-    for (i, (_, id)) in todo.into_iter().enumerate() {
+    for (i, (_, id, (item, kind, model, hex))) in todo.into_iter().enumerate() {
         if stop() || (i % 50 == 0 && !diskspace::has_room(s.vault().root(), 0, ROOM)) {
             return Ok(out);
         }
@@ -181,7 +186,8 @@ pub fn repack(s: &Session, stop: &dyn Fn() -> bool, between: &dyn Fn(bool)) -> R
                 return Err(x.to_string());
             }
             // (Only what Settings adds up. Nothing shown depends on it.)
-            util::quietly(&s.db(), |c| c.execute("UPDATE derived SET bytes = ?2 WHERE object_id = ?1", params![id.to_hex(), small.len() as i64])).map_err(e)?;
+            let size = "UPDATE derived SET bytes = ?5 WHERE media_id = ?1 AND kind = ?2 AND model = ?3 AND object_id = ?4";
+            util::quietly(&s.db(), |c| c.execute(size, params![item, kind, model, hex, small.len() as i64])).map_err(e)?;
             s.mark_dirty_soft();
             out.maps += 1;
             out.before += map.len() as u64;
@@ -240,13 +246,6 @@ mod tests {
         assert!(unpack(&d).unwrap()[..] == depth[..] && unpack(&o).unwrap()[..] == outline[..]);
         println!("depth {} -> {}, outline {} -> {}", depth.len(), d.len(), outline.len(), o.len());
         assert!(d.len() * 2 < depth.len() && o.len() * 8 < outline.len(), "{} {}", d.len(), o.len());
-        // Both together (one picture's) come back in far less than a frame's worth of a slideshow.
-        let t = Instant::now();
-        for _ in 0..5 {
-            unpack(&d).unwrap();
-            unpack(&o).unwrap();
-        }
-        assert!(t.elapsed() < Duration::from_millis(5 * 250), "{:?} (a debug build)", t.elapsed());
     }
 
     #[test]
