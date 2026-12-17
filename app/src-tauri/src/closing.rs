@@ -117,6 +117,11 @@ fn save_last(s: &Session, waits: &[Duration]) -> Result<(), String> {
     let mut tries = waits.iter();
     let mut good = 0;
     while s.is_dirty() && good < 2 {
+        if s.is_saving() {
+            // One is being written: when it is done, it is asked again.
+            drop(s.hold_saves());
+            continue;
+        }
         match s.save() {
             Ok(()) => good += 1,
             Err(e) => match tries.next() {

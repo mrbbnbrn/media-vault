@@ -48,6 +48,8 @@ pub struct Session {
     /// The vault was let go: this session can't save any more.
     released: AtomicBool,
     dirty: AtomicBool,
+    /// A save is being written: what it holds isn't on the drive yet.
+    saving: AtomicBool,
     /// Unsaved changes made only by background work, all of which can be
     /// made again (thumbnails, fingerprints, sketches,
     /// dates taken, face scans): saved at most every `BACKGROUND_SAVE_EVERY`,
@@ -333,6 +335,7 @@ fn open_session(vault: Vault, needs_new_password: bool) -> Result<Session, Strin
         closed: AtomicBool::new(false),
         released: AtomicBool::new(false),
         dirty: AtomicBool::new(false),
+        saving: AtomicBool::new(false),
         dirty_bg: AtomicBool::new(false),
         first_unsaved_bg: Mutex::new(None),
         last_change: Mutex::new(Instant::now()),
@@ -510,12 +513,17 @@ impl Session {
     }
 
     /// Anything unsaved at all (your edits, background work, what was looked
-    /// at, files that go with the next save).
+    /// at, files that go with the next save, what is being written right now).
     pub fn is_dirty(&self) -> bool {
         self.dirty.load(Ordering::SeqCst)
             || self.dirty_bg.load(Ordering::SeqCst)
+            || self.is_saving()
             || self.soft.lock().unwrap_or_else(|e| e.into_inner()).is_some()
             || !self.retired.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    pub fn is_saving(&self) -> bool {
+        self.saving.load(Ordering::SeqCst)
     }
 
     /// Unsaved edits of your own (saved within seconds).
@@ -590,6 +598,15 @@ impl Session {
     fn save_lib(&self, hold: bool) -> Result<Option<DbGuard<'_>>, SaveError> {
         static SLOW_LINES: Few = Few::per_minute(6);
         let t0 = Instant::now();
+        // Unsaved until it is on the drive (when it fails, `dirty` is set again first).
+        struct Saving<'a>(&'a AtomicBool);
+        impl Drop for Saving<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        self.saving.store(true, Ordering::SeqCst);
+        let _saving = Saving(&self.saving);
         // Taken now: changes made while this save runs make the next one.
         let user = self.dirty.swap(false, Ordering::SeqCst);
         let bg = self.dirty_bg.swap(false, Ordering::SeqCst);
@@ -1083,6 +1100,25 @@ mod tests {
         let done = rx.recv_timeout(Duration::from_secs(60));
         over.store(true, Ordering::SeqCst);
         assert!(done.is_ok(), "the save and the one that waits stand still");
+    }
+
+    #[test]
+    fn what_is_being_written_counts_as_unsaved() {
+        let t = tempfile::tempdir().unwrap();
+        let (s, _) = create(t.path().to_str().unwrap(), "V", "long enough pw", KdfParams::TEST_ONLY).unwrap();
+        s.mark_dirty();
+        std::thread::scope(|x| {
+            let held = s.vault_mut();
+            let job = x.spawn(|| s.save());
+            while s.has_user_changes() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let unsaved = s.is_dirty();
+            drop(held);
+            job.join().unwrap().unwrap();
+            assert!(unsaved);
+        });
+        assert!(!s.is_dirty());
     }
 
     /// Files from the phone are saved as background work; when that fails,
