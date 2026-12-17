@@ -171,6 +171,8 @@ pub struct ViewerSettings {
     pub poor_faces: bool,
     /// Discovery river: "pictures" or "faces" (round bubbles of known people).
     pub river_mode: String,
+    /// Discovery river: "both", only "pictures" (GIFs too) or only "videos".
+    pub river_kinds: String,
     /// Faces river: whose faces (person folder ids; empty = everyone).
     pub river_people: Vec<i64>,
     /// Faces river: leave out faces smaller than this (px tall in the original picture; 0 = all).
@@ -273,6 +275,7 @@ impl Default for ViewerSettings {
             river_dir: "left".into(),
             poor_faces: false,
             river_mode: "pictures".into(),
+            river_kinds: "both".into(),
             river_people: Vec::new(),
             river_face_min: 0,
             face_wall_min: 40,
@@ -483,6 +486,9 @@ impl AppConfig {
         if v.river_mode != "faces" {
             v.river_mode = "pictures".into();
         }
+        if !matches!(v.river_kinds.as_str(), "pictures" | "videos") {
+            v.river_kinds = "both".into();
+        }
         if v.river_dir != "top" {
             v.river_dir = "left".into();
         }
@@ -652,6 +658,11 @@ mod tests {
         let c: AppConfig = serde_json::from_str::<AppConfig>(r#"{"viewer":{"riverMode":"other","riverFaceMin":99999}}"#).unwrap().sanitized();
         assert_eq!((c.viewer.river_mode.as_str(), c.viewer.river_face_min), ("pictures", 5000));
         assert_eq!(c.viewer.river_dir, "left");
+        assert_eq!(c.viewer.river_kinds, "both");
+        for (kinds, want) in [("videos", "videos"), ("pictures", "pictures"), ("music", "both")] {
+            let c: AppConfig = serde_json::from_str::<AppConfig>(&format!(r#"{{"viewer":{{"riverKinds":"{kinds}"}}}}"#)).unwrap().sanitized();
+            assert_eq!(c.viewer.river_kinds, want);
+        }
         let c: AppConfig = serde_json::from_str::<AppConfig>(r#"{"viewer":{"riverDir":"top"}}"#).unwrap().sanitized();
         assert_eq!(c.viewer.river_dir, "top");
     }

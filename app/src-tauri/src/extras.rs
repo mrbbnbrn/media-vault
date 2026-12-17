@@ -260,9 +260,12 @@ pub struct Pick {
 }
 
 /// Random journey: a random folder (each folder equally likely), then a
-/// random item in it.
+/// random item in it. Weight 0 means "never" here too (unless everything has it).
 pub fn random_journey(conn: &Connection) -> R<Option<Pick>> {
-    let all = pickable(conn)?;
+    let mut all = pickable(conn)?;
+    if all.iter().any(|(_, _, w)| *w > 0.0) {
+        all.retain(|(_, _, w)| *w > 0.0);
+    }
     let mut folders: Vec<Option<i64>> = all.iter().map(|(_, f, _)| *f).collect();
     folders.sort();
     folders.dedup();
@@ -469,5 +472,14 @@ mod tests {
             assert!(p.item == a && p.folder == Some(sub) || p.item == b && p.folder.is_none());
         }
         assert_eq!(folder_samples(&c, f, 5).unwrap(), vec![a]);
+
+        // Weight 0 is never visited, nor a folder that holds nothing else…
+        library::set_weight(&c, &[a], 0.0).unwrap();
+        for _ in 0..20 {
+            assert_eq!(random_journey(&c).unwrap().unwrap(), Pick { folder: None, item: b });
+        }
+        // …unless everything has it (a journey still goes somewhere).
+        library::set_weight(&c, &[b], 0.0).unwrap();
+        assert!(random_journey(&c).unwrap().is_some());
     }
 }
