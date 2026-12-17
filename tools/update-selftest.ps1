@@ -80,8 +80,17 @@ Update "$root\broken.zip"
 Check ($report -match "didn't start, so the one from before is back") 'the version before is back, and says so'
 Check (Same "$app\MediaVault.exe" "$Release\MediaVault.exe") 'MediaVault.exe is the good one'
 
+'== going back to the version before'
+# The same program, but another file (a byte at the end changes nothing for Windows).
+$f = [IO.File]::Open("$app\MediaVault (previous).exe", 'Append'); $f.WriteByte(1); $f.Close()
+$before = (Get-FileHash "$app\MediaVault (previous).exe").Hash
+Update 'previous'
+Check ($report -match 'SELFTEST PASS' -and $report -match 'update: This is build|update: The version from before is back') 'the app runs, and says that it went back'
+Check ((Get-FileHash "$app\MediaVault.exe").Hash -eq $before) 'MediaVault.exe is the version from before'
+Check (Same "$app\MediaVault (previous).exe" "$Release\MediaVault.exe") 'and the two changed places'
+
 '== diagnostics.log'
-Get-Content "$app\data\diagnostics.log" -ErrorAction Ignore | Select-String 'update'
+(Get-Content "$app\data\diagnostics.log" -ErrorAction Ignore) -match 'update: '
 if ($bad) { "$bad checks failed"; exit 1 }
 'All good.'
 exit 0

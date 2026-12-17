@@ -379,7 +379,7 @@ export const mock = {
       case 'engine_info':
         return { mode: 'system', available: false, version: null };
       case 'update_status':
-        return { build: 117, previous: { build: 116, oldLibrary: false } } satisfies UpdateStatus;
+        return { build: 117, previous: { build: 116, oldLibrary: false }, runsPrevious: false } satisfies UpdateStatus;
       case 'update_news':
         return null;
       case 'update_look':

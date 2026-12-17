@@ -32,12 +32,14 @@ describe('what the question says', () => {
   });
 
   it('offers the version before, or the newer one again after going back', () => {
-    const s = (build: number | null, previous: UpdateStatus['previous']): UpdateStatus => ({ build, previous });
+    const s = (build: number | null, previous: UpdateStatus['previous']): UpdateStatus => ({ build, previous, runsPrevious: false });
     expect(previousWords(s(118, null))).toBeNull();
     expect(previousWords(s(118, { build: 117, oldLibrary: true }))).toMatchObject({ title: 'Go back to build 117', button: 'Go back…' });
     expect(previousWords(s(118, { build: 117, oldLibrary: true }))!.warn).not.toBeNull();
     expect(previousWords(s(117, { build: 118, oldLibrary: false }))).toMatchObject({ title: 'Go to build 118 again', warn: null });
     expect(previousWords(s(118, { build: null, oldLibrary: true }))!.title).toBe('Go back to the version before');
+    // Opened as "MediaVault (previous).exe" because the new one didn't open.
+    expect(previousWords({ build: 117, previous: { build: 117, oldLibrary: false }, runsPrevious: true })!.title).toBe('Use this version from now on');
   });
 });
 

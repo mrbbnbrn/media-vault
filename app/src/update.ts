@@ -100,12 +100,21 @@ export function updateWords(i: UpdateInfo): UpdateWords {
 }
 
 /** The row for the version kept from before. */
-export function previousWords(s: UpdateStatus): { title: string; button: string; warn: string | null } | null {
+export function previousWords(s: UpdateStatus): { title: string; desc: string; button: string; warn: string | null } | null {
   const p = s.previous;
   if (!p) return null;
+  if (s.runsPrevious) {
+    return {
+      title: 'Use this version from now on',
+      desc: 'You opened “MediaVault (previous).exe”, the version from before the last update. This puts it in the place of MediaVault.exe again.',
+      button: 'Use this version…',
+      warn: null,
+    };
+  }
   const newer = p.build != null && s.build != null && p.build > s.build;
   return {
     title: p.build == null ? 'Go back to the version before' : newer ? `Go to build ${p.build} again` : `Go back to build ${p.build}`,
+    desc: 'The version from before the last update is kept in the app’s folder as “MediaVault (previous).exe”; the two change places. If a new version ever doesn’t open, start that file instead.',
     button: newer ? `Use build ${p.build}…` : 'Go back…',
     warn: p.oldLibrary && !newer ? OLD_LIBRARY : null,
   };

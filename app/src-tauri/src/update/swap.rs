@@ -364,7 +364,10 @@ pub fn discard(app: &Path, d: &mut Disk) {
 pub fn bring_back(app: &Path, plan: &mut Plan, why: String, d: &mut Disk) -> io::Result<()> {
     fs::create_dir_all(work(app))?;
     let copy = work(app).join("back.exe");
-    copy_whole(&app.join(PREVIOUS_EXE), &copy)?;
+    // The version before is the copy that did the swap: under its new name, or still its own
+    // (then "previous" is an even older one).
+    let helper = work(app).join(HELPER);
+    copy_whole(&if there(&helper) { helper } else { app.join(PREVIOUS_EXE) }, &copy)?;
     d.rename(&copy, &app.join(APP_EXE))?;
     plan.units.clear();
     undone(app, plan, why, d);

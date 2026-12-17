@@ -378,6 +378,8 @@ export interface UpdateStatus {
   build: number | null;
   /** "MediaVault (previous).exe", when it is there. */
   previous: { build: number | null; oldLibrary: boolean } | null;
+  /** That file is the one running now (the newer one didn't open?). */
+  runsPrevious: boolean;
 }
 
 export interface ScanRequest {

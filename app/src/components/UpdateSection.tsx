@@ -71,10 +71,7 @@ export function UpdateSection() {
         <div className="setting">
           <div className="text">
             <span className="title">{before.title}</span>
-            <span className="desc">
-              The version from before the last update is kept in the app’s folder as “MediaVault (previous).exe”; the two change
-              places. If a new version ever doesn’t open, start that file instead.
-            </span>
+            <span className="desc">{before.desc}</span>
           </div>
           <button type="button" className="btn" disabled={busy} onClick={() => { setProblem(null); setAsk('back'); }}>{before.button}</button>
         </div>
@@ -87,11 +84,11 @@ export function UpdateSection() {
           <What kept={ask.info.app} bytes={ask.info.bytes} />
         </ConfirmDialog>
       )}
-      {ask === 'back' && before && (
+      {ask === 'back' && status && before && (
         <ConfirmDialog title={`${before.title}?`} confirm="Change and restart" danger={!!before.warn} onClose={() => setAsk(null)}
           onConfirm={() => void installUpdate(null)}>
           {before.warn && <Warn text={before.warn} />}
-          <What kept />
+          <What kept={!status.runsPrevious} />
         </ConfirmDialog>
       )}
     </section>

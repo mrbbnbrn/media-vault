@@ -612,19 +612,30 @@ pub fn started(config_dir: &Path) {
     {
         let _ = fs::write(config_dir.join(KEPT_FILE), json);
     }
-    *NEWS.lock().unwrap_or_else(|e| e.into_inner()) = Some(news(&o));
+    if !stale(&o, running().build) {
+        *NEWS.lock().unwrap_or_else(|e| e.into_inner()) = Some(news(&o));
+    }
+}
+
+/// An update to a build from before there was this way of updating was never
+/// told about: by now another one runs (unzipped by hand).
+fn stale(o: &Outcome, now: Option<u32>) -> bool {
+    matches!(o, Outcome::Installed(p) if p.kind == Kind::App && now.is_some() && p.to.build != now)
 }
 
 fn news(o: &Outcome) -> News {
     let text = match o {
         Outcome::Installed(p) => match (p.kind, p.to.build, p.from.build) {
             (Kind::Parts, ..) => format!("Installed: {}.", p.what.join(", ")),
+            (Kind::Back, Some(b), Some(a)) if a == b => format!("This is build {b} again."),
             (Kind::Back, Some(b), _) => format!("This is build {b} again. The other one is kept too (Settings → About)."),
             (Kind::Back, None, _) => "The version from before is back. The other one is kept too (Settings → About).".into(),
             (Kind::App, Some(b), Some(a)) if a != b => format!("Updated: this is build {b} now (it was {a})."),
             (Kind::App, Some(b), _) => format!("Installed: this is build {b}."),
             (Kind::App, None, _) => "The other version is installed.".into(),
         },
+        // It was in, and gave way again: files beside MediaVault.exe may be the new ones.
+        Outcome::Undone(p) if p.kept => p.why.clone().unwrap_or_default(),
         Outcome::Undone(p) => format!("The update was not installed, and nothing was changed. {}", p.why.as_deref().unwrap_or_default()).trim_end().to_string(),
         Outcome::Stuck(_) => "An update stopped half way, and a few files couldn't be put back yet. Close every Media Vault window and start it again.".into(),
     };
@@ -648,6 +659,8 @@ pub struct UpdateStatus {
     build: Option<u32>,
     /// "MediaVault (previous).exe" is there.
     previous: Option<Previous>,
+    /// That file is the one running now (the newer one didn't open?).
+    runs_previous: bool,
 }
 
 fn previous(app: &Path, config_dir: &Path) -> Option<Version> {
@@ -658,11 +671,14 @@ fn previous(app: &Path, config_dir: &Path) -> Option<Version> {
 #[tauri::command]
 pub fn update_status(state: State<'_, Shared>) -> UpdateStatus {
     let now = running();
-    let before = std::env::current_exe().ok().and_then(|e| previous(e.parent()?, &state.config_dir));
+    let exe = std::env::current_exe().unwrap_or_default();
+    let runs_previous = exe.file_name().is_some_and(|n| n.eq_ignore_ascii_case(PREVIOUS_EXE));
+    let before = if runs_previous { Some(now) } else { exe.parent().and_then(|d| previous(d, &state.config_dir)) };
     UpdateStatus {
         build: now.build,
+        runs_previous,
         // (The same build twice, after one that didn't start: nothing to go back to.)
-        previous: before.filter(|v| v.build.is_none() || v.build != now.build).map(|v| Previous { build: v.build, old_library: v.library.is_none_or(|l| l < LIBRARY) }),
+        previous: before.filter(|v| runs_previous || v.build.is_none() || v.build != now.build).map(|v| Previous { build: v.build, old_library: v.library.is_none_or(|l| l < LIBRARY) }),
     }
 }
 
@@ -708,16 +724,17 @@ pub async fn update_install(app: AppHandle, state: State<'_, Shared>, path: Opti
 }
 
 /// The build check on GitHub lets the real app install its own zip
-/// (MV_SELFTEST_UPDATE): after the first self-test the app installs it and
+/// (MV_SELFTEST_UPDATE; "previous" = go back): after the first self-test the app installs it and
 /// starts again, and the run after that gives the report. None: not finished yet.
 pub fn selftest_step(app: &AppHandle, inner: &Shared, ok: bool, report: String) -> Option<(bool, String)> {
     let Some(zip) = std::env::var_os("MV_SELFTEST_UPDATE").filter(|_| ok) else { return Some((ok, report)) };
     if let Some(n) = NEWS.lock().unwrap_or_else(|e| e.into_inner()).clone() {
         return Some((n.ok, format!("{report}\nupdate: {}", n.text)));
     }
+    let source = if zip == "previous" { Source::Previous(kept(&inner.config_dir).previous) } else { Source::Zip(zip.into()) };
     let (app, inner) = (app.clone(), inner.clone());
     std::thread::spawn(move || {
-        if let Err(e) = install(&app, &inner, &Source::Zip(zip.into()), &AtomicBool::new(false)) {
+        if let Err(e) = install(&app, &inner, &source, &AtomicBool::new(false)) {
             std::process::exit(selftest::finish(false, &format!("{report}\nupdate: {e}")));
         }
     });
@@ -948,14 +965,20 @@ mod tests {
     #[test]
     fn says_what_became_of_it() {
         let v = |b| Version { build: b, library: None };
-        let p = |kind, from, to| Plan { state: swap::State::Done, kind, units: vec![], what: vec!["Face recognition".into(), "AI upscaler".into()], from: v(from), to: v(to), why: Some("Because.".into()), kept: true };
+        let p = |kind, from, to| Plan { state: swap::State::Done, kind, units: vec![], what: vec!["Face recognition".into(), "AI upscaler".into()], from: v(from), to: v(to), why: Some("Because.".into()), kept: kind != Kind::Parts };
         assert_eq!(news(&Outcome::Installed(p(Kind::App, Some(117), Some(118)))).text, "Updated: this is build 118 now (it was 117).");
         assert_eq!(news(&Outcome::Installed(p(Kind::Parts, None, None))).text, "Installed: Face recognition, AI upscaler.");
-        assert_eq!(news(&Outcome::Undone(p(Kind::App, None, None))), News { ok: false, text: "The update was not installed, and nothing was changed. Because.".into() });
+        assert_eq!(news(&Outcome::Undone(p(Kind::Parts, None, None))), News { ok: false, text: "The update was not installed, and nothing was changed. Because.".into() });
+        assert_eq!(news(&Outcome::Undone(p(Kind::App, None, None))), News { ok: false, text: "Because.".into() });
+        assert_eq!(news(&Outcome::Installed(p(Kind::Back, Some(117), Some(117)))).text, "This is build 117 again.");
+        // Installed by this one, told by the next one that knows how.
+        let o = Outcome::Installed(p(Kind::App, Some(118), None));
+        assert!(stale(&o, Some(119)) && !stale(&o, None));
+        assert!(!stale(&Outcome::Installed(p(Kind::App, Some(117), Some(118))), Some(118)));
         // The version that was kept is remembered for "Go back".
         let t = tempfile::tempdir().unwrap();
         assert_eq!(kept(t.path()), Kept::default());
-        *OUTCOME.lock().unwrap() = Some(Outcome::Installed(p(Kind::App, Some(117), Some(118))));
+        *OUTCOME.lock().unwrap() = Some(Outcome::Installed(p(Kind::App, Some(117), running().build)));
         started(t.path());
         assert_eq!(kept(t.path()).previous.build, Some(117));
         assert!(previous(t.path(), t.path()).is_none(), "only when the file is there");
