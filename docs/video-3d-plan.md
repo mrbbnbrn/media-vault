@@ -188,3 +188,27 @@ more"). GIFs are decoded in the window, so they never hit it.
 - The Prepare 3D window shows why the last one failed (it was only in the jobs list).
 Checked: 3 new tests with a pretend reader that stops every 2 reads (all 30 frames once, in order), 634 window
 tests, tsc. Rust compiled by CI only. Not tried in the real app yet. If it still fails, the window now says why.
+
+## 13. Review round 2026-12 (as built)
+
+- **Side by side:** the window no longer waits for the worker after each frame. Per block: depth, outline (square
+  copies made in `squareworker.ts`, the next call's while the card is busy), then all of the block's frames are calmed
+  (the worker does those first), then the fills run one after another while the worker finishes frames on its own.
+  Pieces are saved in order as they come (`conveyor.ts`). At most 8 frames of the block before may still be unfinished
+  when a new block is calmed (memory). The fill model is skipped while the picture still looks as it did at its last fill
+  (`fillStillGood`, compared with that very frame). One distance map per frame serves the hole, the depth's wider hole
+  and the tiles (`holeParts`).
+- **Stop / lock:** Stop drops the frames not started yet, the finished ones are saved as the last piece. A lock saves
+  nothing more and counts as no failure. Asked for again while stopping: starts right after.
+- **The old 3D stays** until the new one is whole (`forgetOthers` after `complete`). Meanwhile the whole one plays
+  (`track3d.ts betterTrack`).
+- **Times:** `speeds3d.ts` keeps the middle of the last 9 runs of each model and of a whole frame per setup (localStorage
+  `mv-3d-speeds`: model names, sizes, ms only). The estimate uses those, else the speed tests, else a guess, and says
+  which. While it runs the time left follows the real pace.
+- **Stepping aside:** between two model calls it waits while the window is used (at most 4 s per call) and as long
+  as background work is paused.
+- **Colour tiles:** only what is drawn is in them (`plateNeeded`, `foreNeeded`, the rest is plain grey), so the bits go to the
+  hole and the rim. The index then says `"v": 2`; older builds treat such a video as not prepared instead of drawing
+  the grey. Tag and way stay `_v2`, so nothing has to be prepared again. Player: the inside of the subject comes from
+  the video's own frame (it was the 1024 px tile).
+- The Prepare window offers "Play it in 3D when it's ready" while 3D for GIFs and videos or the gentle motion is off.

@@ -333,3 +333,19 @@ diagnostics.log). It matches only More layers' tag shape
 `<depth>@<side>~<soft>_<outline|nomask>_e<edges>_m<3|4><s|m|b>_<fill>_l<n><key>[r2|r3]_<j>` (all three generations);
 Layered 3D / Lift-off and Border fill plates are kept (unit tests with real-looking tags of each). Delete 3D data no
 longer lists More layers groups (`derived.ts` `isMoreLayersTag`).
+
+### 2026-12 review round: sharpness, freshness, preparing ahead
+
+- **Full sharpness:** the layers are at most 1600 px wide, so they are now drawn only where they hold something the
+  picture doesn't: the plate where the subject was filled in (the outline texture carries the hole in its alpha,
+  `platemath.ts holeTexture`), the subject's own layer at its soft rim (`solid` in the shader, the same ramp as
+  `subjectColours`). Everywhere else the picture's texture is drawn. Until the hole is there the plate is not shown.
+- **After a saved rotation** (or its undo) everything made from the old picture is forgotten (`forget3d.ts`); work under way
+  then is not saved (`forgetEpoch`). The same on lock.
+- **Failures:** a map that failed is tried again after 30 s; a plate or border whose fill model failed shows with Simple
+  but isn't saved under the model's name.
+- **Ahead:** idle preparing goes model by model in blocks of 20, then layers + border for the next 10 (`prepare.ts idlePlan`); the
+  viewer makes the next two pictures' layers and border (`layersAhead`). Both use the viewer's own keys (`plate.ts layerKey`).
+- **Prepare 3D data** makes one layer set (the one in use), not six.
+- The shared drawing surface goes a minute after its last use and on lock (`onesurface.ts`).
+- Border size, Edges and Edge strength apply when the slider is let go.
