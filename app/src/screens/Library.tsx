@@ -1876,6 +1876,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
     maybeDragOut(e.nativeEvent, ids, fs, askDragOut).then((r) => {
       if (r === 'confirmed') setNote({ text: 'Now drag them out of the window again to copy them.', at: 0 });
       else if (r === 'copied') setNote({ text: 'Copied out of the vault.', at: 0 });
+      else if (r === 'copying') setNote({ text: 'Windows is copying them out of the vault. Leave it unlocked until that is done.', at: 0 });
       else if (r === 'error') setError(lastDragOutError());
     }).catch(() => {});
   };

@@ -786,7 +786,7 @@ export interface ClipboardContent {
 
 export const winshell = {
   /** Start a real Windows drag of these items/folders (the mouse button must still be held). */
-  dragOut: (ids: number[], folders: number[]) => call<'copied' | 'cancelled'>('drag_out', { ids, folders }),
+  dragOut: (ids: number[], folders: number[]) => call<'copied' | 'copying' | 'cancelled'>('drag_out', { ids, folders }),
   /** Ctrl+C: offer these items/folders to Explorer. Explorer asks before copying. Returns the file count. */
   clipboardPutFiles: (ids: number[], folders: number[]) => call<number>('clipboard_put_files', { ids, folders }),
   /** Take our items off the clipboard, if they are still on it. */

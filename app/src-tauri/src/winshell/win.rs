@@ -21,7 +21,7 @@ use windows::Win32::Foundation::{
     STG_E_ACCESSDENIED, STG_E_INVALIDFUNCTION, STG_E_READFAULT,
 };
 use windows::Win32::System::Com::{
-    CoTaskMemAlloc, DATADIR_GET, DVASPECT_CONTENT, FORMATETC, IAdviseSink, IDataObject, IDataObject_Impl,
+    CoTaskMemAlloc, DATADIR_GET, DVASPECT_CONTENT, FORMATETC, IAdviseSink, IBindCtx, IDataObject, IDataObject_Impl,
     IEnumFORMATETC, IEnumSTATDATA, ISequentialStream_Impl, IStream, IStream_Impl, LOCKTYPE, STATFLAG, STATFLAG_NONAME,
     STATSTG, STGC, STGM_READ, STGMEDIUM, STGMEDIUM_0, STGTY_STREAM, STREAM_SEEK, STREAM_SEEK_CUR, STREAM_SEEK_END,
     STREAM_SEEK_SET, TYMED_HGLOBAL, TYMED_ISTREAM,
@@ -38,7 +38,8 @@ use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::Shell::{
     CFSTR_FILECONTENTS, CFSTR_FILEDESCRIPTORW, CFSTR_PREFERREDDROPEFFECT, DragQueryFileW, FD_ATTRIBUTES, FD_FILESIZE,
-    FD_PROGRESSUI, FD_UNICODE, FILEDESCRIPTORW, FILEGROUPDESCRIPTORW, HDROP, SHCreateStdEnumFmtEtc, SHDoDragDrop,
+    FD_PROGRESSUI, FD_UNICODE, FILEDESCRIPTORW, FILEGROUPDESCRIPTORW, HDROP, IDataObjectAsyncCapability,
+    IDataObjectAsyncCapability_Impl, SHCreateStdEnumFmtEtc, SHDoDragDrop,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MessageBoxW,
@@ -347,7 +348,7 @@ enum Ask {
     No,
 }
 
-#[implement(IDataObject)]
+#[implement(IDataObject, IDataObjectAsyncCapability)]
 struct VaultData {
     plan: Vec<VEntry>,
     session: Weak<Session>,
@@ -357,6 +358,11 @@ struct VaultData {
     /// Whatever Explorer stores on the object while dragging/pasting
     /// (drag image, drop description, "paste succeeded"…), handed back on request.
     extra: RefCell<Vec<(u16, Vec<u8>)>>,
+    /// The target may copy in the background after a drop (else Explorer's window
+    /// and ours stand still until the last byte is copied).
+    later: Cell<bool>,
+    /// It is doing so now.
+    running: Cell<bool>,
 }
 
 impl VaultData {
@@ -368,6 +374,8 @@ impl VaultData {
             ask: Cell::new(ask),
             owner: owner.map_or(0, |h| h.0 as isize),
             extra: RefCell::new(Vec::new()),
+            later: Cell::new(ask == Ask::Yes),
+            running: Cell::new(false),
         }
     }
 
@@ -528,6 +536,29 @@ impl IDataObject_Impl for VaultData_Impl {
     }
 }
 
+/// Copying after the drop, in the target's own time: the files are still read
+/// from here, piece by piece between the window's other work (as with a paste).
+impl IDataObjectAsyncCapability_Impl for VaultData_Impl {
+    fn SetAsyncMode(&self, fdoopasync: BOOL) -> windows::core::Result<()> {
+        self.later.set(fdoopasync.as_bool());
+        Ok(())
+    }
+    fn GetAsyncMode(&self) -> windows::core::Result<BOOL> {
+        Ok(self.later.get().into())
+    }
+    fn StartOperation(&self, _pbcreserved: Ref<IBindCtx>) -> windows::core::Result<()> {
+        self.running.set(true);
+        Ok(())
+    }
+    fn InOperation(&self) -> windows::core::Result<BOOL> {
+        Ok(self.running.get().into())
+    }
+    fn EndOperation(&self, _hresult: HRESULT, _pbcreserved: Ref<IBindCtx>, _dweffects: u32) -> windows::core::Result<()> {
+        self.running.set(false);
+        Ok(())
+    }
+}
+
 // ---- dragging ------------------------------------------------------------------------
 
 #[implement(IDropSource)]
@@ -573,7 +604,15 @@ pub fn drag_out(app: &AppHandle, session: Weak<Session>, plan: Vec<VEntry>) -> R
         let source: IDropSource = DropSource.into();
         let effect = unsafe { SHDoDragDrop(hwnd, &data, &source, DROPEFFECT_COPY) }
             .map_err(|e| format!("The drag didn't work: {}", e.message()))?;
-        Ok(if effect.0 & DROPEFFECT_COPY.0 != 0 { "copied" } else { "cancelled" }.to_string())
+        let running = data.cast::<IDataObjectAsyncCapability>().and_then(|a| unsafe { a.InOperation() }).is_ok_and(|b| b.as_bool());
+        Ok(if running {
+            "copying"
+        } else if effect.0 & DROPEFFECT_COPY.0 != 0 {
+            "copied"
+        } else {
+            "cancelled"
+        }
+        .to_string())
     });
     DRAGGING.store(false, Ordering::SeqCst);
     r

@@ -266,6 +266,8 @@ pub fn plan_entries(
 pub fn load_plan(s: &Session, ids: &[i64], picked: &[i64]) -> Result<Vec<VEntry>, String> {
     let db = s.db();
     let e = |x: rusqlite::Error| x.to_string();
+    // No folder picked: only the picked items are needed, not the whole library.
+    let only = if picked.is_empty() && ids.len() <= 2000 { format!(" AND id IN ({})", crate::util::id_list(ids)) } else { String::new() };
     let folders: Vec<FolderRow> = db
         .prepare("SELECT id, parent_id, name FROM folders WHERE deleted_at IS NULL")
         .map_err(e)?
@@ -274,7 +276,7 @@ pub fn load_plan(s: &Session, ids: &[i64], picked: &[i64]) -> Result<Vec<VEntry>
         .collect::<rusqlite::Result<_>>()
         .map_err(e)?;
     let media: Vec<MediaRow> = db
-        .prepare("SELECT id, object_id, original_name, folder_id, size FROM media WHERE deleted_at IS NULL")
+        .prepare(&format!("SELECT id, object_id, original_name, folder_id, size FROM media WHERE deleted_at IS NULL{only}"))
         .map_err(e)?
         .query_map([], |r| {
             Ok(MediaRow {
@@ -487,7 +489,8 @@ async fn plan_for(state: &Shared, ids: Vec<i64>, folders: Vec<i64>) -> Result<(s
 
 /// Drag items/folders out of the window to Explorer or the desktop. Runs a
 /// real Windows drag (the mouse button must still be held). Resolves with
-/// "copied" or "cancelled" when the drag ends.
+/// "copied" or "cancelled" when the drag ends, or "copying" when Explorer goes
+/// on copying in the background (it shows its own progress).
 #[tauri::command]
 pub async fn drag_out(app: AppHandle, state: State<'_, Shared>, ids: Vec<i64>, folders: Vec<i64>) -> Result<String, String> {
     let (weak, plan) = plan_for(state.inner(), ids, folders).await?;
@@ -756,6 +759,9 @@ mod tests {
         assert_eq!(paths(&plan), vec!["Alex\\", "Alex\\Beach\\", "Alex\\Beach\\b.jpg", "Alex\\a.jpg", "c.jpg"]);
         assert_eq!(plan[2].file.as_ref().unwrap().size, 3000);
         assert!(load_plan(&s, &[], &[]).is_err());
+        // Items on their own (the rest of the library isn't read for them).
+        let b: i64 = s.db().query_row("SELECT id FROM media WHERE original_name = 'b.jpg'", [], |r| r.get(0)).unwrap();
+        assert_eq!(paths(&load_plan(&s, &[c, b, 999], &[]).unwrap()), vec!["c.jpg", "b.jpg"]);
         assert_eq!(paste_question(1), "Copy 1 file out of the vault?\n\nIt will be a normal, unencrypted file.");
     }
 
