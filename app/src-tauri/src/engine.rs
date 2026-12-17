@@ -160,7 +160,6 @@ pub fn delete_crash_dumps(profiles: &[PathBuf]) -> usize {
 /// because crash reports can only be switched off while the engine is started).
 /// Should that fail, the window is opened the ordinary way, with the same arguments.
 pub fn open_window(app: &tauri::AppHandle) -> tauri::Result<()> {
-    use tauri::Manager;
     let windows = app.config().app.windows.clone();
     for w in windows.iter().filter(|w| !w.create) {
         let b = tauri::WebviewWindowBuilder::from_config(app, w)?;
