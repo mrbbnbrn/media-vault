@@ -19,8 +19,11 @@ name: subject models
 # there). It is made from the fp32 model above and checked against it
 # (.github/scripts/fp16_convert.py: correlation >= 0.995, IoU >= 0.98). Its
 # outlines are the same, so they are saved under the full model's name ("savedAs").
-# Run by hand (Actions → subject models → Run workflow); never on a push.
+# Run by hand (Actions → subject models → Run workflow), or with git alone by pushing a
+# branch packs/subject/<model> (half precision ones come without the shared DLLs).
 on:
+  push:
+    branches: ['packs/subject/**']
   workflow_dispatch:
     inputs:
       model:
@@ -58,14 +61,15 @@ jobs:
       - name: Which model
         run: |
           set -euo pipefail
-          case "${{ github.event.inputs.model }}" in
+          MODEL="${{ github.event.inputs.model || github.ref_name }}"; MODEL="${MODEL##*/}"
+          case "$MODEL" in
             birefnet-lite) echo "NAME=Fast" >> "$GITHUB_ENV"; echo "TITLE=BiRefNet lite" >> "$GITHUB_ENV" ;;
             birefnet)      echo "NAME=Best" >> "$GITHUB_ENV"; echo "TITLE=BiRefNet" >> "$GITHUB_ENV" ;;
             birefnet-lite-fp16) echo "NAME=Fast (half precision)" >> "$GITHUB_ENV"; echo "TITLE=BiRefNet lite (half precision)" >> "$GITHUB_ENV"; echo "HALF=1" >> "$GITHUB_ENV" ;;
             birefnet-fp16)      echo "NAME=Best (half precision)" >> "$GITHUB_ENV"; echo "TITLE=BiRefNet (half precision)" >> "$GITHUB_ENV"; echo "HALF=1" >> "$GITHUB_ENV" ;;
             *) echo "unknown model"; exit 1 ;;
           esac
-          ID="${{ github.event.inputs.model }}"
+          ID="$MODEL"
           echo "ID=$ID" >> "$GITHUB_ENV"
           echo "BASE=${ID%-fp16}" >> "$GITHUB_ENV"
 
@@ -195,7 +199,7 @@ jobs:
           echo "TAG=$tag" >> "$GITHUB_ENV"
           printf '%s\n' "$tag" "$TITLE ($HF@$HF_REV, licence from BiRefNet source $BIREFNET_COMMIT)" "onnxruntime-directml $ORT_DML_VERSION" "directml $DIRECTML_VERSION" > pack/VERSION.txt
           cp pack/export.json pack/CONVERSION.json && rm pack/export.json
-          [ "${{ github.event.inputs.runtime }}" != "false" ] || rm -f pack/*.dll
+          [ "${{ github.event.inputs.runtime || !endsWith(github.ref_name, '-fp16') }}" != "false" ] || rm -f pack/*.dll
           (cd pack && sha256sum $(ls model.onnx *.dll subject.json 2>/dev/null) > SHA256SUMS.txt && cat SHA256SUMS.txt)
 
       - name: Zip and publish

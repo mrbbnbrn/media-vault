@@ -5,8 +5,11 @@ name: model runtime
 # unzipping to MediaVault\tools\runtime\. The app looks there first; packs that
 # bring their own copy keep working, and packs made without one ("runtime" off
 # in their workflows) need this one or any other pack that has it.
-# Run by hand (Actions → model runtime → Run workflow); never on a push.
+# Run by hand (Actions → model runtime → Run workflow), or with git alone by pushing a
+# branch packs/runtime/<anything>.
 on:
+  push:
+    branches: ['packs/runtime/**']
   workflow_dispatch:
     inputs:
       tag:
