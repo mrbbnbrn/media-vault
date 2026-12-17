@@ -59,8 +59,9 @@ describe('after an import', () => {
     });
     await openLibrary({ kind: 'folders' });
     await cover(true);
-    imported({ ids: [11, 12], folders: 1, folder: 1 });
-    await until(card);
+    listenForTransfer();
+    mockEmit('transfer-done', { dir: 'receive', done: 2, have: 0, cant: 0, failed: [], cancelled: false, stopped: null, waiting: 0, locked: false, folder: 3, ids: [11, 12] } as any);
+    await until(() => button('Tag them…'));
     await click(button('Tag them…'));
     await until(() => $('[role=dialog] h2'));
     expect([opened, $('[role=dialog] h2').textContent, !!$('.library.covered')]).toEqual([[null], 'Tags of 2 items', false]);
