@@ -145,7 +145,15 @@ export function InfoPanel(props: {
               <dt>Comes up</dt>
               <dd>
                 {edit ? (
-                  <select className="input" aria-label="How often it comes up" value={weight} onChange={(e) => { edit.onWeight(Number(e.target.value)); e.currentTarget.blur(); }}>
+                  <select className="input" aria-label="How often it comes up" value={weight} onChange={(e) => { edit.onWeight(Number(e.target.value)); e.currentTarget.blur(); }}
+                    onKeyDown={(e) => {
+                      // (Closed without a choice it still has the keyboard, and ← / → would change it.)
+                      const dir = e.key === 'ArrowRight' ? 1 : e.key === 'ArrowLeft' ? -1 : 0;
+                      if ((!dir && e.key !== 'Escape') || e.ctrlKey || e.altKey) return;
+                      e.preventDefault();
+                      e.currentTarget.blur();
+                      if (dir) edit.onStep(dir);
+                    }}>
                     {[...new Set([...HOW_OFTEN, weight])].sort((a, b) => a - b).map((w) => <option key={w} value={w}>{howOften(w)}</option>)}
                   </select>
                 ) : howOften(weight)}

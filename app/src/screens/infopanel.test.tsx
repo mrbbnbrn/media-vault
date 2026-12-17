@@ -119,6 +119,17 @@ describe('the info panel', () => {
     expect(messagesNow().map((m) => m.text)).toEqual([]);
   });
 
+  it('“Comes up” left without a choice: ← / → go to the next item, they don’t change it', async () => {
+    await open();
+    const list = $('select');
+    list.focus();
+    list.dispatchEvent(event('focusin'));
+    const e = event('keydown', { key: 'ArrowRight' });
+    list.dispatchEvent(e);
+    await until(() => note()?.value === '');
+    expect([e.defaultPrevented, page.doc.activeElement === list]).toEqual([true, false]);
+  });
+
   it('tags: × takes one off, Enter adds the marked one, Ctrl+Z in the empty box undoes it with its colour', async () => {
     await open();
     await click($$('button').find((b) => b.getAttribute('aria-label') === 'Take “sea” off'));
