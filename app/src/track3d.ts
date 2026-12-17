@@ -40,9 +40,16 @@ export function onTrackChange(cb: () => void): () => void {
   return () => subs.delete(cb);
 }
 
+/** Which of an item's prepared 3D plays: a whole one before one still being made, else the newest. */
+export function betterTrack(a: TrackIndex | null, b: TrackIndex): TrackIndex {
+  if (!a) return b;
+  if (a.complete !== b.complete) return a.complete ? a : b;
+  return b.made > a.made ? b : a;
+}
+
 /**
  * The item's prepared 3D: under `want` (the tag the settings give now) when
- * there is one, else the most recently made one (any settings).
+ * there is one, else the best of what it has (betterTrack; any settings).
  */
 export function findTrack(item: number, want: string): Promise<TrackIndex | null> {
   const key = `${item}|${want}`;
@@ -59,7 +66,7 @@ export function findTrack(item: number, want: string): Promise<TrackIndex | null
         const i = parseIndex(await api.derivedGet(item, 'track', `${tag}.i`));
         if (!i || !i.segs.length) continue;
         if (tag === want) return i;
-        if (!best || i.made > best.made) best = i;
+        best = betterTrack(best, i);
       }
       return best;
     } catch {

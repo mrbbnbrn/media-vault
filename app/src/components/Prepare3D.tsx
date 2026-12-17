@@ -6,20 +6,13 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { api, type DepthModel, type DerivedStats, type InpaintModel, type SubjectModel } from '../api';
 import { onSavedChange, savedChanged } from '../derived';
+import { saveViewerPrefs, viewerPrefs } from '../prefs';
 import { formatBytes } from '../theme';
 import { plural } from '../undo';
 import { errText } from '../text';
 import { needsOutline, type Video3dChoices } from '../track3d';
-import { cleanChoices, estimate3d, existing3d, lastChoices, prepare3d, rememberChoices, setupFor, stopPrepare3d, trackChanged, usePrep3d, VIDEO3D_SIZES, type Setup, type Want3d } from '../video3d';
+import { aboutTime, cleanChoices, estimate3d, existing3d, lastChoices, prepare3d, rememberChoices, setupFor, stopPrepare3d, trackChanged, usePrep3d, VIDEO3D_SIZES, type Setup, type Want3d } from '../video3d';
 import { ConfirmDialog, Modal } from './Dialogs';
-
-/** "about 4 minutes", "about 2 hours". */
-export function aboutTime(seconds: number): string {
-  if (seconds < 90) return `about ${Math.max(1, Math.round(seconds / 10) * 10)} seconds`;
-  if (seconds < 90 * 60) return `about ${Math.round(seconds / 60)} minutes`;
-  const h = seconds / 3600;
-  return `about ${h < 10 ? h.toFixed(1) : Math.round(h)} hours`;
-}
 
 /** What it will be made with, in words. */
 function setupWords(s: Setup): string {
@@ -98,6 +91,12 @@ export function Prepare3DDialog(props: { what: string; items: Want3d[]; initial?
   const { dm, sm, im } = useModels();
   const [setup, setSetup] = useState<Setup | null | undefined>(undefined);
   const [there, setThere] = useState<{ looked: number; has: number; same: Set<number> } | null>(null);
+  // Prepared 3D only shows with "3D for GIFs and videos" and a 3D motion on: offered here while one of them is off.
+  const [offNow] = useState(() => {
+    const p = viewerPrefs();
+    return { moving: !p.depthMoving, motion: !p.depthAuto && !p.depthMouse };
+  });
+  const [play, setPlay] = useState(true);
   const n = props.items.length;
   // The setup (and what these videos have already) follows the choices.
   useEffect(() => {
@@ -142,6 +141,7 @@ export function Prepare3DDialog(props: { what: string; items: Want3d[]; initial?
   const go = () => {
     rememberChoices(c);
     prepare3d(props.items, c);
+    if (play && (offNow.moving || offNow.motion)) void saveViewerPrefs({ depthMoving: true, ...(offNow.motion ? { depthAuto: true } : {}) });
     props.onStarted?.(nothing ? `3D: the new choices are saved for ${thing}` : `Preparing 3D for ${thing} in the background (see the activity ring).`);
     props.onClose();
   };
@@ -199,14 +199,26 @@ export function Prepare3DDialog(props: { what: string; items: Want3d[]; initial?
         </label>
         <span className="faint" style={{ fontSize: 12, display: 'block' }}>The 3D camera moves slower and less, and less still in fast scenes, so it doesn't fight the video's own movement. Can be switched later without preparing again.</span>
       </div>
+      {(offNow.moving || offNow.motion) && (
+        <div style={{ padding: '6px 0', borderTop: '1px solid var(--line, rgba(127,127,127,.2))' }}>
+          <label className="check">
+            <input id="p3-play" type="checkbox" checked={play} onChange={(e) => setPlay(e.target.checked)} /> Play {n === 1 ? 'it' : 'them'} in 3D when {n === 1 ? "it's" : "they're"} ready
+          </label>
+          <span className="faint" style={{ fontSize: 12, display: 'block' }}>
+            Videos and GIFs only move in 3D while {offNow.moving && offNow.motion ? <><b>3D for GIFs and videos</b> and the <b>gentle 3D motion</b> are</> : offNow.moving ? <><b>3D for GIFs and videos</b> is</> : <>the <b>gentle 3D motion</b> is</>} on.
+            This turns {offNow.moving && offNow.motion ? 'both' : 'it'} on now{offNow.motion ? ' (still pictures then move gently in 3D too)' : ''}. Unticked: nothing changes; you find {offNow.moving && offNow.motion ? 'them' : 'it'} in the viewer under 3D ▾.
+          </span>
+        </div>
+      )}
       <div className="info" style={{ marginTop: 8, fontSize: 13, lineHeight: 1.6 }}>
         {!setup || !there ? 'Working out the estimate…' : nothing ? (
           <>Already prepared with these models: only how {n === 1 ? 'it plays' : 'they play'} changes (Lift-off, 3D only on the subject, the camera). Nothing to prepare.</>
         ) : (
           <>
             <div>{plural(todo.length, 'video or GIF', 'videos and GIFs')} to prepare · {aboutTime(e!.seconds)} · up to {formatBytes(e!.bytes)}.</div>
-            {there.has > 0 && <div>{n === 1 ? 'Its 3D from before is replaced by this.' : `${there.has} of them have 3D from before: it's replaced by this.`}</div>}
-            <div className="faint" style={{ fontSize: 12 }}>Made with: {setupWords(setup)}. Runs in the background; Stop keeps what's done, and it carries on from there next time. The time is a guess from the models' speed tests.</div>
+            {there.has > 0 && <div>{n === 1 ? 'Its 3D from before keeps playing until this is ready, then it goes.' : `${there.has} of them have 3D from before: it keeps playing until the new one is ready, then it goes.`}</div>}
+            <div className="faint" style={{ fontSize: 12 }}>Made with: {setupWords(setup)}. Runs in the background; Stop keeps what's done, and it carries on from there next time. {e!.measured
+              ? 'The time is from how long it really takes on this computer.' : "The time is a rough guess until a video has been prepared with these models here; it's put right while it runs."}</div>
           </>
         )}
         {setup && setup.missing.map((m) => <div key={m} className="faint" style={{ fontSize: 12 }}>Note: {m}.</div>)}
@@ -245,12 +257,12 @@ export function Video3DSection() {
       <p className="muted" style={{ margin: '0 0 8px', lineHeight: 1.6 }}>
         Videos and GIFs get 3D once they are <b>prepared</b>: right-click one (or a folder, or a selection), or the viewer's <b>3D ▾</b> menu →
         Prepare 3D. A window opens where you tick what each should have (depth, Lift-off, 3D only on the subject, sharper edges, Layered 3D)
-        and with which models; they play with only that. Preparing one again replaces what it had. Turn on <b>3D for GIFs and videos</b> in
+        and with which models; they play with only that. Preparing one again replaces what it had, once the new one is ready. Turn on <b>3D for GIFs and videos</b> in
         the viewer's 3D settings to see it.
       </p>
       <div className="info" style={{ marginTop: 8 }}>
         {prep.running && prep.current
-          ? `Preparing “${prep.current.name}”: ${Math.round(prep.current.fraction * 100)} %${prep.queue.length ? ` · ${plural(prep.queue.length, 'more')} waiting` : ''}.`
+          ? `${prep.stopping ? 'Stopping' : 'Preparing'} “${prep.current.name}”: ${Math.round(prep.current.fraction * 100)} %${!prep.stopping && prep.current.left != null ? `, ${aboutTime(prep.current.left)} left` : ''}${prep.queue.length ? ` · ${plural(prep.queue.length, 'more')} waiting` : ''}.`
           : 'Nothing is being prepared.'}
         {' '}Saved: {stats ? `${plural(count, 'video or GIF', 'videos and GIFs')} with 3D, ${formatBytes(bytes)}` : '…'}.
         {prep.lastError && (
@@ -260,7 +272,7 @@ export function Video3DSection() {
         )}
       </div>
       <div className="row" style={{ gap: 8, marginTop: 8, flexWrap: 'wrap' }}>
-        {prep.running && <button type="button" className="btn btn-sm" onClick={stopPrepare3d}>Stop preparing</button>}
+        {prep.running && <button type="button" className="btn btn-sm" disabled={prep.stopping} onClick={stopPrepare3d}>{prep.stopping ? 'Stopping…' : 'Stop preparing'}</button>}
         <button type="button" className="btn btn-sm btn-danger" disabled={!stats || bytes === 0} onClick={() => setAsk(true)}>
           Delete all 3D data for videos and GIFs{bytes ? ` (${formatBytes(bytes)})` : ''}…
         </button>

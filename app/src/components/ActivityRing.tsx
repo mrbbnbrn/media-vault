@@ -18,7 +18,7 @@ import { useLayer } from '../keylayers';
 let demoStarted = false;
 
 /** The jobs "Pause background work" holds (they wait between items, bgpace.ts). */
-const BACKGROUND = /^(thumbs|previews|fingerprints|sharpen|thumbWebp|faces|prepare)/;
+const BACKGROUND = /^(thumbs|previews|fingerprints|sharpen|thumbWebp|faces|prepare|video3d)/;
 const usePaused = () => useSyncExternalStore(onBackgroundPause, backgroundPaused);
 const ago = (at: number, now: number) => {
   const m = Math.round((now - at) / 60_000);

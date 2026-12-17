@@ -13,7 +13,7 @@
 
 import type { DepthMap, SubjectMask } from './api';
 import type { SubjectStats } from './subject';
-import { resample } from './layers';
+import { distanceTo, holeFrom, resample } from './layers';
 
 const clamp01 = (v: number) => (v < 0 ? 0 : v > 1 ? 1 : v);
 const clamp = (v: number, a: number, b: number) => (v < a ? a : v > b ? b : v);
@@ -281,6 +281,59 @@ export function rememberBackground(mem: BgMemory, orig: ArrayLike<number>, hole:
         mem.age[i] = 0;
       } else if (mem.age[i] < NEVER) mem.age[i]++;
     }
+}
+
+/**
+ * Layered 3D's fill model is asked again only when more than this share of the picture changed since its last
+ * fill (compared with that very frame, so slow changes add up): what it paints behind the subject stays right
+ * while the rest stands still, flickers less and costs nothing.
+ */
+export const FILL_STILL = 0.01;
+
+/** Whether the picture still looks as it did when the last fill was made (`at`: that frame's grid). */
+export function fillStillGood(now: Float32Array, at: Float32Array | null): boolean {
+  if (!at) return false;
+  const m = motionBetween(now, at);
+  return !m.cut && m.moving <= FILL_STILL;
+}
+
+// ---- only what is drawn goes into the colour tiles ----------------------------------------------
+
+/**
+ * How much of the background plate's colour is drawn at each pixel of its tile (0 = never: the player draws the
+ * video's own frame there, Depth3D.tsx holeW). `distance`: how far each pixel of the outline is from the subject
+ * (layers.ts outlineDistance, `mw` × `mh`). The drawing looks 4 tile pixels around; some more is kept for the codec.
+ */
+export function plateNeeded(distance: Float32Array, mw: number, mh: number, w: number, h: number): Float32Array {
+  const grow = Math.max(Math.min(mw, mh) * 0.02, 10 * Math.max(mw / w, mh / h));
+  return resample(holeFrom(distance, grow, grow), mw, mh, w, h);
+}
+
+/**
+ * The same for the subject layer's colour: drawn at the subject's soft rim and outside it, never well inside
+ * (the player draws the video's own frame there, Depth3D.tsx solid).
+ */
+export function foreNeeded(mask: SubjectMask, w: number, h: number): Float32Array {
+  const m = resample(mask.data, mask.w, mask.h, w, h);
+  const soft = new Uint8Array(w * h);
+  for (let i = 0; i < soft.length; i++) soft[i] = m[i] < 254.5 ? 1 : 0;
+  return holeFrom(distanceTo(soft, w, h), 12, 12);
+}
+
+/**
+ * A colour layer (RGBA, its alpha kept) faded to plain grey where it's never drawn, so the encoder's bits go
+ * where they are seen.
+ */
+export function onlyNeeded(rgba: Uint8Array, needed: Float32Array): Uint8Array {
+  for (let i = 0; i < needed.length; i++) {
+    const k = needed[i];
+    if (k >= 1) continue;
+    const o = i * 4;
+    rgba[o] = Math.round(128 + (rgba[o] - 128) * k);
+    rgba[o + 1] = Math.round(128 + (rgba[o + 1] - 128) * k);
+    rgba[o + 2] = Math.round(128 + (rgba[o + 2] - 128) * k);
+  }
+  return rgba;
 }
 
 // ---- tiles ------------------------------------------------------------------------------------
