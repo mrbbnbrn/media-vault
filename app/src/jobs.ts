@@ -296,16 +296,17 @@ export function listenForJobs() {
     });
   });
 
-  // The second copy (secondcopy.ts says how it ended). By itself it is only shown when it takes a while.
+  // The second copy (secondcopy.ts says how it ended). By itself it is only shown when it takes a
+  // while, and doesn't keep the vault open (keepopen.ts): it goes on another time.
   onEvent<SecondRunning>('second-progress', (p) => {
     const files = p.what === 'repair';
     const n = (bytes: number) => (files ? bytes : Math.round(bytes / 1e6));
-    updateJob('second', { done: n(p.done), total: n(p.total), fraction: p.total ? p.done / p.total : undefined }, {
+    updateJob(p.byHand ? 'second' : 'second-auto', { done: n(p.done), total: n(p.total), fraction: p.total ? p.done / p.total : undefined }, {
       label: p.what === 'update' ? 'Updating the second copy' : p.what === 'check' ? 'Checking the second copy' : 'Repairing from the second copy',
       unit: files ? 'files' : 'MB', long: p.byHand, quiet: !p.byHand, cancel: () => api.cancelTask('second').catch(() => {}), cancelLabel: 'Stop',
     });
   });
-  onEvent<SecondDone>('second-done', (d) => endJob('second', { failed: d.error, summary: d.text ?? undefined }));
+  onEvent<SecondDone>('second-done', (d) => ['second', 'second-auto'].forEach((id) => endJob(id, { failed: d.error, summary: d.text ?? undefined })));
 
   const byBytes = (p: ExportProgress) => ({ done: p.done, total: p.total, fraction: p.totalBytes ? p.bytes / p.totalBytes : undefined });
   onEvent<ExportProgress>('export-progress', (p) =>

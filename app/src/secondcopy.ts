@@ -71,6 +71,7 @@ export function headline(s: SecondStatus, now = Date.now()): { text: string; ton
   if (c.ask) return { text: 'It wasn’t updated: there is a question first.', tone: 'bad' };
   if (c.updatedAt == null) return { text: s.running ? 'The first copy is being made.' : 'The first copy isn’t finished. The next update goes on where it stopped.', tone: s.running ? 'info' : 'bad' };
   if (!c.checkOk) return { text: 'The last check found damage.', tone: 'bad' };
+  if (c.lost) return { text: `${c.lost === 1 ? '1 file is' : `${c.lost} files are`} damaged in the vault and couldn’t be copied. “Check for damage” in Storage shows which.`, tone: 'bad' };
   if (isLate(c, now)) return { text: `The last update was ${ago(c.updatedAt, now)}. ${c.here ? 'Time for a new one.' : 'Connect its drive for a new one.'}`, tone: 'info' };
   return { text: c.here ? 'All is well.' : 'All is well. Its drive isn’t connected now.', tone: 'good' };
 }

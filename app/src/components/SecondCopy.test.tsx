@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { api, type SecondCopy, type SecondDone, type SecondOffer, type SecondStatus } from '../api';
 import { mock, mockEmit } from '../apimock';
 import { clearJobs, jobList, listenForJobs } from '../jobs';
+import { longWork } from '../keepopen';
 import { act, dismiss, messagesNow } from '../messages';
 import { ago, buttonFor, headline, isLate, listenForSecondCopy, roughTime, runningText } from '../secondcopy';
 import { setSettingsOpener } from '../settingslink';
@@ -43,6 +44,7 @@ describe('what the page says about the second copy', () => {
     expect(headline(status(copy({ updatedAt: null })), now).tone).toBe('bad');
     expect(headline(status(copy({ updatedAt: null }), { what: 'update', byHand: true, done: 0, total: 0 }), now).text).toContain('being made');
     expect(headline(status(copy({ checkOk: false })), now).text).toContain('damage');
+    expect(headline(status(copy({ lost: 2 })), now)).toMatchObject({ tone: 'bad', text: expect.stringContaining('2 files are damaged in the vault') });
     expect(headline(status(copy({ updatedAt: now - 20 * DAY, here: false })), now).text).toBe('The last update was 20 days ago. Connect its drive for a new one.');
   });
 
@@ -114,6 +116,7 @@ describe('while it works', () => {
     const j = jobList().filter((x) => x.id === 'second');
     expect(j).toHaveLength(1);
     expect(j[0]).toMatchObject({ done: 500, total: 2000, unit: 'MB', fraction: 0.25, long: true });
+    expect(longWork()).toEqual(['Updating the second copy']);
     j[0].cancel!();
     expect(stop).toHaveBeenCalledWith('second');
     mockEmit('second-done', done({ text: 'The second copy is up to date.' }));
@@ -123,8 +126,10 @@ describe('while it works', () => {
 
   it('is quiet by itself, and says nothing when all went well', () => {
     mockEmit('second-progress', { what: 'update', byHand: false, done: 0, total: 9 });
-    expect(jobList().find((x) => x.id === 'second')).toMatchObject({ quiet: true, long: false });
+    expect(jobList()).toMatchObject([{ id: 'second-auto', quiet: true, long: false }]);
+    expect(longWork(), 'it does not keep the vault from locking').toEqual([]);
     mockEmit('second-done', done());
+    expect(jobList()[0].endedAt).toBeTruthy();
     expect(messagesNow()).toHaveLength(0);
   });
 

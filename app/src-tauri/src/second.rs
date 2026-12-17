@@ -1203,7 +1203,7 @@ mod tests {
         let End::Done(x) = h.job(|j| j.repair(Some(&[one]))).unwrap() else { panic!() };
         assert_eq!((x.error, x.repaired), (false, vec![one]));
         s.vault().verify_object(ObjectKind::Media, &first).unwrap();
-        assert!(!s.is_dirty(), "its new place is saved");
+        assert!(!s.has_user_changes(), "its new place is saved");
         let End::Done(x) = h.job(|j| j.repair(None)).unwrap() else { panic!() };
         assert!(x.repaired.is_empty());
     }
