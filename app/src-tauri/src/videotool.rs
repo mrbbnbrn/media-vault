@@ -73,7 +73,7 @@ pub fn info() -> ToolInfo {
         return ToolInfo { available: false, version: None };
     }
     match tool_path().and_then(|p| Tool::probe(&p).ok()) {
-        Some(t) => ToolInfo { available: true, version: Some(t.version) },
+        Some(t) => ToolInfo { available: true, version: Some(t.version.clone()) },
         None => ToolInfo { available: false, version: None },
     }
 }
@@ -910,6 +910,7 @@ fn h264_args(tool: &Tool, card: bool, crf: u32, bitrate: u64) -> Vec<String> {
     if card {
         let mut a = s(&["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-b:v", "0", "-cq"]);
         a.push((crf + 1).to_string());
+        a.extend(s(&["-profile:v", "high"]));
         // No B-frames (their delay can't be written to a pipe, see `cut_args`), and a
         // keyframe every two seconds or so: its own default is one every 250 frames.
         a.extend(s(&["-bf", "0", "-g", "60"]));

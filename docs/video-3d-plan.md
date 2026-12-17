@@ -188,3 +188,16 @@ more"). GIFs are decoded in the window, so they never hit it.
 - The Prepare 3D window shows why the last one failed (it was only in the jobs list).
 Checked: 3 new tests with a pretend reader that stops every 2 reads (all 30 frames once, in order), 634 window
 tests, tsc. Rust compiled by CI only. Not tried in the real app yet. If it still fails, the window now says why.
+
+## 13. Prepared 3D that ended too early (2026-12-17)
+
+Long videos could still lose the 3D of their last part and be saved as complete.
+Cause: the app sends the video to ffmpeg over its small local server, which gave up after 60 s of ffmpeg not reading.
+ffmpeg doesn't read while the models work on a block of frames; a closed connection looks to it like the end of the
+video, so it ended normally.
+- `videotool.rs` `spawn_frames`: no such time limit for this one.
+- `video3d.ts` `frameReader`: an end more than 1.5 s (`END_SLACK`) before the video's length is checked once by opening
+  it again after the last frame. Nothing more = the stated length is wrong.
+- Saved 3D whose last piece ends that early counts as unfinished (`allPrepared` in `trackformat.ts`): the menu says
+  "Finish preparing 3D…" and Prepare carries on after the last piece. When there really is nothing more, the index gets
+  `short: true` and is accepted. The format is otherwise the same; older builds ignore the field.
