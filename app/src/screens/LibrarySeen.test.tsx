@@ -2,7 +2,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { event, page } from '../testing/fakepage';
-import { $, $$, button, calls, click, closeLibrary, drag, folder, goTo, goToSoon, inFolder, item, key, openLibrary, selected, sleep, tile, tiles, undo, until, world } from '../testing/libraryworld';
+import { $, $$, button, calls, click, closeLibrary, cover, drag, folder, goTo, goToSoon, inFolder, item, key, openLibrary, selected, sleep, tile, tiles, undo, until, world } from '../testing/libraryworld';
 
 vi.setConfig({ testTimeout: 40_000 });
 const A = { kind: 'folder', id: 1 } as const;
@@ -142,6 +142,18 @@ describe('what left the page', () => {
     expect([last().textContent.trim(), last().getAttribute('aria-selected')]).toEqual(['New folder “Rome”', 'true']);
     await click($$('.picker-row')[0]);
     expect(last().textContent.trim()).toBe('New folder “Rome” in “Rome 2019”');
+  });
+
+  it('a note the viewer was still saving when it closed shows in “Note…”', async () => {
+    const { noteChanged } = await import('../vieweractions');
+    await openLibrary(A);
+    await cover(true);
+    await cover(false);
+    await sleep(150);
+    world.items[0].note = 'from the viewer';
+    const before = calls('library_page').length;
+    noteChanged(world.items[0].id, 'item', null, 'from the viewer');
+    await until(() => calls('library_page').length > before);
   });
 
   it('Ctrl+Z held down undoes one step, in quick look too', async () => {

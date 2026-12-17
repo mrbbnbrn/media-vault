@@ -929,7 +929,25 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
   })), [applyFolders]);
   // A rotation saved in the viewer changes an item's shape: load again once the viewer closes.
   const itemsStale = useRef(false);
-  useEffect(() => onItemsChanged(() => { itemsStale.current = true; }), []);
+  const hiddenNow = useRef(frozen);
+  hiddenNow.current = frozen;
+  useEffect(() => {
+    let t: ReturnType<typeof setTimeout> | null = null;
+    const off = onItemsChanged(() => {
+      itemsStale.current = true;
+      // (The viewer is closed already: what it was still saving came after that load.)
+      t ??= setTimeout(() => {
+        t = null;
+        if (hiddenNow.current || wasCovered.current || !itemsStale.current) return;
+        itemsStale.current = false;
+        void reload({ quiet: true, bg: true });
+      }, 100);
+    });
+    return () => {
+      off();
+      if (t) clearTimeout(t);
+    };
+  }, [reload]);
   useEffect(() => {
     if (frozen || !itemsStale.current || wasCovered.current) return;
     itemsStale.current = false;
