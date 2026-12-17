@@ -14,8 +14,11 @@ name: depth models
 #
 # The model is converted here from the original PyTorch weights (Hugging Face)
 # and checked against PyTorch before it is packed (.github/scripts/da3_export.py).
-# Run by hand (Actions → depth models → Run workflow); never on a push.
+# Run by hand (Actions → depth models → Run workflow), or with git alone by pushing a
+# branch packs/depth/<model> (half precision ones come without the shared DLLs).
 on:
+  push:
+    branches: ['packs/depth/**']
   workflow_dispatch:
     inputs:
       model:
@@ -51,7 +54,8 @@ jobs:
       - name: Which model
         run: |
           set -euo pipefail
-          case "${{ github.event.inputs.model }}" in
+          MODEL="${{ github.event.inputs.model || github.ref_name }}"; MODEL="${MODEL##*/}"
+          case "$MODEL" in
             da3-mono-large) echo "CFG=da3mono-large" >> "$GITHUB_ENV"; echo "HF=depth-anything/DA3MONO-LARGE" >> "$GITHUB_ENV"
                             echo "NAME=Best" >> "$GITHUB_ENV"; echo "TITLE=Depth Anything 3 Mono Large" >> "$GITHUB_ENV" ;;
             # (Half precision is made from a model of one fixed size, the one the app sends.)
@@ -60,7 +64,7 @@ jobs:
                             echo "HALF=1" >> "$GITHUB_ENV"; echo "DA3_FIXED=1" >> "$GITHUB_ENV" ;;
             *) echo "unknown model"; exit 1 ;;
           esac
-          echo "ID=${{ github.event.inputs.model }}" >> "$GITHUB_ENV"
+          echo "ID=$MODEL" >> "$GITHUB_ENV"
 
       - name: Depth Anything 3 source and the tools to convert it
         run: |
@@ -186,7 +190,7 @@ jobs:
           echo "TAG=$tag" >> "$GITHUB_ENV"
           printf '%s\n' "$tag" "$TITLE ($HF, source $DA3_COMMIT)" "onnxruntime-directml $ORT_DML_VERSION" "directml $DIRECTML_VERSION" > pack/VERSION.txt
           cp pack/export.json pack/CONVERSION.json && rm pack/export.json
-          [ "${{ github.event.inputs.runtime }}" != "false" ] || rm -f pack/*.dll
+          [ "${{ github.event.inputs.runtime || !endsWith(github.ref_name, '-fp16') }}" != "false" ] || rm -f pack/*.dll
           (cd pack && sha256sum $(ls model.onnx *.dll 2>/dev/null) > SHA256SUMS.txt && cat SHA256SUMS.txt)
 
       - name: Zip and publish
