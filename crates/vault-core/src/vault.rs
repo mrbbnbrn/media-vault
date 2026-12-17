@@ -1,18 +1,22 @@
 //! A vault on disk: header, keys, encrypted objects and the encrypted database.
 
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::crypto::{self, KEY_LEN, KdfParams, Key, NONCE_LEN};
 use crate::error::{Error, Result};
-use crate::pack::{self, CompactPlan, IndexChange, Location, PackStore, PackUsage, Slice};
+use crate::known::{self, KnownPacks};
+use crate::pack::{self, CompactPlan, IndexChange, IndexCheck, Location, PackStore, PackUsage, Slice};
 use crate::stream::{
-    DEFAULT_CHUNK_LOG2, ObjectId, ObjectKind, ObjectReader, ObjectWriter, WrittenObject,
+    DEFAULT_CHUNK_LOG2, ObjectId, ObjectKind, ObjectReader, ObjectWriter, WrittenObject, damaged_or_unreadable,
 };
 
 pub const FORMAT_NAME: &str = "media-vault";
@@ -51,7 +55,86 @@ pub const LOCK_FILE: &str = "vault.lock";
 /// so it was renamed; it is still honoured: a vault an older build has open
 /// isn't opened (or saved) here, and a free one is removed.
 pub const OLD_LOCK_FILE: &str = ".lock";
-pub const DB_BACKUPS_KEPT: usize = 5;
+/// Added to the name of a library file (or header) that can't be read any
+/// more, when a good one takes its place: kept, never used again.
+pub const DAMAGED_SUFFIX: &str = ".damaged";
+
+/// Which library backups stay (see [`backups_to_drop`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackupKeep {
+    /// The newest ones.
+    pub newest: usize,
+    /// The first one of each of the last days…
+    pub days: u64,
+    /// …and of each of the last weeks.
+    pub weeks: u64,
+}
+
+impl BackupKeep {
+    pub const USUAL: BackupKeep = BackupKeep { newest: 3, days: 7, weeks: 4 };
+    /// Less than about 20 GB free on the drive.
+    pub const FEWER: BackupKeep = BackupKeep { newest: 3, days: 3, weeks: 2 };
+    /// The drive is nearly full.
+    pub const FEWEST: BackupKeep = BackupKeep { newest: 2, days: 2, weeks: 1 };
+}
+
+const DAY_MS: u64 = 86_400_000;
+
+/// Which of these backups (when they were made, in milliseconds, oldest
+/// first) go: kept are the newest few, the first one of each of the last
+/// days and the first one of each of the last weeks. The first copy of a day
+/// is how the library was before that day's changes, and it never changes
+/// any more, so what is kept today is still kept tomorrow.
+pub fn backups_to_drop(made: &[u64], now: u64, keep: BackupKeep) -> Vec<usize> {
+    let mut stay: HashSet<usize> = (made.len().saturating_sub(keep.newest)..made.len()).collect();
+    for (span, count) in [(DAY_MS, keep.days), (7 * DAY_MS, keep.weeks)] {
+        let this = now / span;
+        let mut last = None;
+        for (i, ms) in made.iter().enumerate() {
+            let bucket = ms / span;
+            if last != Some(bucket) {
+                last = Some(bucket);
+                if this.saturating_sub(bucket) < count {
+                    stay.insert(i);
+                }
+            }
+        }
+    }
+    (0..made.len()).filter(|i| !stay.contains(i)).collect()
+}
+
+/// Whether a backup copy of the library was made with a save.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackupMade {
+    Made,
+    /// The newest one is recent enough (or there is nothing to copy yet).
+    NotDue,
+    /// It couldn't be made; the library itself was saved.
+    Failed(String),
+}
+
+/// What the check given to [`Vault::load_db_with`] says about a library copy.
+pub enum Refused {
+    /// Damaged: the next older copy is tried.
+    Damaged(Error),
+    /// Fine, but it can't be used (made by a newer version…): nothing else is tried.
+    Stop(Error),
+}
+
+/// A library that passed its check (see [`Vault::load_db_with`]).
+pub struct LoadedDb<T> {
+    pub value: T,
+    /// The backup it came from (None: the library file itself).
+    pub backup: Option<PathBuf>,
+    /// What was wrong with the library file then.
+    pub why: Option<String>,
+}
+
+/// What opens a vault when its header is put back (see [`Vault::restore_header`]).
+pub enum HeaderKey<'a> {
+    Password(&'a str),
+    Words(&'a str),
+}
 
 /// The database always uses this fixed object id.
 pub const DB_OBJECT_ID: ObjectId = ObjectId(*b"media-vault-db\0\0");
@@ -234,10 +317,19 @@ pub struct Vault {
     header: VaultHeader,
     master: Key,
     access: Access,
-    packs: PackStore,
+    /// Shared, so a long job (reclaiming space) can go on without holding
+    /// the whole vault.
+    packs: Arc<PackStore>,
     _lock: Option<File>,
+    /// The library file was damaged when the vault was opened: it is put
+    /// aside at the next save, not kept as a backup.
+    db_damaged: AtomicBool,
+    /// Which backups stay when a new one is made.
+    keep: Mutex<BackupKeep>,
+    /// Objects stored since the vault was opened (a row for them may still be on its way).
+    stored_now: Mutex<HashSet<ObjectId>>,
     /// New objects are written without encryption (media as ordinary files).
-    write_plain: std::sync::atomic::AtomicBool,
+    write_plain: AtomicBool,
     /// The ordinary media files (vault without encryption), from the database.
     files: std::sync::RwLock<std::collections::HashMap<ObjectId, PlainFile>>,
 }
@@ -376,6 +468,53 @@ pub fn is_vault(path: &Path) -> bool {
     path.join(HEADER_FILE).is_file() || path.join(HEADER_BACKUP_FILE).is_file()
 }
 
+/// A vault folder whose vault.json and its copy are both gone (or neither can
+/// be read): the files are there, but nothing opens them without that header.
+pub fn misses_header(path: &Path) -> bool {
+    let gone = match read_header(path) {
+        Ok(_) | Err(Error::UnsupportedVersion(_)) => false,
+        Err(Error::Io(e)) => e.kind() == std::io::ErrorKind::NotFound,
+        Err(_) => true,
+    };
+    gone && path.join(DB_FILE).is_file() && path.join(pack::PACK_DIR).is_dir()
+}
+
+/// When a file was last written, in milliseconds since 1970.
+fn written_ms(path: &Path) -> Option<u64> {
+    let t = fs::metadata(path).ok()?.modified().ok()?;
+    Some(t.duration_since(UNIX_EPOCH).ok()?.as_millis() as u64)
+}
+
+/// When a backup was made, from its name (meta-<ms>.db.enc).
+pub fn backup_ms(path: &Path) -> Option<u64> {
+    path.file_name()?.to_str()?.strip_prefix("meta-")?.strip_suffix(".db.enc")?.parse().ok()
+}
+
+/// The file is fine as far as we know, another program just has it open (or
+/// the drive isn't ready): not a reason to use an older copy.
+fn held_elsewhere(e: &std::io::Error) -> bool {
+    if cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 21 | 32 | 33)) {
+        return true;
+    }
+    e.kind() == std::io::ErrorKind::PermissionDenied
+}
+
+/// Put a file that can't be read any more aside, under another name.
+fn put_aside(path: &Path) -> std::io::Result<()> {
+    for n in 1..100 {
+        let mut name = path.as_os_str().to_owned();
+        name.push(DAMAGED_SUFFIX);
+        if n > 1 {
+            name.push(format!("-{n}"));
+        }
+        let to = PathBuf::from(name);
+        if !to.exists() {
+            return fs::rename(path, to);
+        }
+    }
+    Err(std::io::Error::other("too many damaged copies"))
+}
+
 impl Vault {
     /// Create a new, empty vault in `root` (must not exist, or be an empty folder).
     /// Returns the vault and the recovery phrase, which must be shown to the user once.
@@ -454,13 +593,17 @@ impl Vault {
             header,
             master,
             access: Access::ReadWrite,
-            packs: PackStore::new(root, true),
+            packs: Arc::new(PackStore::new(root, true)),
             _lock: None,
-            write_plain: std::sync::atomic::AtomicBool::new(plain),
+            db_damaged: AtomicBool::new(false),
+            keep: Mutex::new(BackupKeep::USUAL),
+            stored_now: Default::default(),
+            write_plain: AtomicBool::new(plain),
             files: Default::default(),
         };
         vault.write_header()?;
         vault.acquire_lock()?;
+        vault.packs.check_index(None, false)?;
         let empty_db = crate::db::serialize(&crate::db::create_empty()?)?;
         vault.save_db(&empty_db)?;
         Ok((vault, phrase))
@@ -523,15 +666,86 @@ impl Vault {
             header,
             master,
             access,
-            packs: PackStore::new(root, access == Access::ReadWrite),
+            packs: Arc::new(PackStore::new(root, access == Access::ReadWrite)),
             _lock: None,
-            write_plain: std::sync::atomic::AtomicBool::new(plain),
+            db_damaged: AtomicBool::new(false),
+            keep: Mutex::new(BackupKeep::USUAL),
+            stored_now: Default::default(),
+            write_plain: AtomicBool::new(plain),
             files: Default::default(),
         };
         if access == Access::ReadWrite {
             v.acquire_lock()?;
+            v.tidy();
         }
         Ok(v)
+    }
+
+    /// Small things put right when a vault is opened for writing (nothing
+    /// here may stop it from opening): the description of the format inside
+    /// the vault is the one this build knows, and backup copies a crash left
+    /// half made go (each is as big as the library).
+    fn tidy(&self) {
+        let _ = self.refresh_format_doc();
+        if let Ok(rd) = fs::read_dir(self.root.join(BACKUP_DIR)) {
+            for e in rd.flatten() {
+                if e.file_name().to_str().is_some_and(|n| n.starts_with("meta-") && n.ends_with(".db.enc.part")) {
+                    let _ = fs::remove_file(e.path());
+                }
+            }
+        }
+    }
+
+    fn refresh_format_doc(&self) -> Result<()> {
+        let doc = self.root.join(FORMAT_DOC_FILE);
+        if fs::read(&doc).ok().as_deref() != Some(FORMAT_DOC.as_bytes()) {
+            atomic_write(&doc, FORMAT_DOC.as_bytes())?;
+        }
+        Ok(())
+    }
+
+    /// Put a vault's header back from a copy kept elsewhere, after vault.json
+    /// and its backup were lost. The password (or the 24 words) has to open
+    /// the copy, and its key has to open this vault's library, so a copy that
+    /// belongs to another vault is never written here. False: it doesn't fit
+    /// this vault (nothing was changed).
+    pub fn restore_header(root: &Path, header: &VaultHeader, key: &HeaderKey) -> Result<bool> {
+        if !misses_header(root) {
+            return Err(Error::AlreadyExists(root.to_path_buf()));
+        }
+        let (slot, kek, aad) = match key {
+            HeaderKey::Password(pw) => {
+                let Some(slot) = header.password_slot.as_ref() else { return Ok(false) };
+                let salt = hex::decode(&slot.salt).map_err(|_| Error::Corrupt("vault.json: salt".into()))?;
+                (slot, crypto::derive_password_key(pw, &salt, &header.kdf)?, slot_aad("password", &header.vault_id))
+            }
+            HeaderKey::Words(words) => {
+                let slot = &header.recovery_slot;
+                let salt = hex::decode(&slot.salt).map_err(|_| Error::Corrupt("vault.json: salt".into()))?;
+                (slot, crypto::derive_recovery_key(&crypto::words_to_entropy(words)?, &salt), slot_aad("recovery", &header.vault_id))
+            }
+        };
+        let Some(master) = open_slot(&kek, slot, &aad)? else { return Ok(false) };
+        // Opening the library's own header proves that this key belongs here.
+        let mut files = vec![root.join(DB_FILE)];
+        files.extend(list_backups(root)?.into_iter().rev());
+        let fits = files.iter().any(|p| {
+            File::open(p)
+                .and_then(Slice::whole)
+                .is_ok_and(|f| ObjectReader::open(f, &master, DB_OBJECT_ID, Some(ObjectKind::Database)).is_ok())
+        });
+        if !fits {
+            return Ok(false);
+        }
+        let json = serde_json::to_vec_pretty(header)?;
+        for name in [HEADER_FILE, HEADER_BACKUP_FILE] {
+            let p = root.join(name);
+            if p.is_file() {
+                put_aside(&p)?;
+            }
+            atomic_write(&p, &json)?;
+        }
+        Ok(true)
     }
 
     fn acquire_lock(&mut self) -> Result<()> {
@@ -581,6 +795,8 @@ impl Vault {
     /// reference to this one) and refuse any further writes.
     pub fn release(&mut self) {
         self.access = Access::ReadOnly;
+        // Before the lock: whoever opens the vault next finds no write under way.
+        self.packs.close();
         self._lock = None;
     }
 
@@ -607,6 +823,21 @@ impl Vault {
         atomic_write(&self.root.join(HEADER_FILE), &json)?;
         atomic_write(&self.root.join(HEADER_BACKUP_FILE), &json)?;
         Ok(())
+    }
+
+    /// Before a save: this vault's folder is really the one here. A drive
+    /// that was unplugged (or another one that got its letter) must not get a
+    /// new folder with half a vault in it. A header lost while the vault is
+    /// open is written again: this is the last moment anyone knows it.
+    fn check_home(&self) -> Result<()> {
+        match read_header(&self.root) {
+            Ok(h) if h.vault_id == self.header.vault_id => Ok(()),
+            Ok(_) => Err(Error::Invalid("another vault is in this one's folder now".into())),
+            Err(Error::Io(e)) if held_elsewhere(&e) => Ok(()), // by another program, for a moment
+            Err(e @ Error::UnsupportedVersion(_)) => Err(e),
+            Err(_) if self.root.join(DB_FILE).is_file() || self.packs.dir().is_dir() => self.write_header(),
+            Err(_) => Err(Error::Io(std::io::Error::new(std::io::ErrorKind::NotFound, "the vault's folder isn't there any more"))),
+        }
     }
 
     pub fn root(&self) -> &Path {
@@ -649,11 +880,7 @@ impl Vault {
         self.header.version = self.header.version.max(NO_PASSWORD_VERSION);
         self.write_header()?;
         // The format description inside the vault explains the open slot.
-        let doc = self.root.join(FORMAT_DOC_FILE);
-        if fs::read(&doc).ok().as_deref() != Some(FORMAT_DOC.as_bytes()) {
-            atomic_write(&doc, FORMAT_DOC.as_bytes())?;
-        }
-        Ok(())
+        self.refresh_format_doc()
     }
 
     /// Replace the recovery key. The old 24 words stop working.
@@ -690,7 +917,7 @@ impl Vault {
         mut source: impl Read,
     ) -> Result<(ObjectId, WrittenObject)> {
         self.require_write()?;
-        let id = ObjectId::random();
+        let id = self.new_id();
         let plain = self.writes_plain();
         if plain && kind == ObjectKind::Media {
             return Ok((id, self.write_new_file(id, source)?));
@@ -705,11 +932,23 @@ impl Vault {
         Ok((id, written))
     }
 
+    /// An id for a new object, remembered as stored in this session.
+    fn new_id(&self) -> ObjectId {
+        let id = ObjectId::random();
+        self.stored_now.lock().unwrap_or_else(|e| e.into_inner()).insert(id);
+        id
+    }
+
+    /// Stored since the vault was opened: its row in the library may not be there yet.
+    pub fn is_stored_now(&self, id: &ObjectId) -> bool {
+        self.stored_now.lock().unwrap_or_else(|e| e.into_inner()).contains(id)
+    }
+
     // ---- without encryption ------------------------------------------------
 
     /// New objects are written without encryption (media as ordinary files).
     pub fn writes_plain(&self) -> bool {
-        self.write_plain.load(std::sync::atomic::Ordering::SeqCst)
+        self.write_plain.load(Ordering::SeqCst)
     }
 
     /// Ordinary media files may exist (a vault without encryption, or one being changed).
@@ -889,7 +1128,7 @@ impl Vault {
         h.version = PLAIN_VERSION;
         self.write_header_of(&h)?;
         self.header = h;
-        self.write_plain.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.write_plain.store(true, Ordering::SeqCst);
         Ok(())
     }
 
@@ -916,7 +1155,7 @@ impl Vault {
         h.version = PLAIN_VERSION;
         self.write_header_of(&h)?;
         self.header = h;
-        self.write_plain.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.write_plain.store(false, Ordering::SeqCst);
         Ok(phrase)
     }
 
@@ -1071,10 +1310,7 @@ impl Vault {
             let _ = fs::remove_dir(self.files_dir());
         }
         self.write_header()?;
-        let doc = self.root.join(FORMAT_DOC_FILE);
-        if fs::read(&doc).ok().as_deref() != Some(FORMAT_DOC.as_bytes()) {
-            atomic_write(&doc, FORMAT_DOC.as_bytes())?;
-        }
+        self.refresh_format_doc()?;
         Ok(left)
     }
 
@@ -1103,7 +1339,7 @@ impl Vault {
         if kind == ObjectKind::Database {
             return Err(Error::Invalid("the database is not stored in packs".into()));
         }
-        let id = ObjectId::random();
+        let id = self.new_id();
         let plain = self.writes_plain();
         if plain && kind == ObjectKind::Media {
             use sha2::Digest;
@@ -1136,38 +1372,26 @@ impl Vault {
         Ok(())
     }
 
-    /// Write a loose object file (used for the database).
-    fn write_object_at(
-        &self,
-        kind: ObjectKind,
-        id: ObjectId,
-        mut source: impl Read,
-    ) -> Result<WrittenObject> {
-        self.require_write()?;
-        let path = self.object_path(kind, &id);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
+    /// Write the library file: complete under another name first, then in place of the old one.
+    fn write_db_file(&self, sqlite_bytes: &[u8]) -> Result<()> {
+        let path = self.root.join(DB_FILE);
         let tmp = tmp_path(&path);
-        let result = (|| -> Result<WrittenObject> {
+        let result = (|| -> Result<()> {
             let file = File::create(&tmp)?;
-            let mut w = ObjectWriter::new(file, id, kind, DEFAULT_CHUNK_LOG2)?;
+            let mut w = ObjectWriter::new(file, DB_OBJECT_ID, ObjectKind::Database, DEFAULT_CHUNK_LOG2)?;
             w.set_plain(self.writes_plain());
-            std::io::copy(&mut source, &mut w)?;
-            let (file, written) = w.finish(&self.master)?;
+            w.skip_hash();
+            w.write_all(sqlite_bytes)?;
+            let (file, _) = w.finish(&self.master)?;
             file.sync_all()?;
-            Ok(written)
+            drop(file);
+            fs::rename(&tmp, &path)?;
+            Ok(())
         })();
-        match result {
-            Ok(w) => {
-                fs::rename(&tmp, &path)?;
-                Ok(w)
-            }
-            Err(e) => {
-                let _ = fs::remove_file(&tmp);
-                Err(e)
-            }
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
         }
+        result
     }
 
     fn open_raw(&self, kind: ObjectKind, id: &ObjectId) -> Result<Slice> {
@@ -1271,6 +1495,47 @@ impl Vault {
     }
 
     // ---- packs -------------------------------------------------------------
+
+    /// The pack files. A long job keeps this instead of the vault itself, so
+    /// nothing waits for it (it can't write any more once the vault is let go).
+    pub fn packs(&self) -> Arc<PackStore> {
+        self.packs.clone()
+    }
+
+    /// After unlocking: where everything is, read from the library, and a
+    /// quick check that library and pack files fit together. When they don't
+    /// (`needs_mending`), [`PackStore::mend`] puts it right. `older`: this
+    /// library is known not to be the newest one (a backup is put back).
+    pub fn adopt_library(&self, conn: &crate::db::Connection, older: bool) -> Result<IndexCheck> {
+        self.packs.load_index(crate::db::load_index(conn)?);
+        self.set_media_files(crate::db::load_plain_files(conn)?);
+        let seen = known::load(conn);
+        let check = self.packs.check_index(seen, older || self.fell_back() || self.behind_backups())?;
+        if check.needs_mending && seen.is_none() {
+            // Should the app close before that is done, the next one still has to do it.
+            known::store(conn, &KnownPacks::default())?;
+        }
+        Ok(check)
+    }
+
+    /// A backup was used when the library was loaded.
+    pub fn fell_back(&self) -> bool {
+        self.db_damaged.load(Ordering::SeqCst)
+    }
+
+    /// The library file is older than one of its own backups: someone put an
+    /// old copy of it back. (A backup keeps the time its content was saved.)
+    fn behind_backups(&self) -> bool {
+        let Some(own) = written_ms(&self.root.join(DB_FILE)) else { return false };
+        let newest = self.db_backups().ok().and_then(|l| l.iter().filter_map(|p| written_ms(p)).max());
+        newest.is_some_and(|b| b > own.saturating_add(120_000))
+    }
+
+    /// How far the packs go, to note in the library with each save
+    /// (`known::store`). Ask before [`Vault::drain_index_changes`].
+    pub fn known_packs(&self) -> Option<KnownPacks> {
+        self.packs.known_packs()
+    }
 
     /// Set the pack index, read from the database after unlocking.
     pub fn load_index(&self, entries: impl IntoIterator<Item = (ObjectId, Location)>) {
@@ -1434,91 +1699,151 @@ impl Vault {
     // ---- database ----------------------------------------------------------
 
     /// Save the (serialized SQLite) database. The previous version is kept in
-    /// meta-backups/, and only the newest DB_BACKUPS_KEPT copies are retained.
+    /// meta-backups/ (see [`backups_to_drop`] for how long).
     pub fn save_db(&self, sqlite_bytes: &[u8]) -> Result<()> {
-        self.save_db_spaced(sqlite_bytes, std::time::Duration::ZERO)
+        self.save_db_spaced(sqlite_bytes, Duration::ZERO)
     }
 
     /// Like [`Vault::save_db`], but a backup copy is only made when the newest
     /// one is older than `min_gap` (the app saves after every change, and ten
     /// backups a few seconds apart would be little use).
-    pub fn save_db_spaced(&self, sqlite_bytes: &[u8], min_gap: std::time::Duration) -> Result<()> {
-        self.save_db_with(sqlite_bytes, Some(min_gap))
+    pub fn save_db_spaced(&self, sqlite_bytes: &[u8], min_gap: Duration) -> Result<()> {
+        self.save_db_with(sqlite_bytes, Some(min_gap)).map(|_| ())
     }
 
     /// Like [`Vault::save_db_spaced`]; `None` makes no backup copy this time
     /// (the app does that when the drive is nearly full). A backup copy that
-    /// can't be made is never left half-written, and doesn't stop the save.
-    pub fn save_db_with(&self, sqlite_bytes: &[u8], min_gap: Option<std::time::Duration>) -> Result<()> {
+    /// can't be made is never left half-written, and doesn't stop the save:
+    /// what became of it is returned.
+    pub fn save_db_with(&self, sqlite_bytes: &[u8], min_gap: Option<Duration>) -> Result<BackupMade> {
         self.require_write()?;
         // An older build that opened this vault after us only knows the old
         // lock file: never save over its changes.
         if self._lock.is_some() {
             self.check_old_lock()?;
         }
+        self.check_home()?;
         // The database points into the packs, so they must be on disk first.
         self.packs.sync()?;
         let current = self.root.join(DB_FILE);
-        if let Some(min_gap) = min_gap {
-            let backups = self.root.join(BACKUP_DIR);
-            fs::create_dir_all(&backups)?;
-            let newest_ms = self
-                .db_backups()?
-                .last()
-                .and_then(|p| p.file_name()?.to_str()?.strip_prefix("meta-")?.strip_suffix(".db.enc")?.parse::<u128>().ok());
-            let due = newest_ms.is_none_or(|ms| now_millis().saturating_sub(ms) >= min_gap.as_millis());
-            if current.exists() && due {
-                let name = format!("meta-{:015}.db.enc", now_millis());
-                // Copied under another name first, so a failed copy (a full
-                // drive) never looks like a backup.
-                let tmp = backups.join(format!("{name}.part"));
-                match fs::copy(&current, &tmp).and_then(|_| fs::rename(&tmp, backups.join(&name))) {
-                    Ok(()) => self.prune_db_backups()?,
-                    Err(_) => {
-                        let _ = fs::remove_file(&tmp);
-                    }
-                }
-            }
+        if self.fell_back() && current.is_file() {
+            // Damaged when the vault was opened: put aside, never among the backups.
+            put_aside(&current)?;
         }
-        self.write_object_at(ObjectKind::Database, DB_OBJECT_ID, sqlite_bytes)?;
-        Ok(())
+        self.db_damaged.store(false, Ordering::SeqCst);
+        let backup = match min_gap {
+            Some(gap) => self.back_up_db(gap),
+            None => BackupMade::NotDue,
+        };
+        self.write_db_file(sqlite_bytes)?;
+        Ok(backup)
     }
 
-    fn prune_db_backups(&self) -> Result<()> {
-        let mut list = self.db_backups()?;
-        while list.len() > DB_BACKUPS_KEPT {
-            let oldest = list.remove(0);
-            let _ = fs::remove_file(oldest);
+    /// Copy the library file as it is on disk to meta-backups/, when the
+    /// newest copy is older than `min_gap`.
+    fn back_up_db(&self, min_gap: Duration) -> BackupMade {
+        let current = self.root.join(DB_FILE);
+        let made = (|| -> Result<bool> {
+            if !current.is_file() {
+                return Ok(false);
+            }
+            let backups = self.root.join(BACKUP_DIR);
+            if let Err(e) = fs::create_dir(&backups)
+                && e.kind() != std::io::ErrorKind::AlreadyExists
+            {
+                return Err(e.into());
+            }
+            let now = now_millis() as u64;
+            let newest = self.db_backups()?.last().and_then(|p| backup_ms(p));
+            if newest.is_some_and(|ms| now.saturating_sub(ms) < min_gap.as_millis() as u64) {
+                return Ok(false);
+            }
+            // Never an existing name (two saves within a millisecond).
+            let name = backups.join(format!("meta-{:015}.db.enc", now.max(newest.map_or(0, |n| n + 1))));
+            // The library file is never changed in place (a save writes a new
+            // one and renames it), so a second name for it is a copy that takes
+            // no time. Where the drive can't do that (exFAT), it is copied,
+            // under another name first, so a failed copy never looks like a backup.
+            if fs::hard_link(&current, &name).is_err() {
+                let tmp = tmp_part(&name);
+                let copied = fs::copy(&current, &tmp).and_then(|_| {
+                    // Keeps when its content was saved (see `behind_backups`).
+                    if let Ok(t) = fs::metadata(&current).and_then(|m| m.modified())
+                        && let Ok(f) = OpenOptions::new().write(true).open(&tmp)
+                    {
+                        let _ = f.set_modified(t);
+                    }
+                    fs::rename(&tmp, &name)
+                });
+                if let Err(e) = copied {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(e.into());
+                }
+            }
+            Ok(true)
+        })();
+        match made {
+            Ok(true) => {
+                self.prune_db_backups();
+                BackupMade::Made
+            }
+            Ok(false) => BackupMade::NotDue,
+            Err(e) => BackupMade::Failed(e.to_string()),
         }
-        Ok(())
+    }
+
+    /// Right after the library passed its check, before anything is saved
+    /// (and so before an upgrade of an older library reaches the disk): keep
+    /// the file as it is as a backup, known to be good. Not again within ten
+    /// minutes, unless `always`.
+    pub fn back_up_checked(&self, always: bool) -> BackupMade {
+        if self.require_write().is_err() || self.fell_back() {
+            return BackupMade::NotDue;
+        }
+        self.back_up_db(if always { Duration::ZERO } else { Duration::from_secs(600) })
+    }
+
+    /// How many backups stay from now on (fewer when the drive is short of space).
+    pub fn set_backup_keep(&self, keep: BackupKeep) {
+        *self.keep.lock().unwrap_or_else(|e| e.into_inner()) = keep;
+    }
+
+    fn prune_db_backups(&self) {
+        let keep = *self.keep.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(list) = self.db_backups() else { return };
+        let made: Vec<u64> = list.iter().map(|p| backup_ms(p).unwrap_or(0)).collect();
+        for i in backups_to_drop(&made, now_millis() as u64, keep) {
+            let _ = fs::remove_file(&list[i]);
+        }
     }
 
     /// Database backups, oldest first.
     pub fn db_backups(&self) -> Result<Vec<PathBuf>> {
-        let dir = self.root.join(BACKUP_DIR);
-        let mut v: Vec<PathBuf> = match fs::read_dir(&dir) {
-            Ok(rd) => rd
-                .filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| {
-                    p.file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.starts_with("meta-") && n.ends_with(".db.enc"))
-                })
-                .collect(),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => return Err(e.into()),
-        };
-        v.sort();
-        Ok(v)
+        list_backups(&self.root)
     }
 
     fn read_db_file(&self, path: &Path) -> Result<Zeroizing<Vec<u8>>> {
         let f = Slice::whole(File::open(path)?)?;
         let mut r = ObjectReader::open_with(f, &self.master, DB_OBJECT_ID, Some(ObjectKind::Database), self.any_plain())?;
-        let mut out = Zeroizing::new(Vec::new());
-        r.read_to_end(&mut out)
-            .map_err(|e| Error::Corrupt(e.to_string()))?;
+        // Room for all of it at once: a buffer that grows leaves pieces of the library behind in memory.
+        let mut out = Zeroizing::new(Vec::with_capacity(r.len() as usize));
+        r.read_to_end(&mut out).map_err(damaged_or_unreadable)?;
         Ok(out)
+    }
+
+    /// Like `read_db_file`, waiting a moment for another program (a virus
+    /// scanner, a sync app) to let go of the file.
+    fn read_db_patiently(&self, path: &Path) -> Result<Zeroizing<Vec<u8>>> {
+        let mut tries = 0;
+        loop {
+            match self.read_db_file(path) {
+                Err(Error::Io(e)) if tries < 10 && held_elsewhere(&e) => {
+                    tries += 1;
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                r => return r,
+            }
+        }
     }
 
     /// Check that a database file (the main one or a backup) decrypts.
@@ -1540,15 +1865,103 @@ impl Vault {
     /// still decrypts is used instead, and its file name is returned so the
     /// app can tell the user.
     pub fn load_db(&self) -> Result<(Zeroizing<Vec<u8>>, Option<PathBuf>)> {
-        let main_err = match self.read_db_file(&self.root.join(DB_FILE)) {
-            Ok(b) => return Ok((b, None)),
+        self.load_db_with(Ok).map(|l| (l.value, l.backup))
+    }
+
+    /// Load the library: the newest copy that decrypts *and* passes `check`
+    /// (which opens it and looks whether it is sound inside). The library
+    /// file first, then its backups, newest first. A file another program
+    /// holds open is an error, not a reason to go back to an older copy.
+    pub fn load_db_with<T>(&self, check: impl Fn(Zeroizing<Vec<u8>>) -> std::result::Result<T, Refused>) -> Result<LoadedDb<T>> {
+        let main = self.root.join(DB_FILE);
+        let main_err = match self.read_db_patiently(&main) {
+            Ok(b) => match check(b) {
+                Ok(value) => return Ok(LoadedDb { value, backup: None, why: None }),
+                Err(Refused::Stop(e)) => return Err(e),
+                Err(Refused::Damaged(e)) => e,
+            },
+            Err(Error::Io(e)) if held_elsewhere(&e) => return Err(Error::Io(e)),
             Err(e) => e,
         };
         for b in self.db_backups()?.into_iter().rev() {
-            if let Ok(bytes) = self.read_db_file(&b) {
-                return Ok((bytes, Some(b)));
+            let Ok(bytes) = self.read_db_patiently(&b) else { continue };
+            match check(bytes) {
+                Ok(value) => {
+                    self.db_damaged.store(true, Ordering::SeqCst);
+                    return Ok(LoadedDb { value, backup: Some(b), why: Some(main_err.to_string()) });
+                }
+                Err(Refused::Stop(e)) => return Err(e),
+                Err(Refused::Damaged(_)) => {}
             }
         }
         Err(main_err)
+    }
+}
+
+/// `<name>.part`: a copy being made.
+fn tmp_part(path: &Path) -> PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(".part");
+    PathBuf::from(s)
+}
+
+/// The library backups in a vault folder, oldest first.
+fn list_backups(root: &Path) -> Result<Vec<PathBuf>> {
+    let mut v: Vec<PathBuf> = match fs::read_dir(root.join(BACKUP_DIR)) {
+        Ok(rd) => rd
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("meta-") && n.ends_with(".db.enc"))
+            })
+            .collect(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e.into()),
+    };
+    v.sort();
+    Ok(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backups_thin_out_with_age_and_what_is_kept_stays_kept() {
+        let hour = 3_600_000u64;
+        let start = 20_000 * DAY_MS;
+        let mut list: Vec<u64> = Vec::new();
+        // Two months of use: a copy every hour, 8 hours a day.
+        for day in 0..60 {
+            for h in 0..8 {
+                let now = start + day * DAY_MS + (9 + h) * hour;
+                list.push(now);
+                let gone = backups_to_drop(&list, now, BackupKeep::USUAL);
+                list = list.iter().enumerate().filter(|(i, _)| !gone.contains(i)).map(|(_, m)| *m).collect();
+                assert!(list.len() <= 3 + 7 + 4, "{} copies", list.len());
+            }
+        }
+        let now = start + 59 * DAY_MS + 16 * hour;
+        assert_eq!(&list[list.len() - 3..], &[now - 2 * hour, now - hour, now], "the newest three");
+        for back in 0..7 {
+            assert!(list.contains(&(start + (59 - back) * DAY_MS + 9 * hour)), "the first one {back} days ago");
+        }
+        // Something from each of the last four weeks.
+        for w in 0..4 {
+            assert!(list.iter().any(|m| m / (7 * DAY_MS) == now / (7 * DAY_MS) - w), "{w} weeks ago");
+        }
+        assert!(list.iter().all(|m| now - m < 35 * DAY_MS), "nothing older than about a month");
+    }
+
+    #[test]
+    fn a_few_copies_are_never_thinned_and_a_wrong_clock_drops_nothing_new() {
+        assert!(backups_to_drop(&[], 5, BackupKeep::USUAL).is_empty());
+        let now = 20_000 * DAY_MS;
+        assert!(backups_to_drop(&[now - 3, now - 2, now - 1], now, BackupKeep::USUAL).is_empty());
+        // Copies "from the future" (the clock was wrong): the newest ones still stay.
+        let future = [now + 400 * DAY_MS, now + 400 * DAY_MS + 1, now + 400 * DAY_MS + 2, now + 400 * DAY_MS + 3];
+        let gone = backups_to_drop(&future, now, BackupKeep::FEWEST);
+        assert!(!gone.contains(&2) && !gone.contains(&3));
     }
 }
