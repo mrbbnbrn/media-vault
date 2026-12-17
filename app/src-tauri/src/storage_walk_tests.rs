@@ -113,6 +113,8 @@ struct Walk {
     upgrades: bool,
     /// The library file while it waits to be kept (None: it doesn't, or somebody said to go on).
     waits: Option<Vec<u8>>,
+    /// How often that happened.
+    waited: usize,
     story: Vec<String>,
 }
 
@@ -137,6 +139,7 @@ impl Walk {
             blocked: false,
             upgrades,
             waits: None,
+            waited: 0,
             story: Vec::new(),
         }
     }
@@ -316,6 +319,7 @@ impl Walk {
         self.undo.clear();
         self.waits = s.waits_for_yes().then(|| std::fs::read(self.root.join("meta.db.enc")).unwrap());
         if self.waits.is_some() {
+            self.waited += 1;
             self.tell("  (the library from before the upgrade can't be kept)");
         }
         self.check();
@@ -715,11 +719,13 @@ fn a_backup_put_back_while_space_is_reclaimed() {
     }
 }
 
-/// Every seed is tried, and the ones that fail are told at the end.
-fn walk(seeds: std::ops::Range<u64>, steps: usize, upgrades: bool) {
+/// Every seed is tried, and the ones that fail are told at the end. Returns
+/// how often a library from before an upgrade couldn't be kept.
+fn walk(seeds: std::ops::Range<u64>, steps: usize, upgrades: bool) -> usize {
+    let mut waited = 0;
     let bad: Vec<u64> = seeds
         .filter(|&seed| {
-            let one = || {
+            let mut one = || {
                 let t = tempfile::tempdir().unwrap();
                 let mut w = Walk::new(t.path(), seed, upgrades);
                 for _ in 0..steps {
@@ -727,11 +733,13 @@ fn walk(seeds: std::ops::Range<u64>, steps: usize, upgrades: bool) {
                     w.check();
                 }
                 w.tidy_up();
+                waited += w.waited;
             };
-            std::panic::catch_unwind(one).is_err()
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut one)).is_err()
         })
         .collect();
     assert!(bad.is_empty(), "seeds {bad:?}");
+    waited
 }
 
 #[test]
@@ -751,10 +759,10 @@ fn whatever_happens_nothing_is_lost_3() {
 
 #[test]
 fn whatever_happens_around_an_upgrade_nothing_is_lost_1() {
-    walk(300..303, 250, true);
+    assert!(walk(300..303, 250, true) > 0);
 }
 
 #[test]
 fn whatever_happens_around_an_upgrade_nothing_is_lost_2() {
-    walk(400..403, 250, true);
+    assert!(walk(400..403, 250, true) > 0);
 }
