@@ -118,13 +118,21 @@ describe('videos: only what is drawn goes into the colour tiles', () => {
     expect(wrong).toEqual([]);
   });
 
-  it('the rest is plain grey', () => {
-    const grey = (t: Uint8Array) => {
-      let n = 0;
-      for (let i = 0; i < W * H; i++) if (t[i * 4] === 128 && t[i * 4 + 1] === 128 && t[i * 4 + 2] === 128) n++;
-      return n / (W * H);
-    };
-    expect(grey(flatPlate)).toBeGreaterThan(0.35); // the background the video itself shows
+  it('the rest is one plain colour, the average of what is drawn', () => {
+    // The corner is far from the subject; how much of the tile has exactly its colour.
+    const corner = [flatPlate[0], flatPlate[1], flatPlate[2]];
+    let plain = 0;
+    for (let i = 0; i < W * H; i++) if (corner.every((v, c) => flatPlate[i * 4 + c] === v)) plain++;
+    expect(plain / (W * H)).toBeGreaterThan(0.35); // the background the video itself shows
+    const needed = plateNeeded(parts.distance, mask.w, mask.h, W, H);
+    const sum = [0, 0, 0];
+    let n = 0;
+    for (let i = 0; i < W * H; i++) {
+      if (needed[i] < 0.5) continue;
+      n++;
+      for (let c = 0; c < 3; c++) sum[c] += plate[i * 4 + c];
+    }
+    for (let c = 0; c < 3; c++) expect(Math.abs(corner[c] - sum[c] / n)).toBeLessThanOrEqual(0.5);
     // Deep inside the subject (this one is too small for that at the tile's size, so twice as big).
     expect(Math.min(...foreNeeded(mask, 2 * N, 2 * N))).toBe(0);
   });

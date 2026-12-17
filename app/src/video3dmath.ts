@@ -321,17 +321,32 @@ export function foreNeeded(mask: SubjectMask, w: number, h: number): Float32Arra
 }
 
 /**
- * A colour layer (RGBA, its alpha kept) faded to plain grey where it's never drawn, so the encoder's bits go
- * where they are seen.
+ * A colour layer (RGBA, its alpha kept) faded to one plain colour where it's never drawn, so the encoder's bits
+ * go where they are seen. The colour is the average of what is drawn: should the encoder's noise ever let a
+ * little of it through, it can't be noticed (grey could).
  */
 export function onlyNeeded(rgba: Uint8Array, needed: Float32Array): Uint8Array {
+  let n = 0;
+  let r = 0;
+  let g = 0;
+  let b = 0;
+  for (let i = 0; i < needed.length; i++) {
+    if (needed[i] < 0.5) continue;
+    n++;
+    r += rgba[i * 4];
+    g += rgba[i * 4 + 1];
+    b += rgba[i * 4 + 2];
+  }
+  r = n ? Math.round(r / n) : 128;
+  g = n ? Math.round(g / n) : 128;
+  b = n ? Math.round(b / n) : 128;
   for (let i = 0; i < needed.length; i++) {
     const k = needed[i];
     if (k >= 1) continue;
     const o = i * 4;
-    rgba[o] = Math.round(128 + (rgba[o] - 128) * k);
-    rgba[o + 1] = Math.round(128 + (rgba[o + 1] - 128) * k);
-    rgba[o + 2] = Math.round(128 + (rgba[o + 2] - 128) * k);
+    rgba[o] = Math.round(r + (rgba[o] - r) * k);
+    rgba[o + 1] = Math.round(g + (rgba[o + 1] - g) * k);
+    rgba[o + 2] = Math.round(b + (rgba[o + 2] - b) * k);
   }
   return rgba;
 }

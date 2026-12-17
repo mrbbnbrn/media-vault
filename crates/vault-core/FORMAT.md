@@ -266,7 +266,7 @@ Decrypting `meta.db.enc` gives a normal SQLite 3 database file. Save it as
   subject's own layer of a still picture: a packed layer starting with "MVL1") and 'track' (the
   prepared 3D of a video or GIF, `media.kind` 'video' or 'gif': `model` is `<tag>.i` for its
   index, "MV3I" + JSON, or `<tag>.s<n>` for piece n, "MV3S" + a JSON header + encoded frames;
-  see the app's `trackformat.ts`; index `"v": 2` = the colour tiles are plain grey where they are
+  see the app's `trackformat.ts`; index `"v": 2` = the colour tiles hold one plain colour where they are
   never drawn). The v21 upgrade makes the table again with the wider CHECK and
   keeps every row.
 - `media.phash`, `media.sharpness`, `media.phash_state` — a picture fingerprint for finding

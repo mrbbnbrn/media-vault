@@ -207,8 +207,9 @@ tests, tsc. Rust compiled by CI only. Not tried in the real app yet. If it still
   which. While it runs the time left follows the real pace.
 - **Stepping aside:** between two model calls it waits while the window is used (at most 4 s per call) and as long
   as background work is paused.
-- **Colour tiles:** only what is drawn is in them (`plateNeeded`, `foreNeeded`, the rest is plain grey), so the bits go to the
+- **Colour tiles:** only what is drawn is in them (`plateNeeded`, `foreNeeded`, the rest is one plain colour, the
+  average of what is drawn), so the bits go to the
   hole and the rim. The index then says `"v": 2`; older builds treat such a video as not prepared instead of drawing
-  the grey. Tag and way stay `_v2`, so nothing has to be prepared again. Player: the inside of the subject comes from
+  the plain colour. Tag and way stay `_v2`, so nothing has to be prepared again. Player: the inside of the subject comes from
   the video's own frame (it was the 1024 px tile).
 - The Prepare window offers "Play it in 3D when it's ready" while 3D for GIFs and videos or the gentle motion is off.
