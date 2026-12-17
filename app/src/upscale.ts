@@ -56,4 +56,4 @@ export function saveModel(m: UpscaleModel) {
 }
 
 export const NO_PACK =
-  'The upscaler is a separate download: get MediaVault-upscaler-windows.zip from the Releases page and unzip it next to the app.';
+  'The upscaler is a separate download: get MediaVault-upscaler-windows.zip from the Releases page and pick it in Settings → About → Install an update (or unzip it next to the app).';

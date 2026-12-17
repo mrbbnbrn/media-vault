@@ -27,7 +27,7 @@ const KEEP = 48;
 const AHEAD_MAX = 3;
 
 export const NO_DEPTH_PACK =
-  '3D photos need a depth pack: get MediaVault-depth-windows.zip (Fast) or MediaVault-depth-da3-mono-large-windows.zip (Best) from the Releases page and unzip it next to the app.';
+  '3D photos need a depth pack: get MediaVault-depth-windows.zip (Fast) or MediaVault-depth-da3-mono-large-windows.zip (Best) from the Releases page and pick it in Settings → About → Install an update (or unzip it next to the app).';
 
 /** The download each known model comes in (for "not installed" hints). */
 export const DEPTH_ZIPS: Record<string, string> = {

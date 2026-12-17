@@ -13,7 +13,7 @@ import { saveAppConfig } from '../prefs';
 
 /** Where to get the faces pack (shown when it isn't installed). */
 export const NO_FACE_PACK =
-  'Face recognition needs the faces download: on the Releases page, open the newest “faces-…” release, get MediaVault-faces-windows.zip and unzip it next to the app (it adds MediaVault\\tools\\faces).';
+  'Face recognition needs the faces download: on the Releases page, open the newest “faces-…” release, get MediaVault-faces-windows.zip and pick it in Settings → About → Install an update (or unzip it next to the app).';
 
 /** Pictures are sent to the native model at most this big (it finds faces at 640, and lines them up from these pixels). */
 const NATIVE_SIDE = 1600;
