@@ -5,6 +5,7 @@
 import { errText } from '../text';
 import { useState } from 'react';
 import { api, type FaceReview, type Item, type PoorFace } from '../api';
+import { sayAboutFaces } from '../facesaid';
 import { poorReason } from '../poorfaces';
 import { personFolders, WhoIsIt } from './FaceBoxes';
 import { FaceCrop } from './People';
@@ -25,7 +26,7 @@ export function PoorFacesSection(props: {
   if (!list.length) return null;
   const hide = async (p: PoorFace) => {
     try {
-      await api.facesHide([p.faceId], true);
+      await sayAboutFaces([p.faceId], 'Hid a face (not important)', () => api.facesHide([p.faceId], true));
       props.onDone('Hidden: not important.');
     } catch (e) {
       props.onError(errText(e));

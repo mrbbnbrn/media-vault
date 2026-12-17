@@ -6,32 +6,39 @@
 // grids and pages when something is ready. The window's own loops only do
 // what it can't (videos, other picture formats).
 
-import { api, inTauri, onEvent, type AnalyseStatus } from '../api';
+import { api, inTauri, onEvent, type AnalyseStatus, type FaceScanDone } from '../api';
+import { tellBackendAgain } from '../bgpace';
+import { openSortAll, openUnreadable } from '../facesort';
 import { beginJob, endJob, updateJob } from '../jobs';
 import { thumbMade } from '../media';
-import { faceScanPaused, noteFaceProgress, onFaceScanPaused, stopFaceSearch } from './facescan';
+import { say, type MessageAction } from '../messages';
+import { faceScanAway, faceScanPaused, noteFaceProgress, noteFaceScan, noteFaceScanDone, onFaceScanPaused, scanFolderName } from './facescan';
+import { doneText, scanPlace, thumbsLeft } from './scanprogress';
 import { noteFingerprintProgress } from '../fingerprint';
 
 const JOB = 'analyse';
-let options = { facesPaused: false };
+const options = () => ({ facesPaused: faceScanPaused(), facesAway: faceScanAway() });
 let running = false;
 
-/** Settings changed (the face scan paused or resumed). */
-function setNativeOptions(o: Partial<typeof options>) {
-  options = { ...options, ...o };
-  if (running) api.analyseStart(options).catch(() => {});
-}
-
-/** The ring's wording for what is left (faces, else thumbnails and fingerprints). */
-function analyseLabel(st: Pick<AnalyseStatus, 'facesLeft'>): string {
-  return st.facesLeft > 0 ? 'Scanning faces' : 'Preparing thumbnails';
+/** A scan is done: the ring keeps the numbers; what you asked for is said, with what to do next. */
+function scanDone(d: FaceScanDone) {
+  noteFaceScanDone(d);
+  // One picture (the viewer's "Find faces again") is answered where it was asked.
+  if (!d.asked || (d.singleItems && d.items <= 1)) return;
+  const place = scanPlace(d, scanFolderName);
+  const folder = d.folders.length === 1 && !d.singleItems ? d.folders[0] : null;
+  const next: MessageAction[] = [];
+  if (d.failed) next.push({ label: "Show what couldn't be read", run: () => openUnreadable({ folder, label: folder != null ? place : 'all your pictures' }) });
+  if (d.faces && folder != null) next.push({ label: 'Sort into person folders…', run: () => openSortAll(true, { folder, label: place }) });
+  say(doneText(d, place), 'done', next);
 }
 
 /** Runs while a vault is open; stops itself when it locks. */
 export function startNativeAnalyser(): () => void {
   if (!inTauri || running) return () => {};
   running = true;
-  options = { facesPaused: faceScanPaused() };
+  // (The backend forgot how the window is used when the last vault locked.)
+  tellBackendAgain();
   let stopped = false;
   let active = false;
   let base = 0;
@@ -39,7 +46,6 @@ export function startNativeAnalyser(): () => void {
   let wake: (() => void) | null = null;
   // Batches of new thumbnails (a single id from older builds).
   const offThumb = onEvent<number | number[]>('analyse-thumb', (ids) => (Array.isArray(ids) ? ids : [ids]).forEach((id) => thumbMade(id)));
-  const offPause = onFaceScanPaused((p) => setNativeOptions({ facesPaused: p }));
   const sleep = (ms: number) =>
     new Promise<void>((r) => {
       const t = setTimeout(r, ms);
@@ -51,26 +57,23 @@ export function startNativeAnalyser(): () => void {
   const finish = () => {
     if (!active) return;
     active = false;
-    const n = (last?.done ?? base) - base;
-    endJob(JOB, { summary: `Analysis finished: ${n.toLocaleString()} ${n === 1 ? 'item' : 'items'}` });
+    endJob(JOB, { summary: 'Thumbnails prepared' });
   };
+  const made = (st: AnalyseStatus) => Math.max(st.thumbs, st.prints);
   /** Show where the pass is; false once it has stopped. */
   const show = (st: AnalyseStatus): boolean => {
+    noteFaceScan(st.scan);
     if (!st.running) return false;
     const prev = last;
     last = st;
-    if (st.left > 0) {
-      const label = analyseLabel(st);
+    const left = thumbsLeft(st);
+    if (left > 0) {
       if (!active) {
         active = true;
-        base = st.done;
-        beginJob({
-          id: JOB, label, unit: 'items', total: st.left, long: st.facesLeft > 0, quiet: st.facesLeft === 0,
-          cancel: st.facesLeft > 0 ? () => void stopFaceSearch() : undefined,
-          cancelLabel: st.facesLeft > 0 ? 'Stop face search' : 'Pause',
-        });
+        base = made(st);
+        beginJob({ id: JOB, label: 'Preparing thumbnails', unit: 'items', total: left, long: false, quiet: true });
       } else {
-        updateJob(JOB, { done: st.done - base, total: st.done - base + st.left, label });
+        updateJob(JOB, { done: made(st) - base, total: made(st) - base + left });
       }
     } else {
       finish();
@@ -82,14 +85,21 @@ export function startNativeAnalyser(): () => void {
     }
     return true;
   };
+  // Paused, carried on, or "only when I'm away" (the answer says how the scan is now).
+  const offPause = onFaceScanPaused(() => {
+    if (running) api.analyseStart(options()).then((st) => !stopped && show(st)).catch(() => {});
+  });
   // The pass tells after every round; asking is only in case an event was missed.
   const offStatus = onEvent<AnalyseStatus>('analyse-status', (st) => {
     if (stopped) return;
     if (!show(st)) wake?.();
   });
+  const offDone = onEvent<FaceScanDone>('faces-scan-done', (d) => {
+    if (!stopped) scanDone(d);
+  });
   (async () => {
     try {
-      await api.analyseStart(options);
+      await api.analyseStart(options());
     } catch {
       running = false;
       return;
@@ -101,7 +111,7 @@ export function startNativeAnalyser(): () => void {
       } catch {
         break; // locked
       }
-      if (!show(st)) break;
+      if (stopped || !show(st)) break;
       await sleep(30_000);
     }
     finish();
@@ -112,6 +122,7 @@ export function startNativeAnalyser(): () => void {
     running = false;
     offThumb.then((u) => u());
     offStatus.then((u) => u());
+    offDone.then((u) => u());
     offPause();
     wake?.();
     finish();

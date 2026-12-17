@@ -24,7 +24,8 @@ import { clipBox, cssFit, type Box } from '../flip';
 import { BlurBackdrop } from './BlurBackdrop';
 import { lookMenuItems, MediaLooks } from './MediaLooks';
 import { echoLook, lookArea, mirrorLook } from '../looks';
-import { kickFaceScanner } from '../ml/facescan';
+import { askFaceScan, kickFaceScanner } from '../ml/facescan';
+import { viewerIsOpen } from '../modelsrest';
 import { saveWay, turn, turnBox, turnedRect, turnedSize, turnedStyle, turnLabel, type Quarter } from '../rotation';
 import { RotateNote, saveRotation, savedText } from '../rotatesave';
 import { peekUndo, pushUndo, undoLast, type UndoEntry } from '../undo';
@@ -803,6 +804,8 @@ export function Player(props: PlayerProps) {
     reportPlaying(props.activityId, isPlaying);
     return () => reportPlaying(props.activityId, false);
   }, [isPlaying, props.activityId]);
+  // Big 3D models leave the graphics card a few seconds after the last viewer closed.
+  useEffect(() => viewerIsOpen(), []);
   // A video playing: background work goes slower meanwhile (bgpace.ts).
   const videoOn = !!item && !halted && item.kind === 'video';
   useEffect(() => {
@@ -1027,28 +1030,37 @@ export function Player(props: PlayerProps) {
       if (reset) {
         await api.facesReset([id]);
         setFaces([]);
-      } else await api.facesQueue({ ids: [id], again: true });
-      kickFaceScanner();
+      }
+      // (A pause that was on is over: you asked for this one.)
+      await askFaceScan({ ids: [id], again: true }, '', true);
     } catch (e) {
       setFlash(`Couldn't look for faces: ${errText(e)}`);
       return;
     }
     setFlash(reset ? `Faces forgotten · looking again in this ${what}…` : `Looking for faces in this ${what}…`);
-    for (let i = 0; i < 10; i++) {
+    for (let i = 0; i < 60; i++) {
       await new Promise((r) => setTimeout(r, 1500));
       if (token !== scanToken.current) return; // moved on to another item
-      const list = await api.facesOf(id, hiddenFaces).catch(() => [] as FaceBox[]);
+      // Nothing is said about faces until this one has really been scanned.
+      const waiting = await api.facesWaiting([id]).catch(() => [id]);
       if (token !== scanToken.current) return;
-      if (visibleFaces(list, poorFaces).length) {
-        const n = visibleFaces(list, poorFaces).length;
-        setFaces(list);
+      if (waiting.length) {
+        if (i % 8 === 7) setFlash(`Still waiting to look for faces in this ${what}…`);
+        continue;
+      }
+      const list = await api.facesOf(id, hiddenFaces).catch(() => [] as FaceBox[]);
+      const unread = await api.facesSplit([id]).then((s) => !!s.failed?.length).catch(() => false);
+      if (token !== scanToken.current) return;
+      setFaces(list);
+      const n = visibleFaces(list, poorFaces).length;
+      if (n) {
         setFaceFlash(true);
         setFaceReload((k) => k + 1);
-        setFlash(n === 1 ? 'Found 1 face' : `Found ${n} faces`);
-        return;
       }
+      setFlash(n ? (n === 1 ? 'Found 1 face' : `Found ${n} faces`) : unread ? `This ${what} couldn't be read to look for faces` : `No faces found in this ${what}`);
+      return;
     }
-    if (token === scanToken.current) setFlash(`No faces found in this ${what}`);
+    if (token === scanToken.current) setFlash(`The face scan hasn't come to this ${what} yet. Its faces show once it has.`);
   };
   const shownFaces = showFaces ? visibleFaces(facesAt(faces, isVideo, time.at), poorFaces).map((f) => turnBox(f, rot)) : [];
   const toggleHiddenFaces = () => {

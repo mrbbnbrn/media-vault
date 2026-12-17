@@ -2,11 +2,22 @@
 // where it runs, and the one-time rescan when the pack arrives.
 
 import { useEffect, useState } from 'react';
-import { api, type FaceEngineStatus, type ScanStatus } from '../api';
-import { checkFaceEngine, kickFaceScanner, NO_FACE_PACK } from '../ml/facescan';
+import { api, type FaceEngineCheck, type FaceEngineStatus, type ScanStatus } from '../api';
+import { NO_FACE_PACK, tryFacesAgain } from '../ml/facescan';
+import { errText } from '../text';
+import { ScanLine } from './ScanLine';
 import './people.css';
 
 export { NO_FACE_PACK };
+
+/** What "Test" found, in words. */
+export function checkText(c: FaceEngineCheck): string {
+  const ms = (x: number) => `${Math.max(1, Math.round(x)).toLocaleString()} ms`;
+  const card = c.gpuMs != null ? `${ms(c.gpuMs)} on the graphics card`
+    : c.gpuRunError ? `the graphics card refused it (${c.gpuRunError})`
+      : c.gpuLoadError ? `the graphics card can't load the models (${c.gpuLoadError})` : 'no graphics card that can be used';
+  return `A picture with three faces: ${ms(c.cpuMs)} on the processor, ${card}.`;
+}
 
 export function FaceSection() {
   const [faces, setFaces] = useState<ScanStatus | null>(null);
@@ -19,8 +30,19 @@ export function FaceSection() {
   useEffect(load, []);
   const again = async () => {
     setChecking(true);
-    await checkFaceEngine();
-    kickFaceScanner();
+    await tryFacesAgain();
+    load();
+    setChecking(false);
+  };
+  const [tested, setTested] = useState<FaceEngineCheck | string | null>(null);
+  const test = async () => {
+    setChecking(true);
+    setTested(null);
+    try {
+      setTested(await api.facesEngineCheck());
+    } catch (e) {
+      setTested(errText(e));
+    }
     load();
     setChecking(false);
   };
@@ -44,6 +66,7 @@ export function FaceSection() {
           {faces && <div className="stat"><span className="faint" style={{ fontSize: 12 }}>Waiting</span><b>{faces.queued.toLocaleString()}</b></div>}
         </div>
       )}
+      <ScanLine />
       {engine && engine.upgradeLeft > 0 && (
         <div className="info people-upgrade">
           <span>Scanning again with the new model: {engine.upgraded.toLocaleString()} of {total.toLocaleString()}. Your answers are kept.</span>
@@ -51,9 +74,16 @@ export function FaceSection() {
         </div>
       )}
       {native && (native.available ? (
-        <div className="info">
+        <div className="info row-between" style={{ gap: 12 }}>
+          <span>
           Faces pack found{native.sharedRuntime ? ' (using ONNX Runtime from another download)' : ''}. InsightFace buffalo_l is for
           personal use only (its licence doesn't allow commercial use).
+          {native.cardProblem && <><br />The graphics card couldn't take the face models ({native.cardProblem}), so the processor does it. The card is tried again by itself.</>}
+          {tested && <><br />{typeof tested === 'string' ? `The test failed: ${tested}` : checkText(tested)}</>}
+          </span>
+          <button type="button" className="btn btn-sm" disabled={checking} title="Runs both face models on a made-up picture with three faces, on the processor and on the graphics card (a few seconds)" onClick={test}>
+            {checking ? 'Testing…' : 'Test'}
+          </button>
         </div>
       ) : (
         <div className="notice row-between" style={{ gap: 12 }}>

@@ -14,7 +14,7 @@ import { lockListeners, mockListeners, mockUpscaleListeners } from './mockbus';
 let mockLoad: Promise<typeof import('./apimock')> | null = null;
 const demo = () => (mockLoad ??= import('./apimock'));
 import type {
-  AppConfig, VaultEntry, SessionInfo, LoginInfo, ExportRequest, ShareRequest, EngineInfo, ScanRequest, ScanStatus, FaceIn, FaceBox, PersonFace, FaceMeasure, FaceEngineStatus, FaceReview, ReviewRequest, OwnerProposal, SortOffers, AnalyseStatus, AnalyseReport, AppState, Kind, Item, FolderCard, FolderBanner, FolderView, ItemFilter, Extracted, TrashView, Stats, Bookmark, TagCount, Named, DropSummary, LocalSet, StorageInfo, CacheInfo, DataInfo, LibraryBackup, StorageTask, LockReason, TransferStatus,
+  AppConfig, VaultEntry, SessionInfo, LoginInfo, ExportRequest, ShareRequest, EngineInfo, ScanRequest, ScanStatus, FaceIn, FaceBox, PersonFace, FaceMeasure, FaceEngineStatus, FaceEngineCheck, FaceReview, FaceWas, PeopleMerge, ReviewRequest, OwnerProposal, SortOffers, AnalyseStatus, AnalyseReport, AppState, Kind, Item, FolderCard, FolderBanner, FolderView, ItemFilter, Extracted, TrashView, Stats, Bookmark, TagCount, Named, DropSummary, LocalSet, StorageInfo, CacheInfo, DataInfo, LibraryBackup, StorageTask, LockReason, TransferStatus,
 } from './apitypes';
 
 let lastLogin: LoginInfo | null = null;
@@ -32,12 +32,16 @@ export function takeLogin(): LoginInfo | null {
 /** Kinds of named settings: player presets, saved multi-screen layouts, free-form layouts from the layout editor. */
 export type NamedKind = 'preset' | 'layout' | 'freeLayout';
 
-/** One 3D model's room on the graphics card (MB). */
+/** One 3D model's room on the graphics card (MB) and its usual time per picture here (ms; null = not measured yet). */
 export interface ModelFit {
   model: string;
+  /** The most it takes while it runs (0 = not measured yet), and what it keeps between runs. */
   needMb: number;
+  heldMb?: number;
   cardMb: number;
   fits: boolean;
+  ms?: number | null;
+  cpuMs?: number | null;
 }
 
 export const inTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -49,9 +53,15 @@ export const api = {
   diagNote: (text: string): Promise<void> => (inTauri ? call<void>('diag_note', { text }).catch(() => {}) : Promise.resolve()),
   /** How much of the graphics card each 3D model took when it ran on this PC (gpuroom.rs). Preview: Best outlines too big. */
   modelsFit: (): Promise<ModelFit[]> =>
-    inTauri ? call<ModelFit[]>('models_fit') : Promise.resolve([{ model: 'birefnet', needMb: 10650, cardMb: 6860, fits: false }, { model: 'da3-mono-large', needMb: 2460, cardMb: 6860, fits: true }]),
-  /** The user is using the window (or a video plays): the backend's background loops wait between items (bgpace.ts). */
-  setUserBusy: (busy: boolean, video: boolean) => call<void>('set_user_busy', { busy, video }),
+    inTauri ? call<ModelFit[]>('models_fit') : Promise.resolve([
+      { model: 'birefnet', needMb: 10650, heldMb: 900, cardMb: 6860, fits: false, ms: null, cpuMs: 8200 },
+      { model: 'birefnet-fp16', needMb: 5300, heldMb: 480, cardMb: 6860, fits: true, ms: 410, cpuMs: null },
+      { model: 'da3-mono-large', needMb: 2460, heldMb: 1400, cardMb: 6860, fits: true, ms: 190, cpuMs: 5200 },
+    ]),
+  /** The viewer closed (`rest`) or opened: models that keep much of the card are freed a few seconds after it closed (gpuroom.rs). */
+  modelsRest: (rest: boolean): Promise<void> => call<void>('models_rest', { rest }),
+  /** How the window is used now: the backend's background loops wait or go slower (bgpace.ts, userbusy.rs). */
+  setUserBusy: (u: { busy: boolean; video: boolean; paused: boolean; showing: boolean }) => call<void>('set_user_busy', u),
   /** The vault list comes without sizes the first time (adding them up takes a while): they come here. */
   getState: () => call<AppState>('get_state'),
   vaultSizes: () => call<{ path: string; sizeBytes: number | null }[]>('vault_sizes'),
@@ -281,6 +291,10 @@ export const api = {
   facesNeeded: (limit: number) => call<{ id: number; kind: Kind; durationMs: number | null }[]>('faces_needed', { limit }),
   /** model 1 = InsightFace (512 numbers; the faces pack). */
   facesSave: (media: number, faces: FaceIn[], model = 1) => call<number>('faces_save', { media, faces, model }),
+  /** Which of these still wait to be scanned. */
+  facesWaiting: (ids: number[]) => call<number[]>('faces_waiting', { ids }),
+  /** Items the scan couldn't read (one folder with its subfolders, or everywhere). */
+  facesUnreadable: (folder: number | null = null) => call<number[]>('faces_unreadable', { folder }),
   facesFailed: (media: number, model = 1) => call<void>('faces_failed', { media, model }),
   facesStatus: () => call<ScanStatus>('faces_status'),
   /** How many items the window's face scan still has (what facesNeeded would list, counted). */
@@ -289,6 +303,8 @@ export const api = {
   /** Names sure faces automatically; returns how many changed. */
   facesAuto: () => call<number>('faces_auto'),
   facesEngine: () => call<FaceEngineStatus>('faces_engine'),
+  /** Both face models on the processor and the graphics card, with times (a few seconds). */
+  facesEngineCheck: () => call<FaceEngineCheck>('faces_engine_check'),
   /** Scan everything again with the new model (once). */
   facesUpgrade: () => call<number>('faces_upgrade'),
   /** Faces in one picture (RGBA), found natively; throws when the faces pack isn't there. */
@@ -297,12 +313,19 @@ export const api = {
   facesPoints: (request: { width: number; height: number }, rgba: Uint8Array) => facesPoints(request, rgba),
   // a person's faces cut out (facecrops.rs)
   faceCropsList: (person: number) => call<PersonFace[]>('face_crops_list', { person }),
-  /** Measures faces (remembered for the session); progress comes as "face-measure-progress" { job, done, total }. */
+  /** Measures faces (remembered for the session); progress comes as "face-measure-progress" { job, done, total, measured }. */
   faceCropsMeasure: (job: string, ids: number[]) => call<FaceMeasure[]>('face_crops_measure', { job, ids }),
   faceCropsStop: (job: string) => call<void>('face_crops_stop', { job }),
   facesFindOwner: (person: number) => call<OwnerProposal | null>('faces_find_owner', { person }),
   facesHide: (faceIds: number[], hidden: boolean) => call<number>('faces_hide', { faceIds, hidden }),
-  facesMergePeople: (keep: number, other: number) => call<number>('faces_merge_people', { keep, other }),
+  /** Joins two people; the answer undoes it (`facesPartPeople`). */
+  facesMergePeople: (keep: number, other: number) => call<PeopleMerge>('faces_merge_people', { keep, other }),
+  facesPartPeople: (merged: PeopleMerge) => call<void>('faces_part_people', { merged }),
+  /** What is said about these faces now, and putting it back (undo of naming, rejecting, hiding). */
+  facesSaid: (faceIds: number[]) => call<FaceWas[]>('faces_said', { faceIds }),
+  facesPutBack: (was: FaceWas[]) => call<number>('faces_put_back', { was }),
+  /** How many photos elsewhere are named after these folders (they lose the name when the folders are deleted for good). */
+  facesNamedElsewhere: (folders: number[]) => call<number>('faces_named_elsewhere', { folders }),
   facesNotSame: (a: number, b: number) => call<void>('faces_not_same', { a, b }),
   /** After an import (seconds): queues the new pictures for scanning; returns them. */
   facesAfterImport: (since: number) => call<number[]>('faces_after_import', { since }),
@@ -339,7 +362,7 @@ export const api = {
   facesUnsure: (person: number) => call<Item[]>('faces_unsure', { person }),
 
   // the native analysis pass: thumbnails, fingerprints and faces from one decode
-  analyseStart: (options: { facesPaused: boolean }) => call<AnalyseStatus>('analyse_start', { options }),
+  analyseStart: (options: { facesPaused: boolean; facesAway: boolean }) => call<AnalyseStatus>('analyse_start', { options }),
   analyseStatus: () => call<AnalyseStatus>('analyse_status'),
   analyseKick: () => call<void>('analyse_kick'),
   /** Remake one thumbnail natively; false when the window has to. */
@@ -798,7 +821,17 @@ export const winshell = {
 
 // ---- organising -------------------------------------------------------------------------
 export interface CopyLinks { items: [number, number | null][] }
-export interface Merged { items: [number, number | null][]; folders: [number, number | null][]; emptied: number[]; trashed: number[] }
+export interface Merged {
+  items: [number, number | null][];
+  folders: [number, number | null][];
+  emptied: number[];
+  trashed: number[];
+  /** Person folders that were joined, and those left (empty) because the target isn't one person. */
+  people?: PeopleMerge[];
+  keptPeople?: number[];
+  itemTags?: [number, number][];
+  folderTags?: [number, number][];
+}
 export interface TagInfo { name: string; color: string | null; items: number; folders: number }
 export interface TagUse { name: string; color: string | null; items: number[]; folders: number[] }
 
@@ -849,6 +882,8 @@ export interface UpscalerInfo {
   /** 'gpu' or 'cpu' (a guess until it has run once: see deviceKnown). */
   device: 'gpu' | 'cpu' | null;
   deviceKnown: boolean;
+  /** Why the graphics card isn't used (it refused; it is tried again later). */
+  cardProblem?: string | null;
 }
 
 export interface UpscaleRequest {
@@ -878,6 +913,8 @@ export interface UpscaleDone {
   factor: number;
   faces: number;
   device: 'gpu' | 'cpu' | null;
+  /** It ran on the processor because the graphics card refused: why. */
+  cardProblem?: string | null;
   cancelled: boolean;
   error: string | null;
 }
@@ -940,6 +977,8 @@ export interface DepthInfo {
   /** The model in use: the chosen one, or the best installed when that isn't there. */
   model?: string | null;
   modelName?: string | null;
+  /** The name its saved maps are kept under (a half-precision model shares them with the full one). */
+  savedAs?: string | null;
   /** Pictures are sent at this size (square). */
   inputSide?: number;
   /** The detail actually used ('standard' for fixed-size models). */
@@ -968,6 +1007,8 @@ export interface DepthModel {
   dynamic: boolean;
   /** The download it comes in. */
   zip?: string | null;
+  /** Half precision: only for a graphics card. */
+  gpuOnly?: boolean;
   standardSide?: number;
   highSide?: number;
   licence?: string | null;
@@ -1088,6 +1129,8 @@ export interface SubjectInfo {
   /** The model in use: the chosen one, or the best installed when that isn't there. */
   model?: string | null;
   modelName?: string | null;
+  /** The name its saved outlines are kept under (a half-precision model shares them with the full one). */
+  savedAs?: string | null;
   /** Pictures are sent at this size (square). */
   inputSide?: number;
 }
@@ -1104,6 +1147,8 @@ export interface SubjectModel {
   zip?: string | null;
   inputSide?: number;
   licence?: string | null;
+  /** Half precision: only for a graphics card. */
+  gpuOnly?: boolean;
 }
 
 export interface SubjectBenchmark {
@@ -1268,6 +1313,8 @@ export interface FaceSplit {
   onlyPoor: number[];
   /** Not scanned for faces yet (never counted as faceless). */
   unscanned: number[];
+  /** Couldn't be read (nothing to wait for; never counted as faceless). */
+  failed?: number[];
 }
 
 export interface DerivedStats {

@@ -2,10 +2,12 @@
 // (facesort.ts). Move them, or make free copies (no extra space), or not.
 
 import { errText } from '../text';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, thumbUrl, type Item } from '../api';
-import { dismissOffer, openSortAll, useSortAllOpen, useSortOffers, useSortScope, watchImports, type Offer, type SortScope } from '../facesort';
-import { kickFaceScanner, onFaceProgress } from '../ml/facescan';
+import { dismissOffer, openSortAll, openUnreadable, useSortAllOpen, useSortOffers, useSortScope, useUnreadable, watchImports, type Offer, type SortScope } from '../facesort';
+import { askFaceScan, faceScan, onFaceScanDone, useFaceScan } from '../ml/facescan';
+import { FaceUnreadableDialog } from './FaceUnreadable';
+import { ScanLine } from './ScanLine';
 import { Modal } from './Dialogs';
 import { plural } from '../undo';
 import { CloseIcon, FaceIcon } from './Icons';
@@ -24,8 +26,14 @@ export function FaceSortOffer(props: {
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const o = offers[0];
-  const dialog = sortAll && <SortAllDialog key={scope ? `${scope.folder ?? ''}:${scope.ids?.join(',') ?? ''}` : 'all'} scope={scope} did={props.did} onChanged={props.onChanged} onClose={() => openSortAll(false)} />;
-  if (!o) return dialog || null;
+  const unreadable = useUnreadable();
+  const dialog = (
+    <>
+      {sortAll && <SortAllDialog key={scope ? `${scope.folder ?? ''}:${scope.ids?.join(',') ?? ''}` : 'all'} scope={scope} did={props.did} onChanged={props.onChanged} onClose={() => openSortAll(false)} />}
+      {unreadable && <FaceUnreadableDialog scope={unreadable} />}
+    </>
+  );
+  if (!o) return dialog;
   const ids = o.items.map((i) => i.id);
   const n = ids.length;
   const run = async (how: 'move' | 'copy') => {
@@ -92,60 +100,78 @@ async function placeInFolder(items: Item[], folder: number, name: string, how: '
  *  unless you say so. */
 export function SortAllDialog(props: { scope?: SortScope | null; did: (label: string, undo: () => Promise<unknown>) => void; onChanged: () => void; onClose: () => void }) {
   const scope = props.scope ?? null;
-  const [notScanned, setNotScanned] = useState({ waiting: 0, unscanned: 0 });
+  const [notScanned, setNotScanned] = useState({ waiting: 0, unscanned: 0, failed: 0, people: 1 });
   const [list, setList] = useState<Offer[] | null>(null);
   const [skipped, setSkipped] = useState<Set<number>>(() => new Set());
   const [unticked, setUnticked] = useState<Set<number>>(() => new Set());
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [done, setDone] = useState(0);
-  const load = useCallback(async () => {
-    try {
-      const r = await api.facesSortAll(scope ? { ids: scope.ids, folder: scope.folder } : undefined);
-      setList(r?.offers ?? []);
-      setNotScanned({ waiting: r?.waiting ?? 0, unscanned: r?.unscanned ?? 0 });
-    } catch (e) {
-      setErr(errText(e));
-      setList([]);
-    }
+  // Scanned since the list was made (the list only changes when you say so, or when the scan is done).
+  const scan = useFaceScan();
+  const doneThen = useRef(0);
+  const more = Math.max(0, (scan?.done ?? 0) - doneThen.current);
+  const [loading, setLoading] = useState(false);
+  const asking = useRef<Promise<void> | null>(null);
+  const load = useCallback((): Promise<void> => {
+    // One at a time: a second wish while one runs waits for that answer.
+    asking.current ??= (async () => {
+      setLoading(true);
+      const done = faceScan()?.done ?? 0;
+      try {
+        const r = await api.facesSortAll(scope ? { ids: scope.ids, folder: scope.folder } : undefined);
+        doneThen.current = done;
+        setList(r?.offers ?? []);
+        setNotScanned({ waiting: r?.waiting ?? 0, unscanned: r?.unscanned ?? 0, failed: r?.failed ?? 0, people: r?.people ?? 1 });
+      } catch (e) {
+        setErr(errText(e));
+        setList((l) => l ?? []);
+      } finally {
+        asking.current = null;
+        setLoading(false);
+      }
+    })();
+    return asking.current;
   }, [scope]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
-    load();
+    void load();
   }, [load]);
-  // While some of them are still being scanned: look again as the scan moves on.
-  useEffect(() => {
-    if (!scope || notScanned.waiting === 0) return;
-    let t: ReturnType<typeof setTimeout> | null = null;
-    const off = onFaceProgress(() => {
-      if (t) return;
-      t = setTimeout(() => {
-        t = null;
-        calmly('face-sort', () => void load());
-      }, 1500);
-    });
-    return () => {
-      off();
-      if (t) clearTimeout(t);
-    };
-  }, [scope, notScanned.waiting, load]);
+  // The scan is done: everything is known now, once you pause.
+  useEffect(() => onFaceScanDone(() => calmly('face-sort', () => {
+    doneThen.current = 0;
+    void load();
+  })), [load]);
   const scanFirst = async () => {
     if (!scope) return;
     try {
-      await api.facesQueue(scope.folder != null ? { folder: scope.folder } : { ids: scope.ids ?? [] });
-      kickFaceScanner();
+      await askFaceScan(scope.folder != null ? { folder: scope.folder } : { ids: scope.ids ?? [] }, scope.label);
       await load();
     } catch (e) {
       setErr(errText(e));
     }
   };
-  const scanLine = scope && (notScanned.waiting > 0 || notScanned.unscanned > 0) && (
-    <p className="faint" style={{ margin: 0, fontSize: 12 }}>
-      {notScanned.waiting > 0 && <>{plural(notScanned.waiting, 'item is', 'items are')} still being scanned for faces (this updates by itself). </>}
-      {notScanned.unscanned > 0 && <>
-        {plural(notScanned.unscanned, "item hasn't", "items haven't")} been scanned for faces yet.{' '}
-        <button type="button" className="link" onClick={scanFirst}>Scan {notScanned.unscanned === 1 ? 'it' : 'them'} now</button>
-      </>}
-    </p>
+  const scanLine = (
+    <>
+      <ScanLine />
+      {(notScanned.waiting > 0 || (scope && (notScanned.unscanned > 0 || notScanned.failed > 0))) && (
+        <p className="faint" style={{ margin: 0, fontSize: 12 }}>
+          {notScanned.waiting > 0 && <>
+            {scope ? `${plural(notScanned.waiting, 'item is', 'items are')} still being scanned for faces.` : 'Faces are still being looked for.'}{' '}
+            {more > 0
+              ? <button type="button" className="link" disabled={loading} onClick={() => void load()}>{loading ? 'Looking…' : `Refresh (${more.toLocaleString()} more scanned)`}</button>
+              : 'The list is made again when the scan is done.'}{' '}
+          </>}
+          {scope && notScanned.unscanned > 0 && <>
+            {plural(notScanned.unscanned, "item hasn't", "items haven't")} been scanned for faces yet.{' '}
+            <button type="button" className="link" onClick={scanFirst}>Scan {notScanned.unscanned === 1 ? 'it' : 'them'} now</button>{' '}
+          </>}
+          {scope && notScanned.failed > 0 && <>
+            {notScanned.failed.toLocaleString()} couldn't be read.{' '}
+            <button type="button" className="link" onClick={() => openUnreadable({ folder: scope.folder ?? null, ids: scope.ids, label: scope.label })}>Show</button>
+          </>}
+        </p>
+      )}
+    </>
   );
   const left = (list ?? []).filter((o) => !skipped.has(o.folder));
   const o = left[0];
@@ -180,7 +206,7 @@ export function SortAllDialog(props: { scope?: SortScope | null; did: (label: st
       {list !== null && !o && (
         <>
           <p className="muted" style={{ margin: 0 }}>
-            {total === 0 ? (scope ? 'Nobody recognised in these is outside their folder.' : 'Everyone recognised is already in their folder.') : done ? `Done: ${plural(done, 'person', 'people')} sorted.` : 'Nothing left to sort.'}
+            {total === 0 && notScanned.people === 0 ? 'Nobody has been named yet, so there is nobody to sort by. Open People, say who someone is once, and their photos are found here.' : total === 0 ? (scope ? 'Nobody recognised in these is outside their folder.' : 'Everyone recognised is already in their folder.') : done ? `Done: ${plural(done, 'person', 'people')} sorted.` : 'Nothing left to sort.'}
           </p>
           <div className="row" style={{ justifyContent: 'flex-end' }}>
             <button type="button" className="btn btn-primary" onClick={props.onClose}>Close</button>
