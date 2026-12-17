@@ -268,6 +268,8 @@ export interface VaultEntry {
   encrypted?: boolean;
   /** Its vault.json is lost. With status 'ready' a copy on this PC can put it back (unlocking does). */
   keyLost?: boolean;
+  /** The second copy of a vault: opened only to be a vault of its own from then on. */
+  secondCopy?: boolean;
 }
 
 /** Saving the open library doesn't work at the moment. */
@@ -1099,6 +1101,72 @@ export interface LibraryBackup {
   /** When it was made (ms since 1970). */
   atMs: number;
   bytes: number;
+}
+
+/** When the second copy is brought up to date by itself ('off': only with the button). */
+export type SecondWhen = 'off' | 'unlock' | 'day' | 'week';
+
+/** The second copy of the vault (second.rs). */
+export interface SecondCopy {
+  path: string;
+  /** Its drive is connected. */
+  here: boolean;
+  when: SecondWhen;
+  /** Remind after so many days without an update (0: never). */
+  remindDays: number;
+  /** The last whole update (ms since 1970). None: the first copy isn't finished. */
+  updatedAt: number | null;
+  items: number;
+  bytes: number;
+  checkedAt: number | null;
+  /** What the last check said, and whether all was well. */
+  check: string;
+  checkOk: boolean;
+  /** The password or the recovery words changed since the last update: the old ones open the copy. */
+  oldPassword: boolean;
+  /** Originals damaged in the vault that are good in the copy. */
+  repairable: number;
+  lost: number;
+  /** A question to answer before the next update. */
+  ask: { text: string; yes: string } | null;
+  /** Why the last update by itself didn't work. */
+  trouble: string | null;
+}
+
+export interface SecondRunning {
+  what: 'update' | 'check' | 'repair';
+  byHand: boolean;
+  /** Bytes (for a repair: files). */
+  done: number;
+  total: number;
+}
+
+export interface SecondStatus {
+  /** Why this vault can't have a second copy. */
+  notPossible: string | null;
+  copy: SecondCopy | null;
+  running: SecondRunning | null;
+}
+
+/** What a second copy in a chosen folder would be like. */
+export interface SecondOffer {
+  path: string;
+  /** It is there already: only what is new gets copied. */
+  again: boolean;
+  bytes: number;
+  free: number | null;
+  seconds: number | null;
+  refused: string | null;
+  warning: string | null;
+}
+
+/** A job of the second copy ended, or there is something to say about it. */
+export interface SecondDone {
+  text: string | null;
+  error: boolean;
+  button: 'update' | 'repair' | 'open' | null;
+  /** Items that are good in the vault again. */
+  repaired: number[];
 }
 
 export type StorageTask = 'convert' | 'reclaim' | 'deleteThumbs' | 'deletePreviews' | 'recover' | 'missingToTrash';

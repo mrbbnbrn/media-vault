@@ -11,12 +11,13 @@ export const NO_PASSWORD_WARNING = 'Anyone who has the vault folder can open it 
  * by itself (when the app starts, after locking) never opens it.
  */
 export function pickAction(v: VaultEntry | undefined): 'open' | 'select' {
-  return v?.status === 'ready' && v.passwordless ? 'open' : 'select';
+  return v?.status === 'ready' && v.passwordless && !v.secondCopy ? 'open' : 'select';
 }
 
 /** What the vault list shows beside a vault: a lock, a "No password" label, or nothing (not available). */
-export function vaultBadge(v: VaultEntry): 'lock' | 'noPassword' | 'notEncrypted' | null {
+export function vaultBadge(v: VaultEntry): 'lock' | 'noPassword' | 'notEncrypted' | 'secondCopy' | null {
   if (v.status !== 'ready') return null;
+  if (v.secondCopy) return 'secondCopy';
   if (v.encrypted === false) return 'notEncrypted';
   return v.passwordless ? 'noPassword' : 'lock';
 }

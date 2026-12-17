@@ -421,6 +421,8 @@ impl ObjectHeader {
 pub struct ObjectReader<R: Read + Seek> {
     inner: R,
     header: ObjectHeader,
+    /// The header's bytes as they are stored (for [`ObjectReader::copy_sealed`]).
+    stored: [u8; HEADER_LEN as usize],
     data_key: Key,
     prefix: [u8; PREFIX_LEN],
     aad: Vec<u8>,
@@ -498,6 +500,7 @@ impl<R: Read + Seek> ObjectReader<R> {
                 plain,
                 base: HEADER_LEN,
             },
+            stored: h,
             data_key,
             aad: chunk_aad(&fixed, &prefix, &id),
             prefix,
@@ -515,6 +518,7 @@ impl<R: Read + Seek> ObjectReader<R> {
         Self {
             inner,
             header: ObjectHeader { kind, chunk_log2: DEFAULT_CHUNK_LOG2, plaintext_len: len, plain: true, base: 0 },
+            stored: [0; HEADER_LEN as usize],
             data_key: crypto::random_key(), // never used
             prefix: [0; PREFIX_LEN],
             aad: Vec::new(),
@@ -570,10 +574,9 @@ impl<R: Read + Seek> ObjectReader<R> {
             ));
         }
         let count = count.clamp(1, n - first);
-        let len = self.header.plaintext_len;
-        let plain = |i: u64| (len.min((i + 1) * cs) - (i * cs).min(len)) as usize;
-        let tag = self.header.tag_len();
         if self.header.plain {
+            let len = self.header.plaintext_len;
+            let plain = |i: u64| (len.min((i + 1) * cs) - (i * cs).min(len)) as usize;
             // Not encrypted: the bytes as they are, cut into chunks.
             self.inner.seek(SeekFrom::Start(self.header.base + first * cs))?;
             let mut out = Vec::with_capacity(count as usize);
@@ -590,10 +593,21 @@ impl<R: Read + Seek> ObjectReader<R> {
             }
             return Ok(out);
         }
-        let sizes: Vec<usize> = (first..first + count).map(|i| plain(i) + tag as usize).collect();
-        let mut ct = vec![0u8; sizes.iter().sum()];
+        let ct = self.sealed_run(first, count)?;
+        self.open_run(first, count, &ct)
+    }
+
+    /// The length of chunk `i` as it is stored (with its seal).
+    fn stored_len(&self, i: u64) -> usize {
+        let (cs, len) = (self.header.chunk_size(), self.header.plaintext_len);
+        (len.min((i + 1) * cs) - (i * cs).min(len) + self.header.tag_len()) as usize
+    }
+
+    /// Chunks `first..first + count` as they are stored, in one read.
+    fn sealed_run(&mut self, first: u64, count: u64) -> io::Result<Vec<u8>> {
+        let mut ct = vec![0u8; (first..first + count).map(|i| self.stored_len(i)).sum()];
         self.inner
-            .seek(SeekFrom::Start(self.header.base + first * (cs + tag)))?;
+            .seek(SeekFrom::Start(self.header.base + first * (self.header.chunk_size() + self.header.tag_len())))?;
         self.inner.read_exact(&mut ct).map_err(|e| {
             if e.kind() == io::ErrorKind::UnexpectedEof {
                 io::Error::new(io::ErrorKind::InvalidData, "encrypted file is truncated")
@@ -601,6 +615,13 @@ impl<R: Read + Seek> ObjectReader<R> {
                 e
             }
         })?;
+        Ok(ct)
+    }
+
+    /// Authenticate and decrypt chunks read by `sealed_run`, on several cores.
+    fn open_run(&self, first: u64, count: u64, ct: &[u8]) -> io::Result<Vec<Zeroizing<Vec<u8>>>> {
+        let n = self.header.chunk_count();
+        let sizes: Vec<usize> = (first..first + count).map(|i| self.stored_len(i)).collect();
         let nonces = (first..first + count)
             .map(|i| chunk_nonce(&self.prefix, i, i == n - 1))
             .collect::<io::Result<Vec<_>>>()?;
@@ -610,7 +631,7 @@ impl<R: Read + Seek> ObjectReader<R> {
             starts.push(at);
             at += s;
         }
-        let (key, aad, ct) = (&self.data_key, &self.aad, &ct);
+        let (key, aad) = (&self.data_key, &self.aad);
         let threads = if count > 1 { self.threads } else { 1 };
         let plain = par_map(
             count as usize,
@@ -708,6 +729,37 @@ impl<R: Read + Seek> ObjectReader<R> {
             }
             let done = self.decrypt_run(i, max).map_err(damaged_or_unreadable)?;
             i += done.len() as u64;
+        }
+        Ok(true)
+    }
+
+    /// Hand on the object exactly as it is stored (still encrypted), each
+    /// part only after its seal was checked: what `out` gets is good as far
+    /// as it goes. Asks `stop` every few megabytes (false: stopped before the
+    /// end). An error that isn't from `out` means what it does in
+    /// [`ObjectReader::verify_until`].
+    pub fn copy_sealed(&mut self, stop: &dyn Fn() -> bool, out: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<bool> {
+        if self.header.plain {
+            return Err(Error::Invalid("this object isn't encrypted".into()));
+        }
+        let actual = self.inner.seek(SeekFrom::End(0))?;
+        let expected = self.header.expected_file_len();
+        if actual != expected {
+            return Err(Error::Corrupt(format!("file is {actual} bytes, expected {expected}")));
+        }
+        self.cached = None;
+        out(&self.stored)?;
+        let (n, max) = (self.header.chunk_count(), self.max_run());
+        let mut i = 0;
+        while i < n {
+            if stop() {
+                return Ok(false);
+            }
+            let count = max.min(n - i);
+            let sealed = self.sealed_run(i, count).map_err(damaged_or_unreadable)?;
+            drop(self.open_run(i, count, &sealed).map_err(damaged_or_unreadable)?);
+            out(&sealed)?;
+            i += count;
         }
         Ok(true)
     }
@@ -859,6 +911,36 @@ mod tests {
         assert!(back.len() <= 13 * cs);
         let mut r = ObjectReader::open(Cursor::new(&bad), &master, id, None).unwrap();
         assert!(r.verify_all().is_err());
+    }
+
+    #[test]
+    fn a_sealed_copy_is_the_stored_bytes_and_ends_before_anything_damaged() {
+        let cs = 1usize << 12;
+        let (master, id, enc, _) = write(&data(30 * cs + 9), 12, 4, 65536);
+        let copy = |enc: &[u8], stop_after: usize| {
+            let mut out = Vec::new();
+            let asked = std::cell::Cell::new(0);
+            let stop = || asked.replace(asked.get() + 1) >= stop_after;
+            let r = ObjectReader::open(Cursor::new(enc), &master, id, None).and_then(|mut r| {
+                r.copy_sealed(&stop, &mut |b| {
+                    out.extend_from_slice(b);
+                    Ok(())
+                })
+            });
+            (r, out)
+        };
+        let (r, out) = copy(&enc, usize::MAX);
+        assert!(r.unwrap() && out == enc);
+        let (r, out) = copy(&enc, 0);
+        assert!(!r.unwrap() && out.len() < enc.len(), "stopped");
+        let mut bad = enc.clone();
+        bad[HEADER_LEN as usize + 13 * (cs + TAG_LEN) + 5] ^= 1;
+        let (r, out) = copy(&bad, usize::MAX);
+        assert!(matches!(r, Err(Error::Corrupt(_))));
+        assert!(out.len() <= HEADER_LEN as usize + 13 * (cs + TAG_LEN) && enc.starts_with(&out));
+        assert!(copy(&enc[..enc.len() - 1], usize::MAX).0.is_err(), "cut short");
+        let mut r = ObjectReader::open(Cursor::new(&enc), &master, id, None).unwrap();
+        assert!(matches!(r.copy_sealed(&|| false, &mut |_| Err(Error::Invalid("full".into()))), Err(Error::Invalid(_))));
     }
 
     #[test]

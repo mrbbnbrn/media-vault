@@ -1,6 +1,6 @@
 // Long jobs you started (import, export, sharing, sending to and receiving from
 // the phone, converting, encrypting, checking, storage work, preparing 3D data,
-// copying) keep the vault open: the idle auto-lock
+// copying, the second copy) keep the vault open: the idle auto-lock
 // only counted the mouse and keyboard, so walking away from a big import locked
 // the vault halfway and stopped it. While one runs, the app tells the backend
 // it is in use. Locking by hand while one runs asks first (requestLock), and so
@@ -26,6 +26,7 @@ const LONG: [RegExp, string][] = [
   [/^animation/, "It isn't finished, so nothing is saved. Make it again later."],
   [/^copy/, "The copies made so far stay. The rest isn't copied."],
   [/^check/, 'The check ends without a result. Start it again when you like.'],
+  [/^second$/, 'What was copied stays. It goes on with the next update.'],
   [/^storage/, 'Nothing gets lost. What is not done yet can be started again later.'],
   [/^encryption/, 'Nothing gets lost. It goes on by itself the next time the vault is open.'],
   [IN_3D, "What's done stays. The rest goes on by itself the next time the vault is open."],

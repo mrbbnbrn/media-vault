@@ -12,6 +12,7 @@ import { plural } from '../undo';
 import { Modal } from './Dialogs';
 import { ExportIcon, ShieldIcon, WarnIcon } from './Icons';
 import { MadeButton } from './MadeButton';
+import { RepairFromCopy } from './SecondCopy';
 import { ShareTaskCards } from './ShareDialog';
 
 
@@ -93,6 +94,7 @@ export function DamageReportView(props: { report: DamageReport; onTrashed?: () =
             These can't be opened any more. If you still have the original files, import them again.
             A copy of the vault folder on another drive (a backup) would also have them.
           </p>
+          <RepairFromCopy ids={r.damaged.map((d) => d.id)} />
           {live.length > 0 && (
             <button type="button" className="btn btn-sm" disabled={moved} onClick={async () => {
               await api.deleteItems(live.map((d) => d.id));

@@ -116,6 +116,7 @@ pub fn restore(s: &Session, name: &str) -> Result<(), String> {
     // …what the files it doesn't know were called, and its trash stays for now.
     strays::keep_names(&lib, &back)?;
     strays::hold_trash(&back);
+    crate::second::carry_over(&lib, &back);
     let back_bytes = db::serialize(&back).map_err(friendly)?;
     // 3. Saved without a gap: the library as it was a moment ago becomes a backup first.
     s.vault().save_db(&back_bytes).map_err(|err| format!("Couldn't put the backup back: {}", friendly(err)))?;

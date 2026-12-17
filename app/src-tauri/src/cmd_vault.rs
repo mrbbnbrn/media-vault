@@ -163,11 +163,17 @@ pub(crate) async fn unlock(
     state: State<'_, Shared>,
     path: String,
     password: String,
+    // A second copy is to be a vault of its own from now on (all three ways to open).
+    take_over: Option<bool>,
 ) -> Result<SessionInfo, String> {
     let inner = state.inner().clone();
     blocking(move || {
         closing::wait_for_locked();
-        let s = session::unlock(&path, &password).inspect_err(|_| note_failure(&path))?;
+        let s = match take_over {
+            Some(true) => session::take_over(&path, session::Key::Password(&password)),
+            _ => session::unlock(&path, &password),
+        }
+        .inspect_err(|_| note_failure(&path))?;
         Ok(install_session(&inner, s))
     })
     .await
@@ -175,11 +181,14 @@ pub(crate) async fn unlock(
 
 /// Open a vault that has no password (from the vault list, by hand).
 #[tauri::command]
-pub(crate) async fn open_vault(state: State<'_, Shared>, path: String) -> Result<SessionInfo, String> {
+pub(crate) async fn open_vault(state: State<'_, Shared>, path: String, take_over: Option<bool>) -> Result<SessionInfo, String> {
     let inner = state.inner().clone();
     blocking(move || {
         closing::wait_for_locked();
-        let s = session::open_without_password(&path)?;
+        let s = match take_over {
+            Some(true) => session::take_over(&path, session::Key::Nothing)?,
+            _ => session::open_without_password(&path)?,
+        };
         Ok(install_session(&inner, s))
     })
     .await
@@ -190,11 +199,16 @@ pub(crate) async fn unlock_with_recovery(
     state: State<'_, Shared>,
     path: String,
     words: String,
+    take_over: Option<bool>,
 ) -> Result<SessionInfo, String> {
     let inner = state.inner().clone();
     blocking(move || {
         closing::wait_for_locked();
-        let s = session::unlock_with_recovery(&path, &words).inspect_err(|_| note_failure(&path))?;
+        let s = match take_over {
+            Some(true) => session::take_over(&path, session::Key::Words(&words)),
+            _ => session::unlock_with_recovery(&path, &words),
+        }
+        .inspect_err(|_| note_failure(&path))?;
         Ok(install_session(&inner, s))
     })
     .await
@@ -392,6 +406,9 @@ pub(crate) fn storage_task(app: AppHandle, state: State<'_, Shared>, task: Strin
         "missingToTrash" => "missingToTrash",
         _ => return Err("Unknown task.".into()),
     };
+    if task == "reclaim" && s.vault().packs().is_pinned() {
+        return Err("The second copy is being worked on, which needs the pack files as they are. Reclaim space when that is done.".into());
+    }
     // One at a time; cancel_task("storage") stops moving files into packs or
     // reclaiming space (safely, between files), as does locking the vault.
     let cancel = begin_task(&inner, "storage")?;

@@ -20,12 +20,12 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::error::{Error, Result};
 use crate::known::KnownPacks;
-use crate::stream::{ObjectId, ObjectKind};
+use crate::stream::{ObjectId, ObjectKind, ObjectReader};
 
 pub const PACK_DIR: &str = "packs";
 pub const PACK_MAGIC: &[u8; 4] = b"MVPK";
@@ -99,6 +99,11 @@ impl Slice {
     pub fn whole(file: File) -> io::Result<Self> {
         let len = file.metadata()?.len();
         Ok(Self::new(file, 0, len))
+    }
+
+    /// How many bytes it is meant to have.
+    pub fn size(&self) -> u64 {
+        self.len
     }
 }
 
@@ -234,13 +239,26 @@ pub struct PackStore {
     unsynced: Mutex<HashSet<PathBuf>>,
     /// Built on demand by scanning every pack, when the index misses.
     scanned: Mutex<Option<HashMap<ObjectId, Location>>>,
+    /// Someone reads whole packs (a second copy is being made): none is deleted meanwhile.
+    pins: AtomicUsize,
+    /// A pack would have been deleted while pinned (see [`PackStore::take_held_back`]).
+    held_back: AtomicBool,
+}
+
+/// Keeps every pack file where it is until dropped (see [`PackStore::pin`]).
+pub struct PackPin(Arc<PackStore>);
+
+impl Drop for PackPin {
+    fn drop(&mut self) {
+        self.0.pins.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn read_entry_header(f: &mut File, at: u64) -> io::Result<Option<(ObjectId, u64)>> {
+pub(crate) fn read_entry_header(f: &mut File, at: u64) -> io::Result<Option<(ObjectId, u64)>> {
     let mut h = [0u8; ENTRY_HEADER_LEN as usize];
     f.seek(SeekFrom::Start(at))?;
     match f.read_exact(&mut h) {
@@ -339,14 +357,28 @@ fn unfinished(file: &mut File, end: u64, size: u64) -> io::Result<bool> {
     Ok(&h[..4] == ENTRY_MAGIC && (len == 0 || !whole))
 }
 
-fn write_pack_header(file: &mut File, kind: ObjectKind) -> io::Result<()> {
+/// The first bytes of every pack of this kind.
+pub(crate) fn pack_header(kind: ObjectKind) -> [u8; PACK_HEADER_LEN as usize] {
     let mut head = [0u8; PACK_HEADER_LEN as usize];
     head[..4].copy_from_slice(PACK_MAGIC);
     head[4] = PACK_VERSION;
     head[5] = kind as u8;
+    head
+}
+
+/// What stands in front of every object in a pack.
+pub(crate) fn entry_header(id: &ObjectId, len: u64) -> [u8; ENTRY_HEADER_LEN as usize] {
+    let mut h = [0u8; ENTRY_HEADER_LEN as usize];
+    h[..4].copy_from_slice(ENTRY_MAGIC);
+    h[4..20].copy_from_slice(&id.0);
+    h[20..28].copy_from_slice(&len.to_le_bytes());
+    h
+}
+
+fn write_pack_header(file: &mut File, kind: ObjectKind) -> io::Result<()> {
     file.set_len(0)?;
     file.seek(SeekFrom::Start(0))?;
-    file.write_all(&head)
+    file.write_all(&pack_header(kind))
 }
 
 impl PackStore {
@@ -368,7 +400,26 @@ impl PackStore {
             notes: Mutex::new(Vec::new()),
             unsynced: Mutex::new(HashSet::new()),
             scanned: Mutex::new(None),
+            pins: AtomicUsize::new(0),
+            held_back: AtomicBool::new(false),
         }
+    }
+
+    /// Until the pin is dropped no pack file is deleted: what a library saved
+    /// meanwhile (or before) points to can be read from its packs. Adding and
+    /// deleting objects goes on as usual.
+    pub fn pin(self: &Arc<Self>) -> PackPin {
+        self.pins.fetch_add(1, Ordering::SeqCst);
+        PackPin(self.clone())
+    }
+
+    pub fn is_pinned(&self) -> bool {
+        self.pins.load(Ordering::SeqCst) > 0
+    }
+
+    /// Packs stayed only because of a pin since this was last asked: reclaiming space is worth another look.
+    pub fn take_held_back(&self) -> bool {
+        self.held_back.swap(false, Ordering::SeqCst)
     }
 
     pub fn set_limit(&self, bytes: u64) {
@@ -951,6 +1002,25 @@ impl PackStore {
         }
     }
 
+    /// Store an already-encrypted object read from elsewhere (a second copy of
+    /// the vault), only if every part of it authenticates. False: stopped; the
+    /// pack is as it was, as it is after an error.
+    pub fn append_sealed(&self, kind: ObjectKind, id: ObjectId, src: &mut ObjectReader<Slice>, stop: &dyn Fn() -> bool) -> Result<bool> {
+        let mut stopped = false;
+        let r = self.append(kind, id, |w| {
+            if src.copy_sealed(stop, &mut |part| w.write_all(part).map_err(Error::from))? {
+                return Ok(());
+            }
+            stopped = true;
+            Err(Error::Invalid("stopped".into()))
+        });
+        match r {
+            Ok(_) => Ok(true),
+            Err(_) if stopped => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Copy `src` (about `len` bytes) in as object `id`, a few megabytes at a
     /// time, asking `stop` in between.
     fn copy_in(
@@ -1314,12 +1384,20 @@ impl PackStore {
     /// few times, then left: it is returned, and since nothing uses it any
     /// more the next reclaim deletes it without copying anything. A pack that
     /// turns out to hold files the library had never heard of is kept (and
-    /// returned) too: they are in the index from now on.
+    /// returned) too: they are in the index from now on. While the packs are
+    /// pinned ([`PackStore::pin`]) all of them stay, and are returned.
     pub fn delete_retired(&self, plan: &CompactPlan) -> Result<Vec<PathBuf>> {
         let used: HashSet<PathBuf> = locked(&self.index)
             .values()
             .map(|l| self.path(l.kind, l.pack))
             .collect();
+        if self.is_pinned() {
+            let left: Vec<PathBuf> = plan.retired.iter().filter(|p| !used.contains(*p)).cloned().collect();
+            if !left.is_empty() {
+                self.held_back.store(true, Ordering::SeqCst);
+            }
+            return Ok(left);
+        }
         let mut left = Vec::new();
         for p in &plan.retired {
             if used.contains(p) {

@@ -2,7 +2,7 @@
 // their progress and result live here so any screen can show them.
 
 import { useSyncExternalStore } from 'react';
-import { api, onEvent, type DamageReport, type ExportDone, type ExportProgress, type ShareDone, type ShareProgress, type ShareRequest } from './api';
+import { api, onEvent, type DamageReport, type ExportDone, type ExportProgress, type SecondDone, type ShareDone, type ShareProgress, type ShareRequest } from './api';
 
 export interface TaskState {
   check: { done: number; total: number } | null;
@@ -37,6 +37,11 @@ function listen() {
   onEvent<{ Ok?: DamageReport; Err?: string }>('check-done', (r) =>
     set({ check: null, checkResult: r.Ok ? { report: r.Ok } : { error: r.Err ?? 'The check stopped.' } }),
   );
+  // Put right from the second copy: not damaged any more (and not offered for the trash).
+  onEvent<SecondDone>('second-done', (d) => {
+    const r = state.checkResult && 'report' in state.checkResult ? state.checkResult.report : null;
+    if (r && d.repaired.length) set({ checkResult: { report: { ...r, damaged: r.damaged.filter((x) => !d.repaired.includes(x.id)) } } });
+  });
   onEvent<ExportProgress>('export-progress', (p) => set({ exporting: p, exportStarting: false }));
   onEvent<ExportDone>('export-done', (d) => set({ exporting: null, exportStarting: false, exportDone: d }));
   onEvent<ShareProgress>('share-progress', (p) => set({ sharing: p, shareStarting: false }));
@@ -53,6 +58,9 @@ export function useTasks(): TaskState {
     () => state,
   );
 }
+
+/** For code outside React (and the tests): how things are now. */
+export const tasksNow = (): TaskState => state;
 
 export async function startCheck() {
   listen();

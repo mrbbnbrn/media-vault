@@ -27,6 +27,12 @@ describe('vaults without a password', () => {
     expect(vaultBadge(vault({ status: 'missing' }))).toBeNull();
   });
 
+  it('never opens the second copy of a vault with one click', () => {
+    const copy = vault({ passwordless: true, secondCopy: true });
+    expect(pickAction(copy)).toBe('select');
+    expect(vaultBadge(copy)).toBe('secondCopy');
+  });
+
   it('only vaults with a password lock by themselves', () => {
     expect(autoLocks(session(true))).toBe(true);
     expect(autoLocks(session(false))).toBe(false);

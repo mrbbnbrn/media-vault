@@ -14,7 +14,7 @@ import { lockListeners, mockListeners, mockUpscaleListeners } from './mockbus';
 let mockLoad: Promise<typeof import('./apimock')> | null = null;
 const demo = () => (mockLoad ??= import('./apimock'));
 import type {
-  AppConfig, VaultEntry, SessionInfo, LoginInfo, ExportRequest, ShareRequest, EngineInfo, ScanRequest, ScanStatus, FaceIn, FaceBox, PersonFace, FaceMeasure, FaceEngineStatus, FaceEngineCheck, FaceReview, FaceWas, PeopleMerge, ReviewRequest, OwnerProposal, SortOffers, AnalyseStatus, AnalyseReport, AppState, Kind, Item, FolderCard, FolderBanner, FolderView, ItemFilter, Extracted, TrashView, Stats, Bookmark, TagCount, Named, DropSummary, LocalSet, StorageInfo, CacheInfo, DataInfo, LibraryBackup, StorageTask, LockReason, TransferStatus, TransferQueued, Strays, LastCheck, UpdateInfo, UpdateStatus,
+  AppConfig, VaultEntry, SessionInfo, LoginInfo, ExportRequest, ShareRequest, EngineInfo, ScanRequest, ScanStatus, FaceIn, FaceBox, PersonFace, FaceMeasure, FaceEngineStatus, FaceEngineCheck, FaceReview, FaceWas, PeopleMerge, ReviewRequest, OwnerProposal, SortOffers, AnalyseStatus, AnalyseReport, AppState, Kind, Item, FolderCard, FolderBanner, FolderView, ItemFilter, Extracted, TrashView, Stats, Bookmark, TagCount, Named, DropSummary, LocalSet, StorageInfo, CacheInfo, DataInfo, LibraryBackup, StorageTask, LockReason, TransferStatus, TransferQueued, Strays, LastCheck, UpdateInfo, UpdateStatus, SecondOffer, SecondStatus, SecondWhen,
 } from './apitypes';
 
 let lastLogin: LoginInfo | null = null;
@@ -85,13 +85,14 @@ export const api = {
   /** Open a vault-without-encryption's Files folder in Explorer. */
   openFilesFolder: () => call<void>('open_files_folder'),
   /** Open a vault that has no password. */
-  openVault: (path: string) => call<SessionInfo>('open_vault', { path }).then(keepLogin),
+  /** `takeOver` (all three ways to open): a second copy is to be a vault of its own from now on. */
+  openVault: (path: string, takeOver = false) => call<SessionInfo>('open_vault', { path, takeOver }).then(keepLogin),
   /** Remove the password (the current one is checked first). */
   turnPasswordOff: (current: string) => call<SessionInfo>('turn_password_off', { current }),
   /** Give a vault without a password one. */
   setPassword: (password: string) => call<SessionInfo>('set_password', { password }),
-  unlock: (path: string, password: string) => call<SessionInfo>('unlock', { path, password }).then(keepLogin),
-  unlockWithRecovery: (path: string, words: string) => call<SessionInfo>('unlock_with_recovery', { path, words }).then(keepLogin),
+  unlock: (path: string, password: string, takeOver = false) => call<SessionInfo>('unlock', { path, password, takeOver }).then(keepLogin),
+  unlockWithRecovery: (path: string, words: string, takeOver = false) => call<SessionInfo>('unlock_with_recovery', { path, words, takeOver }).then(keepLogin),
   setNewPassword: (password: string) => call<SessionInfo>('set_new_password', { password }),
   changePassword: (current: string, password: string) => call<void>('change_password', { current, password }),
   resetRecovery: (current: string) => call<string[]>('reset_recovery', { current }),
@@ -265,6 +266,21 @@ export const api = {
   libraryBackups: () => call<LibraryBackup[]>('library_backups'),
   /** Put a library backup back (the library now is kept as a backup first). */
   restoreLibraryBackup: (name: string) => call<void>('restore_library_backup', { name }),
+  // the second copy of the vault (events: second-progress, second-done)
+  secondStatus: () => call<SecondStatus>('second_status'),
+  /** What a second copy in this folder would take (a moment's writing there shows how fast the drive is). */
+  secondLook: (folder: string) => call<SecondOffer>('second_look', { folder }),
+  /** Make the second copy in this folder (or go on with the one that is there). */
+  secondSet: (folder: string) => call<void>('second_set', { folder }),
+  /** `goOn`: the question about it was answered with yes. */
+  secondUpdate: (goOn = false) => call<void>('second_update', { goOn }),
+  /** Read the copy back and check it. */
+  secondCheck: () => call<void>('second_check'),
+  /** Put damaged originals of the vault right from the copy: these items, or (null) those the updates found. */
+  secondRepair: (ids: number[] | null) => call<void>('second_repair', { ids }),
+  secondSettings: (when: SecondWhen, remindDays: number) => call<void>('second_settings', { when, remindDays }),
+  /** No second copy any more; its folder stays as it is. */
+  secondForget: () => call<void>('second_forget'),
   /** Files in the vault no item points to, and items whose file is gone. */
   straysInfo: () => call<Strays>('strays_info'),
   straysLeave: () => call<void>('strays_leave'),
@@ -291,7 +307,7 @@ export const api = {
   // safety
   checkDamage: () => call<void>('check_damage'),
   lastCheck: () => call<LastCheck | null>('last_check'),
-  cancelTask: (task: 'storage' | 'check' | 'export' | 'share' | 'convert' | 'animation' | 'viewable' | 'update') => call<void>('cancel_task', { task }),
+  cancelTask: (task: 'storage' | 'check' | 'second' | 'export' | 'share' | 'convert' | 'animation' | 'viewable' | 'update') => call<void>('cancel_task', { task }),
   /** Wi-Fi transfer with the phone (transfer.ts keeps the shared state; events: transfer-status / -progress / -done). */
   transferStatus: () => call<TransferStatus>('transfer_status'),
   /** Pairing mode on for 2 minutes (starts listening if needed). */

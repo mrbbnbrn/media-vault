@@ -1,0 +1,1376 @@
+//! Settings > Second copy: a whole copy of the vault in a folder you choose
+//! (best on another drive), encrypted as the vault is and kept up to date.
+//! How the copy is written, checked and repaired from is in
+//! `vault_core::second`; here is when, with what manners, and what is said.
+//!
+//! One job at a time ("second" in the jobs ring): an update, a check of the
+//! copy, or putting damaged originals of the vault right from it. It waits
+//! while files are added and while the window is used, and stops at once
+//! when you lock.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use rusqlite::{Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use tauri::State;
+use vault_core::second::{self, Ask, Checked, How, Outcome};
+use vault_core::vault::VaultHeader;
+use vault_core::{Error, ObjectId};
+
+use crate::diskspace::{self, size_text};
+use crate::session::{Session, friendly, log_error};
+use crate::userbusy::{self, Work};
+use crate::{Shared, begin_task, blocking, closing, diaglog, sess, storage, throttle, util};
+
+const KEY: &str = "second:setup";
+/// Its name among the running tasks (`cancel_task`).
+const TASK: &str = "second";
+/// The first look after unlocking (the vault's own work comes first), and how often after that.
+const FIRST_LOOK: Duration = Duration::from_secs(180);
+const LOOK_EVERY: Duration = Duration::from_secs(60);
+const DAY_MS: i64 = 24 * 3600 * 1000;
+/// FAT32 holds no bigger file.
+const FAT_LIMIT: u64 = u32::MAX as u64;
+
+// ---- what is kept about it (in the library's settings) -----------------------------------------
+
+/// When the copy is brought up to date by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum When {
+    /// Only with the button.
+    Off,
+    Unlock,
+    #[default]
+    Day,
+    Week,
+}
+
+/// A question an update ended with: nothing was changed, and no automatic
+/// update runs until it is answered.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Asked {
+    pub text: String,
+    /// What the button that goes on says.
+    pub yes: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Setup {
+    /// The copy's own id: how its folder is recognised, whatever letter its drive has.
+    pub copy_id: String,
+    /// Where it was last.
+    pub path: String,
+    pub when: When,
+    /// Remind after so many days without an update (0: never).
+    pub remind_days: u32,
+    /// The last whole update (milliseconds since 1970). None: the first copy isn't finished.
+    pub updated_at: Option<i64>,
+    pub items: usize,
+    pub bytes: u64,
+    /// Which password and recovery words open the copy (see `key_mark`).
+    pub key: String,
+    pub checked_at: Option<i64>,
+    /// What the last check said.
+    pub check: String,
+    pub check_ok: bool,
+    /// Originals damaged in the vault that are good in the copy.
+    pub healed: Vec<String>,
+    /// Originals damaged in both.
+    pub lost: usize,
+    pub ask: Option<Asked>,
+    /// Why the last automatic update didn't work.
+    pub trouble: Option<String>,
+    /// "Its drive isn't there" was said (once, until it is there again).
+    pub said_missing: bool,
+    pub reminded_at: i64,
+    /// "The old password still opens it" was said for this header.
+    pub said_key: String,
+}
+
+impl Default for Setup {
+    fn default() -> Self {
+        Setup {
+            copy_id: String::new(),
+            path: String::new(),
+            when: When::default(),
+            remind_days: 14,
+            updated_at: None,
+            items: 0,
+            bytes: 0,
+            key: String::new(),
+            checked_at: None,
+            check: String::new(),
+            check_ok: true,
+            healed: Vec::new(),
+            lost: 0,
+            ask: None,
+            trouble: None,
+            said_missing: false,
+            reminded_at: 0,
+            said_key: String::new(),
+        }
+    }
+}
+
+fn read(conn: &Connection) -> Option<Setup> {
+    let json: Option<String> = conn.query_row("SELECT value FROM settings WHERE key = ?", [KEY], |r| r.get(0)).optional().ok()?;
+    serde_json::from_str::<Setup>(&json?).ok().filter(|st| !st.copy_id.is_empty())
+}
+
+fn write(conn: &Connection, st: &Setup) -> Result<(), String> {
+    let json = serde_json::to_string(st).map_err(|e| e.to_string())?;
+    util::quietly(conn, |c| {
+        c.execute(
+            "INSERT INTO settings(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [KEY, &json],
+        )
+    })
+    .map(|_| ())
+    .map_err(util::sql_err)
+}
+
+fn load(s: &Session) -> Option<Setup> {
+    read(&s.db())
+}
+
+/// Change what is noted (nothing, when the second copy was given up meanwhile).
+fn note(s: &Session, f: impl FnOnce(&mut Setup)) {
+    let db = s.db();
+    if let Some(mut st) = read(&db) {
+        f(&mut st);
+        if write(&db, &st).is_ok() {
+            s.mark_dirty_soft();
+        }
+    }
+}
+
+/// A library backup is put back: where the second copy is stays known.
+pub fn carry_over(now: &Connection, back: &Connection) {
+    match read(now) {
+        Some(st) => {
+            let _ = write(back, &st);
+        }
+        None => forget(back),
+    }
+}
+
+/// The library belongs to a vault without a second copy (any more).
+pub fn forget(conn: &Connection) {
+    let _ = conn.execute("DELETE FROM settings WHERE key = ?", [KEY]);
+}
+
+/// Changes with the password and the recovery words.
+fn key_mark(h: &VaultHeader) -> String {
+    let slots = serde_json::to_vec(&(&h.password_slot, &h.recovery_slot, &h.open_slot)).unwrap_or_default();
+    vault_core::stream::sha256_of(&slots[..]).map(|(hex, _)| hex).unwrap_or_default()
+}
+
+/// Why this vault can't have a second copy now (None: it can).
+fn not_possible(s: &Session) -> Option<String> {
+    let v = s.vault();
+    if v.conversion().is_some() {
+        return Some("The vault's encryption is being changed. Come back when that is done.".into());
+    }
+    if v.header().is_plain() {
+        return Some("This vault isn't encrypted: its files are ordinary files, which any backup program can copy. The second copy is for encrypted vaults.".into());
+    }
+    match v.second_source() {
+        Ok(_) => None,
+        Err(Error::Invalid(_)) => Some("Some items of this old vault are still stored one file each. Move them into pack files first (Settings > Storage).".into()),
+        Err(e) => Some(friendly(e)),
+    }
+}
+
+// ---- drives ------------------------------------------------------------------------------------
+
+fn is_it(dir: &Path, copy_id: &str) -> bool {
+    second::marks(dir).is_some_and(|m| m.copy_id == copy_id)
+}
+
+/// The copy's folder: where it was last, or the same folder under another drive letter.
+fn find(st: &Setup) -> Option<PathBuf> {
+    let last = PathBuf::from(&st.path);
+    if is_it(&last, &st.copy_id) {
+        return Some(last);
+    }
+    drives::elsewhere(&last).into_iter().find(|p| is_it(p, &st.copy_id))
+}
+
+#[cfg(windows)]
+mod drives {
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
+
+    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW, GetVolumePathNameW};
+    use windows_sys::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SetThreadErrorMode};
+
+    fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
+        s.encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    fn text(w: &[u16]) -> String {
+        String::from_utf16_lossy(w.split(|c| *c == 0).next().unwrap_or_default())
+    }
+
+    /// Which drive letters there are (changes when a drive comes or goes).
+    pub fn letters() -> u32 {
+        // SAFETY: no arguments.
+        unsafe { GetLogicalDrives() }
+    }
+
+    /// `E:\x\copy` under every other letter of a fixed or removable drive.
+    pub fn elsewhere(path: &Path) -> Vec<PathBuf> {
+        let Some(s) = path.to_str() else { return Vec::new() };
+        let mut c = s.chars();
+        let (Some(letter), Some(':')) = (c.next(), c.next()) else { return Vec::new() };
+        let rest = c.as_str();
+        // An empty card reader must not put a Windows message on the screen.
+        // SAFETY: only this thread's error mode; the old one isn't asked for.
+        unsafe { SetThreadErrorMode(SEM_FAILCRITICALERRORS, std::ptr::null_mut()) };
+        let there = letters();
+        (2u8..26)
+            .filter(|i| (there >> i) & 1 == 1)
+            .map(|i| (b'A' + i) as char)
+            .filter(|l| !l.eq_ignore_ascii_case(&letter))
+            .filter(|l| {
+                let root = wide(std::ffi::OsStr::new(&format!("{l}:\\")));
+                // SAFETY: a NUL-terminated path that outlives the call. (2: removable, 3: fixed.)
+                matches!(unsafe { GetDriveTypeW(root.as_ptr()) }, 2 | 3)
+            })
+            .map(|l| PathBuf::from(format!("{l}:{rest}")))
+            .collect()
+    }
+
+    /// The drive (or the folder a drive is mounted in) a path is on.
+    fn volume(path: &Path) -> Option<Vec<u16>> {
+        let p = wide(path.as_os_str());
+        let mut out = vec![0u16; p.len().max(300)];
+        // SAFETY: both buffers outlive the call, and the length is the second one's.
+        let ok = unsafe { GetVolumePathNameW(p.as_ptr(), out.as_mut_ptr(), out.len() as u32) };
+        (ok != 0).then_some(out)
+    }
+
+    pub fn same(a: &Path, b: &Path) -> bool {
+        let name = |p: &Path| volume(p).map(|v| text(&v).to_lowercase());
+        matches!((name(a), name(b)), (Some(x), Some(y)) if x == y)
+    }
+
+    /// "NTFS", "exFAT", "FAT32"…
+    pub fn file_system(path: &Path) -> Option<String> {
+        let root = volume(path)?;
+        let mut name = [0u16; 64];
+        // SAFETY: the root is NUL-terminated, the name buffer has the length told; the rest isn't asked for.
+        let ok = unsafe {
+            GetVolumeInformationW(
+                root.as_ptr(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                name.as_mut_ptr(),
+                name.len() as u32,
+            )
+        };
+        (ok != 0).then(|| text(&name))
+    }
+}
+
+#[cfg(not(windows))]
+mod drives {
+    use std::path::{Path, PathBuf};
+
+    pub fn letters() -> u32 {
+        0
+    }
+
+    pub fn elsewhere(_path: &Path) -> Vec<PathBuf> {
+        Vec::new()
+    }
+
+    pub fn same(a: &Path, b: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let dev = |p: &Path| p.ancestors().find_map(|p| std::fs::metadata(p).ok()).map(|m| m.dev());
+        matches!((dev(a), dev(b)), (Some(x), Some(y)) if x == y)
+    }
+
+    pub fn file_system(_path: &Path) -> Option<String> {
+        None
+    }
+}
+
+fn max_file(dir: &Path) -> Option<u64> {
+    drives::file_system(dir).filter(|f| f.to_uppercase().starts_with("FAT")).map(|_| FAT_LIMIT)
+}
+
+/// How fast a drive takes a big file (bytes a second): a moment's writing of
+/// random bytes into a file that is removed again.
+fn speed(dir: &Path) -> Option<f64> {
+    use std::io::Write;
+    let file = dir.join("media-vault-speed-test.tmp");
+    let block = vault_core::crypto::random_bytes::<{ 1 << 16 }>().repeat(64); // 4 MB
+    let t0 = Instant::now();
+    let written = std::fs::File::create(&file).and_then(|mut f| {
+        let mut n = 0u64;
+        while n < 64 << 20 && t0.elapsed() < Duration::from_millis(1500) {
+            f.write_all(&block)?;
+            n += block.len() as u64;
+        }
+        f.sync_all()?;
+        Ok(n)
+    });
+    let took = t0.elapsed().as_secs_f64();
+    let _ = std::fs::remove_file(&file);
+    written.ok().filter(|n| *n > 0).map(|n| n as f64 / took.max(0.001))
+}
+
+// ---- choosing the folder ---------------------------------------------------------------------------
+
+/// What a second copy in the chosen folder would be like, before anything is made.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Offer {
+    /// The folder the copy goes in (a new one inside the chosen one).
+    pub path: String,
+    /// It is this vault's second copy already: only what is new gets copied.
+    pub again: bool,
+    /// What a whole copy takes, and what is free there.
+    pub bytes: u64,
+    pub free: Option<u64>,
+    /// About how long the first copy takes.
+    pub seconds: Option<u64>,
+    /// Why it can't go there.
+    pub refused: Option<String>,
+    /// Good to know before saying yes.
+    pub warning: Option<String>,
+}
+
+fn plain_path(p: &Path) -> PathBuf {
+    // (Windows' own answer starts with \\?\, which nobody wants to read.)
+    let full = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    match full.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        Some(s) if !s.starts_with("UNC\\") => PathBuf::from(s),
+        Some(_) => p.to_path_buf(),
+        None => full,
+    }
+}
+
+/// Where in the chosen folder the copy goes, or why it can't.
+fn place(root: &Path, vault_id: &str, chosen: &Path) -> Result<(PathBuf, bool), String> {
+    if !chosen.is_dir() {
+        return Err("That folder isn't there.".into());
+    }
+    let (root, chosen) = (plain_path(root), plain_path(chosen));
+    if chosen.starts_with(&root) {
+        return Err("That folder is inside the vault. Choose one on another drive.".into());
+    }
+    if let Some(m) = second::marks(&chosen) {
+        return if m.vault_id == vault_id { Ok((chosen, true)) } else { Err("That folder is the second copy of another vault. Choose another folder.".into()) };
+    }
+    if vault_core::is_vault(&chosen) {
+        return Err("That folder is a vault itself. Choose the folder the second copy should go into.".into());
+    }
+    let name = format!("{} - second copy", crate::session::folder_name(&root));
+    for n in 1..100 {
+        let p = chosen.join(if n == 1 { name.clone() } else { format!("{name} {n}") });
+        if second::marks(&p).is_some_and(|m| m.vault_id == vault_id) {
+            return Ok((p, true));
+        }
+        if !p.exists() || std::fs::read_dir(&p).is_ok_and(|mut d| d.next().is_none()) {
+            return Ok((p, false));
+        }
+    }
+    Err("There are too many second copies in that folder already.".into())
+}
+
+fn look(s: &Session, chosen: &Path, measure: bool) -> Result<Offer, String> {
+    if let Some(why) = not_possible(s) {
+        return Err(why);
+    }
+    let root = s.vault().root().to_path_buf();
+    let src = s.vault().second_source().map_err(friendly)?;
+    let size = src.size().map_err(friendly)?;
+    let mut o = Offer { bytes: size.bytes, free: diskspace::free_bytes(chosen), ..Offer::default() };
+    match place(&root, src.vault_id(), chosen) {
+        Ok((path, again)) => (o.path, o.again) = (path.display().to_string(), again),
+        Err(why) => {
+            o.path = chosen.display().to_string();
+            o.refused = Some(why);
+            return Ok(o);
+        }
+    }
+    if max_file(chosen).is_some_and(|max| size.biggest > max) {
+        o.refused = Some(too_big(size.biggest));
+        return Ok(o);
+    }
+    if !o.again {
+        // (A little more than the vault: its library is there twice for a moment.)
+        let need = size.bytes + size.bytes / 100 + (64 << 20);
+        if let Some(free) = o.free.filter(|f| *f < need) {
+            o.refused = Some(format!("There isn't enough space: the copy takes {}, and {} is free there.", size_text(need), size_text(free)));
+            return Ok(o);
+        }
+        if measure {
+            o.seconds = speed(chosen).map(|v| (size.bytes as f64 / v).ceil() as u64);
+            if o.seconds.is_none() {
+                o.refused = Some("Nothing can be written in that folder. Choose another one.".into());
+                return Ok(o);
+            }
+        }
+    }
+    if drives::same(&root, chosen) {
+        o.warning = Some("This is the same drive as the vault: if the drive fails, both are gone. Another drive is much safer.".into());
+    }
+    Ok(o)
+}
+
+fn too_big(bytes: u64) -> String {
+    format!(
+        "This drive can't hold files over 4 GB (it is formatted as FAT32), and the vault has one of {}. Choose another drive, or format this one as exFAT or NTFS first (that empties it).",
+        size_text(bytes)
+    )
+}
+
+// ---- the job -----------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum What {
+    Update,
+    Check,
+    Repair,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Running {
+    pub what: What,
+    /// You started it (not by itself).
+    pub by_hand: bool,
+    /// Bytes (for a repair: files).
+    pub done: u64,
+    pub total: u64,
+}
+
+static RUNNING: Mutex<Option<Running>> = Mutex::new(None);
+
+fn running() -> Option<Running> {
+    RUNNING.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// What the window hears when a job ends, or when something is to be said.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Said {
+    /// Something to show (None: only look at the page again).
+    pub text: Option<String>,
+    pub error: bool,
+    /// A button next to it: "update", "repair" or "open" (the Settings page).
+    pub button: Option<&'static str>,
+    /// Items put right in the vault.
+    pub repaired: Vec<i64>,
+}
+
+impl Said {
+    fn ok(text: impl Into<String>) -> Said {
+        Said { text: Some(text.into()), ..Said::default() }
+    }
+
+    fn error(text: impl Into<String>) -> Said {
+        Said { text: Some(text.into()), error: true, ..Said::default() }
+    }
+
+    fn with(mut self, button: &'static str) -> Said {
+        self.button = Some(button);
+        self
+    }
+}
+
+fn files(n: usize) -> String {
+    if n == 1 { "1 file".into() } else { format!("{n} files") }
+}
+
+/// What a job is done with.
+struct Job<'a> {
+    s: &'a Session,
+    st: Setup,
+    dir: PathBuf,
+    stop: &'a dyn Fn() -> bool,
+    between: &'a dyn Fn(),
+    progress: &'a dyn Fn(u64, u64),
+}
+
+/// How a job ended.
+#[derive(Debug, PartialEq)]
+enum End {
+    Done(Said),
+    Asks(Asked),
+    Stopped,
+}
+
+impl Job<'_> {
+    fn how(&self, go_on: bool) -> How<'_> {
+        How {
+            stop: self.stop,
+            between: self.between,
+            progress: self.progress,
+            free: &diskspace::free_bytes,
+            max_file: max_file(&self.dir),
+            go_on,
+        }
+    }
+
+    fn explain(&self, e: Error) -> String {
+        match e {
+            Error::NotItsCopy(_) => "That folder isn't the second copy of this vault any more (it was opened as a vault of its own, or something else is there). Choose a folder again.".into(),
+            Error::NoSpace { need, free } => format!("The second copy's drive is too full: {} more is needed there, and {} is free.", size_text(need), size_text(free)),
+            Error::FileTooBig(n) => too_big(n),
+            Error::Invalid(m) if m.contains("already open") => "The second copy is open in another program. Close it there and try again.".into(),
+            Error::Io(_) if !self.s.vault().root().is_dir() => "The vault's drive isn't there any more.".into(),
+            Error::Io(_) if !is_it(&self.dir, &self.st.copy_id) => "The second copy's drive isn't there any more. What was copied is kept; the next update goes on from there.".into(),
+            Error::Io(e) if diskspace::is_full_error(&e.to_string()) => "The second copy's drive is full.".into(),
+            e => friendly(e),
+        }
+    }
+
+    fn update(&self, go_on: bool) -> Result<End, String> {
+        let s = self.s;
+        if s.vault().packs().is_older() && !go_on {
+            return Ok(End::Asks(Asked {
+                text: "The vault was opened with an older copy of its library, so the second copy may be newer than the vault. Updating makes it like the vault is now.".into(),
+                yes: "Update anyway".into(),
+            }));
+        }
+        if s.vault().packs().needs_mending() {
+            storage::mend(s)?;
+        }
+        if s.is_dirty() {
+            s.save()?;
+        }
+        let (src, key) = {
+            let v = s.vault();
+            (v.second_source().map_err(friendly)?, key_mark(v.header()))
+        };
+        let t0 = Instant::now();
+        let out = second::update(&src, &self.dir, &self.st.copy_id, &self.how(go_on));
+        let secs = t0.elapsed().as_secs_f64();
+        match out {
+            Ok(Outcome::Done(u)) => {
+                diaglog::note(&format!(
+                    "second copy: up to date after {secs:.1} s, {} copied, {} packs removed, {} damaged in the vault but good there, {} damaged",
+                    size_text(u.copied),
+                    u.packs_removed,
+                    u.healed.len(),
+                    u.lost.len()
+                ));
+                note(s, |st| {
+                    st.updated_at = Some(util::now_ms());
+                    (st.items, st.bytes, st.key, st.lost) = (u.items, u.bytes, key, u.lost.len());
+                    // (What was deleted since is nothing to repair.)
+                    let packs = s.vault().packs();
+                    st.healed.retain(|h| ObjectId::from_hex(h).is_ok_and(|id| packs.contains(&id)));
+                    for id in &u.healed {
+                        let hex = id.to_hex();
+                        if !st.healed.contains(&hex) {
+                            st.healed.push(hex);
+                        }
+                    }
+                    (st.ask, st.trouble, st.said_missing) = (None, None, false);
+                });
+                let repairable = load(s).map_or(0, |st| st.healed.len());
+                let mut text = format!("The second copy is up to date: {}, {}.", files(u.items), size_text(u.bytes));
+                if u.lost.is_empty() && repairable == 0 {
+                    return Ok(End::Done(Said::ok(text)));
+                }
+                if !u.lost.is_empty() {
+                    text.push_str(&format!(" {} damaged in the vault and couldn't be copied: “Check for damage” shows which.", is_are(u.lost.len())));
+                }
+                if repairable > 0 {
+                    text.push_str(&format!(" {} damaged in the vault, but good in the second copy.", is_are(repairable)));
+                    return Ok(End::Done(Said::error(text).with("repair")));
+                }
+                Ok(End::Done(Said::error(text)))
+            }
+            Ok(Outcome::Stopped) => {
+                diaglog::note(&format!("second copy: update stopped after {secs:.1} s"));
+                Ok(End::Stopped)
+            }
+            Ok(Outcome::Asks(a)) => {
+                diaglog::note("second copy: not updated, a question first");
+                Ok(End::Asks(question(a)))
+            }
+            Err(e) => {
+                diaglog::note(&format!("second copy: update FAILED after {secs:.1} s: {}", log_error(&e)));
+                Err(self.explain(e))
+            }
+        }
+    }
+
+    fn check(&self) -> Result<End, String> {
+        let src = self.s.vault().second_source().map_err(friendly)?;
+        let t0 = Instant::now();
+        let c = second::check(&src, &self.dir, &self.st.copy_id, &self.how(false)).map_err(|e| {
+            diaglog::note(&format!("second copy: check FAILED: {}", log_error(&e)));
+            self.explain(e)
+        })?;
+        diaglog::note(&format!(
+            "second copy: {} files ({}) checked in {:.0} s, {} written again, {} damaged in both{}{}{}",
+            c.objects,
+            size_text(c.bytes),
+            t0.elapsed().as_secs_f64(),
+            c.mended,
+            c.damaged.len() + c.made_damaged,
+            if c.needs_update { ", something missing" } else { "" },
+            if c.drive.is_some() { ", THE DRIVE STOPPED ANSWERING" } else { "" },
+            if c.stopped { ", stopped" } else { "" },
+        ));
+        if c.stopped {
+            return Ok(End::Stopped);
+        }
+        if let Some(why) = &c.drive {
+            return Err(format!("The second copy's drive stopped answering, so the check couldn't finish ({why}). Is it connected well?"));
+        }
+        // What is missing there is copied again at once.
+        let refilled = match c.needs_update.then(|| self.update(false)).transpose()? {
+            Some(End::Stopped) => return Ok(End::Stopped),
+            Some(End::Asks(a)) => return Ok(End::Asks(a)),
+            other => other.is_some(),
+        };
+        let (text, ok) = verdict(&c, refilled);
+        note(self.s, |st| {
+            st.checked_at = Some(util::now_ms());
+            (st.check, st.check_ok) = (text.clone(), ok);
+        });
+        Ok(End::Done(if ok { Said::ok(text) } else { Said::error(text) }))
+    }
+
+    /// Originals of the vault that are damaged or gone: from the copy. `only`:
+    /// these items. Without: those the updates found.
+    fn repair(&self, only: Option<&[i64]>) -> Result<End, String> {
+        let s = self.s;
+        let hexes: Vec<String> = match only {
+            None => self.st.healed.clone(),
+            Some([]) => Vec::new(),
+            Some(ids) => {
+                let db = s.db();
+                let mut st = db.prepare(&format!("SELECT DISTINCT object_id FROM media WHERE id IN ({})", util::id_list(ids))).map_err(util::sql_err)?;
+                st.query_map([], |r| r.get(0)).map_err(util::sql_err)?.collect::<rusqlite::Result<_>>().map_err(util::sql_err)?
+            }
+        };
+        let objects: Vec<ObjectId> = hexes.iter().filter_map(|h| ObjectId::from_hex(h).ok()).collect();
+        let src = s.vault().second_source().map_err(friendly)?;
+        let r = second::repair(&src, &self.dir, &objects, &self.how(false)).map_err(|e| {
+            diaglog::note(&format!("second copy: repair FAILED: {}", log_error(&e)));
+            self.explain(e)
+        });
+        // (Also after an error: what was put right until then has a new place.)
+        s.mark_dirty();
+        let saved = s.save();
+        let r = r?;
+        saved?;
+        diaglog::note(&format!("second copy: {} originals put right from it, {} were fine, {} not good there either", r.put_right.len(), r.fine, r.not.len()));
+        let right: Vec<String> = r.put_right.iter().map(|id| id.to_hex()).collect();
+        // Whatever was looked at is good now, or can't be helped.
+        let left: Vec<String> = if r.stopped { self.st.healed.iter().filter(|h| !right.contains(h)).cloned().collect() } else { Vec::new() };
+        note(s, |st| st.healed.retain(|h| left.contains(h) || !hexes.contains(h)));
+        let repaired = items_of(s, &right)?;
+        if r.stopped && right.is_empty() {
+            return Ok(End::Stopped);
+        }
+        let mut text = match right.len() {
+            0 => "Nothing was put right.".to_string(),
+            n => format!("{} good again, from the second copy.", is_are(n)),
+        };
+        if !r.not.is_empty() {
+            text.push_str(&format!(" {} damaged or missing in the second copy too.", is_are(r.not.len())));
+        }
+        let said = if r.not.is_empty() { Said::ok(text) } else { Said::error(text) };
+        Ok(End::Done(Said { repaired, ..said }))
+    }
+}
+
+fn is_are(n: usize) -> String {
+    format!("{} {}", files(n), if n == 1 { "is" } else { "are" })
+}
+
+fn items_of(s: &Session, objects: &[String]) -> Result<Vec<i64>, String> {
+    let db = s.db();
+    let mut st = db.prepare("SELECT id FROM media WHERE object_id = ?").map_err(util::sql_err)?;
+    let mut out = Vec::new();
+    for o in objects {
+        out.extend(st.query_map([o], |r| r.get::<_, i64>(0)).map_err(util::sql_err)?.flatten());
+    }
+    Ok(out)
+}
+
+/// What a check says, and whether all is well now.
+fn verdict(c: &Checked, refilled: bool) -> (String, bool) {
+    let bad = c.damaged.len();
+    let mut text = if bad == 0 { "The second copy is good".to_string() } else { "Most of the second copy is good".to_string() };
+    text.push_str(&format!(": {} read back.", size_text(c.bytes)));
+    if c.mended > 0 {
+        text.push_str(&format!(" {} damaged there and {} written again from the vault.", is_are(c.mended), if c.mended == 1 { "was" } else { "were" }));
+    }
+    if refilled {
+        text.push_str(" Something was missing there and was copied again.");
+    }
+    if bad > 0 {
+        text.push_str(&format!(" {} damaged there and in the vault: “Check for damage” shows which.", is_are(bad)));
+    }
+    if c.made_damaged > 0 {
+        text.push_str(" (Some thumbnails are damaged too; the app makes those again.)");
+    }
+    (text, bad == 0)
+}
+
+fn question(a: Ask) -> Asked {
+    let text = match a {
+        Ask::Fewer(f) => format!(
+            "{} of the second copy's {} ({}) {} in the vault any more. Updating removes {} from the second copy too. If you didn't delete {}, don't update: the copy still has {}.",
+            f.items,
+            files(f.of),
+            size_text(f.bytes),
+            if f.items == 1 { "isn't" } else { "aren't" },
+            if f.items == 1 { "it" } else { "them" },
+            if f.items == 1 { "it" } else { "them" },
+            if f.items == 1 { "it" } else { "them" },
+        ),
+        Ask::Changed => "The second copy was changed by something else since its last update (opened as a vault, or put back from somewhere). Updating makes it like the vault again: what was only changed there is gone then.".into(),
+        Ask::Unreadable => "The second copy's list of files can't be read any more, and it held more than the vault does now. Updating makes the copy again from the vault as it is now.".into(),
+    };
+    Asked { text, yes: "Update anyway".into() }
+}
+
+/// The copy's folder (its drive may have another letter now).
+fn arrive(s: &Session) -> Result<(Setup, PathBuf), String> {
+    let st = load(s).ok_or("No second copy is set up.")?;
+    let dir = find(&st).ok_or("The second copy's drive isn't connected (or its folder was moved: then choose it again).")?;
+    let path = dir.display().to_string();
+    if path != st.path {
+        note(s, |st| st.path = path);
+    }
+    Ok((st, dir))
+}
+
+/// Run a job to its end and tell the window. `by_hand`: you pressed a button
+/// (it waits less for the window, and says when all went well).
+fn run(inner: &Shared, s: &Arc<Session>, cancel: &AtomicBool, what: What, by_hand: bool, job: impl FnOnce(&Job) -> Result<End, String>) -> Result<End, String> {
+    let tell = Mutex::new(throttle::Throttle::new());
+    let progress = |done: u64, total: u64| {
+        let r = Running { what, by_hand, done, total };
+        *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) = Some(r.clone());
+        if tell.lock().unwrap_or_else(|e| e.into_inner()).ready(done >= total) {
+            closing::tell("second-progress", r);
+        }
+    };
+    let stop = || cancel.load(Ordering::SeqCst) || s.is_closed() || s.vault().conversion().is_some();
+    let between = || {
+        // A repair holds the imports' turn itself.
+        let adding = || what != What::Repair && !inner.imports.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        while adding() && !stop() {
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        userbusy::give_way_for(if by_hand { Work::Asked } else { Work::Quiet }, &stop);
+    };
+    progress(0, 0);
+    let ended = arrive(s).and_then(|(st, dir)| job(&Job { s, st, dir, stop: &stop, between: &between, progress: &progress }));
+    *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    inner.tasks.lock().unwrap_or_else(|e| e.into_inner()).remove(TASK);
+    if let Ok(End::Asks(a)) = &ended {
+        let a = a.clone();
+        note(s, |st| st.ask = Some(a));
+    }
+    if s.vault().packs().take_held_back() && !s.is_closed() {
+        // Space that couldn't be given back while the packs were being read.
+        storage::reclaim_soon(inner.clone(), s.clone(), Duration::from_secs(5));
+    }
+    ended
+}
+
+/// How a job you started ended, for the window.
+fn said(ended: Result<End, String>) -> Said {
+    match ended {
+        Ok(End::Done(x)) => x,
+        Ok(End::Asks(a)) => Said::error(format!("The second copy wasn't updated. {}", a.text)).with("open"),
+        Ok(End::Stopped) => Said::ok("Stopped. What was done so far is kept."),
+        Err(e) => Said::error(e),
+    }
+}
+
+fn by_hand(inner: &Shared, s: &Arc<Session>, what: What, job: impl FnOnce(&Job) -> Result<End, String> + Send + 'static) -> Result<(), String> {
+    let cancel = begin_task(inner, TASK)?;
+    let (inner, s) = (inner.clone(), s.clone());
+    std::thread::spawn(move || {
+        // A repair writes into the vault's packs: not while files are added.
+        let _turn = (what == What::Repair).then(|| inner.import_gate.lock().unwrap_or_else(|e| e.into_inner()));
+        let ended = run(&inner, &s, &cancel, what, true, job);
+        if !s.is_closed() {
+            closing::tell("second-done", said(ended));
+        }
+    });
+    Ok(())
+}
+
+/// Before the vault's files are all written anew (its encryption is taken
+/// off): a running job ends, and lets go of the pack files.
+pub fn stop_and_wait(inner: &crate::Inner, s: &Session) {
+    if let Some(c) = inner.tasks.lock().unwrap_or_else(|e| e.into_inner()).get(TASK) {
+        c.store(true, Ordering::SeqCst);
+    }
+    let end = Instant::now() + Duration::from_secs(20);
+    while s.vault().packs().is_pinned() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+// ---- by itself --------------------------------------------------------------------------------------
+
+/// What this opening of the vault has seen so far.
+#[derive(Default)]
+struct Watch {
+    /// "After each unlock": it was.
+    done: bool,
+    /// Not again before this.
+    rest: Option<Instant>,
+    /// The drive letters when the copy wasn't found (looked for again when they change).
+    missing_at: Option<(u32, Instant)>,
+}
+
+/// Is it time to bring the copy up to date?
+fn due(st: &Setup, now: i64, done: bool, key: &str) -> bool {
+    if st.when == When::Off || st.ask.is_some() {
+        return false;
+    }
+    let Some(at) = st.updated_at else { return true }; // the first copy was cut short
+    // (A new password, or a clock that was wrong.)
+    if st.key != key || at > now + DAY_MS {
+        return true;
+    }
+    match st.when {
+        When::Off => false,
+        When::Unlock => !done,
+        When::Day => now - at >= DAY_MS,
+        When::Week => now - at >= 7 * DAY_MS,
+    }
+}
+
+/// Days since the last update, when it is time to say so.
+fn late(st: &Setup, now: i64) -> Option<i64> {
+    let days = (now - st.updated_at?) / DAY_MS;
+    (st.remind_days > 0 && days >= st.remind_days as i64 && now - st.reminded_at >= DAY_MS).then_some(days)
+}
+
+/// While the vault is open: updates the copy when it's time, and says (once)
+/// when it can't be.
+pub fn start(inner: Shared, s: Arc<Session>) {
+    if crate::selftest::enabled() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let mut w = Watch::default();
+        let mut wait = FIRST_LOOK;
+        loop {
+            let next = Instant::now() + wait;
+            while Instant::now() < next {
+                std::thread::sleep(Duration::from_millis(500));
+                if s.is_closed() {
+                    return;
+                }
+            }
+            wait = LOOK_EVERY;
+            if let Some(said) = look_after(&inner, &s, &mut w)
+                && !s.is_closed()
+            {
+                closing::tell("second-done", said);
+            }
+        }
+    });
+}
+
+/// One look: an update when it is due. Returns what there is to say.
+fn look_after(inner: &Shared, s: &Arc<Session>, w: &mut Watch) -> Option<Said> {
+    let st = load(s)?;
+    let now = util::now_ms();
+    let key = key_mark(s.vault().header());
+    let held = running().is_some() || s.in_trouble() || s.vault().packs().is_older() || not_possible(s).is_some();
+    if due(&st, now, w.done, &key) && !held && w.rest.is_none_or(|t| Instant::now() >= t) {
+        let letters = drives::letters();
+        let looked = w.missing_at.is_some_and(|(l, at)| l == letters && at.elapsed() < Duration::from_secs(600));
+        let here = !looked && find(&st).is_some();
+        if here {
+            w.missing_at = None;
+            let cancel = begin_task(inner, TASK).ok()?;
+            let ended = run(inner, s, &cancel, What::Update, false, |j| j.update(false));
+            return match ended {
+                Ok(End::Done(x)) => {
+                    w.done = true;
+                    // All well, or nothing that wasn't said before: the page shows it.
+                    let news = load(s).is_some_and(|now| (now.lost, &now.healed) != (st.lost, &st.healed));
+                    Some(if x.error && news { x } else { Said::default() })
+                }
+                Ok(End::Stopped) => {
+                    w.done = true;
+                    w.rest = Some(Instant::now() + Duration::from_secs(12 * 3600));
+                    Some(Said::default())
+                }
+                asks @ Ok(End::Asks(_)) => Some(said(asks)),
+                Err(e) => {
+                    w.rest = Some(Instant::now() + Duration::from_secs(1800));
+                    // Said once, until an update works again.
+                    let before = load(s).and_then(|st| st.trouble);
+                    note(s, |st| st.trouble = Some(e.clone()));
+                    Some(if before.is_none() { Said::error(format!("The second copy couldn't be updated. {e}")).with("open") } else { Said::default() })
+                }
+            };
+        }
+        if !looked {
+            w.missing_at = Some((letters, Instant::now()));
+        }
+        if !st.said_missing {
+            note(s, |st| (st.said_missing, st.reminded_at) = (true, now));
+            return Some(Said::ok("The second copy's drive isn't connected. It is updated when it is.").with("open"));
+        }
+    }
+    if held {
+        return None;
+    }
+    if let Some(days) = late(&st, now) {
+        note(s, |st| st.reminded_at = now);
+        return Some(Said::ok(format!("The second copy was last updated {days} days ago.")).with(if st.ask.is_some() { "open" } else { "update" }));
+    }
+    if st.when == When::Off && st.updated_at.is_some() && st.key != key && st.said_key != key {
+        note(s, |st| st.said_key = key);
+        return Some(Said::ok("The second copy still opens with the password from before. It gets the new one with its next update.").with("update"));
+    }
+    None
+}
+
+// ---- commands --------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Status {
+    /// Why this vault can't have one (None: it can).
+    not_possible: Option<String>,
+    /// None: not set up.
+    copy: Option<CopyInfo>,
+    running: Option<Running>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CopyInfo {
+    path: String,
+    /// Its drive is connected.
+    here: bool,
+    when: When,
+    remind_days: u32,
+    updated_at: Option<i64>,
+    items: usize,
+    bytes: u64,
+    checked_at: Option<i64>,
+    check: String,
+    check_ok: bool,
+    /// The password (or the recovery words) changed since: the one from before opens the copy.
+    old_password: bool,
+    /// Originals damaged in the vault that the copy has good.
+    repairable: usize,
+    lost: usize,
+    ask: Option<Asked>,
+    trouble: Option<String>,
+}
+
+fn status(s: &Session) -> Status {
+    let copy = load(s).map(|st| {
+        let found = find(&st);
+        CopyInfo {
+            here: found.is_some(),
+            path: found.map(|p| p.display().to_string()).unwrap_or(st.path),
+            old_password: st.updated_at.is_some() && st.key != key_mark(s.vault().header()),
+            when: st.when,
+            remind_days: st.remind_days,
+            updated_at: st.updated_at,
+            items: st.items,
+            bytes: st.bytes,
+            checked_at: st.checked_at,
+            check: st.check,
+            check_ok: st.check_ok,
+            repairable: st.healed.len(),
+            lost: st.lost,
+            ask: st.ask,
+            trouble: st.trouble,
+        }
+    });
+    Status { not_possible: not_possible(s), copy, running: running() }
+}
+
+#[tauri::command]
+pub async fn second_status(state: State<'_, Shared>) -> Result<Status, String> {
+    let s = sess(state.inner())?;
+    blocking(move || Ok(status(&s))).await
+}
+
+/// What a second copy in this folder would take (writes a small file there
+/// for a moment, to see how fast it is).
+#[tauri::command]
+pub async fn second_look(state: State<'_, Shared>, folder: String) -> Result<Offer, String> {
+    let s = sess(state.inner())?;
+    blocking(move || look(&s, Path::new(&folder), true)).await
+}
+
+/// Set the second copy up in this folder, or find it there again.
+fn set(s: &Session, folder: &str) -> Result<(), String> {
+    let o = look(s, Path::new(folder), false)?;
+    if let Some(why) = o.refused {
+        return Err(why);
+    }
+    let dir = PathBuf::from(&o.path);
+    let copy_id = second::begin(&dir, &s.vault().header().vault_id).map_err(friendly)?;
+    let db = s.db();
+    let before = read(&db);
+    let mut st = before.unwrap_or_default();
+    if st.copy_id != copy_id {
+        // (How you like it stays; what was known about the other one doesn't.)
+        st = Setup { when: st.when, remind_days: st.remind_days, copy_id, ..Setup::default() };
+    }
+    st.path = o.path;
+    (st.said_missing, st.trouble) = (false, None);
+    write(&db, &st)?;
+    drop(db);
+    s.mark_dirty();
+    Ok(())
+}
+
+/// Make the second copy in this folder: the first copy starts.
+#[tauri::command]
+pub async fn second_set(state: State<'_, Shared>, folder: String) -> Result<(), String> {
+    let inner = state.inner().clone();
+    let s = sess(&inner)?;
+    blocking(move || {
+        if running().is_some() {
+            return Err("The second copy is being worked on. Stop that first.".into());
+        }
+        set(&s, &folder)?;
+        s.save_soon();
+        by_hand(&inner, &s, What::Update, |j| j.update(false))
+    })
+    .await
+}
+
+/// Update the copy now. `go_on`: the question about it was answered with yes.
+#[tauri::command]
+pub fn second_update(state: State<'_, Shared>, go_on: Option<bool>) -> Result<(), String> {
+    let s = sess(state.inner())?;
+    by_hand(state.inner(), &s, What::Update, move |j| j.update(go_on == Some(true)))
+}
+
+/// Read the whole copy back and check it.
+#[tauri::command]
+pub fn second_check(state: State<'_, Shared>) -> Result<(), String> {
+    let s = sess(state.inner())?;
+    by_hand(state.inner(), &s, What::Check, |j| j.check())
+}
+
+/// Put originals of the vault right from the copy: these items, or (none
+/// given) those the updates found damaged.
+#[tauri::command]
+pub fn second_repair(state: State<'_, Shared>, ids: Option<Vec<i64>>) -> Result<(), String> {
+    let s = sess(state.inner())?;
+    by_hand(state.inner(), &s, What::Repair, move |j| j.repair(ids.as_deref()))
+}
+
+#[tauri::command]
+pub async fn second_settings(state: State<'_, Shared>, when: When, remind_days: u32) -> Result<(), String> {
+    let s = sess(state.inner())?;
+    blocking(move || {
+        note(&s, |st| (st.when, st.remind_days) = (when, remind_days.min(365)));
+        s.mark_dirty();
+        Ok(())
+    })
+    .await
+}
+
+/// No second copy any more. Its folder stays as it is.
+#[tauri::command]
+pub async fn second_forget(state: State<'_, Shared>) -> Result<(), String> {
+    let s = sess(state.inner())?;
+    blocking(move || {
+        if running().is_some() {
+            return Err("The second copy is being worked on. Stop that first.".into());
+        }
+        forget(&s.db());
+        s.mark_dirty();
+        s.save_soon();
+        Ok(())
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session;
+    use vault_core::{KdfParams, ObjectKind};
+
+    const PW: &str = "long enough pw";
+
+    fn add(s: &Session, n: u64, len: usize) -> (i64, ObjectId) {
+        let bytes: Vec<u8> = (0..len).map(|k| (k as u64 * 31 + n * 7 + k as u64 / 256) as u8).collect();
+        let (id, w) = s.vault().add_object(ObjectKind::Media, &bytes[..]).unwrap();
+        s.db()
+            .execute(
+                "INSERT INTO media(object_id, kind, original_name, ext, size, sha256, imported_at) VALUES (?1, 'image', ?2, 'jpg', ?3, ?4, 0)",
+                rusqlite::params![id.to_hex(), format!("{n}.jpg"), len as i64, w.sha256_hex],
+            )
+            .unwrap();
+        s.mark_dirty();
+        let row = s.db().last_insert_rowid();
+        (row, id)
+    }
+
+    struct Home {
+        t: tempfile::TempDir,
+        s: Arc<Session>,
+    }
+
+    fn home() -> Home {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::create_dir(t.path().join("drive")).unwrap();
+        let (s, _) = session::create(t.path().to_str().unwrap(), "V", PW, KdfParams::TEST_ONLY).unwrap();
+        Home { t, s: Arc::new(s) }
+    }
+
+    impl Home {
+        fn drive(&self) -> PathBuf {
+            self.t.path().join("drive")
+        }
+
+        fn set(&self) -> PathBuf {
+            set(&self.s, self.drive().to_str().unwrap()).unwrap();
+            PathBuf::from(load(&self.s).unwrap().path)
+        }
+
+        fn job<T>(&self, f: impl FnOnce(&Job) -> T) -> T {
+            let st = load(&self.s).unwrap();
+            let dir = find(&st).unwrap();
+            f(&Job { s: &self.s, st, dir, stop: &|| false, between: &|| {}, progress: &|_, _| {} })
+        }
+
+        fn update(&self) -> End {
+            self.job(|j| j.update(false)).unwrap()
+        }
+    }
+
+    fn damage(s: &Session, id: &ObjectId) {
+        use std::io::{Seek, SeekFrom, Write};
+        let (path, at, len) = s.vault().object_location(ObjectKind::Media, id).unwrap();
+        let mut f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        f.seek(SeekFrom::Start(at + len - 40)).unwrap();
+        f.write_all(&[7; 20]).unwrap();
+    }
+
+    #[test]
+    fn set_up_updated_checked_and_repaired_from() {
+        let h = home();
+        let s = &h.s;
+        let (one, first) = add(s, 1, 5000);
+        add(s, 2, 9000);
+        assert!(load(s).is_none());
+        let offer = look(s, &h.drive(), true).unwrap();
+        assert!(offer.refused.is_none() && !offer.again && offer.bytes > 14_000 && offer.seconds.is_some());
+        assert!(offer.warning.is_some(), "the same drive");
+        assert_eq!(std::fs::read_dir(h.drive()).unwrap().count(), 0, "looking leaves nothing behind");
+        let copy = h.set();
+        assert!(copy.ends_with("V - second copy"));
+        let End::Done(x) = h.update() else { panic!() };
+        assert!(!x.error && x.text.unwrap().contains("2 files"));
+        let st = load(s).unwrap();
+        assert!(st.updated_at.is_some() && st.items == 2 && st.key == key_mark(&s.header()));
+        assert!(look(s, &h.drive(), true).unwrap().again, "found again in the folder around it");
+        assert!(look(s, &copy, true).unwrap().again);
+
+        let End::Done(x) = h.job(|j| j.check()).unwrap() else { panic!() };
+        assert!(!x.error && load(s).unwrap().check_ok);
+
+        // Damaged in the vault: taken from the copy, for the items asked for.
+        damage(s, &first);
+        assert!(s.vault().verify_object(ObjectKind::Media, &first).is_err());
+        let End::Done(x) = h.job(|j| j.repair(Some(&[one]))).unwrap() else { panic!() };
+        assert_eq!((x.error, x.repaired), (false, vec![one]));
+        s.vault().verify_object(ObjectKind::Media, &first).unwrap();
+        assert!(!s.has_user_changes(), "its new place is saved");
+        let End::Done(x) = h.job(|j| j.repair(None)).unwrap() else { panic!() };
+        assert!(x.repaired.is_empty());
+    }
+
+    #[test]
+    fn a_question_is_kept_and_no_automatic_update_runs_until_it_is_answered() {
+        let h = home();
+        for i in 0..30 {
+            add(&h.s, i, 400);
+        }
+        h.set();
+        assert!(matches!(h.update(), End::Done(_)));
+        let ids: Vec<ObjectId> = h.s.vault().packs().ids(ObjectKind::Media);
+        for id in &ids[..25] {
+            h.s.db().execute("DELETE FROM media WHERE object_id = ?", [id.to_hex()]).unwrap();
+            h.s.vault().delete_object(ObjectKind::Media, id).unwrap();
+        }
+        h.s.mark_dirty();
+        let End::Asks(a) = h.update() else { panic!() };
+        assert!(a.text.contains("25 of the second copy's 30 files"), "{}", a.text);
+        let now = util::now_ms();
+        note(&h.s, |st| (st.ask, st.when) = (Some(a), When::Unlock));
+        let st = load(&h.s).unwrap();
+        assert!(!due(&st, now, false, &st.key));
+        assert!(matches!(h.job(|j| j.update(true)).unwrap(), End::Done(_)));
+        let st = load(&h.s).unwrap();
+        assert!(st.ask.is_none() && st.items == 5 && due(&st, now, false, &st.key));
+    }
+
+    #[test]
+    fn when_it_is_due_and_when_it_is_late() {
+        let now = 100 * DAY_MS;
+        let st = |when, at: Option<i64>| Setup { copy_id: "x".into(), when, updated_at: at, key: "k".into(), ..Setup::default() };
+        assert!(!due(&st(When::Off, None), now, false, "k"));
+        assert!(due(&st(When::Week, None), now, true, "k"), "the first copy goes on");
+        assert!(due(&st(When::Unlock, Some(now - 1000)), now, false, "k"));
+        assert!(!due(&st(When::Unlock, Some(now - 1000)), now, true, "k"));
+        assert!(!due(&st(When::Day, Some(now - DAY_MS + 1)), now, false, "k"));
+        assert!(due(&st(When::Day, Some(now - DAY_MS)), now, true, "k"));
+        assert!(!due(&st(When::Week, Some(now - 6 * DAY_MS)), now, false, "k"));
+        assert!(due(&st(When::Week, Some(now - 7 * DAY_MS)), now, false, "k"));
+        assert!(due(&st(When::Week, Some(now - 1000)), now, true, "another password"));
+        assert!(!due(&st(When::Off, Some(now - 1000)), now, true, "another password"));
+        assert!(due(&st(When::Week, Some(now + 3 * DAY_MS)), now, true, "k"), "the clock was wrong");
+
+        assert_eq!(late(&st(When::Off, Some(now - 16 * DAY_MS)), now), Some(16));
+        assert_eq!(late(&st(When::Off, Some(now - 13 * DAY_MS)), now), None);
+        assert_eq!(late(&Setup { reminded_at: now - 1000, ..st(When::Off, Some(0)) }, now), None, "once a day");
+        assert_eq!(late(&Setup { remind_days: 0, ..st(When::Off, Some(0)) }, now), None);
+        // What an older or newer build wrote still loads.
+        let some: Setup = serde_json::from_str(r#"{"copyId":"a","path":"p","somethingNew":1}"#).unwrap();
+        assert_eq!((some.when, some.remind_days), (When::Day, 14));
+    }
+
+    fn app(dir: &Path) -> Shared {
+        Arc::new(crate::Inner {
+            config_dir: dir.to_path_buf(),
+            config: Mutex::default(),
+            session: Mutex::default(),
+            activity: Mutex::new(crate::activity::Activity::new(Instant::now())),
+            kdf: KdfParams::TEST_ONLY,
+            local: Default::default(),
+            imports: Mutex::default(),
+            import_gate: Mutex::default(),
+            next_job: Default::default(),
+            selftest: Mutex::default(),
+            tasks: Mutex::default(),
+            engine: crate::engine::EngineInfo { mode: "system".into(), available: false, version: None },
+        })
+    }
+
+    #[test]
+    fn by_itself_it_updates_when_due_and_says_once_that_its_drive_is_away() {
+        let h = home();
+        let (inner, mut w) = (app(h.t.path()), Watch::default());
+        add(&h.s, 1, 3000);
+        assert_eq!(look_after(&inner, &h.s, &mut w), None, "nothing at all until it is set up");
+        let copy = h.set();
+        assert_eq!(look_after(&inner, &h.s, &mut w), Some(Said::default()), "the first copy, without a word");
+        assert!(load(&h.s).unwrap().updated_at.is_some() && vault_core::is_vault(&copy));
+        assert_eq!(look_after(&inner, &h.s, &mut w), None, "not twice a day");
+
+        let away = h.t.path().join("away");
+        std::fs::rename(&copy, &away).unwrap();
+        let now = util::now_ms();
+        note(&h.s, |st| st.updated_at = Some(now - 2 * DAY_MS));
+        assert!(look_after(&inner, &h.s, &mut w).unwrap().text.unwrap().contains("isn't connected"));
+        assert_eq!(look_after(&inner, &h.s, &mut w), None, "said once");
+        note(&h.s, |st| (st.updated_at, st.reminded_at) = (Some(now - 20 * DAY_MS), 0));
+        let x = look_after(&inner, &h.s, &mut w).unwrap();
+        assert!(x.text.unwrap().contains("20 days ago") && x.button == Some("update"));
+        assert_eq!(look_after(&inner, &h.s, &mut w), None, "once a day");
+
+        // Connected again (the next time the vault is opened).
+        std::fs::rename(&away, &copy).unwrap();
+        assert_eq!(look_after(&inner, &h.s, &mut Watch::default()), Some(Said::default()));
+        let st = load(&h.s).unwrap();
+        assert!(st.updated_at.unwrap() >= now && !st.said_missing);
+        assert!(inner.tasks.lock().unwrap().is_empty() && running().is_none());
+    }
+
+    #[test]
+    fn places_that_will_not_do() {
+        let h = home();
+        add(&h.s, 1, 100);
+        let root = h.s.vault().root().to_path_buf();
+        let refused = |p: &Path| look(&h.s, p, true).unwrap().refused;
+        assert!(refused(&root).unwrap().contains("inside the vault"));
+        assert!(refused(&root.join("packs")).unwrap().contains("inside the vault"));
+        assert!(refused(&h.t.path().join("nowhere")).is_some());
+        // Another vault, and another vault's copy.
+        let (other, _) = session::create(h.drive().to_str().unwrap(), "W", PW, KdfParams::TEST_ONLY).unwrap();
+        let w = other.vault().root().to_path_buf();
+        assert!(refused(&w).unwrap().contains("a vault itself"));
+        let o = Arc::new(other);
+        set(&o, h.drive().to_str().unwrap()).unwrap();
+        assert!(refused(&PathBuf::from(load(&o).unwrap().path)).unwrap().contains("another vault"));
+        // Something else has the name already.
+        let taken = h.drive().join("V - second copy");
+        std::fs::create_dir(&taken).unwrap();
+        std::fs::write(taken.join("letter.txt"), b"x").unwrap();
+        assert!(look(&h.s, &h.drive(), false).unwrap().path.ends_with("V - second copy 2"));
+        // Too little space.
+        let _turn = diskspace::TEST_TURN.lock().unwrap_or_else(|e| e.into_inner());
+        diskspace::set_test_free(h.t.path(), Some(1 << 20));
+        let r = refused(&h.drive());
+        diskspace::set_test_free(h.t.path(), None);
+        assert!(r.unwrap().contains("enough space"));
+    }
+
+    #[test]
+    fn a_copy_is_opened_as_a_vault_only_when_asked_for() {
+        let h = home();
+        add(&h.s, 1, 3000);
+        let copy = h.set();
+        h.update();
+        let path = copy.to_str().unwrap();
+        let e = session::describe(path);
+        assert!(e.second_copy && e.status == "ready");
+        assert!(!session::describe(h.s.vault().root().to_str().unwrap()).second_copy);
+        assert!(session::unlock(path, PW).err().unwrap().contains("second copy"));
+        assert!(session::take_over(path, session::Key::Password("not the password")).is_err());
+        assert!(session::describe(path).second_copy, "a wrong password changes nothing");
+
+        let taken = session::take_over(path, session::Key::Password(PW)).unwrap();
+        assert!(load(&taken).is_none(), "it isn't its own second copy");
+        drop(taken);
+        assert!(!session::describe(path).second_copy);
+        let again = session::unlock(path, PW).unwrap();
+        assert_eq!(again.info().items, 1);
+        // The vault it was made from doesn't touch it any more.
+        add(&h.s, 2, 3000);
+        assert!(find(&load(&h.s).unwrap()).is_none());
+        drop(again);
+        assert_eq!(session::unlock(path, PW).unwrap().info().items, 1);
+    }
+
+    #[test]
+    fn putting_a_library_backup_back_keeps_the_second_copy() {
+        let h = home();
+        h.set();
+        let (now, back) = (h.s.db(), vault_core::db::create_empty().unwrap());
+        carry_over(&now, &back);
+        assert_eq!(read(&back), read(&now));
+        assert!(read(&now).is_some());
+        carry_over(&vault_core::db::create_empty().unwrap(), &back);
+        assert!(read(&back).is_none());
+    }
+}
