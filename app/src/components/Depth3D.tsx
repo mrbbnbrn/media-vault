@@ -14,11 +14,16 @@
 //
 // Subject effects (still pictures only): with Lift-off on,
 // a third texture holds the subject's outline (subject.ts). The subject is
-// drawn again on top of the 3D picture, moved as one piece with the camera at
-// its own depth: lifted (a little bigger, with a soft shadow that falls only
-// on the background) and/or breathing and swaying around its bottom middle.
-// The outline it is drawn with is grown a little, so the subject's old edge
-// never shows from behind it. Without a depth map these work on a flat one.
+// drawn again on top of the 3D picture, moved with the camera at its own
+// depth and lifted (a little bigger, with a soft shadow that falls only on
+// the background). The outline it is drawn with is grown a little, so the
+// subject's old edge never shows from behind it. Without a depth map these
+// work on a flat one.
+//
+// Sharpness: the layers (plate.ts) are smaller than the picture, so they are
+// drawn only where they hold something the picture doesn't: the background
+// where the subject was filled in, the subject at its soft rim. Everywhere
+// else the picture (or the video's own frame) is drawn, at its full size.
 //
 // Videos and GIFs: drawn from their prepared 3D (video3d.ts, track3d.ts):
 // each frame shown is matched to its own prepared frame (by the video's exact
@@ -33,11 +38,12 @@
 // wiggle as GIF). Each eases in after the picture appears, so it still starts
 // exactly like the plain one. (Depth light and More layers were removed 2026-11-27.)
 //
-// Everything stays in memory (one texture, one small depth texture, one
-// outline), and the WebGL context is let go when the picture changes.
+// Everything stays in memory, in one drawing surface shared by every picture
+// (onesurface.ts): emptied and let go a minute after the last 3D picture, and
+// at once when the vault locks.
 
 import { useEffect, useRef, useState } from 'react';
-import { inTauri, type DepthInfo, type DepthMap, type ViewerSettings } from '../api';
+import { inTauri, onLocked, type DepthInfo, type DepthMap, type ViewerSettings } from '../api';
 import {
   cameraAt, depthChoice, depthSetup, depthTag, depthLetGo, depthOf, depthPack, DOLLY, easeToward, framePose, mouseLean, mousePose,
   NO_DEPTH_PACK, pivotOf, scalePose, sharedCamera, SHIFT,
@@ -51,7 +57,8 @@ import {
   type SubjectStats,
 } from '../subject';
 import { bgDepthNear } from '../layers';
-import { foreFor, layerTags, peekRefined, plateFor, refinedDepth } from '../plate';
+import { foreFor, holeFor, layerKey, layerTags, mapKey, peekRefined, plateFor, refinedDepth } from '../plate';
+import { OneShared } from '../onesurface';
 import { savedId } from '../derived';
 import { DepthModelChoice } from './DepthModels';
 import { InpaintModelChoice } from './InpaintModels';
@@ -71,8 +78,6 @@ interface Props {
   /** The picture's own size (as shown, after its EXIF orientation). */
   natural: { w: number; h: number };
   fit: Fit;
-  /** How long this picture stays (ms; not used by the movement any more, which carries on from picture to picture). */
-  showMs?: number;
   /** Paused: the camera waits. */
   halted: boolean;
   /** Same light sharpening as the plain picture. */
@@ -85,8 +90,6 @@ interface Props {
   mouse?: { react: number };
   /** The automatic movement: its shape, how far (1 = as designed) and how fast (1 = as designed). */
   motion?: { shape: MotionChoice; amount: number; speed: number };
-  /** Not in a slideshow (kept for callers; the movement is the same either way). */
-  endless?: boolean;
   /** A moving picture (GIF, animated WebP/PNG): each frame as it's shown (and its number), drawn with its prepared 3D. */
   frames?: FrameFeed;
   /** A video: drawn frame by frame from the playing video with its prepared 3D. */
@@ -204,31 +207,24 @@ uniform float uPivot;
 uniform vec2 uFocus;
 uniform vec2 uPx;
 uniform float uSharp;
-// Subject effects: the outline, whether the subject layer is drawn, the picture's shape (width / height),
-// the lift (centre, scale), the living sway and breathing (pivot, cos/sin, scale), the grown outline,
-// the shadow (darkness, offset, softness) and the subject's own depth.
+// Subject effects: the outline (r; stills also where the plate was filled in: a), whether the subject layer
+// is drawn, the picture's shape (width / height), the lift (centre, scale), the grown outline, the shadow
+// (darkness, offset, softness) and the subject's own depth.
 uniform sampler2D uMask;
 uniform float uSubj;
 uniform float uAsp;
 uniform vec2 uCen;
 uniform float uLift;
-uniform vec2 uBot;
-uniform vec2 uRot;
-uniform float uBreath;
 uniform float uGrow;
 uniform float uShadow;
 uniform vec2 uShOff;
 uniform float uShBlur;
 uniform float uZSubj;
-// Picture layers: the background stays still (3D only on the subject); the subject moves with its own depth;
-// layered 3D (the background plate: the subject filled in, its depth in alpha); a light that stays put
-// (how far on, the shadow's darkness, where the subject is seen from a shadow point, its softness,
-// the rim step towards the light and the rim's brightness) and the background's depth by the subject.
+// Picture layers: the background stays still (3D only on the subject); layered 3D (the background plate:
+// the subject filled in, its depth in alpha).
 uniform float uBgStill;
-uniform float uOwn;
 uniform sampler2D uPlate;
 uniform float uLayer;
-uniform float uZBg;
 // The subject as its own layer (plate.ts foreFor): rgb = its colours with the rim cleaned, a = its own
 // depth carried out past its rim; on once made (until then the picture and the depth map are used).
 uniform sampler2D uFore;
@@ -337,20 +333,29 @@ vec3 march(vec2 p, vec2 kb) {
   }
   return vec3(hit, 0.0);
 }
-// Where the moved subject at q came from (the reverse of the lift, then of the sway and breathing).
+// Where the lifted subject at q came from.
 vec2 unmove(vec2 q) {
-  vec2 a = vec2((q.x - uBot.x) * uAsp, q.y - uBot.y);
-  a = vec2(uRot.x * a.x + uRot.y * a.y, -uRot.y * a.x + uRot.x * a.y) / uBreath;
-  vec2 l = uBot + vec2(a.x / uAsp, a.y);
-  return uCen + (l - uCen) / uLift;
+  return uCen + (q - uCen) / uLift;
+}
+// The outline as it was made.
+float rawMask(vec2 s) {
+  return uTrack > 0.0 ? trk1(uTMask, s) : texture2D(uMask, clamp(s, 0.0, 1.0)).r;
 }
 float mask(vec2 s) {
   // Videos: the outline comes through a video codec, which adds faint noise everywhere; read without it
   // (else Lift-off's shadow and the subject layer turn it into dark specks).
-  return uTrack > 0.0 ? smoothstep(0.12, 0.88, trk1(uTMask, s)) : texture2D(uMask, clamp(s, 0.0, 1.0)).r;
+  float m = rawMask(s);
+  return uTrack > 0.0 ? smoothstep(0.12, 0.88, m) : m;
 }
-// Videos: where the background was filled in (the outline grown a little); the picture itself elsewhere.
+// Well inside the subject (1), its soft rim and outside (0): its cleaned layer is only needed at the rim
+// (layers.ts subjectColours has the same ramp; videos reach 1 a little sooner, for the codec's noise).
+float solid(vec2 s) {
+  return clamp((rawMask(s) - 0.843) / (uTrack > 0.0 ? 0.1 : 0.137), 0.0, 1.0);
+}
+// Where the background was filled in (the outline grown a little); the picture itself is drawn elsewhere.
+// Stills: exactly where the plate differs from the picture (platemath.ts holeTexture). Videos: from the outline.
 float holeW(vec2 s) {
+  if (uTrack <= 0.0) return clamp(texture2D(uMask, clamp(s, 0.0, 1.0)).a * 8.0, 0.0, 1.0);
   float g = mask(s);
   for (int i = 0; i < 8; i++) {
     float an = float(i) * 0.7853982;
@@ -377,10 +382,9 @@ void main() {
   vec3 r = march(p, kb);
   vec2 h = uBorder > 0.0 ? r.xy : clamp(r.xy, 0.0, 1.0);
   float hz = r.z;
-  vec3 c = uLayer > 0.0 ? (uTrack > 0.0 ? mix(pic(h), platePic(h), holeW(h)) : platePic(h)) : pic(h);
+  vec3 c = uLayer > 0.0 ? mix(pic(h), platePic(h), holeW(h)) : pic(h);
   if (uSubj > 0.0) {
-    // The subject moves as one piece with the camera at its own depth (or, with uOwn, with the depth
-    // of each of its parts), then is lifted and/or lives.
+    // The subject moves with the camera at its own depth, then is lifted.
     // Lifted means a little closer: the whole subject comes forward in depth by as much as it grows.
     float lz = (uLift - 1.0) * 2.5;
     float zs = uZSubj + lz;
@@ -412,8 +416,10 @@ void main() {
         g = max(g, max(mask(s + dir), mask(s + dir * 0.5)));
       }
     }
-    // Its own layer: its cleaned colours (no fringe of the old background at the rim).
-    vec3 sc = uForeOn > 0.0 ? foreAt(clamp(s, 0.0, 1.0)).rgb : pic(clamp(s, 0.0, 1.0));
+    // The picture itself inside; its own layer's cleaned colours at the rim (no fringe of the old background).
+    vec2 sp = clamp(s, 0.0, 1.0);
+    vec3 sc = pic(sp);
+    if (uForeOn > 0.0) sc = mix(foreAt(sp).rgb, sc, solid(sp));
     vec3 o = mix(c, sc, g);
     if (uShadow > 0.0) {
       // A soft shadow down and to the right of the lifted subject, on the background only.
@@ -482,9 +488,9 @@ interface Scene {
   trk: WebGLTexture;
   /** Border fill's texture: only when the card has the texture units for it. */
   bord: WebGLTexture | null;
-  u: Record<'shift' | 'dolly' | 'scale' | 'pivot' | 'focus' | 'img' | 'depth' | 'px' | 'sharp' | 'mask' | 'subj' | 'asp' | 'cen' | 'lift' | 'bot' | 'rot'
-    | 'breath' | 'grow' | 'shadow' | 'shOff' | 'shBlur' | 'zSubj'
-    | 'bgStill' | 'own' | 'plate' | 'layer' | 'zBg' | 'fore' | 'foreOn'
+  u: Record<'shift' | 'dolly' | 'scale' | 'pivot' | 'focus' | 'img' | 'depth' | 'px' | 'sharp' | 'mask' | 'subj' | 'asp' | 'cen' | 'lift'
+    | 'grow' | 'shadow' | 'shOff' | 'shBlur' | 'zSubj'
+    | 'bgStill' | 'plate' | 'layer' | 'fore' | 'foreOn'
     | 'trk' | 'track' | 'tDepth' | 'tMask' | 'tPlate' | 'tPlateD' | 'tFore' | 'tForeD' | 'tIn' | 'holeR'
     | 'border' | 'bord' | 'bOff' | 'bIn' | 'outZ', WebGLUniformLocation | null>;
   /** Focus: the blur pass (made the first time it's needed) and the off-screen pictures it reads (and captures draw into). */
@@ -508,14 +514,20 @@ interface Target {
 /** The texture unit the blur pass reads from (the 3D program never samples it). */
 const BLUR_UNIT = 9;
 
+interface Surface {
+  canvas: HTMLCanvasElement;
+  scene: Scene;
+}
+
 /**
  * One drawing surface (canvas + WebGL) shared by every picture: making a new
  * one for each picture made some graphics cards flash white for a frame when
  * going to the next picture. The canvas moves into whichever picture is
- * showing; only a second 3D picture at the same time gets its own.
+ * showing; only a second 3D picture at the same time gets its own. Its textures
+ * hold the last picture, so it goes a minute after its last use and on lock.
  */
-let shared: { canvas: HTMLCanvasElement; scene: Scene } | null = null;
-let sharedBusy = false;
+const shared = new OneShared<Surface>((t) => dropScene(t.scene));
+void onLocked(() => shared.drop()).catch(() => {});
 
 function newCanvas(): HTMLCanvasElement {
   const c = document.createElement('canvas');
@@ -525,38 +537,31 @@ function newCanvas(): HTMLCanvasElement {
 }
 
 /** A surface to draw on: the shared one when it's free, else one of its own (`own`). */
-function takeSurface(): { canvas: HTMLCanvasElement; scene: Scene; own: boolean } | null {
-  if (shared && !sharedBusy && !shared.scene.gl.isContextLost()) {
-    sharedBusy = true;
-    return { ...shared, own: false };
-  }
-  const own = !!shared && sharedBusy;
+function takeSurface(): { surface: Surface; own: boolean } | null {
+  const kept = shared.take((t) => !t.scene.gl.isContextLost());
+  if (kept) return { surface: kept, own: false };
+  const own = shared.taken;
   const canvas = newCanvas();
   const scene = makeScene(canvas);
   if (!scene) return null;
+  const surface = { canvas, scene };
   if (!own) {
-    shared = { canvas, scene };
-    sharedBusy = true;
-    canvas.addEventListener('webglcontextlost', () => {
-      if (shared?.canvas === canvas) {
-        shared = null;
-        sharedBusy = false;
-      }
-    });
+    shared.put(surface);
+    canvas.addEventListener('webglcontextlost', () => shared.lost(surface));
   }
-  return { canvas, scene, own };
+  return { surface, own };
 }
 
-/** Done with a surface: the shared one is emptied and kept; one of its own is freed. */
-function giveBack(t: { canvas: HTMLCanvasElement; scene: Scene; own: boolean }) {
-  const { gl } = t.scene;
+/** Done with a surface: the shared one is emptied and kept for a while; one of its own is freed. */
+function giveBack({ surface, own }: NonNullable<ReturnType<typeof takeSurface>>) {
+  const { gl } = surface.scene;
   if (!gl.isContextLost()) {
-    gl.viewport(0, 0, t.canvas.width, t.canvas.height);
+    gl.viewport(0, 0, surface.canvas.width, surface.canvas.height);
     gl.clear(gl.COLOR_BUFFER_BIT);
   }
-  t.canvas.remove();
-  if (t.own) dropScene(t.scene);
-  else if (shared?.canvas === t.canvas) sharedBusy = false;
+  surface.canvas.remove();
+  if (own) dropScene(surface.scene);
+  else shared.giveBack(surface);
 }
 
 /** This picture and its depth map into the surface's textures. */
@@ -576,13 +581,19 @@ function uploadPicture(s: Scene, picture: TexImageSource) {
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, picture);
 }
 
-/** A subject outline into the outline texture. */
-function uploadMask(s: Scene, map: DepthMap) {
+/**
+ * A subject outline into the outline texture. `hole`: the outline with where the plate was filled in beside
+ * it (plate.ts holeFor); without it the alpha reads 1, so a plate is drawn everywhere (softer, never wrong).
+ */
+function uploadMask(s: Scene, map: DepthMap, hole: Uint8Array | null = null) {
   const { gl } = s;
+  const both = hole && hole.length === map.w * map.h * 2 ? hole : null;
+  const f = both ? gl.LUMINANCE_ALPHA : gl.LUMINANCE;
   gl.activeTexture(gl.TEXTURE2);
   gl.bindTexture(gl.TEXTURE_2D, s.mask);
   gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.LUMINANCE, map.w, map.h, 0, gl.LUMINANCE, gl.UNSIGNED_BYTE, map.data);
+  gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+  gl.texImage2D(gl.TEXTURE_2D, 0, f, map.w, map.h, 0, f, gl.UNSIGNED_BYTE, both ?? map.data);
 }
 
 /** Layered 3D's background plate (RGBA: the colour with the subject filled in, alpha = its depth). */
@@ -791,19 +802,14 @@ function makeScene(canvas: HTMLCanvasElement): Scene | null {
     asp: gl.getUniformLocation(prog, 'uAsp'),
     cen: gl.getUniformLocation(prog, 'uCen'),
     lift: gl.getUniformLocation(prog, 'uLift'),
-    bot: gl.getUniformLocation(prog, 'uBot'),
-    rot: gl.getUniformLocation(prog, 'uRot'),
-    breath: gl.getUniformLocation(prog, 'uBreath'),
     grow: gl.getUniformLocation(prog, 'uGrow'),
     shadow: gl.getUniformLocation(prog, 'uShadow'),
     shOff: gl.getUniformLocation(prog, 'uShOff'),
     shBlur: gl.getUniformLocation(prog, 'uShBlur'),
     zSubj: gl.getUniformLocation(prog, 'uZSubj'),
     bgStill: gl.getUniformLocation(prog, 'uBgStill'),
-    own: gl.getUniformLocation(prog, 'uOwn'),
     plate: gl.getUniformLocation(prog, 'uPlate'),
     layer: gl.getUniformLocation(prog, 'uLayer'),
-    zBg: gl.getUniformLocation(prog, 'uZBg'),
     fore: gl.getUniformLocation(prog, 'uFore'),
     foreOn: gl.getUniformLocation(prog, 'uForeOn'),
     trk: gl.getUniformLocation(prog, 'uTrk'),
@@ -837,7 +843,6 @@ function makeScene(canvas: HTMLCanvasElement): Scene | null {
   gl.uniform1f(u.subj, 0);
   gl.uniform1f(u.layer, 0);
   gl.uniform1f(u.bgStill, 0);
-  gl.uniform1f(u.own, 0);
   gl.clearColor(0, 0, 0, 0);
   const s: Scene = { gl, prog, buf, img, depth, mask, plate, fore, trk, bord, u, blur: undefined, targets: new Map() };
   uploadMask(s, { w: 1, h: 1, data: new Uint8Array([0]) });
@@ -918,6 +923,9 @@ export function DepthSection(props: { viewer: ViewerSettings; setViewer: (patch:
   );
 }
 
+/** Something on this still picture uses its subject's outline. */
+const wantsOutline = (p: Props) => !p.frames && !p.video && !p.track && ((!!p.subject && p.subject.lift > 0) || layersOn(p.layers) || !!p.looks?.outline);
+
 export function Depth3D(props: Props) {
   /** Where the drawing surface goes (the shared canvas is moved in here). */
   const hostRef = useRef<HTMLDivElement>(null);
@@ -929,7 +937,9 @@ export function Depth3D(props: Props) {
   propsRef.current = props;
   /** The subject outline of this picture (subject effects; null until it comes, or when there's no clear subject). */
   const maskRef = useRef<{ src: string; mask: DepthMap; stats: SubjectStats } | null>(null);
-  const subjOn = !props.frames && !props.video && !props.track && ((!!props.subject && props.subject.lift > 0) || layersOn(props.layers) || !!props.looks?.outline);
+  /** Whose outline has been answered (there, or none): what waits for it may go on. */
+  const maskAsked = useRef('');
+  const subjOn = wantsOutline(props);
   // 3D to the beat: when the last beat came.
   const beatAt = useRef(-Infinity);
   const pulse = props.beat?.pulse;
@@ -954,7 +964,7 @@ export function Depth3D(props: Props) {
   useEffect(() => {
     let alive = true;
     let scene: Scene | null = null;
-    let surface: ReturnType<typeof takeSurface> = null;
+    let taken: ReturnType<typeof takeSurface> = null;
     let raf = 0;
     let picture: ImageBitmap | null = null;
     let stopMouse = () => {};
@@ -971,9 +981,9 @@ export function Depth3D(props: Props) {
     (async () => {
       const host = hostRef.current;
       if (!host || !nw || !nh) return give(false);
-      surface = takeSurface();
-      if (!surface) return give(false);
-      const canvas = surface.canvas;
+      taken = takeSurface();
+      if (!taken) return give(false);
+      const canvas = taken.surface.canvas;
       host.appendChild(canvas);
       canvasRef.current = canvas;
       // The picture at the size it's drawn (never bigger than it is).
@@ -1016,7 +1026,7 @@ export function Depth3D(props: Props) {
       const realDepth = stillPic && !!got && propsRef.current.depth !== false && got.w > 1;
       if (!map || (!bmp && !vid)) return give(false);
       const byMouse = !!propsRef.current.mouse;
-      scene = surface.scene;
+      scene = taken.surface.scene;
       try {
         upload(scene, bmp ?? vid!.el, map);
       } catch {
@@ -1135,6 +1145,8 @@ export function Depth3D(props: Props) {
       let refining = '';
       let plate: { key: string; ready: boolean } | null = null;
       let fore: { key: string; ready: boolean } | null = null;
+      /** Where the plate was filled in, for this outline (picture and outline model). */
+      let hole: { of: string; data: Uint8Array } | null = null;
       // 3D looks: the border (made once, in the background), the depth map's spread and
       // far depth (flat pictures get no focus), the looks' fades, the focus depth as eased.
       let bord: { key: string; got: Border | null } | null = null;
@@ -1187,7 +1199,7 @@ export function Depth3D(props: Props) {
         // Still pictures: the outline (when it has come) and the picture layers that use it.
         const mk = stillPic && maskRef.current && maskRef.current.src === p.src ? maskRef.current : null;
         if (mk && mk !== shownMask) {
-          uploadMask(s, mk.mask);
+          uploadMask(s, mk.mask, hole?.of === mapKey(p.src, '', p.subjectModel ?? '') ? hole.data : null);
           shownMask = mk;
           zSubj = subjectDepth(map, mk.mask) ?? pivot;
           zBg = bgDepthNear(map, mk.mask) ?? Math.min(zSubj, pivot);
@@ -1198,7 +1210,8 @@ export function Depth3D(props: Props) {
         // Sharper depth edges: the depth map made to follow the outline (worked out once, kept).
         const edgeK = mk && lay && lay.edges > 0 ? lay.edges : 0;
         const ds = depthSetup();
-        const depthId = `${p.src}|${ds ? depthTag(ds) : 'flat'}|${map.w}x${map.h}|${p.subjectModel ?? ''}`;
+        const depthName = realDepth ? (ds ? depthTag(ds) : '?') : 'flat';
+        const depthId = mapKey(p.src, depthName, p.subjectModel ?? '');
         // (Worked out just after this frame, so the picture never waits for it; the plain map shows until then.)
         let wantDepth = map;
         let refinedReady = false;
@@ -1233,8 +1246,9 @@ export function Depth3D(props: Props) {
         // Asked for once the depth map is final (with sharper edges: once they are worked out), so
         // nothing is made twice and the saved layers (made the same way) are found.
         const depthFinal = edgeK === 0 || refinedReady;
-        const plateKey = layerWanted && depthFinal ? `${depthId}|${edgeK.toFixed(2)}|${fillModel}|${p.natural.w}x${p.natural.h}` : '';
-        // Made at the picture's own size (at most 1600 px: plate.ts), whatever size it's drawn at.
+        const layersId = layerKey(p.src, depthName, p.subjectModel ?? '', edgeK);
+        const plateKey = layerWanted && depthFinal ? `${layersId}|${fillModel}` : '';
+        // Made at the picture's own size (at most 1600 px: layerpixels.ts), whatever size it's drawn at.
         const layerSize = { w: p.natural.w || picW, h: p.natural.h || picH };
         // Saved under the depth they were made with: the depth model's, or 'flat' (no 3D motion: the subject effects on a flat picture).
         const vaultId = stillPic && p.subjectModel && (realDepth ? !!ds : map.w === 1) ? savedId(p.src) : null;
@@ -1242,7 +1256,7 @@ export function Depth3D(props: Props) {
         if (plateKey && fore?.key !== plateKey) {
           const key = plateKey;
           fore = { key, ready: false };
-          void foreFor(key, { src: p.src, ...layerSize, mask: mk!.mask, depth: wantDepth, save: tags && vaultId != null ? { id: vaultId, tag: tags.fore } : undefined }).then((fl) => {
+          void foreFor(layersId, { src: p.src, ...layerSize, mask: mk!.mask, depth: wantDepth, save: tags && vaultId != null ? { id: vaultId, tag: tags.fore } : undefined }).then((fl) => {
             if (!alive || !fl || fore?.key !== key || s.gl.isContextLost()) return;
             try {
               uploadFore(s, fl);
@@ -1256,9 +1270,19 @@ export function Depth3D(props: Props) {
         if (plateKey && plate?.key !== plateKey) {
           const key = plateKey;
           plate = { key, ready: false };
-          void plateFor(key, { src: p.src, ...layerSize, mask: mk!.mask, depth: wantDepth, model: fillModel, save: tags && vaultId != null ? { id: vaultId, tag: tags.plate } : undefined }).then((pl) => {
+          const outline = mk!.mask;
+          const holeOf = mapKey(p.src, '', p.subjectModel ?? '');
+          void Promise.all([
+            plateFor(layersId, { src: p.src, ...layerSize, mask: outline, depth: wantDepth, model: fillModel, save: tags && vaultId != null ? { id: vaultId, tag: tags.plate } : undefined }),
+            holeFor(holeOf, outline),
+          ]).then(([pl, hl]) => {
             if (!alive || !pl || plate?.key !== key || s.gl.isContextLost()) return;
             try {
+              // The plate, and where it differs from the picture (the rest is drawn from the picture itself).
+              if (hl) {
+                hole = { of: holeOf, data: hl };
+                uploadMask(s, outline, hl);
+              }
               uploadPlate(s, pl);
               plate.ready = true;
             } catch {
@@ -1280,12 +1304,14 @@ export function Depth3D(props: Props) {
         const lookId = stillPic && realDepth && ds ? savedId(p.src) : null;
         let pending = false;
         // Border fill: made once the depth is final; until then the picture zooms as before.
-        const bdw = lk?.border && realDepth && roomy && ds && depthFinal ? lk.border : null;
-        const bKey = bdw ? `${depthId}|${edgeK.toFixed(2)}|b${bdw.size}|${bdw.model}|${p.natural.w}x${p.natural.h}` : '';
+        // (Sharper edges change the depth it's made with: it waits for the outline, so it isn't painted twice.)
+        const edgesDue = !!lk?.border && (lay?.edges ?? 0) > 0 && wantsOutline(p) && maskAsked.current !== `${p.src}|${p.subjectModel ?? ''}`;
+        const bdw = lk?.border && realDepth && roomy && ds && depthFinal && !edgesDue ? lk.border : null;
+        const bKey = bdw ? `${layersId}|b${bdw.size}|${bdw.model}` : '';
         if (bdw && bord?.key !== bKey) {
           const key = bKey;
           bord = { key, got: null };
-          void borderFor(key, { src: p.src, natural: layerSize, size: bdw.size, depth: wantDepth, model: bdw.model, save: lookId != null ? { id: lookId, tag: borderTag(depthTag(ds!), bdw.size, bdw.model) } : undefined }).then((g) => {
+          void borderFor(layersId, { src: p.src, natural: layerSize, size: bdw.size, depth: wantDepth, model: bdw.model, save: lookId != null ? { id: lookId, tag: borderTag(depthTag(ds!), bdw.size, bdw.model) } : undefined }).then((g) => {
             if (!alive || !g || bord?.key !== key || s.gl.isContextLost()) return;
             try {
               uploadRgba(s, s.bord, 6, g.W, g.H, g.data);
@@ -1297,7 +1323,7 @@ export function Depth3D(props: Props) {
           });
         }
         const bOn = !!bdw && bord?.key === bKey && !!bord.got;
-        if (bdw && !bOn) pending = true;
+        if ((bdw && !bOn) || edgesDue) pending = true;
         // Videos and GIFs: what their prepared 3D holds, for the effects switched on.
         const tLay = tr ? p.layers : undefined;
         const tSt = ti?.st ?? null;
@@ -1360,7 +1386,6 @@ export function Depth3D(props: Props) {
         const lookK = lookIn * lookIn * (3 - 2 * lookIn);
         gl.uniform1f(s.u.foreOn, clean ? 1 : 0);
         gl.uniform1f(s.u.bgStill, bgStill ? 1 : 0);
-        gl.uniform1f(s.u.own, bgStill || layered ? 1 : 0);
         // Subject effects (still pictures only): Lift-off on top of the 3D picture.
         let subjBusy = false;
         if (stillPic) {
@@ -1387,15 +1412,11 @@ export function Depth3D(props: Props) {
             gl.uniform1f(s.u.asp, asp);
             gl.uniform2f(s.u.cen, sf.centre.x, sf.centre.y);
             gl.uniform1f(s.u.lift, sf.lift);
-            gl.uniform2f(s.u.bot, sf.pivot.x, sf.pivot.y);
-            gl.uniform2f(s.u.rot, Math.cos(sf.angle), Math.sin(sf.angle));
-            gl.uniform1f(s.u.breath, sf.breath);
             gl.uniform1f(s.u.grow, layered ? 0 : Math.max(sf.grow, reach));
             gl.uniform1f(s.u.shadow, sf.shadow);
             gl.uniform2f(s.u.shOff, sf.shadowOffset.x, sf.shadowOffset.y);
             gl.uniform1f(s.u.shBlur, sf.shadowBlur);
             gl.uniform1f(s.u.zSubj, zSubj);
-            gl.uniform1f(s.u.zBg, zBg);
           }
           // Lift-off moves while it eases in or out.
           subjBusy = !fadeDone(liftF, t);
@@ -1412,15 +1433,11 @@ export function Depth3D(props: Props) {
             const reach = bgStill && !layered ? (Math.hypot(f.shift.x * asp, f.shift.y) + Math.abs(f.dolly) * 0.5) * Math.abs(zSubj - zBg) * 1.3 + 0.003 : 0;
             gl.uniform2f(s.u.cen, sf.centre.x, sf.centre.y);
             gl.uniform1f(s.u.lift, sf.lift);
-            gl.uniform2f(s.u.bot, sf.pivot.x, sf.pivot.y);
-            gl.uniform2f(s.u.rot, Math.cos(sf.angle), Math.sin(sf.angle));
-            gl.uniform1f(s.u.breath, sf.breath);
             gl.uniform1f(s.u.grow, layered ? 0 : Math.max(sf.grow, reach));
             gl.uniform1f(s.u.shadow, sf.shadow);
             gl.uniform2f(s.u.shOff, sf.shadowOffset.x, sf.shadowOffset.y);
             gl.uniform1f(s.u.shBlur, sf.shadowBlur);
             gl.uniform1f(s.u.zSubj, zSubj);
-            gl.uniform1f(s.u.zBg, zBg);
           }
           subjBusy = !fadeDone(liftF, t);
         } else gl.uniform1f(s.u.subj, 0);
@@ -1597,7 +1614,7 @@ export function Depth3D(props: Props) {
       stopMouse();
       picture?.close();
       stopLost();
-      if (surface) giveBack(surface);
+      if (taken) giveBack(taken);
       canvasRef.current = null;
     };
   }, [props.src, nw, nh, !!props.mouse, !!props.video, props.track?.index]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -1611,6 +1628,7 @@ export function Depth3D(props: Props) {
       if (!alive) return;
       const stats = maskStats(m);
       maskRef.current = m && stats ? { src, mask: m, stats } : null;
+      maskAsked.current = `${src}|${props.subjectModel ?? ''}`;
       kick.current();
     });
     return () => {

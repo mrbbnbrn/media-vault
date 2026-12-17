@@ -10,6 +10,7 @@
 // (their address is mediaUrl(id)); depth.ts and subject.ts ask here.
 
 import { api, mapBytes, mediaUrl, onLocked, parseDepth, type DepthMap, type DerivedKind } from './api';
+import { forgetEpoch } from './forget3d';
 import { parseTrackTag } from './trackformat';
 
 const ids = new Map<string, number>();
@@ -124,7 +125,9 @@ export async function savedOr(kind: DerivedKind, model: string, src: string, com
   if (id == null) return compute();
   const got = await loadSaved(kind, model, id);
   if (got) return got;
+  const epoch = forgetEpoch();
   const m = await compute();
-  if (m) putSaved(kind, model, id, m);
+  // Not when the picture's file was replaced meanwhile (a saved rotation): this map is the old picture's.
+  if (m && epoch === forgetEpoch()) putSaved(kind, model, id, m);
   return m;
 }
