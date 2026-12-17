@@ -75,6 +75,7 @@ mod throttle;
 mod diskspace; // free space on the vault's drive (one clear message when it is full)
 mod util; // small helpers shared by many modules
 mod userbusy; // background work waits while you use the window
+mod update; // Settings → About: installing a downloaded zip
 mod diaglog; // diagnostics.log: steps and sizes only, written straight to disk
 mod crashguard; // the window's processes ending (a black window): load the page again
 mod gpuroom; // the 3D models share the graphics card: one at a time, make room, back to the card
@@ -489,9 +490,14 @@ pub(crate) fn save_open(app: &AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // An update being swapped in, or one that was interrupted: before anything else.
+    if update::at_start() {
+        return;
+    }
     let config_dir = config::config_dir();
     let cfg = config::load(&config_dir);
     diaglog::init(&config_dir);
+    update::started(&config_dir);
     gpuroom::load_store(&config_dir);
     poorfaces::set_rule(&cfg.poor_faces);
     let engine = engine::prepare(&config_dir, cfg.builtin_engine);
@@ -726,6 +732,10 @@ pub fn run() {
             cmd_misc::engine_info,
             cmd_misc::engine_started,
             cmd_misc::engine_retry,
+            update::update_status,
+            update::update_news,
+            update::update_look,
+            update::update_install,
             cmd_faces::set_person_folder,
             cmd_faces::faces_queue,
             cmd_faces::faces_needed,

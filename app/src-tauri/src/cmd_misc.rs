@@ -79,8 +79,10 @@ pub(crate) fn selftest_info(state: State<'_, Shared>) -> Option<selftest::SelfTe
 }
 
 #[tauri::command]
-pub(crate) fn selftest_done(state: State<'_, Shared>, ok: bool, report: String) {
-    if state.selftest.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+pub(crate) fn selftest_done(app: tauri::AppHandle, state: State<'_, Shared>, ok: bool, report: String) {
+    if state.selftest.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+        && let Some((ok, report)) = crate::update::selftest_step(&app, state.inner(), ok, report)
+    {
         std::process::exit(selftest::finish(ok, &report));
     }
 }

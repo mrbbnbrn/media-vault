@@ -18,6 +18,7 @@ import { beginStep, clearPerf, setModelLogSource, setPerfJobs, startPerfObserver
 import { clearJobs, jobList } from './jobs';
 import { clearTransfer } from './transfer';
 import { clearTasks } from './tasks';
+import { tellUpdateNews } from './update';
 import { clearFolderSamples } from './components/CoverImg';
 import { Start } from './screens/Start';
 import { CreateVault } from './screens/CreateVault';
@@ -214,6 +215,7 @@ export function App() {
     import('./selftest').then((m) => m.runSelfTestIfRequested()).catch(() => {});
     // The window is up: the built-in web engine (if used) works.
     api.engineStarted().catch(() => {});
+    tellUpdateNews();
     refresh()
       .then((s) => {
         if (s.session) setScreen(s.session.needsNewPassword ? { name: 'newPassword' } : { name: 'library' });

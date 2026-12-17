@@ -5,6 +5,8 @@
 //! that pictures, GIFs and videos decode, seek and play from the encrypted
 //! vault and from ordinary files, and that thumbnails can be made. The
 //! result goes to `MV_SELFTEST_OUT` (or stdout) and the exit code (0 = pass).
+//! `MV_SELFTEST_UPDATE=<zip>`: it then installs that zip as an update, starts
+//! again, and the run after that gives the result (update.rs).
 
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -42,6 +44,8 @@ pub struct SelfTestInfo {
     pub export_dir: String,
     /// The build check copied a web engine next to the app: it must be used.
     pub expect_builtin_engine: bool,
+    /// Only that the window and its engine work (the update's own test, update.rs).
+    pub quick: bool,
 }
 
 pub fn enabled() -> bool {
@@ -114,6 +118,7 @@ pub fn prepare(local: &LocalAccess) -> Result<(Session, SelfTestInfo), String> {
             local,
             export_dir: export_dir.display().to_string(),
             expect_builtin_engine: std::env::var_os("MV_SELFTEST_ENGINE").is_some(),
+            quick: std::env::var_os("MV_SELFTEST_QUICK").is_some(),
         },
     ))
 }

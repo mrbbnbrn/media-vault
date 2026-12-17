@@ -11,6 +11,29 @@ passwords and no media.
 Shortcuts
   Ctrl + Shift + L   Panic key: lock immediately and minimise
 
+How to update
+  The app never goes online and never looks for updates. Download the new
+  MediaVault-app-windows.zip yourself from the same place as this one. The
+  big extra parts (web engine, video tool, models) are separate downloads;
+  you keep the ones you have. Then one of these:
+
+  In the app: Settings > About > Install an update..., and pick the zip.
+    It shows which build is in it, saves and locks your vault, changes the
+    files and starts again. The same button takes the extra parts. If
+    something goes wrong on the way, everything stays as it was.
+
+  By hand: close Media Vault, then unzip the download over this folder, so
+    that the new MediaVault.exe replaces the old one ("Replace the files").
+
+  Your settings (the "data" folder) and your vaults are not touched either
+  way. "build.txt" says which build this is.
+
+  After an update in the app, the version before is kept here as
+  "MediaVault (previous).exe". Settings > About > Go back changes the two.
+  If a new version ever doesn't open, start that file instead. An older
+  version can't always open a vault that a newer one has opened; it stays
+  whole and opens again with the newer version.
+
 If the main app ever stops working
   vault-export.exe can decrypt any vault back into normal files:
     vault-export export "D:\Vaults\Photos" "D:\Restored"

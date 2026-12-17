@@ -358,6 +358,28 @@ export interface EngineInfo {
   version: string | null;
 }
 
+/** A downloaded zip that was looked into (update.rs). */
+export interface UpdateInfo {
+  file: string;
+  /** "Media Vault", "Face recognition"…: what it brings. */
+  what: string[];
+  /** It holds a version of the app (else only parts beside it). */
+  app: boolean;
+  /** Its build number and this version's; null = not known. */
+  build: number | null;
+  current: number | null;
+  step: 'newer' | 'same' | 'older' | 'unknown' | 'parts';
+  /** It may not open vaults this version has opened. */
+  oldLibrary: boolean;
+  bytes: number;
+}
+
+export interface UpdateStatus {
+  build: number | null;
+  /** "MediaVault (previous).exe", when it is there. */
+  previous: { build: number | null; oldLibrary: boolean } | null;
+}
+
 export interface ScanRequest {
   ids?: number[];
   folder?: number | null;

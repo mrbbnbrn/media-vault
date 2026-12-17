@@ -17,6 +17,8 @@ interface Info {
   local: LocalItem[];
   exportDir: string;
   expectBuiltinEngine: boolean;
+  /** Only that the window and its engine work (the update's own test, update.rs). */
+  quick: boolean;
 }
 
 function waitEvent<T>(name: string, ms: number): Promise<T> {
@@ -131,6 +133,19 @@ export async function runSelfTestIfRequested(): Promise<boolean> {
       lines.push(`FAIL  ${name}: ${errText(e)}`);
     }
   };
+  const webEngine = async () => {
+    const e = await api.engineInfo();
+    const v = navigator.userAgent.match(/Edg\/([\d.]+)/)?.[1] ?? '?';
+    if (info.expectBuiltinEngine && e.mode !== 'builtin') throw new Error(`expected the built-in engine, got ${e.mode}`);
+    await api.engineStarted();
+    return `${e.mode}${e.version ? ` ${e.version}` : ''}, running ${v}`;
+  };
+  if (info.quick) {
+    await step('web engine', webEngine);
+    for (const it of info.items.slice(0, 2)) await step(`vault ${it.name}`, () => check(it.kind, mediaUrl(it.id)));
+    await invoke('selftest_done', { ok, report: lines.join('\n') });
+    return true;
+  }
   for (const it of info.items) {
     const src = mediaUrl(it.id);
     await step(`vault ${it.name}`, () => check(it.kind, src));
@@ -258,13 +273,7 @@ export async function runSelfTestIfRequested(): Promise<boolean> {
     });
   }
   // Batch 3: safety, faces, built-in engine.
-  await step('web engine', async () => {
-    const e = await api.engineInfo();
-    const v = navigator.userAgent.match(/Edg\/([\d.]+)/)?.[1] ?? '?';
-    if (info.expectBuiltinEngine && e.mode !== 'builtin') throw new Error(`expected the built-in engine, got ${e.mode}`);
-    await api.engineStarted();
-    return `${e.mode}${e.version ? ` ${e.version}` : ''}, running ${v}`;
-  });
+  await step('web engine', webEngine);
   await step('check for damage', async () => {
     const done = waitEvent<{ Ok?: DamageReport; Err?: string }>('check-done', 120_000);
     await api.checkDamage();
