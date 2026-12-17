@@ -76,6 +76,7 @@ export const mock = {
       ]);
       return { folders: folders ?? [], tags: tags ?? [], items };
     }
+    if (cmd === 'free_copies_of') return [];
     if (cmd === 'add_copy_bytes') return { id: 90_000 + Math.floor(Math.random() * 1000), reused: false };
     if (cmd === 'move_folders') {
       for (const [id, parent] of a.moves as [number, number | null][]) await this.call('move_folder', { id, parent });
