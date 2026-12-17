@@ -301,6 +301,9 @@ const CARD_KEY: &str = "upscaler";
 /// Room its models need on the card (bytes): the 3D models make way when it isn't there.
 const CARD_NEED: u64 = 2 << 30;
 
+/// Called between two parts of the work (`with_model`).
+type Between<'a> = &'a dyn Fn();
+
 /// Run `f` with the model loaded (on the graphics card if possible, waiting
 /// for its turn there like every other model). A model that fails on the
 /// graphics card is tried once more on the processor; the card is tried again
@@ -309,7 +312,7 @@ const CARD_NEED: u64 = 2 << 30;
 fn with_model<T>(
     dir: &Path,
     model: Model,
-    f: &mut dyn FnMut(&mut ort::session::Session, &dyn Fn()) -> Result<T, String>,
+    f: &mut dyn FnMut(&mut ort::session::Session, Between<'_>) -> Result<T, String>,
 ) -> Result<T, String> {
     let rt = runtime_dir(dir).ok_or_else(|| format!("The upscaler pack is incomplete ({NO_RUNTIME})."))?;
     let env = start_runtime(&rt)?;
