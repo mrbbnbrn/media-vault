@@ -171,11 +171,9 @@ pub(crate) fn purge_old_trash(s: &session::Session) -> Result<bool, String> {
     let cutoff = library::purge_cutoff();
     let mut any = false;
     while !s.is_closed() {
-        // (After an older library was used, its trash isn't emptied for a while: strays.rs.)
-        if strays::trash_is_held(&s.db()) {
-            break;
-        }
-        let Some(gone) = timed_db(s, |c| library::purge_some(c, cutoff, PART))? else { break };
+        // (After an older library was used, its trash isn't emptied for a while: strays.rs.
+        // Asked each time, in one go with the deleting: a backup may just have been put back.)
+        let Some(gone) = timed_db(s, |c| if strays::trash_is_held(c) { Ok(None) } else { library::purge_some(c, cutoff, PART) })? else { break };
         any = true;
         let ids = |v: &[String]| v.iter().filter_map(|x| ObjectId::from_hex(x).ok()).collect::<Vec<_>>();
         let thumbs = ids(&gone.thumbs);

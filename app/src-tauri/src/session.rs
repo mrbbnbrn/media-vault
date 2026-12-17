@@ -479,10 +479,29 @@ impl Session {
         });
     }
 
-    /// Holds back every other save while it is kept (putting a library backup
-    /// back: no save of the old library may land after it).
+    /// Holds back every other save while it is kept. Stored files only go with
+    /// a save, and packs are only deleted while this is held, so whoever holds
+    /// it (putting a library backup back) finds the vault's files unchanged.
     pub fn hold_saves(&self) -> MutexGuard<'_, ()> {
         self.save_lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Save, and go on holding the library exactly as it was saved.
+    pub fn save_and_hold(&self, _saves: &MutexGuard<'_, ()>) -> Result<DbGuard<'_>, String> {
+        match self.save_lib(true) {
+            Ok(Some(db)) => Ok(db),
+            Ok(None) => Ok(self.db()),
+            Err(e) => Err(e.text),
+        }
+    }
+
+    /// The library was replaced by a backup of it (work that checked the one before checks again).
+    pub fn library_replaced(&self) {
+        self.replaced.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn times_replaced(&self) -> u64 {
+        self.replaced.load(Ordering::SeqCst)
     }
 
     /// How many changes there have been (grows with every change).
