@@ -881,6 +881,16 @@ export interface Bookmark {
   note: string;
 }
 
+/** The tags of several items at once (the tag window). */
+export interface TagsOn {
+  /** How many of the items there are. */
+  total: number;
+  /** Their own tags, by name; `items`: on how many of them. */
+  own: { name: string; color: string | null; items: number }[];
+  /** Tags that come from a folder above: [tag, the folder's name, on how many of them]. */
+  inherited: [string, string, number][];
+}
+
 export interface TagCount {
   name: string;
   items: number;
@@ -930,6 +940,11 @@ export interface ImportReport {
   cancelled: boolean;
   bytes: number;
   seconds: number;
+  /** The new items, in the order they were added. */
+  ids?: number[];
+  /** How many folders they are in (not in a folder counts as one), and which it is when it is only one (null: not in a folder). */
+  folders?: number;
+  folder?: number | null;
 }
 
 /** What "Make a viewable copy" did with the chosen items (viewable.rs). */
@@ -1104,6 +1119,8 @@ export interface TransferDone {
   locked?: boolean;
   /** Where the received items are: their folder when it is one, else "Received from phone". */
   folder: number | null;
+  /** The received items. */
+  ids?: number[];
 }
 
 /** Payload of 'transfer-copies' (viewable copies of received HEIC, MOV… files are being made). */

@@ -230,6 +230,41 @@ export function demoCall(cmd: string, a: Record<string, unknown>): unknown {
       const it = items.find((i) => i.id === a.id)!;
       return { own: it.tags, inherited: chain(it.folderId).flatMap((c) => c.tags.map((t) => [t, c.name])) };
     }
+    case 'items_by_ids':
+      return (a.ids as number[]).map((id) => items.find((i) => i.id === id)).filter((i) => i && i.deletedAt == null);
+    case 'tags_of_items': {
+      const list = items.filter((i) => (a.ids as number[]).includes(i.id));
+      const own = [...new Set(list.flatMap((i) => i.tags))].sort((x, y) => x.localeCompare(y));
+      const through = new Map<string, [string, string, number]>();
+      for (const it of list) for (const c of chain(it.folderId)) for (const t of c.tags) {
+        const k = `${t}|${c.id}`;
+        through.set(k, [t, c.name, (through.get(k)?.[2] ?? 0) + 1]);
+      }
+      return { total: list.length, own: own.map((name) => ({ name, color: null, items: list.filter((i) => i.tags.includes(name)).length })), inherited: [...through.values()] };
+    }
+    case 'tag_items':
+      return (a.tags as string[]).map((raw) => {
+        const t = raw.trim().replace(/^#+/, '');
+        const fresh = items.filter((i) => (a.ids as number[]).includes(i.id) && !i.tags.some((x) => x.toLowerCase() === t.toLowerCase()));
+        for (const i of fresh) i.tags = [...i.tags, t];
+        return [t, fresh.map((i) => i.id)];
+      });
+    case 'untag_items': {
+      const had = items.filter((i) => (a.ids as number[]).includes(i.id) && i.tags.some((x) => x.toLowerCase() === String(a.tag).toLowerCase()));
+      for (const i of had) i.tags = i.tags.filter((x) => x.toLowerCase() !== String(a.tag).toLowerCase());
+      return had.map((i) => i.id);
+    }
+    case 'tag_folder':
+    case 'untag_folder': {
+      const f = folders.find((x) => x.id === a.folder);
+      if (!f) return;
+      if (cmd === 'tag_folder') f.tags = [...new Set([...f.tags, ...(a.tags as string[]).map((t) => t.trim()).filter(Boolean)])];
+      else f.tags = f.tags.filter((t) => t !== a.tag);
+      return;
+    }
+    case 'move_items':
+      for (const it of items) if ((a.ids as number[]).includes(it.id)) it.folderId = a.folder as number | null;
+      return (a.ids as number[]).length;
     case 'folder_samples':
       return query({ folder: a.folder as number, recursive: true }).slice(0, a.n as number).map((i) => i.id);
     case 'faces_review': {
@@ -361,7 +396,12 @@ export function demoCall(cmd: string, a: Record<string, unknown>): unknown {
       else banners.set(a.folder as number, { media: a.media as number, y: Math.min(1, Math.max(0, (a.y as number | null) ?? 0.5)) });
       return;
     case 'set_note':
-      if (!a.folder) return NOT_DEMO;
+      if (!a.folder) {
+        const it = items.find((i) => i.id === a.id);
+        const old = it?.note ?? null;
+        if (it) it.note = (a.note as string | null) || null;
+        return old;
+      }
       if (a.note) notes.set(a.id as number, String(a.note));
       else notes.delete(a.id as number);
       return a.note ?? null;

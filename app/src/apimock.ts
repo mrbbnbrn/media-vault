@@ -185,7 +185,14 @@ export const mock = {
       case 'encryption_running':
         return false;
       case 'open_files_folder':
+      case 'show_made':
         return;
+      case 'tags_of_items':
+        return { total: (a.ids as number[]).length, own: [], inherited: [] };
+      case 'items_by_ids':
+      case 'tag_items':
+      case 'untag_items':
+        return [];
       case 'reset_recovery':
         return WORDS;
       // Deleting folders but keeping their favourites and free copies (the demo answers with its own items).

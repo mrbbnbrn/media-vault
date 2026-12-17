@@ -13,7 +13,8 @@ import { open } from '@tauri-apps/plugin-dialog';
 import { onlyShown } from '../kinds';
 import { api, inTauri, onLocked, type FolderCard, type Named, type TagCount } from '../api';
 import type { Nav } from '../App';
-import { Dropdown, FolderPicker, Modal, PromptDialog } from '../components/Dialogs';
+import { Dropdown, Modal, PromptDialog } from '../components/Dialogs';
+import { FolderPicker } from '../components/FolderPicker';
 import {
   CloseIcon, FullscreenIcon, GridIcon, ImportIcon, LoopIcon, MuteIcon, NextIcon, PauseIcon, PlayIcon, PrevIcon, SoundIcon,
 } from '../components/Icons';

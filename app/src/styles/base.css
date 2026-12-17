@@ -42,5 +42,8 @@ input[type='range'] { accent-color: var(--accent); }
 .picker { display: flex; flex-direction: column; gap: 2px; max-height: 360px; overflow: auto; border: 1px solid var(--line); border-radius: 10px; padding: 6px; background: #0f1013; }
 .picker-row { display: flex; align-items: center; gap: 8px; min-height: 36px; padding: 0 12px; border: none; border-radius: 8px; background: transparent; color: var(--text-2); font-size: var(--fs-base); text-align: left; cursor: pointer; }
 .picker-row.on { background: var(--accent-soft); color: var(--accent-text); }
+.picker-head { display: flex; align-items: center; gap: 6px; padding: 8px 12px 4px; color: var(--muted); font-size: var(--fs-sm); }
+.picker-new { gap: 8px; font-size: var(--fs-base); }
+.picker-new label { max-width: 45%; color: var(--muted); }
 .form-grid { display: grid; grid-template-columns: max-content 1fr; gap: 14px 18px; align-items: center; font-size: var(--fs-base); }
 .form-grid > label, .form-grid > span:nth-child(odd) { color: var(--muted); }
