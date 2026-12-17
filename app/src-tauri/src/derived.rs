@@ -2,10 +2,11 @@
 //! models made for a still picture, kept inside the vault so it needn't be
 //! made again (the models take seconds; reading this back takes milliseconds).
 //!
-//! Each one is stored exactly as the estimate commands return it (width u32
-//! LE, height u32 LE, one byte per pixel) as an encrypted object kept with the
-//! thumbnails, one per item, kind ('depth' or 'outline') and model, in the
-//! library's `derived` table (schema v18). Nothing decrypted touches the disk.
+//! Each one is read back exactly as the estimate commands return it (width u32
+//! LE, height u32 LE, one byte per pixel). It is stored as an encrypted object
+//! kept with the thumbnails (a greyscale PNG since 2026-12, see mappack.rs),
+//! one per item, kind ('depth' or 'outline') and model, in the library's
+//! `derived` table (schema v18). Nothing decrypted touches the disk.
 //!
 //! Only still pictures (kind image) have them. They are derived data: deleting
 //! an item for good (or emptying the trash) removes its saved maps with its
@@ -23,6 +24,7 @@ use tauri::State;
 use vault_core::{ObjectId, ObjectKind};
 use zeroize::Zeroizing;
 
+use crate::mappack;
 use crate::session::Session;
 
 /// The kinds of saved map: depth maps and outlines (one byte per pixel), and
@@ -36,12 +38,17 @@ pub const PICTURE_KINDS: &str = "pictures";
 /// A packed layer at most (a 1600 px plate is a few MB at worst).
 const MAX_LAYER: usize = 64 << 20;
 /// Biggest map accepted (the estimate commands give at most 2048 × 2048).
-const MAX_SIDE: u32 = 4096;
+pub(crate) const MAX_SIDE: u32 = 4096;
 
 use crate::util::sql_err as e;
 
 fn check_kind(kind: &str) -> Result<(), String> {
     if KINDS.contains(&kind) { Ok(()) } else { Err("Only depth maps, outlines and 3D layers can be saved.".into()) }
+}
+
+/// One byte per pixel (the other kinds come packed from the window).
+fn is_map(kind: &str) -> bool {
+    kind == "depth" || kind == "outline"
 }
 
 /// A model id as the packs use them: a short name of a-z, 0-9 and "-".
@@ -112,6 +119,9 @@ pub fn put(s: &Session, item: i64, kind: &str, model: &str, bytes: &[u8]) -> Res
     check_model(model)?;
     check_data(kind, bytes)?;
     picture_source(&s.db(), item, kind)?;
+    // Maps in their small form (the layers and tracks come packed).
+    let small = if is_map(kind) { mappack::pack(bytes) } else { None };
+    let bytes = small.as_ref().map_or(bytes, |b| &b[..]);
     let (oid, _) = s.vault().add_object(ObjectKind::Thumbnail, bytes).map_err(|x| x.to_string())?;
     let stored = (|| -> Result<Option<String>, String> {
         let db = s.db();
@@ -162,7 +172,9 @@ pub fn get(s: &Session, item: i64, kind: &str, model: &str) -> Result<Option<Zer
         return Ok(None);
     };
     // A map that can't be read (damaged) counts as not saved: it is simply made again.
-    Ok(s.vault().read_object(ObjectKind::Thumbnail, &id).ok().filter(|b| check_data(kind, b).is_ok()))
+    let stored = s.vault().read_object(ObjectKind::Thumbnail, &id).ok();
+    let whole = stored.and_then(|b| if is_map(kind) && mappack::is_packed(&b) { mappack::unpack(&b) } else { Some(b) });
+    Ok(whole.filter(|b| check_data(kind, b).is_ok()))
 }
 
 /// Remove every saved map (of one kind, of all the pictures' kinds with

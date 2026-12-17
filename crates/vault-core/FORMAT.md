@@ -280,9 +280,11 @@ Decrypting `meta.db.enc` gives a normal SQLite 3 database file. Save it as
 - `derived(media_id, kind, model, object_id, source, bytes, made_at)` (v18) — *derived data*:
   depth maps (`kind` 'depth') and subject outlines ('outline') saved for still pictures so they
   needn't be made again, one per item, kind and model id (e.g. 'v2-small', 'birefnet'). Each is an
-  object of kind 2 holding exactly what the app's estimate gave: width (u32 little-endian),
-  height (u32 little-endian), then one byte per pixel (depth: 255 = nearest; outline: 255 =
-  subject). `source` = the item's `object_id` when it was made (after a rotation the item has a
+  object of kind 2 in one of two forms, told apart by its first bytes: a greyscale 8-bit PNG
+  (`89 50 4E 47`; since December 2026), or width (u32 little-endian), height (u32 little-endian),
+  then one byte per pixel (before that, and for a map that a PNG wouldn't make smaller). Both give
+  the same pixels (depth: 255 = nearest; outline: 255 = subject). The app stores old ones again as
+  PNG under the same id, so after a crash either form may be found; `bytes` = the size stored. `source` = the item's `object_id` when it was made (after a rotation the item has a
   new file and the old map is ignored). Rows go when their item is deleted for good, and their
   objects with the item's other files; all can be deleted at any time.
   From v21 `kind` may also be 'plate' and 'fore' (Layered 3D's background plate and the
