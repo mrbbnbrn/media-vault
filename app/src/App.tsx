@@ -473,7 +473,7 @@ export function App() {
         </MiniFrame>
       )}
       {screen.name === 'multi' && app.session && (
-        <MultiScreen nav={nav} vault onBack={() => { tabs.returnTo(viewerTab.current, screen.back); setScreen({ name: 'library' }); }} />
+        <MultiScreen nav={nav} vault from={screen.back} onBack={() => { tabs.returnTo(viewerTab.current, screen.back); setScreen({ name: 'library' }); }} />
       )}
       {screen.name === 'player' && (
         <MultiScreen nav={nav} vault={false} onBack={() => setScreen(app.session ? { name: 'library' } : { name: 'start' })} />
