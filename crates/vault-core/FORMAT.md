@@ -163,9 +163,10 @@ second-copy.json    how far the copy has come: which library is in it, up to whe
                     each pack was copied. No secrets. While the first copy isn't
                     finished there is this file but no vault.json
 meta.db.enc.next    the vault's newer library, before it takes the place of meta.db.enc
+packs/….pack.new    a pack that will replace another one of the same name with it
 ```
 
-While an update is under way a pack can have another number than the library says
+If that was cut short just then, a pack can have another number than the library says
 (900001 and up). As always, an object that isn't where the library says is found by
 walking the packs.
 

@@ -254,16 +254,16 @@ fn lose_what_was_not_flushed(copy: &Path, dice: &mut Dice) {
     let named: Vec<(ObjectId, Location)> = library_index(copy);
     for e in fs::read_dir(copy.join("packs")).unwrap().flatten() {
         let name = e.file_name().into_string().unwrap();
-        let Some((kind, n)) = parse_pack_name(&name) else { continue };
-        if n > 900_000 {
-            continue; // only renamed: it was whole before
+        let (new, Some((kind, n))) = (name.ends_with(".new"), parse_pack_name(name.trim_end_matches(".new"))) else { continue };
+        if n > 900_000 || moved.contains(&name) {
+            continue; // only renamed: whole before
         }
         let size = e.metadata().unwrap().len();
         let flushed = noted["packs"][&name]["end"].as_u64().unwrap_or(0);
-        // What the library in the copy names was flushed before it was put there (unless the pack under that name is a new one).
+        // What the library in the copy names was flushed before it was put there.
         let needed = named
             .iter()
-            .filter(|(_, l)| !moved.contains(&name) && (l.kind, l.pack) == (kind, n))
+            .filter(|(_, l)| !new && (l.kind, l.pack) == (kind, n))
             .map(|(_, l)| l.offset + l.len)
             .filter(|e| *e <= size)
             .max()
@@ -421,8 +421,8 @@ fn a_vault_put_back_from_an_older_folder_replaces_packs_of_the_same_name() {
         assert!(s.bad.is_empty(), "{:?}", s.bad);
         assert!(s.ids == theirs || s.ids == ours);
     });
-    let aside = fs::read_dir(w.copy().join("packs")).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains("-90000")).count();
-    assert_eq!(aside, 0, "nothing is left under another name");
+    let names = |dir: &Path| fs::read_dir(dir.join("packs")).unwrap().flatten().map(|e| e.file_name()).collect::<BTreeSet<_>>();
+    assert!(names(&w.copy()).is_subset(&names(&w.root())), "nothing is left under another name");
 }
 
 /// The encryption was taken off and put on again: another key, every object
