@@ -19,6 +19,8 @@ let next: LayoutSettings | null = null;
 
 /** What a page of the library shows, as a source for a panel (null: nothing a panel can play by itself). */
 export function sourceOf(view: LibView | undefined, folders: Pick<FolderCard, 'id' | 'name'>[]): Source | null {
+  // (A panel has no filter, and no search inside a folder: it would play other things than the page showed.)
+  if (view?.filter) return null;
   switch (view?.kind) {
     case 'folder': {
       const f = folders.find((x) => x.id === view.id);
@@ -26,7 +28,7 @@ export function sourceOf(view: LibView | undefined, folders: Pick<FolderCard, 'i
     }
     case 'favourites': return { t: 'favourites' };
     case 'all': return { t: 'all' };
-    case 'search': return view.tags.length && !view.names.length && !view.people.length ? { t: 'tags', tags: view.tags } : null;
+    case 'search': return view.within == null && view.tags.length && !view.names.length && !view.people.length ? { t: 'tags', tags: view.tags } : null;
     default: return null;
   }
 }

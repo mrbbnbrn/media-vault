@@ -161,5 +161,9 @@ describe('Multi-screen', () => {
     expect(sourceOf({ kind: 'favourites' } as any, folders)).toEqual({ t: 'favourites' });
     expect(sourceOf({ kind: 'stats' } as any, folders)).toBeNull();
     expect(sourceOf(undefined, folders)).toBeNull();
+    const sun = { kind: 'search', tags: ['sun'], names: [], people: [] };
+    expect(sourceOf(sun as any, folders)).toEqual({ t: 'tags', tags: ['sun'] });
+    expect(sourceOf({ ...sun, within: 1 } as any, folders)).toBeNull();
+    expect(sourceOf({ kind: 'folder', id: 2, filter: { kinds: ['video'] } } as any, folders)).toBeNull();
   });
 });
