@@ -166,6 +166,38 @@ fn a_crash_before_the_save_leaves_files_that_are_found_at_the_next_start() {
     assert!(v.list_objects(ObjectKind::Media).unwrap().contains(&b), "listed, so it can be offered");
 }
 
+/// Two crashes in a row, the first in the middle of a write: what the second
+/// one left is written over the first one's rest, and still counts as new.
+#[test]
+fn a_file_written_over_an_unfinished_one_is_not_mistaken_for_a_deleted_one() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("v");
+    let (v, _) = Vault::create(&root, PW, KdfParams::TEST_ONLY).unwrap();
+    let conn = db::create_empty().unwrap();
+    let a = add(&v, 1);
+    save(&v, &conn);
+    drop(v);
+    let mut f = fs::OpenOptions::new().append(true).open(root.join("packs/media-000001.pack")).unwrap();
+    f.write_all(b"MVPE").unwrap();
+    f.write_all(&[7u8; 16]).unwrap();
+    f.write_all(&9_000_000u64.to_le_bytes()).unwrap();
+    f.write_all(&[1u8; 500_000]).unwrap();
+    drop(f);
+
+    let (v, lib) = open(&root);
+    assert!(v.packs().mend(&|| false).unwrap().is_some());
+    save(&v, &lib.conn); // how far the packs go is noted
+    let b = add(&v, 2); // written in place of the unfinished one, and never saved
+    drop(v);
+
+    let (v, lib) = open(&root);
+    assert!(lib.index.grown);
+    assert_eq!(v.packs().mend(&|| false).unwrap().unwrap().strangers, 1);
+    save(&v, &lib.conn);
+    reclaim(&v, &lib.conn);
+    assert!(reads(&v, &a, 1) && reads(&v, &b, 2));
+}
+
 #[test]
 fn closing_before_the_packs_were_looked_through_does_not_forget_it() {
     let t = tempfile::tempdir().unwrap();

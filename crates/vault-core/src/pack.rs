@@ -560,15 +560,22 @@ impl PackStore {
         }
     }
 
-    /// A pack's entries from `from` on; a pack that isn't one is noted and passed over.
-    fn scan_part(&self, kind: ObjectKind, n: u32, from: u64) -> Result<Vec<(ObjectId, Location)>> {
-        match scan_pack_from(&self.path(kind, n), from) {
-            Ok((_, _, entries, _)) => Ok(entries),
-            Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+    /// A pack's entries from `from` on, and where the last one ended if an
+    /// unfinished write follows it. A pack that isn't one is noted and passed over.
+    fn scan_part(&self, kind: ObjectKind, n: u32, from: u64) -> Result<(Vec<(ObjectId, Location)>, Option<u64>)> {
+        let path = self.path(kind, n);
+        match scan_pack_from(&path, from) {
+            Ok((_, _, entries, end)) => {
+                let mut f = File::open(&path)?;
+                let size = f.metadata()?.len();
+                let cut = end < size && unfinished(&mut f, end, size)?;
+                Ok((entries, cut.then_some(end)))
+            }
+            Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok((Vec::new(), None)),
             Err(Error::Io(e)) => Err(Error::Io(e)),
             Err(_) => {
                 self.note(format!("{} can't be looked through (its first bytes are damaged)", pack_file_name(kind, n)));
-                Ok(Vec::new())
+                Ok((Vec::new(), None))
             }
         }
     }
@@ -608,7 +615,17 @@ impl PackStore {
                 if kind == ObjectKind::Thumbnail {
                     thumb_bytes += size.saturating_sub(from);
                 }
-                found.extend(self.scan_part(kind, n, from)?);
+                let (entries, cut) = self.scan_part(kind, n, from)?;
+                found.extend(entries);
+                if let Some(end) = cut {
+                    // The next write goes over the unfinished one: its place isn't a known one.
+                    ends.set(kind, (n, end));
+                    if let Some(e) = locked(&self.ends).as_mut()
+                        && e.of(kind) == (n, size)
+                    {
+                        e.set(kind, (n, end));
+                    }
+                }
             }
         }
         let broken = self.out_of_place(&sizes);
@@ -617,7 +634,7 @@ impl PackStore {
                 if stop() {
                     return Err(stopped());
                 }
-                for (id, loc) in self.scan_part(kind, n, 0)? {
+                for (id, loc) in self.scan_part(kind, n, 0)?.0 {
                     if broken.contains(&id) {
                         found.entry(id).or_insert(loc);
                     }
