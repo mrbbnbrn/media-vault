@@ -301,14 +301,18 @@ const CARD_KEY: &str = "upscaler";
 /// Room its models need on the card (bytes): the 3D models make way when it isn't there.
 const CARD_NEED: u64 = 2 << 30;
 
+/// Called between two parts of the work (`with_model`).
+type Between<'a> = &'a dyn Fn();
+
 /// Run `f` with the model loaded (on the graphics card if possible, waiting
 /// for its turn there like every other model). A model that fails on the
 /// graphics card is tried once more on the processor; the card is tried again
-/// for a later picture.
+/// for a later picture. `f` gets a second function to call between two parts
+/// of the work: the face scan may use the card for a moment there.
 fn with_model<T>(
     dir: &Path,
     model: Model,
-    f: &mut dyn FnMut(&mut ort::session::Session) -> Result<T, String>,
+    f: &mut dyn FnMut(&mut ort::session::Session, Between<'_>) -> Result<T, String>,
 ) -> Result<T, String> {
     let rt = runtime_dir(dir).ok_or_else(|| format!("The upscaler pack is incomplete ({NO_RUNTIME})."))?;
     let env = start_runtime(&rt)?;
@@ -347,7 +351,11 @@ fn with_model<T>(
             }
         }
         let done = match (result, slot.as_mut()) {
-            (Ok(()), Some(session)) => f(session),
+            (Ok(()), Some(session)) => f(session, &|| {
+                if let Some(t) = &turn {
+                    t.lend();
+                }
+            }),
             (Err(e), _) => Err(e),
             (Ok(()), None) => Err("The upscaler couldn't load its model.".into()),
         };
@@ -568,12 +576,15 @@ pub fn run(
             None => {
                 let small = Zeroizing::new(img::resize(&rgb, 3, w, h, plan.in_w, plan.in_h));
                 let side = img::TILE;
-                Zeroizing::new(with_model(&dir, Model::Realesrgan, &mut |session| {
+                Zeroizing::new(with_model(&dir, Model::Realesrgan, &mut |session, between| {
                     img::upscale_tiled(
                         &small,
                         plan.in_w,
                         plan.in_h,
-                        &mut |tile| run_planar(session, tile.to_vec(), side),
+                        &mut |tile| {
+                            between();
+                            run_planar(session, tile.to_vec(), side)
+                        },
                         &mut |d, t| {
                             progress(&Progress { job, fraction: (1.0 - face_share) * d as f64 / t as f64, stage: "picture" });
                             !stop()
@@ -591,12 +602,13 @@ pub fn run(
         let n = faces.len();
         if n > 0 {
             progress(&Progress { job, fraction: 1.0 - face_share, stage: "faces" });
-            with_model(&dir, Model::Gfpgan, &mut |session| {
+            with_model(&dir, Model::Gfpgan, &mut |session, between| {
                 for (i, pts) in faces.iter().enumerate() {
                     if stop() {
                         return Err(STOPPED.into());
                     }
                     let Some(m) = img::face_transform(pts) else { continue };
+                    between();
                     let crop = img::warp_face(&rgb, w, h, &m);
                     let fixed = Zeroizing::new(run_planar(session, crop, img::FACE)?);
                     if fixed.len() != 3 * img::FACE * img::FACE {

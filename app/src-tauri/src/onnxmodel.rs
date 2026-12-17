@@ -130,7 +130,7 @@ where
     let (kind, id, try_gpu) = (run.kind, run.id, run.try_gpu);
     // One model on the graphics card at a time (gpuroom.rs).
     let waited = Instant::now();
-    let _turn = gpuroom::turn();
+    let turn = gpuroom::turn();
     let wait = waited.elapsed();
     let mut guard = slot.lock();
     if guard.as_ref().is_some_and(|l| l.key() != run.key) {
@@ -153,6 +153,9 @@ where
     for &dev in order {
         if run.gpu_only.is_some() && !dev.gpu() {
             break;
+        }
+        if !dev.gpu() {
+            turn.off_card(); // the face scan may use it meanwhile
         }
         if dev == Device::GpuAfterRoom {
             // Not enough room on the graphics card with the other models loaded: free them, try again.

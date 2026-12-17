@@ -45,11 +45,12 @@ impl Library {
         let since = Instant::now();
         *self.holder.lock().unwrap_or_else(|e| e.into_inner()) = Some((at, since));
         let waited = since.duration_since(t0);
-        if waited >= LONG && LINES.allow(since) {
+        // (Written down once it is let go: nobody should wait for the log file.)
+        let wait = (waited >= LONG).then(|| {
             let by = blocked_by.map(|(p, _)| place(p)).unwrap_or_else(|| "someone".into());
-            diaglog::note(&format!("library: {} waited {} ms for it (first behind {by})", place(at), waited.as_millis()));
-        }
-        DbGuard { guard, watched: Some((&self.holder, at, since)) }
+            format!("library: {} waited {} ms for it (first behind {by})", place(at), waited.as_millis())
+        });
+        DbGuard { guard: Some(guard), watched: Some((&self.holder, at, since)), wait }
     }
 
     /// The library if nothing else holds it right now.
@@ -63,7 +64,7 @@ impl Library {
         };
         let since = Instant::now();
         *self.holder.lock().unwrap_or_else(|e| e.into_inner()) = Some((at, since));
-        Some(DbGuard { guard, watched: Some((&self.holder, at, since)) })
+        Some(DbGuard { guard: Some(guard), watched: Some((&self.holder, at, since)), wait: None })
     }
 }
 
@@ -75,37 +76,55 @@ fn place(p: Place) -> String {
 
 /// The library, held until this is dropped.
 pub struct DbGuard<'a> {
-    guard: MutexGuard<'a, Connection>,
+    /// Always there until it is dropped.
+    guard: Option<MutexGuard<'a, Connection>>,
     watched: Option<(&'a Holder, Place, Instant)>,
+    /// The line about waiting long for it.
+    wait: Option<String>,
+}
+
+impl DbGuard<'_> {
+    /// Let the library go. Returns what there is to write down about it.
+    fn release(&mut self) -> Vec<String> {
+        let mut lines: Vec<String> = self.wait.take().into_iter().collect();
+        if let Some((holder, at, since)) = self.watched.take() {
+            *holder.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            let held = since.elapsed();
+            if held >= LONG {
+                lines.push(format!("library: {} held it for {} ms", place(at), held.as_millis()));
+            }
+        }
+        self.guard = None;
+        lines
+    }
 }
 
 impl<'a> From<MutexGuard<'a, Connection>> for DbGuard<'a> {
     /// A bare library (tests): nothing is watched.
     fn from(guard: MutexGuard<'a, Connection>) -> Self {
-        Self { guard, watched: None }
+        Self { guard: Some(guard), watched: None, wait: None }
     }
 }
 
 impl Deref for DbGuard<'_> {
     type Target = Connection;
     fn deref(&self) -> &Connection {
-        &self.guard
+        self.guard.as_ref().expect("held until it is dropped")
     }
 }
 
 impl DerefMut for DbGuard<'_> {
     fn deref_mut(&mut self) -> &mut Connection {
-        &mut self.guard
+        self.guard.as_mut().expect("held until it is dropped")
     }
 }
 
 impl Drop for DbGuard<'_> {
     fn drop(&mut self) {
-        let Some((holder, at, since)) = self.watched else { return };
-        *holder.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        let held = since.elapsed();
-        if held >= LONG && LINES.allow(Instant::now()) {
-            diaglog::note(&format!("library: {} held it for {} ms", place(at), held.as_millis()));
+        for line in self.release() {
+            if LINES.allow(Instant::now()) {
+                diaglog::note(&line);
+            }
         }
     }
 }
@@ -113,6 +132,23 @@ impl Drop for DbGuard<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_line_about_a_long_hold_comes_after_letting_go() {
+        let lib = Library::new(Connection::open_in_memory().unwrap());
+        let mut g = lib.lock();
+        assert!(g.wait.is_none());
+        g.wait = Some("waited".into());
+        let (holder, at, since) = g.watched.unwrap();
+        g.watched = Some((holder, at, since - LONG));
+        let lines = g.release();
+        // The guard is still here, the library is free already.
+        assert!(lib.try_lock().is_some());
+        assert!(lines.len() == 2 && lines[0] == "waited" && lines[1].contains("held it for"), "{lines:?}");
+        assert!(g.release().is_empty(), "said once");
+        drop(g);
+        assert!(lib.lock().release().is_empty(), "an ordinary hold: nothing to say");
+    }
 
     #[test]
     fn knows_who_holds_the_library() {

@@ -142,8 +142,8 @@ pub fn unload() {
 }
 
 /// Run `f` with both models: on the graphics card when possible (one model at
-/// a time there, and whatever the picture on screen needs goes first), else on
-/// the processor. When the card refuses, the reason is kept and written down,
+/// a time there; beside 3D and the upscaler the scan gets its share:
+/// cardturn.rs), else on the processor. When the card refuses, the reason is kept and written down,
 /// the processor does it, and the card is tried again a while later.
 fn with_models<T>(f: &mut dyn FnMut(&mut Loaded) -> Result<T, String>) -> Result<T, String> {
     let dir = pack_dir().filter(|d| d.is_dir()).ok_or("The face recognition pack isn't installed.")?;
@@ -155,10 +155,13 @@ fn with_models<T>(f: &mut dyn FnMut(&mut Loaded) -> Result<T, String>) -> Result
         use_card = true;
     }
     loop {
-        // (The models' lock first, then the turn: nobody waits for these models while holding a turn.)
-        let turn = use_card.then(gpuroom::turn_after_others);
+        // (The models' lock first, then the card: nobody waits for these models while holding a turn.)
+        // Others wait while this has the card: not at the scan's low priority then, loading least of all.
+        let fast = use_card.then(crate::analyse::full_speed);
+        let on_card = use_card.then(gpuroom::face_run);
         let r = run_on(&dir, use_card, &mut guard, f);
-        drop(turn);
+        drop(on_card);
+        drop(fast);
         match r {
             Ok(v) => {
                 DEVICE.note(CARD_KEY, use_card);

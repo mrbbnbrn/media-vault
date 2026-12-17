@@ -639,7 +639,7 @@ export interface SortOffers {
 }
 
 /** Why the face scan waits or goes slowly now (facescan.rs). */
-export type FaceScanHold = 'paused' | 'pausedAll' | 'away' | 'video' | 'showing' | 'hands';
+export type FaceScanHold = 'paused' | 'pausedAll' | 'away' | 'card' | 'video' | 'showing' | 'hands';
 
 /** The whole face scan: the app's own pass and the window's part together (facescan.rs `State`). */
 export interface FaceScan {

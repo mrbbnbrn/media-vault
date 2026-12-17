@@ -186,18 +186,23 @@ pub fn ask(conn: &Connection, req: &faces::ScanRequest) -> R<usize> {
     match req.folder {
         Some(f) if !first.folders.contains(&f) => first.folders.push(f),
         Some(_) => {}
-        None => {
-            first.ids.extend(&req.ids);
-            first.ids.sort_unstable();
-            first.ids.dedup();
-            first.ids.truncate(MAX_IDS);
-        }
+        None => first.ids = joined(&req.ids, &first.ids, MAX_IDS),
     }
     set(conn, first.clone())?;
     first.total = done + count(conn)?.1;
     keep(conn, &first)?;
     lock(&FIRST).first = first;
     Ok(n)
+}
+
+/// What you ask for now and what you asked for before, each item once. Too
+/// many: those asked for now stay, the older ones lose their place (they are
+/// scanned all the same).
+fn joined(now: &[i64], before: &[i64], most: usize) -> Vec<i64> {
+    let mut seen = std::collections::HashSet::new();
+    let mut all: Vec<i64> = now.iter().chain(before).copied().filter(|id| seen.insert(*id)).take(most).collect();
+    all.sort_unstable();
+    all
 }
 
 fn keep(conn: &Connection, f: &First) -> R<()> {
@@ -241,6 +246,7 @@ pub fn forget() {
 // ---- how far it is --------------------------------------------------------------------------------
 
 /// One item was scanned (by the app or the window): how many faces, None = it couldn't be read.
+/// Called while the library is still held for storing it, so `ended` never sees the one without the other.
 pub fn note(found: Option<usize>) {
     let mut p = lock(&PART);
     let gap = p.last.map(|t| t.elapsed()).unwrap_or_default();
@@ -275,7 +281,12 @@ fn left(s: &Session, fresh: bool) -> R<(i64, i64)> {
         let done = (items - c.items).max(0);
         return Ok(((c.waiting - done).max(0), (c.asked - done).max(0)));
     }
-    let (waiting, asked) = count(&s.db())?;
+    count_now(&s.db())
+}
+
+fn count_now(conn: &Connection) -> R<(i64, i64)> {
+    let items = lock(&PART).items;
+    let (waiting, asked) = count(conn)?;
     *lock(&COUNTED) = Some(Counted { at: Instant::now(), items, waiting, asked });
     Ok((waiting, asked))
 }
@@ -299,7 +310,8 @@ pub struct State {
     /// About how long it still takes, once that can be said.
     pub seconds_left: Option<i64>,
     /// Why it waits or goes slowly: "paused" (the face scan), "pausedAll"
-    /// (all background work), "away" (only when you're away), "video", "showing", "hands".
+    /// (all background work), "away" (only when you're away), "card" (3D or the
+    /// upscaler uses the graphics card too), "video", "showing", "hands".
     pub hold: Option<&'static str>,
     /// "gpu" or "cpu", once faces were looked for.
     pub device: Option<String>,
@@ -329,7 +341,7 @@ pub fn state(s: &Session, allowed: Allowed, fresh: bool) -> R<State> {
         faces: part.faces,
         failed: part.failed,
         seconds_left: seconds_left(&part, if first.total > 0 { asked_left } else { waiting }),
-        hold: hold(allowed, userbusy::now(), waiting, asked_left),
+        hold: hold(allowed, userbusy::now(), crate::gpuroom::faces_held_up(), waiting, asked_left),
         device: info.device.filter(|_| info.device_known),
         problem: info.problem,
     })
@@ -339,7 +351,7 @@ fn seconds_left(p: &Part, left: i64) -> Option<i64> {
     (p.items >= 6 && p.worked > Duration::from_secs(1) && left > 0).then(|| (p.worked.as_secs_f64() / p.items as f64 * left as f64).round() as i64)
 }
 
-fn hold(a: Allowed, u: userbusy::Using, waiting: i64, asked: i64) -> Option<&'static str> {
+fn hold(a: Allowed, u: userbusy::Using, card: bool, waiting: i64, asked: i64) -> Option<&'static str> {
     if waiting == 0 {
         None
     } else if a.paused {
@@ -348,6 +360,8 @@ fn hold(a: Allowed, u: userbusy::Using, waiting: i64, asked: i64) -> Option<&'st
         Some("pausedAll")
     } else if a.asked_only && asked == 0 {
         Some("away")
+    } else if card {
+        Some("card")
     } else {
         // (What you asked for hardly waits for your hands.)
         u.why().filter(|w| asked == 0 || *w != "hands")
@@ -375,17 +389,18 @@ pub struct Finished {
 
 /// Is the part you asked for, or everything, done? (Looked at after every round; told once.)
 pub fn ended(s: &Session) -> R<Option<Finished>> {
-    let asked = lock(&FIRST).first.total > 0;
-    if !asked && lock(&PART).items == 0 {
+    let asked = || lock(&FIRST).first.total > 0;
+    let nothing = |asked: bool| !asked && lock(&PART).items == 0;
+    let over = |(waiting, asked_left): (i64, i64), asked: bool| waiting == 0 || (asked && asked_left == 0);
+    if nothing(asked()) || !over(left(s, false)?, asked()) {
         return Ok(None);
     }
-    let over = |(waiting, asked_left): (i64, i64)| waiting == 0 || (asked && asked_left == 0);
-    if !over(left(s, false)?) {
-        return Ok(None);
-    }
-    // (That may be an estimate: count before saying so.)
-    let now = left(s, true)?;
-    if !over(now) {
+    // (That may be an estimate: count before saying so.) The library is held
+    // until it is all cleared: what is asked for meanwhile comes after this.
+    let db = s.db();
+    let asked = asked();
+    let now = count_now(&db)?;
+    if nothing(asked) || !over(now, asked) {
         return Ok(None);
     }
     if now.0 == 0 {
@@ -394,12 +409,12 @@ pub fn ended(s: &Session) -> R<Option<Finished>> {
     let part = std::mem::replace(&mut *lock(&PART), NOTHING);
     let first = lock(&FIRST).first.clone();
     if asked {
-        let db = s.db();
         set(&db, First::default())?;
         keep(&db, &First::default())?;
         drop(db);
         s.mark_dirty_bg();
     } else {
+        drop(db);
         recount();
     }
     // Nothing scanned (its items were deleted or left the queue): nothing to tell.
@@ -564,6 +579,48 @@ mod tests {
     }
 
     #[test]
+    fn what_you_ask_for_now_keeps_its_place_in_a_full_list() {
+        assert_eq!(joined(&[9, 3, 9], &[1, 3, 2], 10), vec![1, 2, 3, 9]);
+        // The old list is full: the new ones (high numbers) are first all the same.
+        assert_eq!(joined(&[500, 501], &(1..=10).collect::<Vec<_>>(), 10), vec![1, 2, 3, 4, 5, 6, 7, 8, 500, 501]);
+        assert_eq!(joined(&(1..=30).collect::<Vec<_>>(), &[99], 10).len(), 10);
+    }
+
+    #[test]
+    fn asking_at_the_very_end_of_a_scan_is_not_forgotten() {
+        let _turn = lock(&TEST_TURN);
+        forget();
+        focus::set(None);
+        let (_t, s) = vault();
+        let ids: Vec<i64> = (0..300).map(|_| add(&s.db(), None)).collect();
+        for two in ids.chunks(2) {
+            forget();
+            let of = |id: i64| ScanRequest { ids: vec![id], ..Default::default() };
+            {
+                let c = s.db();
+                ask(&c, &of(two[0])).unwrap();
+                faces::save(&c, two[0], &[], faces::ARCFACE).unwrap();
+                note(Some(0));
+            }
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|sc| {
+                sc.spawn(|| {
+                    start.wait();
+                    ended(&s).unwrap();
+                });
+                sc.spawn(|| {
+                    start.wait();
+                    ask(&s.db(), &of(two[1])).unwrap();
+                });
+            });
+            let first = lock(&FIRST).first.clone();
+            assert!(first.ids.contains(&two[1]) && first.total >= 1, "{first:?}");
+            faces::save(&s.db(), two[1], &[], faces::ARCFACE).unwrap();
+        }
+        forget();
+    }
+
+    #[test]
     fn a_picture_on_screen_without_a_thumbnail_is_the_most_urgent() {
         let _turn = lock(&TEST_TURN);
         forget();
@@ -588,15 +645,17 @@ mod tests {
         let free = Allowed::default();
         let video = Using { video: true, ..Default::default() };
         let hands = Using { hands: true, ..Default::default() };
-        assert_eq!(hold(free, Using::default(), 10, 0), None);
-        assert_eq!(hold(Allowed { paused: true, ..free }, video, 10, 0), Some("paused"));
-        assert_eq!(hold(Allowed { paused: true, ..free }, video, 0, 0), None, "nothing waits: nothing to say");
-        assert_eq!(hold(free, Using { paused: true, ..Default::default() }, 10, 3), Some("pausedAll"));
+        assert_eq!(hold(free, Using::default(), false, 10, 0), None);
+        assert_eq!(hold(Allowed { paused: true, ..free }, video, true, 10, 0), Some("paused"));
+        assert_eq!(hold(Allowed { paused: true, ..free }, video, false, 0, 0), None, "nothing waits: nothing to say");
+        assert_eq!(hold(free, Using { paused: true, ..Default::default() }, false, 10, 3), Some("pausedAll"));
         let away = Allowed { asked_only: true, ..free };
-        assert_eq!(hold(away, Using::default(), 10, 0), Some("away"));
-        assert_eq!(hold(away, Using::default(), 10, 3), None, "what you asked for runs at once");
-        assert_eq!((hold(free, hands, 10, 0), hold(free, hands, 10, 3)), (Some("hands"), None));
-        assert_eq!(hold(free, video, 10, 3), Some("video"));
+        assert_eq!(hold(away, Using::default(), false, 10, 0), Some("away"));
+        assert_eq!(hold(away, Using::default(), false, 10, 3), None, "what you asked for runs at once");
+        assert_eq!((hold(free, hands, false, 10, 0), hold(free, hands, false, 10, 3)), (Some("hands"), None));
+        assert_eq!(hold(free, video, false, 10, 3), Some("video"));
+        assert_eq!((hold(free, video, true, 10, 3), hold(away, hands, true, 10, 3)), (Some("card"), Some("card")), "3D is being prepared");
+        assert_eq!(hold(free, hands, true, 0, 0), None);
     }
 
     #[test]
