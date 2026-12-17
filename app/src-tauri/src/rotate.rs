@@ -6,13 +6,17 @@
 //!   and the upscaler all draw pictures the way their orientation says.
 //! - PNG, WebP, GIF: the window draws the picture turned and encodes it again
 //!   (PNG losslessly); the bytes arrive here ([`replace`]).
-//! - Videos: only the rotation in the file is changed, without re-encoding
-//!   (videotool.rs, `rotate_video`).
+//! - Videos: only the rotation in the file is changed, without re-encoding:
+//!   nine numbers in its header, in place (mp4box.rs), or for unusual files
+//!   by the video tool (videotool.rs, `rotate_video`).
 //!
 //! Free copies share the stored file, so they turn with it (and their face
 //! boxes turn too). The old file is listed as "retired" in the library; it
 //! is removed when the vault is next opened (the undo list doesn't outlive
 //! the session), or straight away the new one when the rotation is undone.
+//! When something was lost by encoding again (WebP, some GIFs, deep-colour
+//! PNGs), the old file goes to the trash as an item of its own instead, where
+//! it can be brought back for 30 days.
 //! Nothing decrypted is written to disk.
 
 use std::io::Read;
@@ -229,6 +233,9 @@ pub struct Turned {
     /// The size now (turned).
     pub width: Option<i64>,
     pub height: Option<i64>,
+    /// The old file, as an item in the trash (when it was encoded again with some loss).
+    #[serde(default)]
+    pub kept: Option<i64>,
 }
 
 struct Current {
@@ -341,44 +348,86 @@ fn ids_with(conn: &Connection, object: &str) -> Result<Vec<i64>, String> {
         .map_err(e)
 }
 
+/// The old file as an item of its own in the trash, next to the turned one:
+/// encoding it again lost something, so it can be brought back for as long as
+/// anything deleted can.
+fn keep_in_trash(conn: &Connection, item: i64) -> Result<i64, String> {
+    conn.execute(
+        "INSERT INTO media(object_id, thumb_object_id, preview_object_id, tiny_object_id, folder_id, kind, original_name, ext, size, \
+         width, height, duration_ms, sha256, imported_at, taken_at, file_mtime) \
+         SELECT object_id, thumb_object_id, preview_object_id, tiny_object_id, folder_id, kind, original_name, ext, size, \
+         width, height, duration_ms, sha256, imported_at, taken_at, file_mtime FROM media WHERE id = ?",
+        [item],
+    )
+    .map_err(e)?;
+    let id = conn.last_insert_rowid();
+    let name: String = conn.query_row("SELECT original_name FROM media WHERE id = ?", [id], |r| r.get(0)).map_err(e)?;
+    let path = std::path::Path::new(&name);
+    let stem = path.file_stem().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = match path.extension() {
+        Some(ext) => format!("{stem} (before rotation).{}", ext.to_string_lossy()),
+        None => format!("{stem} (before rotation)"),
+    };
+    conn.execute("UPDATE media SET original_name = ?1 WHERE id = ?2", params![name, id]).map_err(e)?;
+    library::trash_items(conn, &[id])?;
+    Ok(id)
+}
+
 /// Store `bytes` (the item turned `quarter` clockwise quarter turns) in place
 /// of the item's file, for it and every free copy sharing that file. The old
-/// file is kept for [`undo`].
+/// file is kept for [`undo`]; when the new one isn't `lossless`, in the trash.
 pub fn replace(s: &Session, item: i64, bytes: &[u8], quarter: u8, lossless: bool) -> Result<Turned, String> {
+    if !looks_like(&item_ext(s, item)?, bytes) {
+        return Err("The rotated file didn't come out right, so nothing was changed.".into());
+    }
+    replace_from(s, item, bytes, quarter, lossless)
+}
+
+/// As [`replace`], from a reader (a big video isn't read into memory for it).
+/// The caller has checked that what comes is the same kind of file.
+pub fn replace_from(s: &Session, item: i64, bytes: impl Read, quarter: u8, lossless: bool) -> Result<Turned, String> {
     let quarter = quarter % 4;
     if quarter == 0 {
         return Err("It isn't rotated, so there's nothing to save.".into());
     }
     let cur = current(&s.db(), item)?;
-    if !looks_like(&cur.ext, bytes) {
-        return Err("The rotated file didn't come out right, so nothing was changed.".into());
-    }
     let (oid, written) = s.vault().add_object(ObjectKind::Media, bytes).map_err(|x| x.to_string())?;
     let new = oid.to_hex();
     let (w, h) = if quarter % 2 == 1 { (cur.height, cur.width) } else { (cur.width, cur.height) };
-    let copies = {
+    let (copies, kept) = {
         let db = s.db();
         let tx = db.unchecked_transaction().map_err(e)?;
         let ids = ids_with(&tx, &cur.object)?;
+        if !ids.contains(&item) {
+            // Changed while the new file was written (turned twice at once, deleted for good): the new one goes.
+            drop(tx);
+            drop(db);
+            let _ = s.vault().delete_object(ObjectKind::Media, &oid);
+            return Err("It changed meanwhile, so nothing was saved.".into());
+        }
+        let kept = if lossless { None } else { Some(keep_in_trash(&tx, item)?) };
+        let rows = crate::util::id_list(&ids);
         tx.execute(
-            "UPDATE media SET object_id = ?1, size = ?2, sha256 = ?3, width = ?4, height = ?5, \
-             thumb_object_id = NULL, preview_object_id = NULL, sketch = NULL, tiny_object_id = NULL WHERE object_id = ?6",
-            params![new, written.plaintext_len as i64, written.sha256_hex, w, h, cur.object],
+            &format!("UPDATE media SET object_id = ?1, size = ?2, sha256 = ?3, width = ?4, height = ?5, \
+             thumb_object_id = NULL, preview_object_id = NULL, sketch = NULL, tiny_object_id = NULL WHERE id IN ({rows})"),
+            params![new, written.plaintext_len as i64, written.sha256_hex, w, h],
         )
         .map_err(e)?;
         turn_faces(&tx, &ids, quarter)?;
         analyse_again(&tx, &ids)?;
-        let mut keep = retired(&tx)?;
-        keep.media.push(cur.object.clone());
-        keep.thumbs.extend(some(&cur.thumb));
-        keep.thumbs.extend(some(&cur.preview));
-        keep.thumbs.extend(some(&cur.tiny));
-        set_retired(&tx, &keep)?;
+        if kept.is_none() {
+            let mut keep = retired(&tx)?;
+            keep.media.push(cur.object.clone());
+            keep.thumbs.extend(some(&cur.thumb));
+            keep.thumbs.extend(some(&cur.preview));
+            keep.thumbs.extend(some(&cur.tiny));
+            set_retired(&tx, &keep)?;
+        }
         let copies: i64 = tx
             .query_row("SELECT COUNT(*) FROM media WHERE object_id = ? AND id <> ? AND deleted_at IS NULL", params![new, item], |r| r.get(0))
             .map_err(e)?;
         tx.commit().map_err(e)?;
-        copies as usize
+        (copies as usize, kept)
     };
     s.mark_dirty();
     s.save()?;
@@ -397,6 +446,7 @@ pub fn replace(s: &Session, item: i64, bytes: &[u8], quarter: u8, lossless: bool
         old_height: cur.height,
         width: w,
         height: h,
+        kept,
     })
 }
 
@@ -405,7 +455,15 @@ pub fn undo(s: &Session, t: &Turned) -> Result<(), String> {
     let orphans = {
         let db = s.db();
         let mut keep = retired(&db)?;
-        if !keep.media.contains(&t.old_object) {
+        // The old file's own item (in the trash, or brought back since).
+        let kept: Option<(i64, bool)> = match t.kept {
+            Some(id) => db
+                .query_row("SELECT id, deleted_at IS NOT NULL FROM media WHERE id = ?1 AND object_id = ?2", params![id, t.old_object], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()
+                .map_err(e)?,
+            None => None,
+        };
+        if !keep.media.contains(&t.old_object) && kept.is_none() {
             return Err("The file from before is no longer there, so this can't be undone.".into());
         }
         let ids = ids_with(&db, &t.new_object)?;
@@ -435,6 +493,20 @@ pub fn undo(s: &Session, t: &Turned) -> Result<(), String> {
         .map_err(e)?;
         turn_faces(&tx, &ids, (4 - t.quarter % 4) % 4)?;
         analyse_again(&tx, &ids)?;
+        match kept {
+            // It is the item's own file again.
+            Some((id, true)) => {
+                // (Its tiny clip isn't handed back with the rest: it is made again.)
+                let tiny: Option<String> = tx.query_row("SELECT tiny_object_id FROM media WHERE id = ?", [id], |r| r.get(0)).map_err(e)?;
+                gone.thumbs.extend(some(&tiny));
+                tx.execute("DELETE FROM media WHERE id = ?", [id]).map_err(e)?;
+            }
+            // Brought back from the trash meanwhile: it stays, as a free copy (they share the file now).
+            Some((id, false)) => {
+                tx.execute("UPDATE media SET copy_of = (SELECT IFNULL(copy_of, id) FROM media WHERE id = ?1) WHERE id = ?2", params![t.item, id]).map_err(e)?;
+            }
+            None => {}
+        }
         let back: Vec<String> = [Some(t.old_object.clone()), some(&t.old_thumb), some(&t.old_preview)].into_iter().flatten().collect();
         keep.media.retain(|x| !back.contains(x));
         keep.thumbs.retain(|x| !back.contains(x));
@@ -803,6 +875,61 @@ mod tests {
         assert!(close(face(&s, copy), (0.1, 0.2, 0.3, 0.4)));
     }
 
+    /// A picture encoded again with some loss: the file from before stays, in the trash.
+    #[test]
+    fn a_rotation_that_loses_something_keeps_the_old_file_in_the_trash() {
+        let t = tempfile::tempdir().unwrap();
+        let s = vault(&t);
+        let webp = |n: u8| [b"RIFF\x10\0\0\0WEBPVP8 ".as_slice(), &[n; 40]].concat();
+        let f = library::create_folder(&s.db(), None, "Trip").unwrap();
+        let id = import::add_bytes(&s, Some(f), "Beach.webp", &webp(1)).unwrap();
+        let copy = crate::organize::free_copy(&s.db(), &[id], None).unwrap()[0];
+        let before = object_of(&s, id);
+        let (tiny, _) = s.vault().add_object(ObjectKind::Thumbnail, &b"tiny clip"[..]).unwrap();
+        s.db().execute("UPDATE media SET tiny_object_id = ?", [tiny.to_hex()]).unwrap();
+        let r = replace(&s, id, &webp(2), 1, false).unwrap();
+        let kept = r.kept.unwrap();
+        assert!(thumb_exists(&s, &tiny.to_hex()));
+        // Both that shared it are turned; the old file is an item in the trash with its own name.
+        assert_eq!((object_of(&s, id), object_of(&s, copy)), (r.new_object.clone(), r.new_object.clone()));
+        let (name, trashed, folder): (String, bool, Option<i64>) = s
+            .db()
+            .query_row("SELECT original_name, deleted_at IS NOT NULL, folder_id FROM media WHERE id = ?", [kept], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?)))
+            .unwrap();
+        assert_eq!((name.as_str(), trashed, folder), ("Beach (before rotation).webp", true, Some(f)));
+        // The next unlock removes nothing of it (it used to).
+        assert_eq!(clean_retired(&s).unwrap(), 0);
+        assert!(exists(&s, &before));
+        assert_eq!(read_item_any(&s, kept), webp(1));
+        // Undo, also after that: the file is the item's again and leaves the trash.
+        undo(&s, &r).unwrap();
+        assert_eq!((object_of(&s, id), object_of(&s, copy)), (before.clone(), before.clone()));
+        assert!(exists(&s, &before) && !exists(&s, &r.new_object));
+        assert!(!thumb_exists(&s, &tiny.to_hex()), "nothing is left without an owner");
+        let n: i64 = s.db().query_row("SELECT COUNT(*) FROM media", [], |x| x.get(0)).unwrap();
+        assert_eq!(n, 2);
+
+        // Brought back from the trash before the undo: it stays, as a free copy.
+        let r = replace(&s, id, &webp(3), 1, false).unwrap();
+        library::restore_items(&s.db(), &[r.kept.unwrap()]).unwrap();
+        undo(&s, &r).unwrap();
+        assert_eq!(library::get_item(&s.db(), r.kept.unwrap()).unwrap().copy_of, Some(id));
+        assert_eq!(object_of(&s, r.kept.unwrap()), before);
+
+        // The trash emptied: the old file is gone, and the undo says so instead of breaking anything.
+        let r = replace(&s, id, &webp(4), 1, false).unwrap();
+        let o = library::delete_forever(&s.db(), &[r.kept.unwrap()]).unwrap();
+        import::remove_objects(&s, &o);
+        assert!(!exists(&s, &before));
+        assert!(undo(&s, &r).unwrap_err().contains("no longer there"));
+        assert_eq!(object_of(&s, id), r.new_object);
+        assert!(exists(&s, &r.new_object));
+    }
+
+    fn read_item_any(s: &Session, id: i64) -> Vec<u8> {
+        s.vault().read_object(ObjectKind::Media, &ObjectId::from_hex(&object_of(s, id)).unwrap()).unwrap().to_vec()
+    }
+
     #[test]
     fn replaced_bytes_must_match_the_kind() {
         let t = tempfile::tempdir().unwrap();
@@ -816,7 +943,7 @@ mod tests {
         assert!(replace(&s, id, b"GIF89a....", 1, false).is_err());
         assert!(replace(&s, id, &png, 0, false).is_err());
         let r = replace(&s, id, &png, 2, false).unwrap();
-        assert!(!r.lossless);
+        assert!(!r.lossless && r.kept.is_some());
         assert!(turn_jpeg_item(&s, id, 1).is_err(), "a PNG isn't turned as a JPEG");
         // The window's body: length, JSON, file.
         let json = br#"{"itemId":7,"quarter":3}"#;

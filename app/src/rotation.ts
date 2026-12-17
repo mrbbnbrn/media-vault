@@ -148,6 +148,39 @@ export function isLosslessWebp(b: Uint8Array): boolean {
   return false;
 }
 
+/**
+ * Whether drawing this PNG or WebP on a canvas and encoding it losslessly gives back every picture value.
+ * Not for lossy WebP, more than 8 bits a colour (the canvas has 8) or a colour profile of its own (the
+ * colours are converted). See-through parts are looked at in the drawn picture (`halfSeeThrough`).
+ */
+export function keepsEverything(b: Uint8Array, mime: 'image/png' | 'image/webp'): boolean {
+  const tag = (o: number) => String.fromCharCode(b[o], b[o + 1], b[o + 2], b[o + 3]);
+  if (mime === 'image/webp') {
+    if (!isLosslessWebp(b)) return false;
+    for (let i = 12; i + 8 <= b.length; ) {
+      if (tag(i) === 'ICCP') return false;
+      const len = b[i + 4] | (b[i + 5] << 8) | (b[i + 6] << 16) | (b[i + 7] << 24);
+      if (len < 0) return false;
+      i += 8 + len + (len & 1);
+    }
+    return true;
+  }
+  if (b.length < 33 || tag(12) !== 'IHDR' || b[24] > 8) return false;
+  for (let i = 8; i + 8 <= b.length; ) {
+    const t = tag(i + 4);
+    if (t === 'iCCP' || t === 'cICP') return false;
+    if (t === 'IDAT' || t === 'IEND') return true;
+    i += 12 + (((b[i] << 24) | (b[i + 1] << 16) | (b[i + 2] << 8) | b[i + 3]) >>> 0);
+  }
+  return false;
+}
+
+/** RGBA pixels that are partly see-through: a canvas rounds their colours. */
+export function halfSeeThrough(px: Uint8ClampedArray): boolean {
+  for (let i = 3; i < px.length; i += 4) if (px[i] !== 255 && px[i] !== 0) return true;
+  return false;
+}
+
 /** How often a GIF loops (NETSCAPE block): 0 = forever, null = plays once. */
 export function gifLoops(b: Uint8Array): number | null {
   const sig = [0x4e, 0x45, 0x54, 0x53, 0x43, 0x41, 0x50, 0x45, 0x32, 0x2e, 0x30]; // NETSCAPE2.0

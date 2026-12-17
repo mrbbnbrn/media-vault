@@ -457,7 +457,7 @@ export const api = {
   rotatePicture: (item: number, quarter: number) => call<Turned>('rotate_picture', { item, quarter }),
   /** PNG, WebP or GIF turned by the window: replaces the stored file. */
   rotateReplace: (request: { itemId: number; quarter: number; lossless: boolean }, file: Uint8Array) => rotateReplace(request, file),
-  /** A video: only its rotation changes (needs the video tool). */
+  /** A video: only its rotation changes (an unusual file needs the video tool). */
   rotateVideo: (item: number, quarter: number) => call<Turned>('rotate_video', { item, quarter }),
   /** Ctrl+Z: the file from before comes back. */
   rotateUndo: (turned: Turned) => call<void>('rotate_undo', { turned }),
@@ -488,6 +488,8 @@ async function rotateReplace(request: { itemId: number; quarter: number; lossles
   try {
     return await invoke<Turned>('rotate_replace', upscaleBody(request as unknown as UpscaleRequest, file));
   } catch (e) {
+  /** The old file, as an item in the trash (when encoding it again lost something). */
+  kept?: number | null;
     throw new Error(typeof e === 'string' ? e : String(e));
   }
 }
