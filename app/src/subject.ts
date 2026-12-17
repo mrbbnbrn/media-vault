@@ -30,10 +30,10 @@ const KEEP = 24;
 const AHEAD_MAX = 3;
 
 export const NO_SUBJECT_PACK =
-  'Lift-off and the other subject effects need a subject pack: get MediaVault-subject-birefnet-lite-windows.zip (Fast) or MediaVault-subject-birefnet-windows.zip (Best) from the Releases page and unzip it next to the app.';
+  'Lift-off and the other subject effects need a subject pack: get MediaVault-subject-birefnet-lite-windows.zip (Fast) or MediaVault-subject-birefnet-windows.zip (Best) from the Releases page and pick it in Settings → About → Install an update (or unzip it next to the app).';
 
 /** For the other outline buttons (sharper edges, the light, subject-only 3D, layered 3D, saving the subject). */
-export const NEED_OUTLINE = 'This needs a subject outline download: get MediaVault-subject-birefnet-lite-windows.zip (Fast) from the Releases page and unzip it next to the app.';
+export const NEED_OUTLINE = 'This needs a subject outline download: get MediaVault-subject-birefnet-lite-windows.zip (Fast) from the Releases page and pick it in Settings → About → Install an update (or unzip it next to the app).';
 
 /** The download each known model comes in (for "not installed" hints). */
 export const SUBJECT_ZIPS: Record<string, string> = {

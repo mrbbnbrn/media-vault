@@ -14,7 +14,7 @@ import { lockListeners, mockListeners, mockUpscaleListeners } from './mockbus';
 let mockLoad: Promise<typeof import('./apimock')> | null = null;
 const demo = () => (mockLoad ??= import('./apimock'));
 import type {
-  AppConfig, VaultEntry, SessionInfo, LoginInfo, ExportRequest, ShareRequest, EngineInfo, ScanRequest, ScanStatus, FaceIn, FaceBox, PersonFace, FaceMeasure, FaceEngineStatus, FaceEngineCheck, FaceReview, FaceWas, PeopleMerge, ReviewRequest, OwnerProposal, SortOffers, AnalyseStatus, AnalyseReport, AppState, Kind, Item, FolderCard, FolderBanner, FolderView, ItemFilter, Extracted, TrashView, Stats, Bookmark, TagCount, Named, DropSummary, LocalSet, StorageInfo, CacheInfo, DataInfo, LibraryBackup, StorageTask, LockReason, TransferStatus, TransferQueued, Strays, LastCheck,
+  AppConfig, VaultEntry, SessionInfo, LoginInfo, ExportRequest, ShareRequest, EngineInfo, ScanRequest, ScanStatus, FaceIn, FaceBox, PersonFace, FaceMeasure, FaceEngineStatus, FaceEngineCheck, FaceReview, FaceWas, PeopleMerge, ReviewRequest, OwnerProposal, SortOffers, AnalyseStatus, AnalyseReport, AppState, Kind, Item, FolderCard, FolderBanner, FolderView, ItemFilter, Extracted, TrashView, Stats, Bookmark, TagCount, Named, DropSummary, LocalSet, StorageInfo, CacheInfo, DataInfo, LibraryBackup, StorageTask, LockReason, TransferStatus, TransferQueued, Strays, LastCheck, UpdateInfo, UpdateStatus,
 } from './apitypes';
 
 let lastLogin: LoginInfo | null = null;
@@ -279,7 +279,7 @@ export const api = {
   // safety
   checkDamage: () => call<void>('check_damage'),
   lastCheck: () => call<LastCheck | null>('last_check'),
-  cancelTask: (task: 'check' | 'export' | 'share' | 'convert' | 'animation' | 'viewable') => call<void>('cancel_task', { task }),
+  cancelTask: (task: 'check' | 'export' | 'share' | 'convert' | 'animation' | 'viewable' | 'update') => call<void>('cancel_task', { task }),
   /** Wi-Fi transfer with the phone (transfer.ts keeps the shared state; events: transfer-status / -progress / -done). */
   transferStatus: () => call<TransferStatus>('transfer_status'),
   /** Pairing mode on for 2 minutes (starts listening if needed). */
@@ -302,6 +302,14 @@ export const api = {
   /** The page is up; returns a message to show first, if there is one (the window had failed). */
   engineStarted: () => call<string | null>('engine_started'),
   engineRetry: () => call<void>('engine_retry'),
+  // updates from a downloaded zip (update.ts)
+  updateStatus: () => call<UpdateStatus>('update_status'),
+  /** What became of an update, once after the start. */
+  updateNews: () => call<{ ok: boolean; text: string } | null>('update_news'),
+  /** What a zip holds; throws with the reason when it can't be used. Writes nothing. */
+  updateLook: (path: string) => call<UpdateInfo>('update_look', { path }),
+  /** Unpack ("update-progress"), save, lock, close and start again. `path` null: the version before. */
+  updateInstall: (path: string | null) => call<void>('update_install', { path }),
 
   // faces
   setPersonFolder: (folder: number, on: boolean) => call<void>('set_person_folder', { folder, on }),
@@ -764,6 +772,13 @@ export const localUrl = (key: string) => proto('local', `f/${key}`);
 export async function pickFolder(title: string): Promise<string | null> {
   if (!inTauri) return (await demo()).mock.pickFolder();
   const r = await open({ directory: true, multiple: false, title });
+  return typeof r === 'string' ? r : null;
+}
+
+/** The zip of an update. */
+export async function pickUpdateZip(): Promise<string | null> {
+  if (!inTauri) return 'D:\\Downloads\\MediaVault-app-windows.zip';
+  const r = await open({ multiple: false, title: 'Choose the zip you downloaded', filters: [{ name: 'Zip file', extensions: ['zip'] }] });
   return typeof r === 'string' ? r : null;
 }
 

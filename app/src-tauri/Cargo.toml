@@ -18,6 +18,8 @@ path = "src/lib.rs"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+# Unpacking a downloaded update (update/zip.rs). The version `png` already pulls in.
+flate2 = "1.1.10"
 hex = "0.4.3"
 # Clipboard pictures -> PNG (winshell). Same version Tauri already uses.
 png = "0.18.1"

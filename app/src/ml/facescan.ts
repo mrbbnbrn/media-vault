@@ -17,7 +17,7 @@ import { askedFor, askedText, doneText, scanRow, stoppedText } from './scanprogr
 
 /** Where to get the faces pack (shown when it isn't installed). */
 export const NO_FACE_PACK =
-  'Face recognition needs the faces download: on the Releases page, open the newest “faces-…” release, get MediaVault-faces-windows.zip and unzip it next to the app (it adds MediaVault\\tools\\faces).';
+  'Face recognition needs the faces download: on the Releases page, open the newest “faces-…” release, get MediaVault-faces-windows.zip and pick it in Settings → About → Install an update (or unzip it next to the app).';
 
 /** Why faces can't be looked for, in one or two sentences (null = they can): get the download, or what went wrong. */
 export function engineProblem(native: { available: boolean; problem: string | null } | null | undefined): string | null {

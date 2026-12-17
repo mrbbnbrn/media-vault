@@ -5,7 +5,7 @@
 import { noteEvent } from './perf';
 import type { Strays } from './apitypes';
 import type {
-  AnalyseStatus, AppConfig, AppState, BeatStatus, DepthBenchmark, DepthDetail, DepthInfo, DepthMap, DepthModel, DerivedGroup, DerivedKind, DerivedStats, FaceSplit, Growth, GrowthMonth, InpaintBenchmark, InpaintInfo, InpaintModel, InpaintRequest, Item, LibraryBackup, Rgba, SessionInfo, SubjectBenchmark, SubjectInfo, SubjectMask, SubjectModel, UpscaleRequest, UpscaleSaved, UpscalerInfo,
+  AnalyseStatus, AppConfig, AppState, BeatStatus, DepthBenchmark, DepthDetail, DepthInfo, DepthMap, DepthModel, DerivedGroup, DerivedKind, DerivedStats, FaceSplit, Growth, GrowthMonth, InpaintBenchmark, InpaintInfo, InpaintModel, InpaintRequest, Item, LibraryBackup, Rgba, SessionInfo, SubjectBenchmark, SubjectInfo, SubjectMask, SubjectModel, UpdateInfo, UpdateStatus, UpscaleRequest, UpscaleSaved, UpscalerInfo,
 } from './api';
 
 import { lockListeners, mockListeners, mockUpscaleListeners } from './mockbus';
@@ -395,6 +395,19 @@ export const mock = {
         return [];
       case 'engine_info':
         return { mode: 'system', available: false, version: null, build: 'demo' };
+      case 'update_status':
+        return { build: 117, previous: { build: 116, oldLibrary: false }, runsPrevious: false } satisfies UpdateStatus;
+      case 'update_news':
+        return null;
+      case 'update_look':
+        await new Promise((r) => setTimeout(r, 300));
+        return { file: 'MediaVault-app-windows.zip', what: ['Media Vault'], app: true, build: 118, current: 117, step: 'newer', oldLibrary: false, bytes: 41e6 } satisfies UpdateInfo;
+      case 'update_install':
+        for (let i = 1; i <= 8; i++) {
+          await new Promise((r) => setTimeout(r, 250));
+          mockEmit('update-progress', { done: i * 5e6, total: 40e6 });
+        }
+        throw new Error('Preview: updating works in the real app.');
       case 'faces_status':
         return { queued: 0, scanned: 0, faces: 0, failed: 0 };
       case 'faces_review':

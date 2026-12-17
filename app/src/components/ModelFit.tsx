@@ -39,7 +39,7 @@ export function FitWarning({ fit, model, show, models, onPick }: { fit: ModelFit
         {' '}{s.twin ? `${s.name} gives the same result in about half the memory` : `${s.name} fits`}
         {s.installed && onPick
           ? <>: <button type="button" className="link" onClick={(e) => { e.preventDefault(); onPick(s.id); }}>use {s.name}</button>.</>
-          : s.installed ? '.' : `: get ${s.zip} from the Releases page and unzip it next to the app.`}
+          : s.installed ? '.' : `: get ${s.zip} from the Releases page and pick it in Settings → About → Install an update (or unzip it next to the app).`}
       </>}
     </span>
   );

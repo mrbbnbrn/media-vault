@@ -19,6 +19,7 @@ import { say } from '../messages';
 import { ACCENTS, applyAccent, formatBytes } from '../theme';
 import { STYLES } from '../look';
 import { GrowthSpark } from '../components/VaultGrowth';
+import { UpdateSection } from '../components/UpdateSection';
 import { setNotifyWhenDone } from '../jobs';
 import { setFaceBoxes, useFaceBoxes, useAppConfig, saveAppConfig } from '../prefs';
 import { useLayer } from '../keylayers';
@@ -351,6 +352,10 @@ export function Settings({ nav, page, at }: { nav: Nav; page?: SettingsPage; at?
                   which can decrypt a vault back into normal files without this app.
                 </p>
               </section>
+
+              <div className="divider" />
+
+              <UpdateSection />
 
               <div className="divider" />
 
