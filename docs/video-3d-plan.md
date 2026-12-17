@@ -226,3 +226,16 @@ video, so it ended normally.
 - Saved 3D whose last piece ends that early counts as unfinished (`allPrepared` in `trackformat.ts`): the menu says
   "Finish preparing 3D…" and Prepare carries on after the last piece. When there really is nothing more, the index gets
   `short: true` and is accepted. The format is otherwise the same; older builds ignore the field.
+
+## 15. Going on after the vault was closed (2026-12, as built)
+
+- **Kept in the vault** (`asked3d.ts`, the encrypted setting `ui:prepare3d`): the videos and GIFs asked for with their
+  choices, one by one, and for pictures the request itself. Written when something is asked for, done, failed or
+  stopped; a lock or closing the app leaves it. Stop forgets it.
+- **After the next unlock** (`resume3d.ts`): once the library has shown, 20 s later, everything is put in the queue again
+  with its own choices, and a message says so, with "Don't". Items that are gone are left out. "Delete and prepare
+  again" for pictures deletes only once, also when it goes on later.
+- **Three starts without one finished piece** (counted in localStorage `mv-3d-starts`, a number only): it isn't started
+  by itself any more; the message offers "Try again" and "Forget it".
+- **The auto-lock** isn't held back by preparing that went on by itself (it is by what you asked for this time), and
+  locking or closing doesn't ask about it: it goes on the next time again.

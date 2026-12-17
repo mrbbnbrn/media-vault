@@ -85,6 +85,12 @@ export function useJobs(): Job[] {
 
 export const jobList = () => jobs;
 
+/** Told after every change (for code outside React). Returns how to stop it. */
+export function onJobs(f: () => void): () => void {
+  subs.add(f);
+  return () => subs.delete(f);
+}
+
 /** Start (or restart) a job. */
 export function beginJob(j: Omit<Job, 'startedAt' | 'done' | 'total' | 'unit'> & Partial<Pick<Job, 'done' | 'total' | 'unit'>>) {
   const old = jobs.find((x) => x.id === j.id);
@@ -249,6 +255,9 @@ function taskbar() {
 
 // ---- jobs the backend runs (events) ----------------------------------------------------------
 
+/** What a storage task is called. */
+export const storageLabel = (t: string) => (t === 'convert' ? 'Packing files' : t === 'reclaim' ? 'Reclaiming space' : t === 'recover' ? 'Putting files in “Recovered”' : t === 'missingToTrash' ? 'Moving items to the trash' : 'Freeing space');
+
 let listening = false;
 /** Imports that finished (a quick one can be done before anyone heard that it started). */
 const importsDone = new Set<number>();
@@ -348,7 +357,6 @@ export function listenForJobs() {
     endJob('animation', { failed: !!d.error, summary: d.error ? 'The animation was not made' : d.cancelled ? 'Animation cancelled' : 'Your animation is ready' }),
   );
 
-  const storageLabel = (t: string) => (t === 'convert' ? 'Packing files' : t === 'reclaim' ? 'Reclaiming space' : t === 'recover' ? 'Putting files in “Recovered”' : t === 'missingToTrash' ? 'Moving items to the trash' : 'Freeing space');
   onEvent<StorageProgress>('storage-progress', (p) => updateJob('storage', { done: p.done, total: p.total }, { label: storageLabel(p.task), long: true }));
   onEvent<StorageDone>('storage-done', (d) => endJob('storage', { failed: !d.ok, summary: d.ok ? `${storageLabel(d.task)}: done` : `${storageLabel(d.task)} stopped` }));
 

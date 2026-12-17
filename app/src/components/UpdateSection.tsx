@@ -3,7 +3,7 @@
 
 import { useEffect, useState } from 'react';
 import { api, pickUpdateZip, type UpdateInfo, type UpdateStatus } from '../api';
-import { longWork } from '../keepopen';
+import { longJobs } from '../keepopen';
 import { errText } from '../text';
 import { formatBytes } from '../theme';
 import { installUpdate, previousWords, stopUpdate, updateWords, useUpdate } from '../update';
@@ -101,7 +101,7 @@ function Warn({ text }: { text: string }) {
 
 /** What will happen, and what would stop because of it. */
 function What({ kept, bytes }: { kept: boolean; bytes?: number }) {
-  const work = longWork();
+  const work = longJobs().map((j) => j.label);
   return (
     <>
       <p style={{ margin: 0 }}>

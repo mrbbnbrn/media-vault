@@ -1,0 +1,260 @@
+// The real Settings pages over the browser preview's pretend backend, in node: every setting has its
+// explanation beside it, the list the search uses (settingsindex.ts) is what the pages say, a setting
+// that was found is shown and marked, and "Free up space" deletes nothing without its question.
+//
+// Added or reworded a setting? `npx vitest run -u src/screens/Settings.test.tsx` writes the list again.
+
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { event, makePage, page } from '../testing/fakepage';
+import type { SettingsPage } from '../settingslink';
+import type { SettingEntry } from '../settingssearch';
+
+vi.setConfig({ testTimeout: 40_000 });
+
+makePage();
+const { createRoot } = await import('react-dom/client');
+const { mock, mockEmit } = await import('../apimock');
+const { setPrefsConfig } = await import('../prefs');
+const { Settings, SETTINGS_PAGES } = await import('./Settings');
+const { findSettings, plainTitle } = await import('../settingssearch');
+const { spaceRows } = await import('../components/FreeSpace');
+const { clearJobs, jobList, listenForJobs } = await import('../jobs');
+listenForJobs();
+const { setViewOpener } = await import('../folderlink');
+
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+async function until(what: () => unknown, say: string) {
+  for (const end = Date.now() + 15_000; !what();) {
+    if (Date.now() > end) throw new Error(`never happened: ${say}`);
+    await sleep(5);
+  }
+  await sleep(20);
+}
+
+/** A vault with something of everything in it. */
+const SIZES: Record<string, unknown> = {
+  library_stats: { items: 900, bytes: 90e9, folders: 1, tags: 0, favourites: 0, neverViewed: 0, totalViews: 0, trashItems: 12, trashBytes: 4e9, byKind: [], byFolder: [], byMonth: [], mostViewed: [] },
+  storage_info: { files: 14, totalBytes: 120e9, packFiles: 4, reclaimableBytes: 5e9, looseObjects: 2 },
+  cache_info: { thumbs: 900, thumbBytes: 1e9, previews: 80, previewBytes: 3e9, pages: 4, pageBytes: 1e6 },
+  data_info: { faces: 300, faceBytes: 2e6, clipItems: 5, clipBytes: 1e6, backups: 5, backupBytes: 8e8, libraryBytes: 1e8 },
+  derived_stats: { depthCount: 50, depthBytes: 6e9, outlineCount: 40, outlineBytes: 1e9, layerCount: 0, layerBytes: 0, trackCount: 3, trackBytes: 20e9 },
+  strays_info: { count: 2, bytes: 1e5, missing: 0, tell: false },
+  engine_info: { mode: 'builtin', available: true, version: '1' },
+};
+const calls: string[] = [];
+const preview = mock.call;
+mock.call = (async (cmd: string, a: Record<string, unknown>) => {
+  calls.push(cmd);
+  if (cmd in SIZES) return structuredClone(SIZES[cmd]);
+  if (cmd === 'empty_trash') return 12;
+  if (cmd === 'storage_task') {
+    // Done before the answer is back, as a quick one is.
+    mockEmit('storage-done', { task: a.task, ok: true, message: 'Done.' });
+    return null;
+  }
+  return preview(cmd, a);
+}) as typeof mock.call;
+
+const app: any = structuredClone(mock.state);
+app.session = { path: 'D:\\v', name: 'v', items: 10, folders: 3, needsNewPassword: false, hasPassword: true, encrypted: true, converting: null, restoredFromBackup: null };
+setPrefsConfig(app.config);
+const nav: any = { app, go: () => {}, refresh: async () => app };
+
+let root: { unmount: () => void } | null = null;
+async function open(p?: SettingsPage) {
+  const r = createRoot(page.doc.body.appendChild(page.doc.createElement('div')));
+  root = r;
+  r.render(<Settings nav={nav} page={p} />);
+  await until(() => $('.settings main'), 'Settings opens');
+  await sleep(120); // (what the page asks for has come)
+}
+afterEach(() => {
+  root?.unmount();
+  root = null;
+  for (const c of [...page.doc.body.childNodes]) c.remove();
+  calls.length = 0;
+  clearJobs();
+});
+const $ = (s: string): any => page.doc.querySelector(s);
+const $$ = (s: string): any[] => page.doc.querySelectorAll(s);
+const click = async (e: any) => {
+  if (!e) throw new Error('nothing to click');
+  for (const t of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) e.dispatchEvent(event(t));
+  await sleep(30);
+};
+const button = (text: string, within = '') => $$(`${within} button`).find((b) => b.textContent.includes(text));
+const type = async (text: string) => {
+  const box = $('.settings-search input');
+  box.value = text;
+  box.dispatchEvent(event('input'));
+  await sleep(30);
+};
+
+/** The text under a heading: the paragraph right after it. */
+const under = (h: any) => (h.nextSibling?.tagName === 'P' ? h.nextSibling.textContent : '');
+const clean = (t: string | null | undefined) => (t ?? '').replace(/\s+/g, ' ').trim();
+
+/** Every setting in `at`, as the search lists it. */
+function settingsIn(at: any, p: SettingsPage, in3d = false): SettingEntry[] {
+  return at.querySelectorAll('.setting, .setting3d, h2, h3').map((e: any) => {
+    const row = e.classList.contains('setting');
+    const row3d = e.classList.contains('setting3d');
+    const title = row ? e.querySelector('.title').textContent : row3d ? e.querySelector('.check')?.textContent || e.previousSibling.textContent : e.textContent;
+    const text = row ? e.querySelector('.desc')?.textContent : row3d ? e.querySelector('.note')?.textContent : under(e);
+    return { page: p, title: plainTitle(title), text: clean(text), ...(in3d ? { in3d: true } : {}) };
+    // (The window's own title, and the version, which changes with every build.)
+  }).filter((x: SettingEntry) => !(in3d && x.title === '3D settings') && !/^Media Vault /.test(x.title));
+}
+
+/** What a control is explained by: the text beside it, or under the heading of its group. */
+function explanation(c: any): string {
+  const row = c.closest('.setting');
+  if (row) return clean(row.querySelector('.desc')?.textContent);
+  const row3d = c.closest('.setting3d');
+  if (row3d) return clean(row3d.querySelector('.note')?.textContent);
+  const model = c.closest('.depth-model'); // a list of choices, each with its own line
+  if (model) return clean(model.querySelector('.faint')?.textContent);
+  const detail = c.closest('.depth-detail');
+  if (detail) return clean(detail.querySelector('.faint')?.textContent);
+  const group = c.closest('.section'); // a password form, the accent colours, a list of models
+  return clean(group?.querySelector('p')?.textContent);
+}
+const CONTROLS = 'input, select, textarea, [role="switch"], [role="radiogroup"]';
+
+describe('every setting', () => {
+  const found: SettingEntry[] = [];
+  const bare: string[] = [];
+  const look = (at: any, p: SettingsPage, in3d = false) => {
+    for (const c of at.querySelectorAll(CONTROLS)) if (explanation(c).length < 12) bare.push(`${p}: ${c.getAttribute('aria-label') ?? c.id}`);
+    for (const s of settingsIn(at, p, in3d)) {
+      if (s.text.length < 12 && at.querySelectorAll('.setting, .setting3d').some((e: any) => e.textContent.startsWith(s.title))) bare.push(`${p}: ${s.title}`);
+      found.push(s);
+    }
+  };
+
+  it('has a short explanation next to it, on every page and in the 3D settings window', async () => {
+    for (const [p] of SETTINGS_PAGES) {
+      await open(p);
+      look($('.settings main'), p);
+      if (p === 'ai') {
+        await click($$('.setting').find((s) => s.querySelector('.title').textContent === '3D settings').querySelector('button'));
+        await until(() => $('.modal .setting3d'), 'the 3D settings window opens');
+        expect($$('.modal .setting3d').length).toBeGreaterThan(30);
+        look($('.modal'), p, true);
+      }
+      root!.unmount();
+      for (const c of [...page.doc.body.childNodes]) c.remove();
+    }
+    expect(bare).toEqual([]);
+  });
+
+  it('is in the list that is searched, as the pages say it now', async () => {
+    const seen = new Set<string>();
+    const list = found.filter((s) => {
+      const k = `${s.page}|${s.in3d}|${s.title}`;
+      return !seen.has(k) && !!seen.add(k);
+    });
+    expect(list.length).toBeGreaterThan(80);
+    await expect(`// Every setting's name and explanation, for the search box in Settings. Written by
+// screens/Settings.test.tsx from the real pages:
+//   npx vitest run -u src/screens/Settings.test.tsx
+
+import type { SettingEntry } from './settingssearch';
+
+export const SETTINGS_INDEX: SettingEntry[] = [
+${list.map((s) => `  ${JSON.stringify(s)},`).join('\n')}
+];
+`).toMatchFileSnapshot('../settingsindex.ts');
+  });
+});
+
+describe('searching the settings', () => {
+  const list: SettingEntry[] = [
+    { page: 'viewer', title: 'Sharpen after smoothing', text: 'A light pass.' },
+    { page: 'appearance', title: 'Compact sidebar', text: 'Only icons and small pictures.' },
+    { page: 'storage', title: 'Library backups', text: 'Sidebar, folders and tags.' },
+  ];
+  const name = (p: SettingsPage) => SETTINGS_PAGES.find(([id]) => id === p)![1];
+  const titles = (q: string) => findSettings(q, name, list).map((e) => e.title);
+
+  it('finds names first, then explanations and pages, whatever the accents', () => {
+    expect(titles('sidebar')).toEqual(['Compact sidebar', 'Library backups']);
+    expect(titles('PÍCTURES small')).toEqual(['Compact sidebar']);
+    expect(titles('storage')).toEqual(['Library backups']);
+    expect(titles('sidebar zebra')).toEqual([]);
+    expect(titles('  ')).toEqual([]);
+  });
+
+  it('Enter goes to the setting on its page and marks it', async () => {
+    await open('about');
+    await type('tile corn');
+    expect($('.settings-hit b').textContent).toBe('Tile corners');
+    $('.settings-search input').dispatchEvent(event('keydown', { key: 'Enter' }));
+    await until(() => $('.setting-found'), 'it is marked');
+    expect($('.setting-found .title').textContent).toContain('Tile corners');
+    expect($('.settings nav .active').textContent).toBe('Appearance');
+    expect($('.settings-search input').value).toBe('');
+  });
+
+  it('opens the 3D settings window for a setting in there', async () => {
+    await open('about');
+    await type('wiggle speed');
+    await click($('.settings-hit'));
+    await until(() => $('.modal .setting-found'), 'it is marked');
+    expect($('.setting-found').previousSibling.textContent).toBe('Wiggle speed');
+  });
+
+  it('opens on the page it was last on, unless one was asked for', async () => {
+    await open();
+    await click(button('Security', '.settings nav'));
+    root!.unmount();
+    await open();
+    expect($('.settings nav .active').textContent).toBe('Security');
+    root!.unmount();
+    await open('phone');
+    expect($('.settings nav .active').textContent).toBe('Phone transfer');
+  });
+});
+
+describe('Free up space', () => {
+  const row = (id: string) => $(`[data-space="${id}"]`);
+
+  it('lists what takes the room, biggest first, and nothing that is empty', async () => {
+    await open('space');
+    expect($$('[data-space]').map((r) => r.dataset.space)).toEqual(['files', 'tracks', 'maps', 'unused', 'trash', 'previews', 'thumbs', 'backups', 'faces', 'smart', 'strays']);
+    expect(spaceRows({ stats: { trashBytes: 5, trashItems: 1, bytes: 0, items: 0 } as any, data: { faces: 0, faceBytes: 0, clipItems: 0, clipBytes: 9, backups: 0, backupBytes: 0, libraryBytes: 0 } }, true).map((r) => r.id)).toEqual(['trash']);
+    // Items whose file is gone take no room, but this is the place to deal with them.
+    expect(spaceRows({ strays: { count: 0, bytes: 0, missing: 4, tell: false } }, true).map((r) => r.title)).toEqual(['Items without their file · 4']);
+  });
+
+  it('asks before it deletes, every time', async () => {
+    await open('space');
+    for (const id of ['trash', 'tracks', 'maps', 'previews', 'thumbs', 'backups', 'faces', 'smart', 'strays']) {
+      calls.length = 0;
+      await click(row(id).querySelector('button'));
+      expect($('[role="dialog"]'), id).toBeTruthy();
+      expect(calls.filter((c) => /empty_trash|_clear|_remove|_delete|delete_|storage_task/.test(c)), id).toEqual([]);
+      await click(button(id === 'strays' ? 'Leave them' : 'Cancel', '.modal'));
+      expect($('[role="dialog"]'), id).toBeNull();
+    }
+    await click(row('trash').querySelector('button'));
+    await click(button('Empty trash', '.modal'));
+    expect(calls).toContain('empty_trash');
+  });
+
+  it('a quick clean-up is over when it is over', async () => {
+    await open('space');
+    await click(row('unused').querySelector('button'));
+    expect(calls).toContain('storage_task');
+    expect(jobList().filter((j) => !j.endedAt)).toEqual([]);
+    expect(row('trash').querySelector('button').disabled).toBe(false);
+  });
+
+  it('leads to Statistics and Look-alikes for the originals', async () => {
+    const went: unknown[] = [];
+    setViewOpener((v) => went.push(v));
+    await open('space');
+    for (const b of row('files').querySelectorAll('button')) await click(b);
+    expect(went).toEqual([{ kind: 'stats' }, { kind: 'lookalikes', folder: null }]);
+  });
+});

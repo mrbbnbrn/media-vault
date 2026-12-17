@@ -9,9 +9,9 @@ import { onSavedChange, savedChanged } from '../derived';
 import { saveViewerPrefs, viewerPrefs } from '../prefs';
 import { formatBytes } from '../theme';
 import { plural } from '../undo';
-import { errText } from '../text';
 import { needsOutline, type Video3dChoices } from '../track3d';
 import { aboutTime, cleanChoices, estimate3d, existing3d, lastChoices, prepare3d, rememberChoices, setupFor, stopPrepare3d, trackChanged, usePrep3d, VIDEO3D_SIZES, type Setup, type Want3d } from '../video3d';
+import { WORDS_3D as W, withNote } from '../threedwords';
 import { ConfirmDialog, Modal } from './Dialogs';
 
 /** What it will be made with, in words. */
@@ -156,22 +156,22 @@ export function Prepare3DDialog(props: { what: string; items: Want3d[]; initial?
       </div>
       <Effect id="p3-depth" label="Depth (always)" checked disabled
         extra={<ModelSelect id="p3-depth-model" label="Depth model" value={c.depthModel} onChange={(v) => set({ depthModel: v })} options={depthOptions} />}
-        help="The 3D itself: the gentle motion, the 3D mouse and 3D to the beat. Video (steady) is made for video (no flicker, about as fast as Fast; download MediaVault-depth-vda-small-windows.zip). Best has finer depth and is slower." />
-      <Effect id="p3-lift" label="Lift-off" checked={c.lift} onChange={(on) => set({ lift: on })}
+        help="The 3D itself: the gentle motion, the mouse and the beat. Video (steady) is made for video (no flicker, about as fast as Fast; download MediaVault-depth-vda-small-windows.zip). Best has finer depth and is slower." />
+      <Effect id="p3-lift" label={W.lift.name} checked={c.lift} onChange={(on) => set({ lift: on })}
         extra={<Amount id="p3-lift-amount" label="Amount" min={0.3} max={3} step={0.1} value={c.liftAmount} onChange={(v) => set({ liftAmount: v })} />}
-        help="The subject comes forward out of the video. Needs the outline. The amount can be changed later without preparing again." />
-      <Effect id="p3-only" label="3D only on the subject" checked={c.subjectOnly} onChange={(on) => set({ subjectOnly: on })}
-        help="The background stays still and only the subject moves in 3D. Needs the outline. Can be switched later without preparing again." />
-      <Effect id="p3-edges" label="Sharper depth edges" checked={c.edges} onChange={(on) => set({ edges: on })}
+        help={withNote(W.lift, 'Needs the outline. The amount can be changed later without preparing again.')} />
+      <Effect id="p3-only" label={W.subjectOnly.name} checked={c.subjectOnly} onChange={(on) => set({ subjectOnly: on })}
+        help={withNote(W.subjectOnly, 'Needs the outline. Can be switched later without preparing again.')} />
+      <Effect id="p3-edges" label={W.edges.name} checked={c.edges} onChange={(on) => set({ edges: on })}
         extra={<Amount id="p3-edges-amount" label="Strength" min={0.2} max={1} step={0.05} value={c.edgesAmount} onChange={(v) => set({ edgesAmount: v })} />}
-        help="The depth follows the subject's outline, so it doesn't smear into the background. Needs the outline; saved in the 3D (changing it means preparing again)." />
-      <Effect id="p3-layered" label="Layered 3D" checked={c.layered} onChange={(on) => set({ layered: on })}
+        help={withNote(W.edges, 'Needs the outline; saved in the 3D, so changing it means preparing again.')} />
+      <Effect id="p3-layered" label={W.layered.name} checked={c.layered} onChange={(on) => set({ layered: on })}
         extra={<>
           <ModelSelect id="p3-fill-model" label="Fill model" value={c.fillModel} onChange={(v) => set({ fillModel: v })} options={fillOptions} />
           <ModelSelect id="p3-fill-every" label="Fill on which frames" value={String(c.fillEvery)} onChange={(v) => set({ fillEvery: Number(v) })}
             options={[['1', 'Fill every frame'], ['2', 'Fill every 2nd frame'], ['3', 'Fill every 3rd frame']]} />
         </>}
-        help="The background is filled in behind the subject, so nothing stretches when the camera moves. Simple is quickest, MI-GAN quick and good, LaMa the most convincing and slowest. Every 2nd or 3rd frame: the frames between reuse the fill (a new scene always gets its own); much quicker. Needs the outline." />
+        help={withNote(W.layered, 'Needs the outline. Simple is quickest, MI-GAN quick and good, LaMa the most convincing and slowest. Every 2nd or 3rd frame: the frames between reuse the fill (a new scene always gets its own); much quicker.')} />
       {outline && (
         <div style={{ padding: '6px 0', borderTop: '1px solid var(--line, rgba(127,127,127,.2))' }}>
           <div className="row" style={{ flexWrap: 'wrap', gap: 10, alignItems: 'center' }}>
@@ -205,7 +205,7 @@ export function Prepare3DDialog(props: { what: string; items: Want3d[]; initial?
             <input id="p3-play" type="checkbox" checked={play} onChange={(e) => setPlay(e.target.checked)} /> Play {n === 1 ? 'it' : 'them'} in 3D when {n === 1 ? "it's" : "they're"} ready
           </label>
           <span className="faint" style={{ fontSize: 12, display: 'block' }}>
-            Videos and GIFs only move in 3D while {offNow.moving && offNow.motion ? <><b>3D for GIFs and videos</b> and the <b>gentle 3D motion</b> are</> : offNow.moving ? <><b>3D for GIFs and videos</b> is</> : <>the <b>gentle 3D motion</b> is</>} on.
+            Videos and GIFs only move in 3D while {offNow.moving && offNow.motion ? <><b>{W.moving.name}</b> and <b>{W.motion.name}</b> are</> : offNow.moving ? <><b>{W.moving.name}</b> is</> : <><b>{W.motion.name}</b> is</>} on.
             This turns {offNow.moving && offNow.motion ? 'both' : 'it'} on now{offNow.motion ? ' (still pictures then move gently in 3D too)' : ''}. Unticked: nothing changes; you find {offNow.moving && offNow.motion ? 'them' : 'it'} in the viewer under 3D ▾.
           </span>
         </div>
@@ -217,7 +217,7 @@ export function Prepare3DDialog(props: { what: string; items: Want3d[]; initial?
           <>
             <div>{plural(todo.length, 'video or GIF', 'videos and GIFs')} to prepare · {aboutTime(e!.seconds)} · up to {formatBytes(e!.bytes)}.</div>
             {there.has > 0 && <div>{n === 1 ? 'Its 3D from before keeps playing until this is ready, then it goes.' : `${there.has} of them have 3D from before: it keeps playing until the new one is ready, then it goes.`}</div>}
-            <div className="faint" style={{ fontSize: 12 }}>Made with: {setupWords(setup)}. Runs in the background; Stop keeps what's done, and it carries on from there next time. {e!.measured
+            <div className="faint" style={{ fontSize: 12 }}>Made with: {setupWords(setup)}. Runs in the background, and goes on after the app was closed or the vault locked. Stop keeps what's done. {e!.measured
               ? 'The time is from how long it really takes on this computer.' : "The time is a rough guess until a video has been prepared with these models here; it's put right while it runs."}</div>
           </>
         )}
@@ -228,6 +228,24 @@ export function Prepare3DDialog(props: { what: string; items: Want3d[]; initial?
         <button type="button" className="btn btn-primary" disabled={!setup || !there} onClick={go}>{nothing ? 'Save' : 'Prepare'}</button>
       </div>
     </Modal>
+  );
+}
+
+/** "Delete all 3D data for videos and GIFs?" (here and in Free up space). */
+export function DeleteVideo3D({ count, bytes, onClose, onDone }: { count: number; bytes: number; onClose: () => void; onDone: (text: string) => void }) {
+  return (
+    <ConfirmDialog title="Delete all 3D data for videos and GIFs?" confirm="Delete" danger onClose={onClose}
+      onConfirm={async () => {
+        stopPrepare3d();
+        const n = await api.derivedClear('track');
+        trackChanged();
+        savedChanged();
+        onDone(`Deleted the prepared 3D (${plural(n, 'saved piece')}, ${formatBytes(bytes)}).`);
+      }}>
+      The prepared 3D of {plural(count, 'video or GIF', 'videos and GIFs')} ({formatBytes(bytes)}) will be deleted. This can't be undone:
+      they play without 3D until you prepare them again (which takes as long as the first time). Your videos and GIFs don't change,
+      and the pictures' 3D data stays.
+    </ConfirmDialog>
   );
 }
 
@@ -256,9 +274,8 @@ export function Video3DSection() {
       <h3 style={{ margin: '18px 0 4px', fontSize: 14 }}>Videos and GIFs</h3>
       <p className="muted" style={{ margin: '0 0 8px', lineHeight: 1.6 }}>
         Videos and GIFs get 3D once they are <b>prepared</b>: right-click one (or a folder, or a selection), or the viewer's <b>3D ▾</b> menu →
-        Prepare 3D. A window opens where you tick what each should have (depth, Lift-off, 3D only on the subject, sharper edges, Layered 3D)
-        and with which models; they play with only that. Preparing one again replaces what it had, once the new one is ready. Turn on <b>3D for GIFs and videos</b> in
-        the viewer's 3D settings to see it.
+        Prepare 3D. A window opens where you tick what each should have, and with which models; they play with only that. Preparing one
+        again replaces what it had, once the new one is ready. To see it, turn on <b>{W.moving.name}</b> and <b>{W.motion.name}</b> in 3D ▾.
       </p>
       <div className="info" style={{ marginTop: 8 }}>
         {prep.running && prep.current
@@ -279,26 +296,7 @@ export function Video3DSection() {
         <span className="faint" style={{ fontSize: 12 }}>Only the videos' and GIFs' prepared 3D; the pictures' 3D data stays. Your videos and GIFs don't change.</span>
       </div>
       {note && <div className="faint" style={{ fontSize: 12, marginTop: 4 }}>{note}</div>}
-      {ask && (
-        <ConfirmDialog title="Delete all 3D data for videos and GIFs?" confirm="Delete" danger onClose={() => setAsk(false)}
-          onConfirm={async () => {
-            try {
-              stopPrepare3d();
-              const n = await api.derivedClear('track');
-              trackChanged();
-              savedChanged();
-              setNote(`Deleted the prepared 3D (${plural(n, 'saved piece')}, ${formatBytes(bytes)}).`);
-              load();
-            } catch (e) {
-              setNote(errText(e));
-            }
-            setAsk(false);
-          }}>
-          The prepared 3D of {plural(count, 'video or GIF', 'videos and GIFs')} ({formatBytes(bytes)}) will be deleted. This can't be undone:
-          they play without 3D until you prepare them again (which takes as long as the first time). Your videos and GIFs don't change,
-          and the pictures' 3D data stays.
-        </ConfirmDialog>
-      )}
+      {ask && <DeleteVideo3D count={count} bytes={bytes} onClose={() => setAsk(false)} onDone={(text) => { setNote(text); load(); }} />}
     </>
   );
 }

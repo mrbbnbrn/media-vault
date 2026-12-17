@@ -100,6 +100,9 @@ export const api = {
   unsavedSeen: () => call<void>('unsaved_seen'),
   closeQuestionShown: () => call<void>('close_question_shown'),
   closeAnswer: (anyway: boolean) => call<void>('close_answer', { anyway }),
+  /** Whether something you started is running: closing the window then asks first (keepopen.ts). */
+  closeWork: (running: boolean) => call<void>('close_work', { running }),
+  closeWorkAnswer: (answer: 'shown' | 'stop' | 'stay') => call<void>('close_work_answer', { answer }),
   reportActivity: (kind: 'input' | 'playing') => call<void>('report_activity', { kind }),
 
   // library
@@ -279,7 +282,7 @@ export const api = {
   // safety
   checkDamage: () => call<void>('check_damage'),
   lastCheck: () => call<LastCheck | null>('last_check'),
-  cancelTask: (task: 'check' | 'export' | 'share' | 'convert' | 'animation' | 'viewable' | 'update') => call<void>('cancel_task', { task }),
+  cancelTask: (task: 'storage' | 'check' | 'export' | 'share' | 'convert' | 'animation' | 'viewable' | 'update') => call<void>('cancel_task', { task }),
   /** Wi-Fi transfer with the phone (transfer.ts keeps the shared state; events: transfer-status / -progress / -done). */
   transferStatus: () => call<TransferStatus>('transfer_status'),
   /** Pairing mode on for 2 minutes (starts listening if needed). */

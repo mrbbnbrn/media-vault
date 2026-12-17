@@ -105,7 +105,7 @@ export function StraysDialog({ found, onClose }: { found: Strays; onClose: () =>
           <p style={{ margin: '10px 0 0' }}>
             They came in after the library was last saved, or after the library backup that is used now; some may be files you deleted for
             good whose space wasn't reclaimed yet. “Put them in a folder”
-            makes a folder “Recovered” with all of them. “Leave them” changes nothing: they stay in the vault, and Settings → Storage still offers it.
+            makes a folder “Recovered” with all of them. “Leave them” changes nothing: they stay in the vault, and Settings → Free up space still offers it.
           </p>
         )}
         {found.missing > 0 && (
@@ -121,29 +121,6 @@ export function StraysDialog({ found, onClose }: { found: Strays; onClose: () =>
         {found.count > 0 && <button type="button" className="btn btn-primary" data-autofocus onClick={() => void run('recover')}>Put them in a folder</button>}
       </div>
     </Modal>
-  );
-}
-
-/** Settings → Storage: the quiet row (only there when there is something). */
-export function StraysRow({ disabled }: { disabled?: boolean }) {
-  const [found, setFound] = useState<Strays | null>(null);
-  const [asking, setAsking] = useState(false);
-  useEffect(() => {
-    const load = () => void api.straysInfo().then(setFound).catch(() => {});
-    load();
-    const off = onEvent('storage-done', load);
-    return () => void off.then((u) => u());
-  }, []);
-  if (!found || (!found.count && !found.missing)) return null;
-  return (
-    <div className="setting">
-      <div className="text">
-        <span className="title">{found.count > 0 ? 'Files without a place in the library' : 'Items without their file'}</span>
-        <span className="desc">{straysText(found)} Left behind when the app was closed the hard way, or by an older library that was put back. Nothing is deleted unless you do it.</span>
-      </div>
-      <button type="button" className="btn" disabled={disabled} onClick={() => setAsking(true)}>Choose…</button>
-      {asking && <StraysDialog found={found} onClose={() => setAsking(false)} />}
-    </div>
   );
 }
 

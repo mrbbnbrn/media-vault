@@ -10,6 +10,10 @@
 //! when, why), and the start screen says so. Closing the window asks first in
 //! that case; Windows shutting down, and the panic key, never wait for an
 //! answer.
+//!
+//! The window also says when something you started is running (an import, an
+//! export, 3D preparing: keepopen.ts). Closing then asks first, and "Close
+//! anyway" ends that work as locking does before the app goes.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -308,9 +312,31 @@ struct Closing {
     shown: bool,
     /// Close without saving: the answer was yes.
     anyway: bool,
+    /// The window says something you started is running.
+    working: bool,
+    /// When the window was asked "close while this is running?".
+    work_asked: Option<Instant>,
+    /// …and it shows the question.
+    work_shown: bool,
+    /// The answer was yes: what runs is ended first.
+    stop_work: bool,
 }
 
-static CLOSING: Mutex<Closing> = Mutex::new(Closing { saving: false, asked: false, shown: false, anyway: false });
+static CLOSING: Mutex<Closing> = Mutex::new(Closing {
+    saving: false,
+    asked: false,
+    shown: false,
+    anyway: false,
+    working: false,
+    work_asked: None,
+    work_shown: false,
+    stop_work: false,
+});
+
+/// A window that hasn't shown the question after this long doesn't work any more.
+const DEAD_AFTER: Duration = Duration::from_secs(3);
+/// What was running is given this long to tidy up (half-written files are removed) before the app goes.
+const WORK_ENDS: Duration = Duration::from_secs(5);
 
 fn closing() -> std::sync::MutexGuard<'static, Closing> {
     CLOSING.lock().unwrap_or_else(|e| e.into_inner())
@@ -320,14 +346,31 @@ fn closing() -> std::sync::MutexGuard<'static, Closing> {
 #[derive(Debug, PartialEq)]
 enum Verdict {
     Close,
-    /// Not yet: a save is running.
+    /// Not yet: a save is running, or the window is about to ask.
     Wait,
+    /// Something you started is running: the window asks first.
+    AskWork,
     /// Save first (the window is hidden meanwhile), then close.
     SaveFirst,
 }
 
-fn verdict(c: &mut Closing, unsaved: bool) -> Verdict {
-    if c.anyway || !unsaved {
+fn verdict(c: &mut Closing, unsaved: bool, now: Instant) -> Verdict {
+    if c.anyway {
+        return Verdict::Close;
+    }
+    if c.working && !c.stop_work && !c.saving {
+        match c.work_asked {
+            // (Pressed twice quickly: the window hasn't drawn it yet.)
+            Some(at) if !c.work_shown && now.saturating_duration_since(at) < DEAD_AFTER => return Verdict::Wait,
+            // It never came: the window isn't working, and closing again closes.
+            Some(_) if !c.work_shown => c.stop_work = true,
+            _ => {
+                (c.work_asked, c.work_shown) = (Some(now), false);
+                return Verdict::AskWork;
+            }
+        }
+    }
+    if !unsaved && !c.stop_work {
         return Verdict::Close;
     }
     if c.saving {
@@ -343,16 +386,41 @@ fn verdict(c: &mut Closing, unsaved: bool) -> Verdict {
     Verdict::SaveFirst
 }
 
+/// Windows is shutting down or signing out: nothing is asked any more.
+fn shutting_down() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SHUTTINGDOWN};
+        // SAFETY: only reads a number.
+        unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) != 0 }
+    }
+    #[cfg(not(windows))]
+    false
+}
+
 /// The window's close button. True: the window stays for now (it closes by
 /// itself once the library is saved, or comes back with a question).
 pub fn close_requested(window: &Window) -> bool {
     let inner = window.app_handle().state::<Shared>().inner().clone();
     let open = inner.session.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let Some(s) = open else { return false };
-    let now = verdict(&mut closing(), s.is_dirty());
+    let (now, stop_work) = {
+        let mut c = closing();
+        if shutting_down() {
+            c.stop_work = true;
+        }
+        (verdict(&mut c, s.is_dirty(), Instant::now()), c.stop_work)
+    };
     match now {
         Verdict::Close => false,
         Verdict::Wait => true,
+        Verdict::AskWork => {
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+            let _ = window.emit("close-work-asks", ());
+            true
+        }
         Verdict::SaveFirst => {
             let _ = window.hide();
             let window = window.clone();
@@ -368,6 +436,9 @@ pub fn close_requested(window: &Window) -> bool {
                     Ok(()) => {
                         c.anyway = true; // saved: nothing to ask any more
                         drop(c);
+                        if stop_work {
+                            end_work(window.app_handle(), &inner);
+                        }
                         let _ = window.destroy();
                     }
                     Err(why) => {
@@ -385,6 +456,58 @@ pub fn close_requested(window: &Window) -> bool {
     }
 }
 
+/// Closing while something runs: the vault is locked, which ends all of it
+/// and saves what came in meanwhile (`finish` waits for that), and half-written
+/// files outside the vault get a moment to be removed.
+fn end_work(app: &AppHandle, inner: &Inner) {
+    diaglog::note("close: ending what is still running");
+    lock(app, inner, LockReason::Manual);
+    let end = Instant::now() + WORK_ENDS;
+    let running = || !inner.tasks.lock().unwrap_or_else(|e| e.into_inner()).is_empty() || !inner.imports.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+    while running() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// From the window, whenever it changes: whether something you started is running.
+#[tauri::command]
+pub fn close_work(running: bool) {
+    let mut c = closing();
+    c.working = running;
+    if !running && !c.saving {
+        (c.work_asked, c.work_shown, c.stop_work) = (None, false, false);
+    }
+}
+
+/// What the window did with "close while this is running?".
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WorkAnswer {
+    /// It shows the question.
+    Shown,
+    /// Close: what runs is ended.
+    Stop,
+    /// Stay open.
+    Stay,
+}
+
+#[tauri::command]
+pub fn close_work_answer(app: AppHandle, answer: WorkAnswer) {
+    {
+        let mut c = closing();
+        match answer {
+            WorkAnswer::Shown => c.work_shown = true,
+            WorkAnswer::Stop => c.stop_work = true,
+            WorkAnswer::Stay => (c.work_asked, c.work_shown, c.stop_work) = (None, false, false),
+        }
+    }
+    if answer == WorkAnswer::Stop
+        && let Some(w) = app.get_webview_window("main")
+    {
+        let _ = w.close(); // nothing more is asked; it saves first
+    }
+}
+
 /// The window shows the question ("the last changes couldn't be saved").
 #[tauri::command]
 pub fn close_question_shown() {
@@ -398,6 +521,8 @@ pub fn close_answer(app: AppHandle, anyway: bool) {
     {
         let mut c = closing();
         (c.asked, c.shown) = (false, false);
+        // (Staying open: closing later asks about what runs then, too.)
+        (c.work_asked, c.work_shown, c.stop_work) = (None, false, false);
         c.anyway = anyway;
     }
     if anyway && let Some(w) = app.get_webview_window("main") {
@@ -555,16 +680,49 @@ mod tests {
 
     #[test]
     fn closing_asks_once_and_a_dead_window_can_always_be_closed() {
+        let now = Instant::now();
         let mut c = Closing::default();
-        assert_eq!(verdict(&mut c, false), Verdict::Close, "nothing unsaved");
-        assert_eq!(verdict(&mut c, true), Verdict::SaveFirst);
-        assert_eq!(verdict(&mut c, true), Verdict::Wait, "pressed again while it saves");
+        assert_eq!(verdict(&mut c, false, now), Verdict::Close, "nothing unsaved");
+        assert_eq!(verdict(&mut c, true, now), Verdict::SaveFirst);
+        assert_eq!(verdict(&mut c, true, now), Verdict::Wait, "pressed again while it saves");
         // The save failed and the window shows the question; pressing X again saves again.
         (c.saving, c.asked, c.shown) = (false, true, true);
-        assert_eq!(verdict(&mut c, true), Verdict::SaveFirst);
+        assert_eq!(verdict(&mut c, true, now), Verdict::SaveFirst);
         // The window never showed it: it is dead, and the next X closes.
         (c.saving, c.asked, c.shown) = (false, true, false);
-        assert_eq!(verdict(&mut c, true), Verdict::Close);
+        assert_eq!(verdict(&mut c, true, now), Verdict::Close);
         assert!(c.anyway);
+    }
+
+    #[test]
+    fn closing_while_something_runs_asks_first_and_then_saves() {
+        let t0 = Instant::now();
+        let mut c = Closing { working: true, ..Closing::default() };
+        // Also when everything is saved: an export changes nothing in the library.
+        assert_eq!(verdict(&mut c, false, t0), Verdict::AskWork);
+        assert_eq!(verdict(&mut c, false, t0 + Duration::from_millis(300)), Verdict::Wait, "a double click on X closes nothing");
+        c.work_shown = true;
+        assert_eq!(verdict(&mut c, false, t0 + Duration::from_secs(60)), Verdict::AskWork, "still there: asked again");
+        c.work_shown = true;
+        // "Close anyway": through the save, even with nothing unsaved (what runs is ended there).
+        c.stop_work = true;
+        assert_eq!(verdict(&mut c, false, t0), Verdict::SaveFirst);
+        assert_eq!(verdict(&mut c, false, t0), Verdict::Wait);
+    }
+
+    #[test]
+    fn a_dead_window_with_work_running_still_closes_and_saves() {
+        let t0 = Instant::now();
+        let mut c = Closing { working: true, ..Closing::default() };
+        assert_eq!(verdict(&mut c, true, t0), Verdict::AskWork);
+        // It never asked: closing again closes, but not without saving.
+        assert_eq!(verdict(&mut c, true, t0 + DEAD_AFTER), Verdict::SaveFirst);
+        assert!(!c.anyway);
+    }
+
+    #[test]
+    fn nothing_is_asked_while_windows_shuts_down() {
+        let mut c = Closing { working: true, stop_work: true, ..Closing::default() };
+        assert_eq!(verdict(&mut c, true, Instant::now()), Verdict::SaveFirst);
     }
 }

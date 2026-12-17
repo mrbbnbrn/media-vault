@@ -568,7 +568,12 @@ pub async fn derived_put(state: State<'_, crate::Shared>, request: tauri::ipc::R
 #[tauri::command]
 pub async fn derived_clear(state: State<'_, crate::Shared>, kind: Option<String>) -> Result<u64, String> {
     let s = crate::sess(&state)?;
-    tauri::async_runtime::spawn_blocking(move || clear(&s, kind.as_deref())).await.map_err(|x| x.to_string())?
+    let s2 = s.clone();
+    let n = tauri::async_runtime::spawn_blocking(move || clear(&s, kind.as_deref())).await.map_err(|x| x.to_string())??;
+    if n > 0 {
+        crate::cmd_library::reclaim_soon(state.inner().clone(), s2);
+    }
+    Ok(n)
 }
 
 /// How many maps are saved and the space they take (Settings).

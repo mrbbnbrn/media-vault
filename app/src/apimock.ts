@@ -35,7 +35,7 @@ export const mockBackups: LibraryBackup[] = [5, 3, 2, 1, 0.2].map((days, i) => {
   return { name: `meta-${String(at).padStart(15, '0')}.db.enc`, atMs: at, bytes: 380_000 + i * 8000 };
 });
 
-/** What smart search (no longer in the app) left in the preview's library, until deleted in Settings → Storage. */
+/** What smart search (no longer in the app) left in the preview's library, until deleted in Settings → Free up space. */
 const mockSmartData = { items: 1284, bytes: 1284 * 1024 };
 
 export const mock = {
@@ -200,6 +200,8 @@ export const mock = {
         return;
       case 'close_question_shown':
       case 'close_answer':
+      case 'close_work':
+      case 'close_work_answer':
       case 'strays_leave':
         return;
       case 'strays_info':

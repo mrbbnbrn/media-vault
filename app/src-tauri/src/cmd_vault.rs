@@ -343,7 +343,7 @@ pub(crate) async fn delete_data(state: State<'_, Shared>, what: String) -> Resul
     blocking(move || storage::delete_data(&s, &what)).await
 }
 
-/// Settings → Storage → "Delete all past smart search data": the analysis
+/// Settings → Free up space → "Left over from smart search": the analysis
 /// smart search left in the library (it no longer exists in the app).
 /// Returns the bytes freed.
 #[tauri::command]
@@ -436,7 +436,7 @@ pub(crate) fn storage_task(app: AppHandle, state: State<'_, Shared>, task: Strin
                     r.packs_removed
                 );
                 if r.skipped_for_space > 0 {
-                    m.push_str(&format!(" {} pack files were left: the drive is too full to copy them. Free some space and press Reclaim again.", r.skipped_for_space));
+                    m.push_str(&format!(" {} pack files were left: the drive is too full to copy them. Free some space there and try again.", r.skipped_for_space));
                 }
                 if r.unreadable > 0 {
                     m.push_str(&format!(" {} pack files were left as they are: a file in them can't be read. Run “Check for damage”.", r.unreadable));
