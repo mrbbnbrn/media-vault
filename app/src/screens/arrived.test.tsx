@@ -51,6 +51,21 @@ describe('after an import', () => {
     expect(calls('tags_of_items')[0][1]).toEqual({ ids: [11, 12] });
   });
 
+  it('“Tag them” in the settings goes to the library first: its window is there', async () => {
+    const opened: unknown[] = [];
+    setViewOpener((v) => {
+      opened.push(v);
+      void cover(false);
+    });
+    await openLibrary({ kind: 'folders' });
+    await cover(true);
+    imported({ ids: [11, 12], folders: 1, folder: 1 });
+    await until(card);
+    await click(button('Tag them…'));
+    await until(() => $('[role=dialog] h2'));
+    expect([opened, $('[role=dialog] h2').textContent, !!$('.library.covered')]).toEqual([[null], 'Tags of 2 items', false]);
+  });
+
   it('quick sort goes through the new ones only', async () => {
     await openLibrary({ kind: 'folders' });
     imported();

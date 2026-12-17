@@ -87,6 +87,7 @@ import { onVaultClosed } from '../vaultclosed';
 import { saveAppConfig, setFaceBoxes, useFaceBoxes, useViewerPrefs } from '../prefs';
 import { formatBytes } from '../theme';
 import { arrivedIds, setArrivedHost, showAction } from '../arrived';
+import { openLibraryView } from '../folderlink';
 import { dropFolderTag } from '../tagactions';
 import { inFolderName, inPlace, noSpaceCopies, NO_FOLDER, toFolder } from '../words';
 import { howOften } from '../howoften';
@@ -615,7 +616,11 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
   // "Tag them" and "Quick sort" on what an import or the phone brought.
   useEffect(() => {
     setArrivedHost({
-      tag: (ids) => setDialog({ t: 'tagItems', ids }),
+      tag: (ids) => {
+        // (Under the settings or multi-screen the window wouldn't show; over the viewer it does.)
+        if (wasCovered.current) openLibraryView(null);
+        setDialog({ t: 'tagItems', ids });
+      },
       sort: (ids) => setDialog({ t: 'quickSort', folder: null, only: { ids, name: 'just added' } }),
     });
     return () => setArrivedHost(null);
