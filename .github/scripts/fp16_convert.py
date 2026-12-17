@@ -178,6 +178,15 @@ def run_all(path, pics):
 def main():
     print(f"ONNX Runtime {ort.__version__}, onnx {onnx.__version__}")
     m = onnx.load(str(SRC))
+    # One fixed size, the one the app sends: a model that takes any size computes its shapes as it
+    # goes, and those helper values must not become float16.
+    want = [1, 3, SIDE, SIDE]
+    dims = m.graph.input[0].type.tensor_type.shape.dim
+    if [d.dim_value for d in dims] != want:
+        for d, n in zip(dims, want, strict=True):
+            d.dim_value = n
+        del m.graph.value_info[:]
+        print(f"input fixed to {want}")
     # The export keeps each layer as a model-local function (torch's dynamo exporter): put them
     # inline first, so every operator is converted (the converter doesn't look inside functions).
     if len(m.functions):

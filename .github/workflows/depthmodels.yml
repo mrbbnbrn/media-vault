@@ -8,8 +8,8 @@ name: depth models
 # "Fast (half precision)" is built by depthhalf.yml (same tag).
 #
 # da3-mono-large-fp16 = Best in half precision (about half the memory,
-# quicker), for the graphics card only ("gpuOnly": true): made from the fp32
-# model and checked against it (.github/scripts/fp16_convert.py, correlation
+# quicker), for the graphics card only ("gpuOnly": true): made from the published
+# full model (the very file people have) and checked against it (.github/scripts/fp16_convert.py, correlation
 # >= 0.995). Its maps are saved under the full model's name ("savedAs").
 #
 # The model is converted here from the original PyTorch weights (Hugging Face)
@@ -43,6 +43,9 @@ env:
   DIRECTML_VERSION: 1.15.4
   # The Depth Anything 3 source, at a fixed commit.
   DA3_REPO: https://github.com/ByteDance-Seed/Depth-Anything-3
+  # The published full model, which half precision is made from.
+  FULL_TAG: depth-models-2026-10-15
+  FULL_ZIP: MediaVault-depth-da3-mono-large-windows.zip
 
 jobs:
   pack:
@@ -61,12 +64,29 @@ jobs:
             # (Half precision is made from a model of one fixed size, the one the app sends.)
             da3-mono-large-fp16) echo "CFG=da3mono-large" >> "$GITHUB_ENV"; echo "HF=depth-anything/DA3MONO-LARGE" >> "$GITHUB_ENV"
                             echo "NAME=Best (half precision)" >> "$GITHUB_ENV"; echo "TITLE=Depth Anything 3 Mono Large (half precision)" >> "$GITHUB_ENV"
-                            echo "HALF=1" >> "$GITHUB_ENV"; echo "DA3_FIXED=1" >> "$GITHUB_ENV" ;;
+                            echo "HALF=1" >> "$GITHUB_ENV" ;;
             *) echo "unknown model"; exit 1 ;;
           esac
           echo "ID=$MODEL" >> "$GITHUB_ENV"
 
+      - name: The published full model (half precision is made from it)
+        if: env.HALF == '1'
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 4 -o full.zip "https://github.com/$GITHUB_REPOSITORY/releases/download/$FULL_TAG/$FULL_ZIP"
+          mkdir -p full pack Depth-Anything-3 && unzip -q -j full.zip -d full && rm full.zip
+          ls -la full
+          (cd full && sha256sum -c --ignore-missing SHA256SUMS.txt)
+          grep -q "Apache License" full/LICENSES.txt
+          cp full/LICENSES.txt Depth-Anything-3/LICENSE
+          cp full/CONVERSION.json pack/export.json
+          mv full/model.onnx pack/model.onnx
+          commit=$(grep -oE "source [0-9a-f]{40}" full/VERSION.txt | head -1 | cut -d' ' -f2)
+          [ -n "$commit" ] || { echo "no source commit in VERSION.txt"; cat full/VERSION.txt; exit 1; }
+          echo "DA3_COMMIT=$commit" >> "$GITHUB_ENV"
+
       - name: Depth Anything 3 source and the tools to convert it
+        if: env.HALF != '1'
         run: |
           set -euo pipefail
           git clone --depth 1 "$DA3_REPO" Depth-Anything-3
@@ -81,6 +101,7 @@ jobs:
           pip install --no-deps -e Depth-Anything-3
 
       - name: Convert and check against PyTorch
+        if: env.HALF != '1'
         run: |
           set -euo pipefail
           python .github/scripts/da3_export.py "$CFG" "$HF" pack
@@ -139,7 +160,8 @@ jobs:
           import json, os, pathlib
           p = pathlib.Path("pack")
           made = json.loads((p / "export.json").read_text())
-          dyn = made["dynamic"]
+          # (Half precision is made for one fixed size, the one the app sends.)
+          dyn = made["dynamic"] and os.environ.get("HALF") != "1"
           manifest = {
               "id": os.environ["ID"], "name": os.environ["NAME"], "model": os.environ["TITLE"], "file": "model.onnx",
               "output": "depth", "patch": 14, "standardSide": 518, "highSide": 756 if dyn else 518,
@@ -150,7 +172,7 @@ jobs:
               manifest["gpuOnly"] = True
               manifest["savedAs"] = os.environ["ID"].removesuffix("-fp16")
               made["half"] = json.loads((p / "model.json").read_text())
-              made["sizeBytes"], made["fp16"] = made["half"]["sizeBytes"], True
+              made["sizeBytes"], made["fp16"], made["dynamic"] = made["half"]["sizeBytes"], True, False
               (p / "model.json").unlink()
               (p / "export.json").write_text(json.dumps(made, indent=2))
           (p / "depth.json").write_text(json.dumps(manifest, indent=2))
