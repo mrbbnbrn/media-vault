@@ -39,6 +39,8 @@ struct Decoder {
     frame_bytes: usize,
     given: u64,
     finished: bool,
+    /// Where it was started (seconds).
+    start: f64,
 }
 
 impl Drop for Decoder {
@@ -164,6 +166,7 @@ fn open(s: &Arc<Session>, item: i64, width: u32, height: u32, start: f64) -> Res
         frame_bytes: width as usize * height as usize * 4,
         given: 0,
         finished: false,
+        start,
     };
     let id = NEXT.fetch_add(1, Ordering::SeqCst);
     decoders().lock().unwrap().insert(id, Entry { dec: Arc::new(Mutex::new(dec)), used: Arc::new(Mutex::new(Instant::now())) });
@@ -219,6 +222,10 @@ fn read_batch(dec: &Mutex<Decoder>, max: u32) -> Result<Vec<u8>, String> {
         };
         times.push(t);
         d.given += 1;
+    }
+    if d.finished && d.given == 0 && d.start > 0.0 {
+        // Started part way and nothing came: the video ends before that, whatever its length says.
+        return Ok(pack(&[], &[], true));
     }
     if d.finished && d.given == 0 {
         // Nothing at all: say why.

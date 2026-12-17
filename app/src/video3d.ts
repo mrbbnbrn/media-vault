@@ -24,7 +24,7 @@ import { lastSubjectSpeed, maskStats, subjectChoice, subjectDepth, subjectSetupO
 import { bgDepthNear, edgesStrength } from './layers';
 import { inpaintChoice, inpaintPack } from './inpaint';
 import { savedChanged } from './derived';
-import { cleanChoices, findTrack, needsOutline, packIndex, parseIndex, trackChanged, trackTag, type TrackIndex, type Video3dChoices } from './track3d';
+import { allPrepared, cleanChoices, END_SLACK, findTrack, needsOutline, packIndex, parseIndex, trackChanged, trackTag, type TrackIndex, type Video3dChoices } from './track3d';
 import { alignTo, COLS, ROWS, roundInfo, smoothInfo, tileSize, type FrameInfo } from './video3dmath';
 import { errText } from './text';
 
@@ -333,6 +333,8 @@ export async function frameReader(io: FrameIo, w: number, h: number, start: numb
   let retries = 0;
   /** After opening again: frames up to the last one already handed out are skipped. */
   let after = -Infinity;
+  /** The last frame when the video seemed to end too early (looked once more after it). */
+  let endedAt = -Infinity;
   return {
     w,
     h,
@@ -370,6 +372,14 @@ export async function frameReader(io: FrameIo, w: number, h: number, start: numb
           lastT = t;
           const o = 8 + n * 8 + i * px;
           buf.push({ t, rgba: new Uint8ClampedArray(b.buffer.slice(b.byteOffset + o, b.byteOffset + o + px)) });
+        }
+        // An end well before the video's length: ffmpeg may have been cut off. Opened again after the last
+        // frame; it really is the end when nothing more comes.
+        if (ended && lastT > endedAt && lastT < duration - END_SLACK) {
+          void io.close(open.id).catch(() => {});
+          open = await io.open(lastT + 0.0005);
+          after = endedAt = lastT;
+          ended = false;
         }
       }
       return buf.shift() ?? null;
@@ -480,7 +490,7 @@ async function prepareOne(it: Want3d, s: Setup, c: Video3dChoices, progress: (f:
     index.choices = c;
     await api.derivedPut(it.id, 'track', name('i'), packIndex(index));
     trackChanged(it.id);
-    if (index.complete) {
+    if (allPrepared(index)) {
       progress(1);
       return;
     }
@@ -618,6 +628,7 @@ async function prepareOne(it: Want3d, s: Setup, c: Video3dChoices, progress: (f:
     if (ended && !stopped()) {
       if (!idx.segs.length) throw new Error('no frames came out of it');
       idx.complete = true;
+      if (!allPrepared(idx)) idx.short = true;
       await api.derivedPut(it.id, 'track', name('i'), packIndex(idx));
       trackChanged(it.id);
       progress(1);
@@ -650,7 +661,7 @@ export async function existing3d(items: Want3d[], tag: string, max = 60): Promis
     const i = await findTrack(it.id, tag);
     if (!i) return;
     has++;
-    if (i.tag === tag && i.complete) same.add(it.id);
+    if (i.tag === tag && allPrepared(i)) same.add(it.id);
   }));
   return { looked: some.length, has, same };
 }
