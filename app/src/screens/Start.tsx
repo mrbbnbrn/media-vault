@@ -6,6 +6,7 @@ import { Busy, ErrorBox, OfflineFooter, TopBar } from '../components/Chrome';
 import { PlayIcon } from '../components/Icons';
 import { FolderIcon, LockIcon, PlusIcon } from '../components/Icons';
 import { UnsavedNotice } from '../components/SaveGuard';
+import { UpgradeNote, useUpgrading } from '../components/Upgrading';
 import { formatBytes } from '../theme';
 import { pickAction, vaultBadge } from '../vaultpick';
 
@@ -16,6 +17,7 @@ export function Start({ nav, select }: { nav: Nav; select?: string }) {
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const upgrading = useUpgrading(busy);
   // A small warning while Caps Lock is on (looked at on every key and when the box gets focus).
   const [caps, setCaps] = useState(false);
   const checkCaps = (e: React.KeyboardEvent | React.MouseEvent | React.FocusEvent) => {
@@ -199,8 +201,9 @@ export function Start({ nav, select }: { nav: Nav; select?: string }) {
               </p>
               <ErrorBox error={error} />
               <button type="button" className="btn btn-primary" disabled={busy} onClick={() => openNow(vault)}>
-                {busy ? <Busy label="Opening…" /> : 'Open'}
+                {busy ? <Busy label={upgrading ? 'Updating the library…' : 'Opening…'} /> : 'Open'}
               </button>
+              <UpgradeNote on={upgrading} />
               <div className="row-between">
                 <span />
                 <button type="button" className="link" style={{ color: 'var(--faint)' }} onClick={() => forget(vault)}>
@@ -230,8 +233,9 @@ export function Start({ nav, select }: { nav: Nav; select?: string }) {
               )}
               <ErrorBox error={error} />
               <button type="submit" className="btn btn-primary" disabled={busy || !password}>
-                {busy ? <Busy label="Unlocking…" /> : 'Unlock'}
+                {busy ? <Busy label={upgrading ? 'Updating the library…' : 'Unlocking…'} /> : 'Unlock'}
               </button>
+              <UpgradeNote on={upgrading} />
               <div className="row-between">
                 <button type="button" className="link" onClick={() => nav.go({ name: 'recover', path: vault.path })}>
                   Use recovery key instead

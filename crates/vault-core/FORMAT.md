@@ -23,7 +23,10 @@ meta.db.enc               the library database (encrypted object, kind 3)
 meta-backups/             earlier versions of meta.db.enc (same format), named after
                           when each was put there (milliseconds since 1970): the newest
                           few, one from each of the last days, one from each of the last
-                          weeks (fewer when the drive is short of space)
+                          weeks (fewer when the drive is short of space). One named
+                          meta-<ms>-before-upgrade.db.enc is the library as it was right
+                          before a newer version of the app changed its schema; it stays
+                          for some weeks
 packs/media-NNNNNN.pack   encrypted media files, many per pack (about 1 GiB each)
 packs/thumbs-NNNNNN.pack  encrypted thumbnails
 incoming/<id>.part        only while a big file arrives from the phone: the encrypted
@@ -211,8 +214,12 @@ Decrypting `meta.db.enc` gives a normal SQLite 3 database file. Save it as
 - `bookmarks(id, media_id, position_ms, note)` — bookmarks inside videos
 - `faces(id, media_id, frame_ms, x, y, w, h, score, descriptor, person_id, model, auto, named_at, hidden)` —
   faces found by face recognition; position as fractions of the picture. `model` 0 = the
-  built-in face-api (`descriptor` = 128 little-endian float32 values), 1 = InsightFace
-  buffalo_l (512 values, unit length). `person_id` = the person folder it shows; `auto` = 1 if
+  built-in face-api (128 values), 1 = InsightFace buffalo_l (512 values, unit length).
+  `descriptor` = those values, the face's fingerprint, in one of two forms. From v23: the byte 8,
+  a scale (little-endian float32), then one signed byte per value (value = scale × byte; the scale
+  keeps the fingerprint's length), so 5 bytes more than there are values. Before v23, and for a
+  fingerprint that one byte per value wouldn't keep well: little-endian float32 values (a multiple of
+  4 bytes, which the first form never is). The v23 upgrade packs every fingerprint. `person_id` = the person folder it shows; `auto` = 1 if
   the app named it on its own (`named_at`, seconds), 0 if you confirmed it; `hidden` = 1 for
   people marked "not important". `face_rejects(face_id, folder_id)` remembers "not this person",
   `face_not_same(a, b)` "these two people are not the same". `media.faces_model` = the model
@@ -244,15 +251,19 @@ Decrypting `meta.db.enc` gives a normal SQLite 3 database file. Save it as
 - `clip(media_id, vec, f16)` — smart-search vectors of an item: one or more groups of 512
   values (each unit length, CLIP ViT-B/32 space); videos have the thumbnail plus moments
   from their preview clip. `f16` = 1 (v13 on): little-endian IEEE 754 half-precision
-  (16-bit) floats; 0: little-endian float32. Smart search was removed from the app: nothing
-  writes this table (or `media.clip_state`) any more, but both stay so older versions still open
-  the library. Settings → Storage → "Delete all past smart search data" empties the table and
-  sets every `clip_state` back to 0.
+  (16-bit) floats; 0: little-endian float32. Smart search was removed from the app; the v23
+  upgrade empties this table and sets every `media.clip_state` to 0.
 - `folder_stats(folder_id, items, bytes)` (v13) — how many items (not in the trash) are
   directly in each folder and their total size, kept up to date by triggers on `media`
-- `face_graph(model, data)` (v13) — which faces look alike (each face's closest look-alikes
-  and how alike), saved so it isn't worked out again at every unlock; the app checks it
-  against the faces (by a checksum of each fingerprint) and rebuilds what doesn't match
+- `face_graph(model, data)` (v13) — *derived data*: which faces look alike (each face's closest
+  look-alikes), saved so it isn't worked out again at every unlock; the app checks it
+  against the faces (by a checksum of each fingerprint) and rebuilds what doesn't match. `data`:
+  `MVFG`, version 2 (1 byte), model (i64), look-alikes kept per face (u32), least likeness
+  (float32), values per fingerprint (u32), number of faces (u32), then per face: its id (varint),
+  the checksum (FNV-1a 64 of the fingerprint's float32 values as read, u64), the number of
+  look-alikes (varint) and their positions in this list, ascending, each as the step from the one
+  before (varint; seven bits per byte, lowest first). Up to v22: version 1, with how alike each
+  pair is. Little-endian throughout.
 - `folders.banner_media_id`, `folders.banner_y` (v15) — a folder's banner: the item shown wide at the
   top of the folder and where in it to look (0 = top, 1 = bottom); NULL = no banner.
 - `folders.cover_x`, `folders.cover_y`, `folders.cover_zoom` (v16) — the hand-set framing of a folder's

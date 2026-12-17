@@ -33,13 +33,8 @@ pub const FACEAPI: i64 = 0;
 /// InsightFace buffalo_l (the faces pack).
 pub const ARCFACE: i64 = faceid::MODEL_ID;
 
-fn to_blob(v: &[f32]) -> Vec<u8> {
-    v.iter().flat_map(|f| f.to_le_bytes()).collect()
-}
-
-pub fn from_blob(b: &[u8]) -> Vec<f32> {
-    b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
-}
+// Fingerprints as the library keeps them (packed since schema v23; both forms are read).
+use vault_core::prints::{pack as to_blob, unpack as from_blob};
 
 pub fn distance(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum::<f32>().sqrt()

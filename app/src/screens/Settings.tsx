@@ -716,15 +716,14 @@ function StorageSection({ cfg }: { cfg: AppConfig }) {
         </div>
         <button type="button" className="btn" disabled={!data?.faces} onClick={() => setDataConfirm('faces')}>Delete</button>
       </div>
-      <div className="setting">
+      {/* (Nothing is left of it in a library of schema v23: the upgrade empties it.) */}
+      {!!data?.clipItems && <div className="setting">
         <div className="text">
           <span className="title">Delete all past smart search data</span>
-          <span className="desc">{!data ? 'Looking…' : data.clipItems > 0
-            ? `Smart search is no longer part of the app, but what it saved about your pictures is still in the library (${data.clipItems.toLocaleString()} ${data.clipItems === 1 ? 'item' : 'items'}, ${formatBytes(data.clipBytes)}). Deleting it makes the library smaller. Your pictures are not touched. Library backups made before keep their copy until they are replaced or deleted.`
-            : 'There is no smart search data in this library.'}</span>
+          <span className="desc">{`Smart search is no longer part of the app, but what it saved about your pictures is still in the library (${data.clipItems.toLocaleString()} ${data.clipItems === 1 ? 'item' : 'items'}, ${formatBytes(data.clipBytes)}). Deleting it makes the library smaller. Your pictures are not touched. Library backups made before keep their copy until they are replaced or deleted.`}</span>
         </div>
-        <button type="button" className="btn" disabled={!data?.clipItems} onClick={() => setSmartConfirm(true)}>Delete</button>
-      </div>
+        <button type="button" className="btn" onClick={() => setSmartConfirm(true)}>Delete</button>
+      </div>}
       {dataMsg && <div className="info">{dataMsg}</div>}
       <h2 style={{ marginTop: 18 }}>Library backups</h2>
       <p className="muted" style={{ margin: 0, lineHeight: 1.6 }}>

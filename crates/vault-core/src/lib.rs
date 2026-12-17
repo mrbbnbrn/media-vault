@@ -13,6 +13,7 @@ pub mod known;
 pub mod multipart;
 pub mod open;
 pub mod pack;
+pub mod prints;
 pub mod stream;
 pub mod vault;
 
