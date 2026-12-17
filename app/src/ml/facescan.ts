@@ -19,6 +19,14 @@ import { askedFor, askedText, doneText, scanRow, stoppedText } from './scanprogr
 export const NO_FACE_PACK =
   'Face recognition needs the faces download: on the Releases page, open the newest “faces-…” release, get MediaVault-faces-windows.zip and unzip it next to the app (it adds MediaVault\\tools\\faces).';
 
+/** Why faces can't be looked for, in one or two sentences (null = they can): get the download, or what went wrong. */
+export function engineProblem(native: { available: boolean; problem: string | null } | null | undefined): string | null {
+  if (!native || native.available) return null;
+  const p = native.problem;
+  if (!p || /isn't installed/.test(p)) return NO_FACE_PACK;
+  return /incomplete/.test(p) ? `${p} ${NO_FACE_PACK}` : p;
+}
+
 /** Pictures are sent to the native model at most this big (it finds faces at 640, and lines them up from these pixels). */
 const NATIVE_SIDE = 1600;
 let available = false;
@@ -267,7 +275,8 @@ export async function askFaceScan(request: ScanRequest, what = '', quiet = false
   void refreshFaceScan();
   if (!quiet) {
     const engine = await checkFaceEngine();
-    if (engine?.active === 'none') say(NO_FACE_PACK, 'problem');
+    const problem = engineProblem(engine?.native);
+    if (problem) say(`Faces can't be looked for yet. ${problem}`, 'problem');
     else say(askedText(queued, what, wasPaused), queued ? 'note' : 'done');
   }
   return queued;

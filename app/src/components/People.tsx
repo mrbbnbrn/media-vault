@@ -8,7 +8,7 @@ import { errText } from '../text';
 import { say } from '../messages';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, thumbUrl, type FaceReview, type FolderCard, type Item, type OwnerProposal, type ReviewRequest, type Suggestion, type UnknownGroup } from '../api';
-import { askFaceScan, NO_FACE_PACK, onFaceProgress } from '../ml/facescan';
+import { askFaceScan, engineProblem, NO_FACE_PACK, onFaceProgress, tryFacesAgain } from '../ml/facescan';
 import { openSortAll, openUnreadable } from '../facesort';
 import { onFacesPutBack, sayAboutFaces, sayWithUndo, undoable } from '../facesaid';
 import { groupLabel, matching, photos, ticks } from '../peoplelogic';
@@ -108,6 +108,15 @@ export function PeopleView(props: {
   const engine = review?.engine;
   // Faces are only scanned with the faces pack.
   const noPack = engine?.active === 'none';
+  const problem = engineProblem(engine?.native) ?? NO_FACE_PACK;
+  const [trying, setTrying] = useState(false);
+  const tryAgain = async () => {
+    setTrying(true);
+    await api.facesEngineCheck().catch((e) => say(`Face recognition can't start: ${errText(e)}`, 'problem'));
+    await tryFacesAgain();
+    await load();
+    setTrying(false);
+  };
   const folderOf = (id: number) => props.folders.find((f) => f.id === id);
 
   const done = async (p: Promise<unknown>, text: string) => {
@@ -181,7 +190,12 @@ export function PeopleView(props: {
       </div>
 
       {!noPack && <ScanLine />}
-      {noPack && <div className="notice people-nopack"><FaceIcon size={16} /><span>{NO_FACE_PACK}</span></div>}
+      {noPack && (
+        <div className="notice people-nopack">
+          <FaceIcon size={16} /><span style={{ flex: 1 }}>{problem === NO_FACE_PACK ? problem : `Face scan stopped: ${problem}`}</span>
+          <button type="button" className="btn btn-sm" disabled={trying} onClick={tryAgain}>{trying ? 'Trying…' : problem === NO_FACE_PACK ? 'Check again' : 'Try again'}</button>
+        </div>
+      )}
       {(err || error) && <div className="error"><span style={{ flex: 1 }}>{err ?? error}</span><button type="button" className="link" onClick={() => setError(null)}>Dismiss</button></div>}
       {engine && engine.upgradeLeft > 0 && (
         <div className="info people-upgrade">

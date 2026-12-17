@@ -3,7 +3,7 @@
 
 import { useEffect, useState } from 'react';
 import { api, type FaceEngineCheck, type FaceEngineStatus, type ScanStatus } from '../api';
-import { NO_FACE_PACK, tryFacesAgain } from '../ml/facescan';
+import { engineProblem, NO_FACE_PACK, tryFacesAgain } from '../ml/facescan';
 import { errText } from '../text';
 import { ScanLine } from './ScanLine';
 import './people.css';
@@ -87,7 +87,7 @@ export function FaceSection() {
         </div>
       ) : (
         <div className="notice row-between" style={{ gap: 12 }}>
-          <span>{native.problem && native.problem !== "The face recognition pack isn't installed." ? `${native.problem} ` : ''}{NO_FACE_PACK}</span>
+          <span>{engineProblem(native)}</span>
           <button type="button" className="btn btn-sm" disabled={checking} onClick={again}>{checking ? 'Checking…' : 'Check again'}</button>
         </div>
       ))}

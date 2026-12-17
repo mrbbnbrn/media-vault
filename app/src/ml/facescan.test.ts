@@ -38,7 +38,7 @@ vi.mock('../api', async (real) => {
 import { backgroundPaused, setBackgroundPaused } from '../bgpace';
 import { noteFolders } from '../folderbus';
 import { clearJobs, jobList } from '../jobs';
-import { askFaceScan, faceScanPaused, faceScanWhen, followFaceScanPause, noteFaceScan, noteFaceScanDone, setFaceScanPaused, setFaceScanWhen, startFaceScanner, stopFaceSearch } from './facescan';
+import { askFaceScan, engineProblem, faceScanPaused, faceScanWhen, followFaceScanPause, NO_FACE_PACK, noteFaceScan, noteFaceScanDone, setFaceScanPaused, setFaceScanWhen, startFaceScanner, stopFaceSearch } from './facescan';
 import type { FaceScan } from '../api';
 
 const scan = (p: Partial<FaceScan> = {}): FaceScan => ({
@@ -89,6 +89,15 @@ describe('asking for a scan', () => {
     expect(faceScanWhen()).toBe('away');
     setFaceScanWhen('always');
     expect(faceScanWhen()).toBe('always');
+  });
+});
+
+describe('why faces can’t be looked for', () => {
+  it('a missing download and a model that can’t start are told apart', () => {
+    expect(engineProblem({ available: true, problem: null })).toBeNull();
+    expect(engineProblem({ available: false, problem: "The face recognition pack isn't installed." })).toBe(NO_FACE_PACK);
+    expect(engineProblem({ available: false, problem: 'The face recognition pack is incomplete (a model is missing).' })).toContain('a model is missing');
+    expect(engineProblem({ available: false, problem: 'The models could not start.' })).toBe('The models could not start.');
   });
 });
 

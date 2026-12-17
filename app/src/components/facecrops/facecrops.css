@@ -9,6 +9,9 @@
 .fc-tile { position: relative; overflow: hidden; padding: 0; border: 1px solid var(--line-2); border-radius: 14px; background: var(--raised); cursor: pointer; flex: none; }
 .fc-tile.round { border-radius: 50%; }
 .fc-tile img { position: absolute; max-width: none; pointer-events: none; }
+.fc-tile.picked { border-color: var(--danger); }
+.fc-tile.picked img { opacity: 0.35; }
+.fc-tile.picked::after { content: '✕'; position: absolute; inset: 0; display: grid; place-items: center; font-size: 26px; color: var(--danger); }
 .fc-tile:hover, .fc-tile:focus-visible { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-ring); }
 
 /* ---- the wall ---- */
