@@ -343,7 +343,7 @@ export function Settings({ nav, page, at }: { nav: Nav; page?: SettingsPage; at?
           {section === 'about' && (
             <>
               <section className="section">
-                <h2>Media Vault 0.1.0</h2>
+                <AboutTitle />
                 <p className="muted" style={{ margin: 0, lineHeight: 1.6 }}>
                   Works fully offline. Vaults use AES-256-GCM encryption with an Argon2id-protected password. Each vault folder
                   contains FORMAT.md, a plain description of how it’s stored, and the app folder includes vault-export.exe,
@@ -864,6 +864,16 @@ function CheckAndExportSection() {
       </section>
     </>
   );
+}
+
+/** "Media Vault · build 117": the number of the release this is. */
+function AboutTitle() {
+  const [build, setBuild] = useState<string | null>(null);
+  useEffect(() => {
+    api.engineInfo().then((e) => setBuild(e.build ?? null)).catch(() => {});
+  }, []);
+  const n = !build ? '' : /^\d+$/.test(build) ? ` · build ${build}` : ' · test build';
+  return <h2>Media Vault{n}</h2>;
 }
 
 function EngineSection({ cfg, update }: { cfg: AppConfig; update: (c: AppConfig) => Promise<void> }) {

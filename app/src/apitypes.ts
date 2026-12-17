@@ -356,6 +356,8 @@ export interface EngineInfo {
   mode: 'builtin' | 'system' | 'fallback';
   available: boolean;
   version: string | null;
+  /** The app's own build number ("dev" when it isn't a release). */
+  build?: string;
 }
 
 export interface ScanRequest {

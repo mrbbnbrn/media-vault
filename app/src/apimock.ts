@@ -377,7 +377,7 @@ export const mock = {
       case 'river_faces':
         return [];
       case 'engine_info':
-        return { mode: 'system', available: false, version: null };
+        return { mode: 'system', available: false, version: null, build: 'demo' };
       case 'faces_status':
         return { queued: 0, scanned: 0, faces: 0, failed: 0 };
       case 'faces_review':

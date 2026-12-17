@@ -122,9 +122,21 @@ jobs:
         working-directory: app
         env:
           RUSTFLAGS: -C target-cpu=x86-64-v2
+          # Shown in Settings → About and in diagnostics.log (diaglog.rs).
+          MV_BUILD: ${{ github.run_number }}
+          # The window's source maps, beside the app, not in it (vite.config.ts).
+          MV_SOURCEMAPS: ../sourcemaps
         run: |
           npm ci
           npx tauri build --no-bundle
+          if (Get-ChildItem dist -Recurse -Filter *.map) { Write-Error "Source maps ended up in the app"; exit 1 }
+      - name: Keep the source maps (to look up errors from diagnostics.log)
+        uses: actions/upload-artifact@v4
+        with:
+          name: sourcemaps-build-${{ github.run_number }}
+          path: sourcemaps
+          if-no-files-found: error
+          retention-days: 90
       - name: Build vault-export.exe
         run: cargo build --release --locked -p vault-export
 
