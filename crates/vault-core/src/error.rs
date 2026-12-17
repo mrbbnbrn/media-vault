@@ -35,6 +35,12 @@ pub enum Error {
     #[error("database error: {0}")]
     Db(#[from] rusqlite::Error),
 
+    /// Writing vault.json failed in a way that leaves open which one is there.
+    #[error(
+        "the drive stopped answering while the change was being written ({0}). It doesn't count. Should the vault not open as before later on, it did arrive: try the new password"
+    )]
+    HeaderUnsure(std::io::Error),
+
     #[error("vault header is unreadable: {0}")]
     Json(#[from] serde_json::Error),
 }

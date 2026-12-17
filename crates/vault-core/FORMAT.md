@@ -23,7 +23,8 @@ meta.db.enc               the library database (encrypted object, kind 3)
 meta-backups/             earlier versions of meta.db.enc (same format), named after
                           when each was put there (milliseconds since 1970): the newest
                           few, one from each of the last days, one from each of the last
-                          weeks (fewer when the drive is short of space)
+                          weeks (fewer when the drive is short of space), and for two
+                          weeks the one from just before another was put back
 packs/media-NNNNNN.pack   encrypted media files, many per pack (about 1 GiB each)
 packs/thumbs-NNNNNN.pack  encrypted thumbnails
 incoming/<id>.part        only while a big file arrives from the phone: the encrypted

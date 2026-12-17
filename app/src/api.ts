@@ -94,7 +94,8 @@ export const api = {
   unlockWithRecovery: (path: string, words: string) => call<SessionInfo>('unlock_with_recovery', { path, words }).then(keepLogin),
   setNewPassword: (password: string) => call<SessionInfo>('set_new_password', { password }),
   changePassword: (current: string, password: string) => call<void>('change_password', { current, password }),
-  resetRecovery: (current: string) => call<string[]>('reset_recovery', { current }),
+  /** `sure` false: the drive stopped answering while they were being saved (the old ones may still count). */
+  resetRecovery: (current: string) => call<{ words: string[]; sure: boolean }>('reset_recovery', { current }),
   /** Locks. A reason comes back (and nothing is locked) when the last changes can't be saved, unless `force`. Use lockVault (locking.ts). */
   lock: (force = false) => call<string | null | undefined>('lock_vault', { force }),
   unsavedSeen: () => call<void>('unsaved_seen'),

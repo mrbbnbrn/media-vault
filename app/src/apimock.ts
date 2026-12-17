@@ -187,7 +187,7 @@ export const mock = {
       case 'open_files_folder':
         return;
       case 'reset_recovery':
-        return WORDS;
+        return { words: WORDS, sure: true };
       // Deleting folders but keeping their favourites and free copies (the demo answers with its own items).
       case 'folders_protected':
         return { favourites: 0, copies: 0, originals: 0, total: 0 };
