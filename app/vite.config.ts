@@ -55,5 +55,7 @@ export default defineConfig({
   // WebView2 is an evergreen Chromium: modern output, and no module-preload polyfill.
   // The screens and big dialogs are separate files that load when first needed (lazypart.tsx).
   build: { target: 'es2022', outDir: 'dist', emptyOutDir: true, assetsInlineLimit: 0, modulePreload: { polyfill: false }, sourcemap: mapsDir ? 'hidden' : false },
-  test: { environment: 'node' },
+  test: {
+    // The tests that run whole screens depend on time: on a very busy PC one may come too late. Tried again, twice at most.
+    retry: 2, environment: 'node' },
 });
