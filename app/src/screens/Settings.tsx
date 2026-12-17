@@ -8,6 +8,7 @@ import { BackIcon, ExportIcon, ShieldIcon, WarnIcon } from '../components/Icons'
 import { autoLocks, NO_PASSWORD_WARNING } from '../vaultpick';
 import { DamageReportView, ExportDialog, LastCheckLine } from '../components/Safety';
 import { StraysRow } from '../components/SaveGuard';
+import { SecondCopySection } from '../components/SecondCopy';
 import { UpscalerSection } from '../components/Upscale';
 import { DepthSection } from '../components/Depth3D';
 import { FaceSection } from '../components/FaceEngine';
@@ -86,6 +87,7 @@ export function Settings({ nav, page, at }: { nav: Nav; page?: SettingsPage; at?
     ['viewer', 'Viewer'],
     ['security', 'Security'],
     ['storage', 'Storage'],
+    ['second', 'Second copy'],
     ['phone', 'Phone transfer'],
     ['background', 'Background work'],
     ['ai', 'AI & 3D'],
@@ -338,6 +340,7 @@ export function Settings({ nav, page, at }: { nav: Nav; page?: SettingsPage; at?
               <CheckAndExportSection />
             </>
           )}
+          {section === 'second' && <SecondCopySection />}
           {section === 'phone' && <PhoneTransferSection />}
           {section === 'background' && <BackgroundSection cfg={cfg} update={update} />}
           {section === 'ai' && <AiSection viewer={viewer} setViewer={setViewer} poor={<PoorFaceSettingsView value={cfg.poorFaces} onChange={(poorFaces) => update({ ...cfg, poorFaces })} />} />}
@@ -644,7 +647,7 @@ function StorageSection({ cfg }: { cfg: AppConfig }) {
       <h2>Storage</h2>
       <p className="muted" style={{ margin: 0, lineHeight: 1.6 }}>
         Items and thumbnails are packed into a few large files (about 1 GB each), so backups and cloud services with
-        file-count limits have little to handle. To back up, copy the whole vault folder; it stays encrypted.
+        file-count limits have little to handle. To have it twice, see Second copy on the left (or copy the whole vault folder by hand; it stays encrypted).
       </p>
       <ErrorBox error={err} />
       {info && (

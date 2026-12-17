@@ -205,6 +205,11 @@ select.input { min-height: 42px; font-size: var(--fs-base); width: auto; }
 .stats { display: flex; gap: 12px; margin-top: 8px; }
 .stat { padding: 12px 18px; border-radius: 12px; background: var(--card); border: 1px solid var(--line-mid); display: flex; flex-direction: column; gap: 2px; min-width: 120px; }
 .stat b { font-size: var(--fs-2xl); font-weight: 600; }
+/* Settings > Second copy */
+.stats.second-stats { flex-flow: row wrap; padding-bottom: 0; }
+.second-stats .stat .faint { font-size: 12px; }
+.second-stats .stat b { font-size: var(--fs-base); }
+.card.second-offer { display: flex; flex-direction: column; gap: 12px; padding: 18px; line-height: 1.5; }
 
 .spinner { width: 18px; height: 18px; border-radius: 50%; border: 2px solid currentColor; border-right-color: transparent; animation: spin 0.8s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }

@@ -12,6 +12,7 @@ import { backgroundPaused, onBackgroundPause, setBackgroundPaused } from '../bgp
 import {
   countText, demoJobs, formatLeft, jobFraction, listenForJobs, overall, secondsLeft, setNotifyWhenDone, useJobs, useRecentJobs, visibleJobs, type DoneJob, type Job,
 } from '../jobs';
+import { listenForSecondCopy } from '../secondcopy';
 import { CloseIcon, PauseIcon, PlayIcon } from './Icons';
 import { useLayer } from '../keylayers';
 
@@ -37,6 +38,7 @@ export function ActivityRing(props: { notify?: boolean; rail?: boolean; titlebar
 
   useEffect(() => {
     listenForJobs();
+    listenForSecondCopy();
     if (!inTauri && !demoStarted && /[?&]jobs\b/.test(window.location.search)) {
       demoStarted = true;
       demoJobs();

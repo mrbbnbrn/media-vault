@@ -9,6 +9,7 @@ import type {
 } from './api';
 
 import { lockListeners, mockListeners, mockUpscaleListeners } from './mockbus';
+import { secondAnswer } from './mocksecond';
 import { transferAnswer } from './mocktransfer';
 
 /** Saved presets and layouts in the preview, by kind. */
@@ -63,6 +64,7 @@ export const mock = {
       { path: 'D:\\Vaults\\Photos', name: 'Photos', status: 'ready', sizeBytes: 8.2e9, passwordless: false },
       { path: 'D:\\Vaults\\Archive', name: 'Archive', status: 'ready', sizeBytes: 1.01e11, passwordless: true },
       { path: 'F:\\Vault backup', name: 'Vault backup', status: 'missing', sizeBytes: null, passwordless: false },
+      { path: 'E:\\Photos - second copy', name: 'Photos - second copy', status: 'ready', sizeBytes: 8.1e9, passwordless: false, secondCopy: true },
     ],
     session: null,
     minPasswordChars: 8,
@@ -92,6 +94,8 @@ export const mock = {
     await new Promise((r) => setTimeout(r, cmd.startsWith('unlock') || cmd === 'create_vault' ? 600 : 50));
     // Wi-Fi transfer with a pretend phone (mocktransfer.ts).
     if (cmd.startsWith('transfer_')) return transferAnswer(cmd, a);
+    // The second copy of the vault on a pretend drive (mocksecond.ts).
+    if (cmd.startsWith('second_') || (cmd === 'cancel_task' && a.task === 'second')) return secondAnswer(cmd, a);
     // Preview with sample folders, people and tags: open the page with ?demo.
     if (typeof location !== 'undefined' && /[?&]demo\b/.test(location.search)) {
       const { demoCall, NOT_DEMO } = await import('./mockdemo');
@@ -119,6 +123,12 @@ export const mock = {
       converting: null,
       restoredFromBackup: null,
     });
+    // A second copy opens only to be a vault of its own (from then on it is one).
+    const entry = s.vaults.find((v) => v.path === a.path);
+    if (entry?.secondCopy && ['unlock', 'open_vault', 'unlock_with_recovery'].includes(cmd)) {
+      if (!a.takeOver) throw new Error('This folder is the second copy of a vault.');
+      if (cmd !== 'unlock' || a.password === 'password') entry.secondCopy = false;
+    }
     const setPasswordless = (on: boolean) => {
       const v = s.vaults.find((x) => x.path === s.session?.path);
       if (v) v.passwordless = on;

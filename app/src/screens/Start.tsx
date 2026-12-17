@@ -6,6 +6,7 @@ import { Busy, ErrorBox, OfflineFooter, TopBar } from '../components/Chrome';
 import { PlayIcon } from '../components/Icons';
 import { FolderIcon, LockIcon, PlusIcon } from '../components/Icons';
 import { UnsavedNotice } from '../components/SaveGuard';
+import { SecondCopyPanel } from '../components/SecondCopy';
 import { formatBytes } from '../theme';
 import { pickAction, vaultBadge } from '../vaultpick';
 
@@ -16,6 +17,8 @@ export function Start({ nav, select }: { nav: Nav; select?: string }) {
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // A second copy that is to be a vault of its own (its path): asked first.
+  const [takeOver, setTakeOver] = useState<string | null>(null);
   // A small warning while Caps Lock is on (looked at on every key and when the box gets focus).
   const [caps, setCaps] = useState(false);
   const checkCaps = (e: React.KeyboardEvent | React.MouseEvent | React.FocusEvent) => {
@@ -36,6 +39,7 @@ export function Start({ nav, select }: { nav: Nav; select?: string }) {
   useEffect(() => {
     setPassword('');
     setError(null);
+    setTakeOver(null);
   }, [selected]);
   // The password box has the keyboard whenever it is there to be typed in: another vault picked, and after a
   // wrong password (marked, so typing replaces it).
@@ -44,7 +48,7 @@ export function Start({ nav, select }: { nav: Nav; select?: string }) {
   useEffect(() => {
     box.current?.focus();
     box.current?.select();
-  }, [selected, wrong]);
+  }, [selected, wrong, takeOver]);
 
   async function unlock(e: React.FormEvent) {
     e.preventDefault();
@@ -53,7 +57,7 @@ export function Start({ nav, select }: { nav: Nav; select?: string }) {
     setError(null);
     beginStep('Unlock', 'until the first page of the library shows');
     try {
-      await api.unlock(vault.path, password);
+      await api.unlock(vault.path, password, takeOver === vault.path);
       setPassword('');
       await nav.refresh();
       nav.go({ name: 'library' });
@@ -73,7 +77,7 @@ export function Start({ nav, select }: { nav: Nav; select?: string }) {
     setError(null);
     beginStep('Unlock', 'until the first page of the library shows');
     try {
-      await api.openVault(v.path);
+      await api.openVault(v.path, !!v.secondCopy);
       await nav.refresh();
       nav.go({ name: 'library' });
     } catch (err) {
@@ -142,6 +146,7 @@ export function Start({ nav, select }: { nav: Nav; select?: string }) {
               {vaultBadge(v) === 'lock' && (
                 <span className="vault-lock" aria-label="Has a password"><LockIcon size={14} /></span>
               )}
+              {vaultBadge(v) === 'secondCopy' && <span className="vault-nopw">Second copy</span>}
               {vaultBadge(v) === 'noPassword' && <span className="vault-nopw">No password</span>}
               {vaultBadge(v) === 'notEncrypted' && <span className="vault-nopw">Not encrypted</span>}
             </button>
@@ -188,6 +193,9 @@ export function Start({ nav, select }: { nav: Nav; select?: string }) {
                 <button type="button" className="btn" onClick={() => forget(vault)}>Remove from list</button>
               </div>
             </>
+          ) : vault.secondCopy && takeOver !== vault.path ? (
+            <SecondCopyPanel vault={vault} busy={busy} error={error} onForget={() => forget(vault)}
+              onUse={() => (vault.passwordless ? void openNow(vault) : setTakeOver(vault.path))} />
           ) : vault.passwordless ? (
             <>
               <div className="field" style={{ gap: 6 }}>
@@ -223,6 +231,7 @@ export function Start({ nav, select }: { nav: Nav; select?: string }) {
                   aria-describedby={caps ? 'pw-caps' : undefined} />
                 {caps && <span id="pw-caps" className="caps-warn" role="status">Caps Lock is on</span>}
               </div>
+              {vault.secondCopy && <div className="notice">Once opened, this is a vault of its own and isn’t updated from the other one any more.</div>}
               {vault.keyLost && (
                 <div className="notice">
                   This vault’s key file (vault.json) is missing or damaged. This PC has a copy: unlock as usual and it is put back.
@@ -233,7 +242,7 @@ export function Start({ nav, select }: { nav: Nav; select?: string }) {
                 {busy ? <Busy label="Unlocking…" /> : 'Unlock'}
               </button>
               <div className="row-between">
-                <button type="button" className="link" onClick={() => nav.go({ name: 'recover', path: vault.path })}>
+                <button type="button" className="link" onClick={() => nav.go({ name: 'recover', path: vault.path, takeOver: !!vault.secondCopy })}>
                   Use recovery key instead
                 </button>
                 <button type="button" className="link" style={{ color: 'var(--faint)' }} onClick={() => forget(vault)}>

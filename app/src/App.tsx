@@ -67,7 +67,7 @@ setModelLogSource(() => (inTauriNow() ? api.modelsLog() : Promise.resolve([])));
 export type Screen =
   | { name: 'start'; select?: string }
   | { name: 'create' }
-  | { name: 'recover'; path: string }
+  | { name: 'recover'; path: string; takeOver?: boolean }
   | { name: 'newPassword' }
   | { name: 'words'; words: string[]; context: 'create' | 'reset' | 'encrypt' }
   | { name: 'library' }
@@ -403,7 +403,7 @@ export function App() {
       <SaveGuard app={app} refresh={refresh} />
       {screen.name === 'start' && <Start nav={nav} select={screen.select} />}
       {screen.name === 'create' && <CreateVault nav={nav} />}
-      {screen.name === 'recover' && <Recover nav={nav} path={screen.path} />}
+      {screen.name === 'recover' && <Recover nav={nav} path={screen.path} takeOver={screen.takeOver} />}
       {screen.name === 'newPassword' && <NewPassword nav={nav} />}
       {screen.name === 'words' && <RecoveryWords nav={nav} words={screen.words} context={screen.context} />}
       {libraryShown && (

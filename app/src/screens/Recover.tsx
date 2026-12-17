@@ -13,7 +13,7 @@ export function countWords(text: string): number {
     .filter(Boolean).length;
 }
 
-export function Recover({ nav, path }: { nav: Nav; path: string }) {
+export function Recover({ nav, path, takeOver }: { nav: Nav; path: string; takeOver?: boolean }) {
   const vault = nav.app.vaults.find((v) => v.path === path);
   const [text, setText] = useState('');
   const [busy, setBusy] = useState(false);
@@ -26,7 +26,7 @@ export function Recover({ nav, path }: { nav: Nav; path: string }) {
     setBusy(true);
     setError(null);
     try {
-      await api.unlockWithRecovery(path, text);
+      await api.unlockWithRecovery(path, text, takeOver);
       setText('');
       await nav.refresh();
       nav.go({ name: 'newPassword' });
