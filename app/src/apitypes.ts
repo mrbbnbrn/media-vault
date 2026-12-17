@@ -42,7 +42,7 @@ export interface ViewerSettings {
   depthAmount?: number;
   /** 3D photos with the mouse: how strongly it reacts (1 = the picture's edge leans all the way). */
   depthReact?: number;
-  /** 3D photos (View ▾): still pictures move gently in depth, in slideshows and while just open. */
+  /** 3D photos (3D ▾ → Gentle 3D motion): still pictures move gently in depth, in slideshows and while just open. */
   depthAuto?: boolean;
   /** …how far they move (1 = as designed; 0.3–4), how fast (1 = as designed; 0.25–4) and along which shape. */
   depthMotion?: number;

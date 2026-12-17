@@ -10,8 +10,6 @@ import { formatTime } from '../media';
 import { saveViewerPrefs } from '../prefs';
 import { Dropdown, Modal, type MenuItem } from './Dialogs';
 import { CloseIcon } from './Icons';
-import { DepthSettingsDialog } from './DepthSettings';
-import { depthPack } from '../depth';
 import { COLS, framePosition, ROWS } from '../previews';
 import { nearestFrame } from '../viewerlogic';
 
@@ -326,33 +324,18 @@ export function Mp4CutDialog(props: {
   );
 }
 
-/** Picture scaling, like IrfanView's "Use Resample for fitting / zooming". */
 /**
  * The viewer's View ▾ menu (in the bar at the bottom): `first` comes at the top (fit or fill,
- * the glow, face boxes), then how pictures are drawn and the 3D photos.
+ * the glow, face boxes), then how pictures are drawn. Everything about 3D is in 3D ▾.
  */
 export function ScalingMenu({ prefs, first = [], up, className }: { prefs: ViewerSettings; first?: MenuItem[]; up?: boolean; className?: string }) {
-  // 3D photos (begin): the switch, and a window with its shape, amount and speed (DepthSettings.tsx).
-  const [depth, setDepth] = useState(false);
-  // 3D photos (end)
   return (
-    <>
-      <Dropdown up={up} className={className ?? 'btn btn-sm glass'} label="View ▾" title="How pictures are shown" items={[
-        ...first,
-        { label: 'Smooth when shrinking to fit', sepBefore: first.length > 0, hint: 'better quality', checked: prefs.smoothFit, onSelect: () => saveViewerPrefs({ smoothFit: !prefs.smoothFit }) },
-        { label: 'Smooth when zoomed in', hint: 'off = crisp pixels (P)', checked: prefs.smoothZoom, onSelect: () => saveViewerPrefs({ smoothZoom: !prefs.smoothZoom }) },
-        { label: 'Sharpen after smoothing', checked: prefs.sharpen, onSelect: () => saveViewerPrefs({ sharpen: !prefs.sharpen }) },
-        { label: 'Swipe and edge clicks', hint: 'drag beside the picture, or click at the far left / right, to move on', checked: prefs.swipeNav !== false, onSelect: () => saveViewerPrefs({ swipeNav: prefs.swipeNav === false }) },
-        // 3D photos (begin)
-        { label: '3D photos (gentle depth motion)', hint: 'still pictures', checked: !!prefs.depthAuto, sepBefore: true, onSelect: () => {
-          saveViewerPrefs({ depthAuto: !prefs.depthAuto });
-          // Without the depth pack nothing would move: the settings window says what's missing.
-          if (!prefs.depthAuto) void depthPack(true).then((i) => !i?.available && setDepth(true));
-        } },
-        { label: '3D photo settings…', hint: 'shape, amount, speed', onSelect: () => setDepth(true) },
-        // 3D photos (end)
-      ]} />
-      {depth && <DepthSettingsDialog prefs={prefs} onClose={() => setDepth(false)} />}
-    </>
+    <Dropdown up={up} className={className ?? 'btn btn-sm glass'} label="View ▾" title="How pictures are shown" items={[
+      ...first,
+      { label: 'Smooth when shrinking to fit', sepBefore: first.length > 0, hint: 'better quality', checked: prefs.smoothFit, onSelect: () => saveViewerPrefs({ smoothFit: !prefs.smoothFit }) },
+      { label: 'Smooth when zoomed in', hint: 'off = crisp pixels (P)', checked: prefs.smoothZoom, onSelect: () => saveViewerPrefs({ smoothZoom: !prefs.smoothZoom }) },
+      { label: 'Sharpen after smoothing', checked: prefs.sharpen, onSelect: () => saveViewerPrefs({ sharpen: !prefs.sharpen }) },
+      { label: 'Swipe and edge clicks', hint: 'drag beside the picture, or click at the far left / right, to move on', checked: prefs.swipeNav !== false, onSelect: () => saveViewerPrefs({ swipeNav: prefs.swipeNav === false }) },
+    ]} />
   );
 }

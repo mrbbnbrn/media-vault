@@ -229,7 +229,7 @@ export function Viewer(props: {
   useEffect(() => {
     if (vault) api.listNamed<PlaybackSettings>('preset').then((list) => {
       setPresets(list);
-      // 3D photos used to be a slideshow setting: if it was on anywhere, turn the new View ▾ setting on (once).
+      // 3D photos used to be a slideshow setting: if it was on anywhere, turn the viewer's own setting on (once).
       const old = list.map((p) => p.settings);
       if (depthToCarryOver(viewerPrefs(), [lastPlayback(), ...old])) saveViewerPrefs({ depthAuto: true, depthAutoMigrated: true });
     }).catch(() => {});
@@ -535,9 +535,8 @@ function PlaybackDialog({ s, set, onClose, place }: { s: PlaybackSettings; set: 
             <label className="check"><input type="checkbox" checked={s.kenBurns} onChange={(e) => set({ kenBurns: e.target.checked })} /> Slow pan and zoom</label>
           </span>
 
-          {/* 3D photos moved to View ▾ → 3D photos (a viewer setting, also when not in a slideshow). */}
           <span />
-          <span className="faint" style={{ fontSize: 12 }}>3D photos: under <b>View ▾</b> (they move in slideshows and while just viewing).</span>
+          <span className="faint" style={{ fontSize: 12 }}>Moving in 3D: in the viewer's <b>3D ▾</b> menu.</span>
 
           <span>Faces</span>
           <span className="row" style={{ flexWrap: 'wrap', gap: 4 }}>

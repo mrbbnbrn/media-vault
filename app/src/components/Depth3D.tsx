@@ -61,6 +61,8 @@ import { foreFor, holeFor, layerKey, layerTags, mapKey, peekRefined, plateFor, r
 import { OneShared } from '../onesurface';
 import { savedId } from '../derived';
 import { DepthModelChoice } from './DepthModels';
+import { DepthSettingsDialog } from './DepthSettings';
+import { WORDS_3D as W3 } from '../threedwords';
 import { InpaintModelChoice } from './InpaintModels';
 import { SavedMapsSection } from './SavedMaps';
 import { Video3DSection } from './Prepare3D';
@@ -84,7 +86,7 @@ interface Props {
   sharpen: boolean;
   /** Told once the moving picture is showing (true) or given up (false). */
   onLive?: (live: boolean) => void;
-  /** How strong the depth is (1 = as designed; View ▾ → 3D photos → 3D depth). */
+  /** How strong the depth is (1 = as designed; 3D ▾ → 3D settings → 3D depth). */
   amount?: number;
   /** Follow the mouse instead of moving on its own; `react` = how strongly (1 = the edge of the picture leans all the way). */
   mouse?: { react: number };
@@ -876,6 +878,7 @@ function dropScene(s: Scene) {
 
 /** Settings → 3D photos: whether a depth pack is there, the depth model and detail, and speed tests. */
 export function DepthSection(props: { viewer: ViewerSettings; setViewer: (patch: Partial<ViewerSettings>) => void }) {
+  const [open, setOpen] = useState(false);
   const [info, setInfo] = useState<DepthInfo | null>(null);
   const { model, detail } = depthChoice(props.viewer);
   useEffect(() => {
@@ -887,13 +890,19 @@ export function DepthSection(props: { viewer: ViewerSettings; setViewer: (patch:
   }, [model, detail]);
   return (
     <section className="section">
-      <h2>3D photos</h2>
+      <h2>3D</h2>
       <p className="muted" style={{ margin: 0, lineHeight: 1.6 }}>
-        Still pictures can move gently in depth, as if the camera drifted a little: in slideshows, and over and over
-        while a picture is open. Turn it on in the viewer under <b>View ▾ → 3D photos</b>, where you can also pick the
-        motion's shape, amount and speed, or click the <b>3D</b> button to make the picture follow your mouse.
-        The depth of each picture is worked out offline and saved in the vault (encrypted), so it is only worked out once.
+        Pictures, GIFs and videos can move in depth, as if the camera drifted a little or followed your mouse. All of it is switched on and off in
+        the viewer's <b>3D ▾</b> menu. The depth of each picture is worked out offline and saved in the vault (encrypted), so it is only worked out once.
       </p>
+      <div className="setting">
+        <div className="text">
+          <span className="title">3D settings</span>
+          <span className="desc">Every 3D choice with its amounts: the motion, the mouse, the beat, {W3.lift.name}, {W3.focus.name}, {W3.layered.name}, {W3.border.name}, {W3.wiggle.name}. The same window as 3D ▾ → 3D settings in the viewer.</span>
+        </div>
+        <button type="button" className="btn" onClick={() => setOpen(true)}>Open…</button>
+      </div>
+      {open && <DepthSettingsDialog prefs={props.viewer} onClose={() => setOpen(false)} />}
       {info && (info.available ? (
         <div className="info">
           Using {info.modelName ?? 'the depth pack'} · runs on the {info.device === 'gpu' ? 'graphics card' : 'processor'}{info.deviceKnown ? '' : info.device === 'gpu' ? ' (when it can)' : ''}.
@@ -907,14 +916,13 @@ export function DepthSection(props: { viewer: ViewerSettings; setViewer: (patch:
       <DepthModelChoice value={props.viewer} onChange={props.setViewer} speedTests />
       <h3 style={{ margin: '18px 0 4px', fontSize: 14 }}>Subject outline model</h3>
       <p className="muted" style={{ margin: '0 0 8px', lineHeight: 1.6 }}>
-        For <b>Lift-off</b> (the subject comes forward a little, with a soft shadow). It is in the viewer’s <b>3D ▾</b> menu, for
-        still pictures. The outline of each picture is worked out offline and saved in the vault (encrypted), so it is only worked out once.
+        Finds the subject, for {W3.lift.name}, {W3.subjectOnly.name}, {W3.edges.name}, {W3.layered.name} and {W3.focus.name} on the subject.
+        Each picture's outline is saved too.
       </p>
       <SubjectModelChoice value={props.viewer} onChange={props.setViewer} speedTests />
-      <h3 style={{ margin: '18px 0 4px', fontSize: 14 }}>Background fill (Layered 3D)</h3>
+      <h3 style={{ margin: '18px 0 4px', fontSize: 14 }}>Background fill</h3>
       <p className="muted" style={{ margin: '0 0 8px', lineHeight: 1.6 }}>
-        With <b>Layered 3D</b> on, the background behind the subject is filled in, so moving the camera shows background
-        there instead of stretched edges. Simple needs no download; MI-GAN and LaMa fill in more convincingly.
+        Paints what is hidden, for {W3.layered.name} and {W3.border.name}. Simple needs no download; MI-GAN and LaMa fill in more convincingly.
       </p>
       <InpaintModelChoice value={props.viewer} onChange={props.setViewer} speedTests />
       <SavedMapsSection viewer={props.viewer} setViewer={props.setViewer} />

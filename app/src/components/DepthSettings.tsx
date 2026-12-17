@@ -1,11 +1,11 @@
-// 3D photos settings, opened from the viewer's View ▾ menu: whether still
-// pictures move gently in depth on their own (in slideshows and while just
-// open), along which shape, how far and how fast, plus the depth strength
-// and the mouse reaction that the 3D button uses too, the subject effects,
-// the picture layers, the 3D looks (Focus, Border fill, Wiggle), and which
-// depth model (and how much detail) works out the depth.
+// The 3D settings window (the viewer's 3D ▾ menu, and Settings → AI & 3D):
+// every 3D choice with its amounts. The motion (the shape the camera follows, how
+// far and how fast, the mouse, GIFs and videos, the beat), the subject, the 3D
+// looks (Focus, Border fill, Wiggle), and which models work it all out. The
+// choices' names and explanations are threedwords.ts', the same as in the menu.
+// Every row says what it does (the test in screens/Settings.test.tsx checks it).
 
-import { useEffect, useRef, useState, type ChangeEvent } from 'react';
+import { useEffect, useRef, useState, type ChangeEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import type { ViewerSettings } from '../api';
 import { autoSoft, depthPack, depthSetup, edgesSetting, MOTION_LABELS, MOTION_SHAPES, motionChoice, NO_DEPTH_PACK, shapeOutline, type MotionChoice } from '../depth';
@@ -17,8 +17,21 @@ import { Modal } from './Dialogs';
 import { InpaintModelChoice } from './InpaintModels';
 import { edgesStrength } from '../layers';
 import { openSettings } from '../settingslink';
+import { WORDS_3D as W, type Words } from '../threedwords';
 
 const CHOICES: MotionChoice[] = ['random', ...MOTION_SHAPES];
+const MOTION_ABOUT: Record<MotionChoice, string> = {
+  random: 'Wanders about smoothly, like moving the mouse at random.',
+  circle: 'Round and round at an even pace.',
+  infinity: 'Along a lying eight.',
+  side: 'From side to side.',
+  updown: 'Up and down.',
+  diagonal: 'From corner to corner.',
+  zoom: 'Towards the picture and back, resting at the still picture in between.',
+  drift: 'In and out without ever stopping, with a slow sway.',
+  spiral: 'Round and round, the circle slowly widening (coming closer) and narrowing.',
+  pendulum: 'Swings along an arc.',
+};
 
 /** A tiny drawing of the shape, so the choice is easy to see. */
 function ShapeIcon({ shape }: { shape: MotionChoice }) {
@@ -68,67 +81,72 @@ function useOnRelease(value: number, apply: (v: number) => void) {
   };
 }
 
+/** One setting: its name on the left, the control with its explanation under it on the right. */
+function Row(props: { label?: ReactNode; htmlFor?: string; note: string; top?: boolean; children: ReactNode }) {
+  const style = props.top ? { alignSelf: 'start', paddingTop: 12 } : undefined;
+  return (
+    <>
+      {props.htmlFor ? <label htmlFor={props.htmlFor} style={style}>{props.label}</label> : <span style={style}>{props.label}</span>}
+      <div className="setting3d">
+        {props.children}
+        <span className="note">{props.note}</span>
+      </div>
+    </>
+  );
+}
+
+interface SliderProps { id: string; label: string; note: string; min: number; max: number; step: number; value: number; onChange: (v: number) => void; fmt?: (v: number) => string }
+const percent = (v: number) => `${Math.round(v * 100)}%`;
+
+function Slider(props: SliderProps) {
+  return (
+    <Row label={props.label} htmlFor={props.id} note={props.note}>
+      <input id={props.id} type="range" min={props.min} max={props.max} step={props.step} value={props.value} onChange={(e) => props.onChange(Number(e.target.value))} />
+      <span className="value">{(props.fmt ?? percent)(props.value)}</span>
+    </Row>
+  );
+}
+
 /** The same row as Slider, applied when you let go. */
-function ReleaseSlider(props: { id: string; label: string; title?: string; min: number; max: number; step: number; value: number; onChange: (v: number) => void; note?: string }) {
+function ReleaseSlider(props: SliderProps) {
   const input = useOnRelease(props.value, props.onChange);
   return (
-    <>
-      <label htmlFor={props.id}>{props.label}</label>
-      <span className="row" style={{ gap: 8, flexWrap: 'wrap' }} title={props.title}>
-        <input id={props.id} type="range" min={props.min} max={props.max} step={props.step} {...input} style={{ flex: 1 }} />
-        <span className="faint" style={{ minWidth: 46, fontSize: 12, fontVariantNumeric: 'tabular-nums' }}>{Math.round(input.value * 100)}%</span>
-        {props.note && <span className="faint" style={{ fontSize: 12, flexBasis: '100%' }}>{props.note}</span>}
-      </span>
-    </>
+    <Row label={props.label} htmlFor={props.id} note={props.note}>
+      <input id={props.id} type="range" min={props.min} max={props.max} step={props.step} {...input} />
+      <span className="value">{(props.fmt ?? percent)(input.value)}</span>
+    </Row>
   );
 }
 
-function Slider(props: { id: string; label: string; title?: string; min: number; max: number; step: number; value: number; onChange: (v: number) => void; fmt?: (v: number) => string; note?: string }) {
+/** A row of choices (one of them on). */
+function Seg<T extends string | number>(props: { label: string; value: T; options: [T, string][]; onChange: (v: T) => void; note: string }) {
   return (
-    <>
-      <label htmlFor={props.id}>{props.label}</label>
-      <span className="row" style={{ gap: 8, flexWrap: 'wrap' }} title={props.title}>
-        <input id={props.id} type="range" min={props.min} max={props.max} step={props.step} value={props.value}
-          onChange={(e) => props.onChange(Number(e.target.value))} style={{ flex: 1 }} />
-        <span className="faint" style={{ minWidth: 46, fontSize: 12, fontVariantNumeric: 'tabular-nums' }}>{props.fmt ? props.fmt(props.value) : `${Math.round(props.value * 100)}%`}</span>
-        {props.note && <span className="faint" style={{ fontSize: 12, flexBasis: '100%' }}>{props.note}</span>}
+    <Row label={props.label} note={props.note}>
+      <span role="radiogroup" aria-label={props.label} className="seg">
+        {props.options.map(([v, text]) => (
+          <button key={String(v)} type="button" role="radio" aria-checked={props.value === v} className={props.value === v ? 'on' : ''}
+            onClick={() => props.onChange(v)}>{text}</button>
+        ))}
       </span>
-    </>
+    </Row>
   );
 }
 
-/** A row of choices (one of them on), with a short explanation under it. */
-function Seg<T extends string | number>(props: { label: string; value: T; options: [T, string, string?][]; onChange: (v: T) => void; note?: string }) {
-  return (
-    <>
-      <span>{props.label}</span>
-      <span className="row" style={{ flexWrap: 'wrap', gap: 4 }}>
-        <span role="radiogroup" aria-label={props.label} className="seg">
-          {props.options.map(([v, text, title]) => (
-            <button key={String(v)} type="button" role="radio" aria-checked={props.value === v} className={props.value === v ? 'on' : ''} title={title}
-              onClick={() => props.onChange(v)}>{text}</button>
-          ))}
-        </span>
-        {props.note && <span className="faint" style={{ fontSize: 12, flexBasis: '100%' }}>{props.note}</span>}
-      </span>
-    </>
-  );
-}
-
-/** A switch with its explanation next to it. */
+/** A switch. */
 function Check(props: { checked: boolean; label: string; note: string; onChange: (on: boolean) => void }) {
   return (
-    <>
-      <span />
-      <span className="row" style={{ flexWrap: 'wrap', gap: 4 }}>
-        <label className="check">
-          <input type="checkbox" checked={props.checked} onChange={(e) => props.onChange(e.target.checked)} /> {props.label}
-        </label>
-        <span className="faint" style={{ fontSize: 12 }}>{props.note}</span>
-      </span>
-    </>
+    <Row note={props.note}>
+      <label className="check">
+        <input type="checkbox" checked={props.checked} onChange={(e) => props.onChange(e.target.checked)} /> {props.label}
+      </label>
+    </Row>
   );
 }
+
+/** One of the 3D choices of the 3D ▾ menu, in the same words. */
+const Choice = (props: { of: Words; on: boolean | undefined; onChange: (on: boolean) => void }) => (
+  <Check checked={!!props.on} label={props.of.name} note={props.of.text} onChange={props.onChange} />
+);
 
 const Heading = ({ title, note }: { title: string; note: string }) => (
   <>
@@ -137,50 +155,38 @@ const Heading = ({ title, note }: { title: string; note: string }) => (
   </>
 );
 
-/** The 3D looks for still pictures (docs/picture-3d-looks-plan.md): Focus, Border fill, Wiggle. */
+/** The 3D looks for still pictures (docs/picture-3d-looks-plan.md): Focus, Wiggle. */
 function LooksSettings({ prefs }: { prefs: ViewerSettings }) {
   const set = saveViewerPrefs;
   return (
     <>
-      <Heading title="Looks" note="For still pictures (not GIFs or videos). Each is also in the viewer’s 3D ▾ menu. Flat pictures (documents, screenshots) are left as they are." />
-      <Check checked={!!prefs.depthFocus} label="Focus" onChange={(v) => set({ depthFocus: v })}
-        note="Like a camera lens: the parts nearer or farther than the focus go softly out of focus. Works on a still picture too." />
+      <Heading title="Focus" note="For still pictures. Flat ones (documents, screenshots) are left as they are." />
+      <Choice of={W.focus} on={prefs.depthFocus} onChange={(v) => set({ depthFocus: v })} />
       <Seg label="Focus on" value={prefs.depthFocusOn ?? 'subject'} onChange={(v) => set({ depthFocusOn: v })}
         options={[['subject', 'The subject'], ['mouse', 'Under the mouse'], ['face', 'The biggest face']]}
         note="What stays sharp. The subject needs the outline model (else the middle of the picture); the biggest face needs the picture's face data (else the subject)." />
       <Seg label="Focus pull" value={prefs.depthFocusPull ?? 'off'} onChange={(v) => set({ depthFocusPull: v })}
         options={[['off', 'Off'], ['start', 'Background → subject'], ['swing', 'Back and forth']]}
         note="Moves the sharp part like a film camera: once when the picture comes, or over and over." />
-      <Slider id="dp-pull" label="Pull time" title="How long one focus pull takes" min={0.5} max={3} step={0.1}
+      <Slider id="dp-pull" label="Pull time" note="How long one focus pull takes." min={0.5} max={3} step={0.1}
         value={prefs.depthFocusPullSec ?? 1.5} onChange={(v) => set({ depthFocusPullSec: v })} fmt={(v) => `${v.toFixed(1)} s`} />
-      <Slider id="dp-blur" label="Blur strength" title="How soft the out-of-focus parts get" min={0} max={1} step={0.05}
+      <Slider id="dp-blur" label="Blur strength" note="How soft the out-of-focus parts get." min={0} max={1} step={0.05}
         value={prefs.depthFocusBlur ?? 0.4} onChange={(v) => set({ depthFocusBlur: v })} />
-      <Slider id="dp-range" label="Sharp depth range" title="How deep the sharp zone is: narrow = only the focus is sharp, wide = more of the picture" min={0} max={1} step={0.05}
+      <Slider id="dp-range" label="Sharp depth range" note="How deep the sharp zone is: low = only the focus is sharp, high = more of the picture." min={0} max={1} step={0.05}
         value={prefs.depthFocusRange ?? 0.3} onChange={(v) => set({ depthFocusRange: v })} />
       <Check checked={!!prefs.depthFocusRound} label="Round lights" onChange={(v) => set({ depthFocusRound: v })}
         note="Bright spots in the blur bloom into soft discs, the lens look. A little slower." />
       <Check checked={!!prefs.depthFocusMini} label="Miniature" onChange={(v) => set({ depthFocusMini: v })}
         note="A sharp band across the middle, top and bottom blurred: things look like toys (the depth isn't used for this one)." />
 
-      <Heading title="Edges" note="For still pictures. Worked out once per picture (in the background) and saved in the vault, encrypted." />
-      <Check checked={!!prefs.depthBorder} label="Border fill" onChange={(v) => set({ depthBorder: v })}
-        note="A thin border is painted around the picture, so the 3D needs less zoom (or can move further). Plain edges such as black bars are simply carried on." />
-      <ReleaseSlider id="dp-bsize" label="Border size" title="How much is painted around the picture (share of its short side)" min={0.04} max={0.15} step={0.01}
-        value={prefs.depthBorderSize ?? 0.08} onChange={(v) => set({ depthBorderSize: v })}
-        note="How much is painted around the picture. Used when you let go of the slider; each size is painted once per picture." />
-      <Seg label="Use it for" value={prefs.depthBorderUse === 'moves' ? 'moves' : 'zoom'} onChange={(v) => set({ depthBorderUse: v })}
-        options={[['zoom', 'Less zoom'], ['moves', 'Bigger moves']]}
-        note="Less zoom: your framing is kept while it moves. Bigger moves: the camera goes up to 3 times as far. Also switchable in 3D ▾." />
-
-      <Heading title="Wiggle" note="For still pictures: the camera jumps between a few viewpoints instead of gliding, the look of old 3D film cameras. 3D ▾ → Save wiggle as GIF saves it next to the picture." />
-      <Check checked={!!prefs.depthWiggle} label="Wiggle" onChange={(v) => set({ depthWiggle: v })}
-        note="Replaces the gentle motion and the 3D mouse on pictures while it's on. How far it moves follows Motion amount and 3D depth." />
+      <Heading title="Wiggle" note="For still pictures." />
+      <Choice of={W.wiggle} on={prefs.depthWiggle} onChange={(v) => set({ depthWiggle: v })} />
       <Seg label="Views" value={Math.min(4, Math.max(2, prefs.depthWiggleViews ?? 3))} onChange={(v) => set({ depthWiggleViews: v })}
-        options={[[2, '2'], [3, '3'], [4, '4']]} note="How many viewpoints it jumps between." />
-      <Slider id="dp-wspeed" label="Wiggle speed" title="Jumps per second (at most 8: faster would flash)" min={3} max={8} step={0.5}
+        options={[[2, '2'], [3, '3'], [4, '4']]} note="How many viewpoints it jumps between. How far apart they are follows Motion amount and 3D depth." />
+      <Slider id="dp-wspeed" label="Wiggle speed" min={3} max={8} step={0.5}
         value={prefs.depthWiggleSpeed ?? 5} onChange={(v) => set({ depthWiggleSpeed: v })} fmt={(v) => `${v} / s`}
-        note="Capped at 8 per second: faster would flash." />
-      <Seg label="Order" value={prefs.depthWiggleOrder === 'round' ? 'round' : 'bounce'} onChange={(v) => set({ depthWiggleOrder: v })}
+        note="Jumps per second. At most 8: faster would flash." />
+      <Seg label="Wiggle order" value={prefs.depthWiggleOrder === 'round' ? 'round' : 'bounce'} onChange={(v) => set({ depthWiggleOrder: v })}
         options={[['bounce', 'Back and forth'], ['round', 'Round']]} note="Back and forth: 1-2-3-2-1. Round: 1-2-3-1-2-3." />
       <Seg label="Direction" value={prefs.depthWiggleDir ?? 'side'} onChange={(v) => set({ depthWiggleDir: v })}
         options={[['side', 'Sideways'], ['updown', 'Up and down'], ['diagonal', 'Diagonal']]} note="Which way the viewpoint moves." />
@@ -193,30 +199,26 @@ function LooksSettings({ prefs }: { prefs: ViewerSettings }) {
   );
 }
 
-/** Edges: how much the depth map is softened (sharper shows a good model's detail; softer stretches more smoothly). */
-function EdgesSlider({ prefs }: { prefs: ViewerSettings }) {
+/** How much the depth map is softened (sharper shows a good model's detail; softer stretches more smoothly). */
+function SoftnessSlider({ prefs }: { prefs: ViewerSettings }) {
   const set = edgesSetting(prefs.depthEdges);
   const auto = autoSoft(depthSetup()?.model ?? (prefs.depthModel || 'da3-mono-large'));
   const input = useOnRelease(set ?? auto, (v) => saveViewerPrefs({ depthEdges: v }));
   return (
-    <>
-      <label htmlFor="dp-edges">Edges</label>
-      <span className="row" style={{ gap: 8, flexWrap: 'wrap' }} title="Sharp: a good depth model's edges show (people and objects stand out more cleanly, the background stretches a little more at their edges). Soft: smoother stretching, less detail. Automatic: sharper for Best, as designed for Fast. Changing it works the depth out again.">
-        <span className="faint" style={{ fontSize: 12 }}>Sharp</span>
-        <input id="dp-edges" type="range" min={0.25} max={2} step={0.05} {...input} style={{ flex: 1 }} />
-        <span className="faint" style={{ fontSize: 12 }}>Soft</span>
-        {set == null ? <span className="faint" style={{ minWidth: 64, fontSize: 12 }}>Automatic</span>
-          : <button type="button" className="btn btn-sm" style={{ minWidth: 64 }} onClick={() => saveViewerPrefs({ depthEdges: 0 })}>Automatic</button>}
-        <span className="faint" style={{ fontSize: 12, flexBasis: '100%' }}>Used when you let go of the slider: the depth of each picture is then worked out again with it.</span>
-      </span>
-    </>
+    <Row label="Depth softness" htmlFor="dp-edges"
+      note="Sharp: people and objects stand out more cleanly, the background stretches a little more at their edges. Soft: smoother, less detail. Used when you let go of the slider: each picture's depth is then worked out again.">
+      <span className="faint" style={{ fontSize: 12 }}>Sharp</span>
+      <input id="dp-edges" type="range" min={0.25} max={2} step={0.05} {...input} />
+      <span className="faint" style={{ fontSize: 12 }}>Soft</span>
+      {set == null ? <span className="value" style={{ minWidth: 64 }}>Automatic</span>
+        : <button type="button" className="btn btn-sm" style={{ minWidth: 64 }} onClick={() => saveViewerPrefs({ depthEdges: 0 })}>Automatic</button>}
+    </Row>
   );
 }
 
 export function DepthSettingsDialog({ prefs, onClose }: { prefs: ViewerSettings; onClose: () => void }) {
-  const on = !!prefs.depthAuto;
   const shape = motionChoice(prefs.depthShape);
-  // Whether the depth pack is there (asked anew each time the window opens).
+  // Whether the packs are there (asked anew each time the window opens).
   const [packOk, setPackOk] = useState<boolean | null>(null);
   const [subjectOk, setSubjectOk] = useState<boolean | null>(null);
   useEffect(() => {
@@ -227,140 +229,75 @@ export function DepthSettingsDialog({ prefs, onClose }: { prefs: ViewerSettings;
       alive = false;
     };
   }, []);
+  const set = saveViewerPrefs;
   // Drawn over the whole window: inside the viewer's top bar it would fade away with the controls.
   return createPortal(
-    <Modal title="3D photos" onClose={onClose}>
+    <Modal title="3D settings" onClose={onClose}>
+      <div className="muted" style={{ fontSize: 13, lineHeight: 1.6 }}>
+        {packOk === false ? NO_DEPTH_PACK : 'The switches are also in the viewer’s 3D ▾ menu. Everything is worked out offline, once per picture, and saved in the vault (encrypted).'}
+      </div>
       <div className="form-grid">
-        <span />
-        <span className="row" style={{ flexWrap: 'wrap', gap: 4 }}>
-          <label className="check">
-            <input type="checkbox" checked={on} onChange={(e) => saveViewerPrefs({ depthAuto: e.target.checked })} /> 3D photos (gentle depth motion)
-          </label>
-          <span className="faint" style={{ fontSize: 12 }}>
-            {packOk === false ? NO_DEPTH_PACK
-              : 'Still pictures move gently in depth, the near things against the far ones. The movement never stops and carries on from one picture to the next (in slideshows and when you go to the next picture), like moving the mouse yourself. The 3D button (picture follows the mouse) takes over while it is on. Pictures without a depth map yet show as usual until it is ready.'}
-          </span>
-        </span>
+        <Heading title="Motion" note="For pictures, and for GIFs and videos that are prepared." />
+        <Choice of={W.motion} on={prefs.depthAuto} onChange={(v) => set({ depthAuto: v })} />
+        <Row label="Motion shape" top note={MOTION_ABOUT[shape]}>
+          <div role="radiogroup" aria-label="Motion shape" className="shape-pick">
+            {CHOICES.map((c) => (
+              <button key={c} type="button" role="radio" aria-checked={shape === c} className={shape === c ? 'on' : ''} title={MOTION_ABOUT[c]} onClick={() => set({ depthShape: c })}>
+                <ShapeIcon shape={c} />
+                <span>{MOTION_LABELS[c]}</span>
+              </button>
+            ))}
+          </div>
+        </Row>
+        <Slider id="dp-motion" label="Motion amount" note="How far the pictures move." min={0.3} max={4} step={0.1}
+          value={prefs.depthMotion ?? 1} onChange={(v) => set({ depthMotion: v })} />
+        <Slider id="dp-speed" label="Motion speed" note="How fast the camera goes round (100% = once round in 9 seconds)."
+          min={0.25} max={20} step={0.05} value={prefs.depthSpeed ?? 1} onChange={(v) => set({ depthSpeed: v })} />
+        <Choice of={W.mouse} on={prefs.depthMouse} onChange={(v) => set({ depthMouse: v })} />
+        <Slider id="dp-react" label="Mouse reaction" note="Higher = you move the mouse less for the picture to lean all the way."
+          min={0.3} max={3} step={0.1} value={prefs.depthReact ?? 1} onChange={(v) => set({ depthReact: v })} />
+        <Slider id="dp-depth" label="3D depth" note="How strongly near things move against far ones, for the gentle motion and the mouse." min={0.3} max={3} step={0.1}
+          value={prefs.depthAmount ?? 1} onChange={(v) => set({ depthAmount: v })} />
+        <Choice of={W.moving} on={prefs.depthMoving} onChange={(v) => set({ depthMoving: v })} />
+        <Slider id="dp-moving" label="GIF and video depth" note="The same for GIFs and videos, separate from pictures. Their other effects are ticked in their Prepare 3D window." min={0.2} max={3} step={0.1}
+          value={prefs.depthMovingAmount ?? 0.6} onChange={(v) => set({ depthMovingAmount: v })} />
+        <Choice of={W.beat} on={prefs.depthBeat} onChange={(v) => set({ depthBeat: v })} />
+        <Seg label="Each beat" value={prefs.depthBeatKind ?? 'push'} onChange={(v) => set({ depthBeatKind: v })}
+          options={[['push', 'Small push in'], ['bounce', 'Little bounce']]} note="What the picture does on each beat." />
+        <Slider id="dp-beat" label="Beat strength" note="How strong each push or bounce is." min={0.2} max={3} step={0.1}
+          value={prefs.depthBeatAmount ?? 1} onChange={(v) => set({ depthBeatAmount: v })} />
 
-        <span>Motion shape</span>
-        <div role="radiogroup" aria-label="Motion shape" className="shape-pick">
-          {CHOICES.map((c) => (
-            <button key={c} type="button" role="radio" aria-checked={shape === c} className={shape === c ? 'on' : ''}
-              title={c === 'random' ? 'Wanders about smoothly, like moving the mouse at random' : c === 'pendulum' ? 'Swings along an arc'
-                : c === 'spiral' ? 'Round and round, the circle slowly widening (coming closer) and narrowing' : c === 'zoom' ? 'Towards the picture and back, resting at the still picture in between'
-                : c === 'drift' ? 'In and out without ever stopping, with a slow sway' : c === 'circle' ? 'Round and round at an even pace (speed: Motion speed)' : MOTION_LABELS[c]}
-              onClick={() => saveViewerPrefs({ depthShape: c })}>
-              <ShapeIcon shape={c} />
-              <span>{MOTION_LABELS[c]}</span>
-            </button>
-          ))}
-        </div>
+        <Heading title="The subject" note={subjectOk === false ? NO_SUBJECT_PACK : 'For still pictures. Works with or without the motion and the mouse.'} />
+        <Choice of={W.lift} on={prefs.depthLift} onChange={(v) => set({ depthLift: v })} />
+        <Slider id="dp-lift" label="Lift-off amount" note="How far the subject comes forward (100% = about 3.5% bigger)." min={0.3} max={3} step={0.1}
+          value={prefs.depthLiftAmount ?? 1} onChange={(v) => set({ depthLiftAmount: v })} />
+        <Choice of={W.subjectOnly} on={prefs.depthSubjectOnly} onChange={(v) => set({ depthSubjectOnly: v })} />
 
-        <Slider id="dp-motion" label="Motion amount" title="How far the pictures move" min={0.3} max={4} step={0.1}
-          value={prefs.depthMotion ?? 1} onChange={(v) => saveViewerPrefs({ depthMotion: v })} />
-        <Slider id="dp-speed" label="Motion speed" title="How fast the camera goes round (100% = once round in 9 seconds). It carries on from picture to picture."
-          min={0.25} max={20} step={0.05} value={prefs.depthSpeed ?? 1} onChange={(v) => saveViewerPrefs({ depthSpeed: v })} />
-        {/* For the automatic movement and the 3D button alike. */}
-        <Slider id="dp-depth" label="3D depth" title="How strongly near things move against far ones" min={0.3} max={3} step={0.1}
-          value={prefs.depthAmount ?? 1} onChange={(v) => saveViewerPrefs({ depthAmount: v })} />
-        <Slider id="dp-react" label="3D mouse reaction" title="With the 3D button on: how far you move the mouse for the picture to lean all the way (higher = less mouse movement needed)"
-          min={0.3} max={3} step={0.1} value={prefs.depthReact ?? 1} onChange={(v) => saveViewerPrefs({ depthReact: v })} />
-
-        <EdgesSlider prefs={prefs} />
-
-        {/* Moving pictures: their own switch and amount. */}
-        <span />
-        <span className="row" style={{ flexWrap: 'wrap', gap: 4 }}>
-          <label className="check">
-            <input type="checkbox" checked={!!prefs.depthMoving} onChange={(e) => saveViewerPrefs({ depthMoving: e.target.checked })} /> 3D for GIFs and videos
-          </label>
-          <span className="faint" style={{ fontSize: 12 }}>
-            Lets the gentle 3D motion, the 3D mouse and 3D to the beat work on GIFs and videos too (it turns none of them on by itself). A video or GIF needs to be prepared once first: 3D ▾ → Prepare 3D (or right-click it or a folder). Its effects (Lift-off, Layered 3D…) and the calmer camera are what was ticked in its Prepare 3D window; the switches here and in 3D ▾ are for pictures.
-          </span>
-        </span>
-        <Slider id="dp-moving" label="GIF / video 3D depth" title="How strongly GIFs and videos move in depth (separate from pictures)" min={0.2} max={3} step={0.1}
-          value={prefs.depthMovingAmount ?? 0.6} onChange={(v) => saveViewerPrefs({ depthMovingAmount: v })} />
-
-        {/* 3D to the beat. */}
-        <span />
-        <span className="row" style={{ flexWrap: 'wrap', gap: 4 }}>
-          <label className="check">
-            <input type="checkbox" checked={!!prefs.depthBeat} onChange={(e) => saveViewerPrefs({ depthBeat: e.target.checked })} /> 3D to the beat
-          </label>
-          <span className="faint" style={{ fontSize: 12 }}>With music playing on the computer, the 3D picture pulses on each beat (works with the motion and with the mouse).</span>
-        </span>
-        <span>Each beat</span>
-        <div role="radiogroup" aria-label="Each beat" className="seg">
-          {(['push', 'bounce'] as const).map((k) => (
-            <button key={k} type="button" role="radio" aria-checked={(prefs.depthBeatKind ?? 'push') === k} className={(prefs.depthBeatKind ?? 'push') === k ? 'on' : ''}
-              onClick={() => saveViewerPrefs({ depthBeatKind: k })}>{k === 'push' ? 'Small push in' : 'Little bounce'}</button>
-          ))}
-        </div>
-        <Slider id="dp-beat" label="Beat strength" title="How strong each beat's push or bounce is" min={0.2} max={3} step={0.1}
-          value={prefs.depthBeatAmount ?? 1} onChange={(v) => saveViewerPrefs({ depthBeatAmount: v })} />
-
-        {/* Subject effects (still pictures only): Lift-off. */}
-        <span style={{ alignSelf: 'start', paddingTop: 12, fontWeight: 600 }}>Subject effects</span>
-        <span className="faint" style={{ fontSize: 12, paddingTop: 12 }}>
-          {subjectOk === false ? NO_SUBJECT_PACK
-            : 'For still pictures (not GIFs or videos). The subject is found offline; both work with or without the 3D motion and the 3D mouse.'}
-        </span>
-        <span />
-        <span className="row" style={{ flexWrap: 'wrap', gap: 4 }}>
-          <label className="check">
-            <input type="checkbox" checked={!!prefs.depthLift} onChange={(e) => saveViewerPrefs({ depthLift: e.target.checked })} /> Lift-off
-          </label>
-          <span className="faint" style={{ fontSize: 12 }}>The subject comes forward a little, with a soft shadow behind it. The background stays as it is.</span>
-        </span>
-        <Slider id="dp-lift" label="Lift-off amount" title="How far the subject comes forward (100% = about 3.5% bigger)" min={0.3} max={3} step={0.1}
-          value={prefs.depthLiftAmount ?? 1} onChange={(v) => saveViewerPrefs({ depthLiftAmount: v })} />
-                {/* Picture layers (still pictures with an outline). */}
-        <span style={{ alignSelf: 'start', paddingTop: 12, fontWeight: 600 }}>Picture layers</span>
-        <span className="faint" style={{ fontSize: 12, paddingTop: 12 }}>
-          {subjectOk === false ? NO_SUBJECT_PACK : 'For still pictures, using the subject outline. Each is also in the viewer’s 3D ▾ menu.'}
-        </span>
-        <span />
-        <span className="row" style={{ flexWrap: 'wrap', gap: 4 }}>
-          <label className="check">
-            <input type="checkbox" checked={!!prefs.depthEdges3d} onChange={(e) => saveViewerPrefs({ depthEdges3d: e.target.checked })} /> Sharper depth edges
-          </label>
-          <span className="faint" style={{ fontSize: 12 }}>The depth follows the subject's outline, so the subject and the background move apart cleanly instead of smearing at the edge. Works with every 3D mode.</span>
-        </span>
-        <ReleaseSlider id="dp-edges3d" label="Edge strength" title="How firmly the depth is made to follow the outline" min={0.2} max={1} step={0.05}
-          value={edgesStrength(prefs.depthEdgesStrength)} onChange={(v) => saveViewerPrefs({ depthEdgesStrength: v })}
+        <Heading title="Edges and layers" note="For still pictures." />
+        <SoftnessSlider prefs={prefs} />
+        <Choice of={W.edges} on={prefs.depthEdges3d} onChange={(v) => set({ depthEdges3d: v })} />
+        <ReleaseSlider id="dp-edges3d" label="Edge strength" min={0.2} max={1} step={0.05}
+          value={edgesStrength(prefs.depthEdgesStrength)} onChange={(v) => set({ depthEdgesStrength: v })}
           note="How firmly the depth follows the outline. Used when you let go of the slider." />
-        <span />
-        <span className="row" style={{ flexWrap: 'wrap', gap: 4 }}>
-          <label className="check">
-            <input type="checkbox" checked={!!prefs.depthSubjectOnly} onChange={(e) => saveViewerPrefs({ depthSubjectOnly: e.target.checked })} /> 3D only on the subject
-          </label>
-          <span className="faint" style={{ fontSize: 12 }}>The background stays completely still; only the subject moves in 3D, with its own depth.</span>
-        </span>
-        <span />
-        <span className="row" style={{ flexWrap: 'wrap', gap: 4 }}>
-          <label className="check">
-            <input type="checkbox" checked={!!prefs.depthLayered} onChange={(e) => saveViewerPrefs({ depthLayered: e.target.checked })} /> Layered 3D
-          </label>
-          <span className="faint" style={{ fontSize: 12 }}>The picture is drawn as two layers: the background with the subject filled in, and the subject on top. Moving the camera shows background behind the subject instead of stretched edges.</span>
-        </span>
-        <span style={{ alignSelf: 'start', paddingTop: 12 }}>Background fill</span>
-        <div>
-          <InpaintModelChoice />
-          <span className="faint" style={{ fontSize: 12 }}>Used by Layered 3D and Border fill.</span>
-        </div>
+        <Choice of={W.layered} on={prefs.depthLayered} onChange={(v) => set({ depthLayered: v })} />
+        <Choice of={W.border} on={prefs.depthBorder} onChange={(v) => set({ depthBorder: v })} />
+        <ReleaseSlider id="dp-bsize" label="Border size" min={0.04} max={0.15} step={0.01}
+          value={prefs.depthBorderSize ?? 0.08} onChange={(v) => set({ depthBorderSize: v })}
+          note="How much is painted around the picture (share of its short side). Used when you let go of the slider; each size is painted once per picture." />
+        <Seg label="Use the border for" value={prefs.depthBorderUse === 'moves' ? 'moves' : 'zoom'} onChange={(v) => set({ depthBorderUse: v })}
+          options={[['zoom', 'Less zoom'], ['moves', 'Bigger moves']]}
+          note="Less zoom: your framing is kept while it moves. Bigger moves: the camera goes up to 3 times as far." />
 
         <LooksSettings prefs={prefs} />
 
-        <span style={{ alignSelf: 'start', paddingTop: 12 }}>Subject model</span>
-        <SubjectModelChoice />
-
-        {/* Which model works out the depth (speed tests are in Settings → AI & 3D). */}
-        <span style={{ alignSelf: 'start', paddingTop: 12 }}>Depth model</span>
-        <DepthModelChoice />
+        <Heading title="Models" note="What works it out. Speed tests are in Settings → AI & 3D." />
+        <Row label="Depth" top note="How near or far each part of the picture is. Everything in 3D uses it."><DepthModelChoice /></Row>
+        <Row label="Subject outline" top note={`Finds the subject, for ${W.lift.name}, ${W.subjectOnly.name}, ${W.edges.name}, ${W.layered.name} and ${W.focus.name} on the subject.`}><SubjectModelChoice /></Row>
+        <Row label="Background fill" top note={`Paints what is hidden, for ${W.layered.name} and ${W.border.name}.`}><InpaintModelChoice /></Row>
       </div>
       <div className="row" style={{ justifyContent: 'space-between' }}>
-        {/* Speed tests, saved depth maps and the rest: Settings → AI & 3D, the one page for all 3D settings. */}
-        <button type="button" className="link" onClick={() => { onClose(); openSettings('ai', 'settings-3d'); }}>More 3D settings…</button>
+        {/* Speed tests, saved 3D data and the rest: Settings → AI & 3D. */}
+        <button type="button" className="link" onClick={() => { onClose(); openSettings('ai', 'settings-3d'); }}>Saved 3D data and speed tests…</button>
         <button type="button" className="btn btn-primary" onClick={onClose}>Done</button>
       </div>
     </Modal>,

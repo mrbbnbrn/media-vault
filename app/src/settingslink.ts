@@ -1,4 +1,4 @@
-// Opening Settings on one of its pages from anywhere (the viewer's 3D photos
+// Opening Settings on one of its pages from anywhere (the viewer's 3D settings
 // window has "More 3D settings…"). App says how to get there.
 
 export type SettingsPage = 'appearance' | 'viewer' | 'security' | 'storage' | 'phone' | 'background' | 'ai' | 'about';

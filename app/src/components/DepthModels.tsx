@@ -1,5 +1,5 @@
 // The depth model chooser for 3D photos (Settings → 3D photos, and the
-// viewer's View ▾ → "3D photo settings…"): which model works out the depth
+// viewer's 3D ▾ → "3D settings…"): which model works out the depth
 // (Fast, Best; the ones not installed are greyed with the download
 // they come in), how much detail, and in Settings a speed test per model so
 // you can see what your PC manages.

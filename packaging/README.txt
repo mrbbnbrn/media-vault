@@ -43,9 +43,10 @@ What's in the full package
               Without it the People page just explains where to get it.
   tools\depth\
               3D photos (a separate download, MediaVault-depth-windows.zip):
-              still pictures in slideshows move gently in depth (Timing >
-              3D photos). Depth Anything V2 Small, Apache-2.0, offline. Uses
-              its own ONNX Runtime, or the upscaler's or faces pack's.
+              still pictures move gently in depth (in the viewer: the
+              "3D" menu at the bottom, "Gentle 3D motion"). Depth Anything
+              V2 Small, Apache-2.0, offline. Uses its own ONNX Runtime, or
+              the upscaler's or faces pack's.
               Without it pictures show as usual.
 
 Requirements

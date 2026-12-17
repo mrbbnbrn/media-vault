@@ -1,5 +1,5 @@
 // 3D photos: still pictures move with gentle depth parallax (in slideshows,
-// and over and over while a picture is simply open; View ▾ → 3D photos).
+// and over and over while a picture is simply open; 3D ▾ → Gentle 3D motion).
 //
 // The depth of a picture comes from an optional depth pack (Fast or Best,
 // chosen in Settings → 3D photos; run natively: depth.rs). The window
@@ -30,7 +30,7 @@ const KEEP = 48;
 const AHEAD_MAX = 3;
 
 export const NO_DEPTH_PACK =
-  '3D photos need a depth pack: get MediaVault-depth-windows.zip (Fast) or MediaVault-depth-da3-mono-large-windows.zip (Best) from the Releases page and unzip it next to the app.';
+  '3D needs a depth pack: get MediaVault-depth-windows.zip (Fast) or MediaVault-depth-da3-mono-large-windows.zip (Best) from the Releases page and unzip it next to the app.';
 
 /** The download each known model comes in (for "not installed" hints). */
 export const DEPTH_ZIPS: Record<string, string> = {
@@ -379,7 +379,7 @@ export function speedText(r: SpeedResult): string {
 
 // ---- the camera path -----------------------------------------------------------------------------
 
-/** The shapes the automatic movement can follow (View ▾ → 3D photos → Motion shape). */
+/** The shapes the automatic movement can follow (3D ▾ → 3D settings → Motion shape). */
 export type MotionShape = 'circle' | 'infinity' | 'side' | 'updown' | 'diagonal' | 'zoom' | 'drift' | 'spiral' | 'pendulum';
 /** A shape, or Random: wandering about like a hand moving the mouse. */
 export type MotionChoice = MotionShape | 'random';

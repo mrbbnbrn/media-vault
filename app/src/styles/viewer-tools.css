@@ -61,7 +61,12 @@
 /* An open "⋯" menu inside one must be able to spill out over its neighbours. */
 .person:has(.menu), .look-group:has(.menu), .settings main > .section:has(.menu), .settings main > .section:has(.modal-back) { content-visibility: visible; }
 
-/* 3D photos settings (View ▾ → 3D photos): the motion shape chooser, a small drawing over each name. */
+/* The 3D settings window: a setting's control, with its explanation under it. */
+.setting3d { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; }
+.setting3d > input[type='range'] { flex: 1; }
+.setting3d > .value { min-width: 46px; font-size: 12px; color: var(--faint); font-variant-numeric: tabular-nums; }
+.setting3d > .note { flex-basis: 100%; font-size: 12px; line-height: 1.5; color: var(--faint); }
+/* The motion shape chooser, a small drawing over each name. */
 .shape-pick { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; }
 .shape-pick button { display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 6px 4px; border-radius: 8px; border: 1px solid var(--line-mid); background: #15171b; color: var(--text-2); font-size: var(--fs-xs); cursor: pointer; }
 .shape-pick button:hover { border-color: var(--line-2); color: var(--text); }
