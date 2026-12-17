@@ -79,7 +79,7 @@ export function SecondCopySection() {
     <section className="section">
       <h2>Second copy</h2>
       <p className="muted" style={{ margin: 0, lineHeight: 1.6 }}>
-        A whole copy of this vault in a folder you choose, best on another drive. It is encrypted exactly like the vault and opens with
+        A whole copy of this vault in a folder you choose on another drive. It is encrypted exactly like the vault and opens with
         the same password. If the vault’s drive fails you still have everything, and damaged files can be repaired from it.
       </p>
       <ErrorBox error={error} />
