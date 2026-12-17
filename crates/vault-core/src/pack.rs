@@ -628,7 +628,7 @@ impl PackStore {
         let grown = seen.as_ref().is_some_and(|s| KINDS.into_iter().any(|k| ends.beyond(s, k)));
         let older = doubtful || broken.len() > seen.as_ref().map_or(0, |s| s.lost);
         let needs_mending = older || grown;
-        *locked(&self.doubtful) = seen.iter().flat_map(|s| s.doubtful.iter().copied()).collect();
+        *locked(&self.doubtful) = seen.iter().flat_map(|s| s.doubtful.iter().copied()).filter(|(k, _)| *k == ObjectKind::Media as u8).collect();
         // A library from a build that noted nothing is trusted when all it
         // lists is there. A write that never ended is no place it knows: the
         // next file goes over it.
@@ -662,9 +662,10 @@ impl PackStore {
         locked(&self.index).values().filter(|l| l.kind == kind && l.pack == n).map(|l| l.offset.saturating_add(l.len)).max().unwrap_or(0)
     }
 
-    /// This pack is never deleted from now on (see `doubtful`).
+    /// This pack is never deleted from now on (see `doubtful`). Originals
+    /// only: what is in a pack of thumbnails is made again.
     fn doubt(&self, kind: ObjectKind, n: u32) {
-        if locked(&self.doubtful).insert((kind as u8, n)) {
+        if kind == ObjectKind::Media && locked(&self.doubtful).insert((kind as u8, n)) {
             self.note(format!("{} is damaged part way, and there may be files behind that: it is never deleted", pack_file_name(kind, n)));
         }
     }
@@ -872,7 +873,7 @@ impl PackStore {
             return Ok(false);
         }
         let Ok((_, _, entries, end)) = scan_pack(&path) else { return Ok(true) };
-        if end < size && !unfinished(&mut File::open(&path)?, end, size)? {
+        if kind == ObjectKind::Media && end < size && !unfinished(&mut File::open(&path)?, end, size)? {
             self.doubt(kind, n); // what comes after can't be told
             return Ok(true);
         }
@@ -1548,6 +1549,16 @@ pub struct CompactPlan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_packs_of_originals_are_kept_for_ever() {
+        let t = tempfile::tempdir().unwrap();
+        let set = PackStore::new(t.path(), true);
+        set.doubt(ObjectKind::Thumbnail, 1);
+        set.doubt(ObjectKind::Media, 1);
+        assert!(!set.is_doubtful(ObjectKind::Thumbnail, 1));
+        assert!(set.is_doubtful(ObjectKind::Media, 1));
+    }
 
     #[test]
     fn sync_flushes_every_pack_and_keeps_the_ones_that_failed() {
