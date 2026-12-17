@@ -34,6 +34,20 @@ How to update
   version can't always open a vault that a newer one has opened; it stays
   whole and opens again with the newer version.
 
+Going back to an older version for good
+  When a new version changes a vault's library, it first keeps the old one
+  in the vault's folder: meta-backups\meta-...-before-upgrade.db.enc (for
+  some weeks). To open the vault with the older version again:
+    1. Close Media Vault, and go back to the older version. It must be
+       build 117 or newer. Older ones could take files you added since
+       for unused space and remove them.
+    2. In the vault's folder, rename meta.db.enc to meta-new.db.enc.
+    3. Copy the newest ...-before-upgrade.db.enc out of meta-backups next
+       to it, and name the copy meta.db.enc.
+  What is lost: everything done since the update (folders, names, tags,
+  faces). Pictures and videos added since stay in the vault; the app
+  offers to put them in a folder.
+
 If the main app ever stops working
   vault-export.exe can decrypt any vault back into normal files:
     vault-export export "D:\Vaults\Photos" "D:\Restored"
