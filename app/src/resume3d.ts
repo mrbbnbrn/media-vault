@@ -2,8 +2,8 @@
 // after the next unlock: what was asked for is kept in the vault (asked3d.ts). It
 // waits until the library has shown and you have had a moment, then works as
 // always, stepping aside while you use the window. A message says so, with
-// "Don't". When it was started three times without getting anything done (a
-// graphics card that brings the app down, say), it only offers to go on.
+// "Don't". When the app stopped three times in a row with nothing done (a
+// graphics card that brings it down, say), it only offers to go on.
 
 import { api, type Item } from './api';
 import { leftFromBefore, startOnItsOwn, startsSoFar, takeLeft, type Asked3d } from './asked3d';
@@ -57,7 +57,7 @@ export async function resumeLeft(gone: () => boolean = () => false): Promise<voi
   const what = whatText(n, left);
   const starts = startsSoFar();
   if (starts >= MOST_TRIES) {
-    say(`3D preparing (${what}) was started ${starts} times and never got on, so it isn't started by itself any more.`, 'problem', [
+    say(`The app stopped ${starts} times while 3D preparing (${what}) had just gone on, so it isn't started by itself any more.`, 'problem', [
       { label: 'Try again', run: () => { if (!gone()) go(); } }, { label: 'Forget it', run: () => { if (!gone()) takeLeft('forget'); } },
     ]);
     return;

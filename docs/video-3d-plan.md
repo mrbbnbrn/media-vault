@@ -235,7 +235,8 @@ video, so it ended normally.
 - **After the next unlock** (`resume3d.ts`): once the library has shown, 20 s later, everything is put in the queue again
   with its own choices, and a message says so, with "Don't". Items that are gone are left out. "Delete and prepare
   again" for pictures deletes only once, also when it goes on later.
-- **Three starts without one finished piece** (counted in localStorage `mv-3d-starts`, a number only): it isn't started
-  by itself any more; the message offers "Try again" and "Forget it".
+- **The app stopped three times in a row after such a start, with no finished piece** (counted in localStorage
+  `mv-3d-starts`: a number, and the random name `run` of this vault's list; an ordinary lock or close takes its start
+  back): it isn't started by itself any more; the message offers "Try again" and "Forget it".
 - **The auto-lock** isn't held back by preparing that went on by itself (it is by what you asked for this time), and
   locking or closing doesn't ask about it: it goes on the next time again.
