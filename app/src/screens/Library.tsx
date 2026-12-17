@@ -209,7 +209,11 @@ onVaultClosed(() => {
 /** Pages that show the picture grid. */
 const GRID_VIEWS = (v: LibView) => !['folders', 'stats', 'people', 'lookalikes', 'memories'].includes(v.kind);
 
-interface LoadOpts { bg?: boolean; quiet?: boolean; around?: boolean }
+interface LoadOpts {
+  bg?: boolean; quiet?: boolean; around?: boolean;
+  /** What you just did took the selected things off the page: the next one is selected (not after an undo, or coming back). */
+  next?: boolean;
+}
 
 const KEEP_WAIT = 'Checking for favourites and copies that take no space inside…';
 const KEEP_UNSURE = 'Couldn’t check whether favourites or copies that take no space are inside, so they go to the trash too.';
@@ -278,11 +282,18 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
   const [folder, setFolderRaw] = useState<FolderCard | null>(null);
   const [trash, setTrashRaw] = useState<TrashView | null>(null);
   const [tags, setTagsRaw] = useState<TagCount[]>([]);
-  const [selected, setSelectedRaw] = useState<Set<number>>(new Set());
+  const [picked, setPicked] = useState<Set<number>>(new Set());
+  /** Items by id (a lookup, not a search through the list: with thousands selected, every redraw used to search the list once per selected item). */
+  const itemIndex = useMemo(() => new Map(items.map((i) => [i.id, i])), [items]);
+  /** What is selected: only ever things that are on the page now, so no action reaches one that can't be seen. */
+  const selected = useMemo(() => {
+    for (const id of picked) if (!itemIndex.has(id)) return new Set([...picked].filter((x) => itemIndex.has(x)));
+    return picked;
+  }, [picked, itemIndex]);
   // Folders are selected like items: click (Ctrl / Shift for more). The folder you open is selected.
   const [selFolders, setSelFoldersRaw] = useState<Set<number>>(new Set());
   // The same ones again (each step of a rubber band, a click on what is selected): nothing draws again.
-  const setSelected = useCallback((s: Set<number>) => setSelectedRaw((was) => (sameIds(was, s) ? was : s)), []);
+  const setSelected = useCallback((s: Set<number>) => setPicked((was) => (sameIds(was, s) ? was : s)), []);
   const setSelFolders = useCallback((s: Set<number>) => setSelFoldersRaw((was) => (sameIds(was, s) ? was : s)), []);
   const [folderAnchor, setFolderAnchor] = useState<number | null>(null);
   const [anchor, setAnchor] = useState<number | null>(null);
@@ -686,7 +697,7 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
     /** `all`: how many there are without the filter. */
     const setItems = (f: Item[], all: number | null = null) => {
       if (stale()) return;
-      if (keep && view.filter) unselectGone.current(f, !bg);
+      unselectGone.current(f, !!opts?.next);
       setItemsRaw((prev) => (keep ? reuseSame(prev, f, (x) => x.id, shallowSame) : f));
       setTotalRaw(all);
     };
@@ -766,19 +777,35 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
     }
   }, [view, applyFolders]);
   /**
-   * With a filter on, something you did can take items off the page (a tag while "No tags" is on). What can't be
-   * seen any more must not stay selected (Delete would take it), and as after a move the next one is.
+   * Each time the page gets its items: what isn't among them any more (moved by an undo, a tag taken off in a search
+   * for it, the old selection of a tab) doesn't stay selected. `next`: what you did took it away, so the next one is
+   * selected, as after a move.
    */
   const unselectGone = useRef<(list: Item[], next: boolean) => void>(() => {});
+  /**
+   * The selection to put back (another tab, Back): only once the page has its items anew. Shown from memory it can
+   * still have things that were moved away meanwhile, and those must not be what Delete takes.
+   */
+  const keptSelection = useRef<{ key: string; items: number[] } | null>(null);
   unselectGone.current = (list, next) => {
     const n = now.current;
     const here = new Set(list.map((i) => i.id));
     const gone = new Set([...n.selected].filter((id) => !here.has(id)));
-    if (!gone.size) return;
-    const left = [...n.selected].filter((id) => here.has(id));
-    const to = left.length || !next || !n.pickNext ? null : nextAfter(n.shown.map((i) => i.id).filter((id) => here.has(id) || gone.has(id)), gone);
-    setSelected(new Set(to == null ? left : [to]));
+    // (The newest selection, not the one drawn last.)
+    setPicked((was) => {
+      for (const id of was) if (!here.has(id)) return new Set([...was].filter((x) => here.has(x)));
+      return was;
+    });
+    const back = keptSelection.current;
+    if (back?.key === viewKRef.current) {
+      keptSelection.current = null;
+      const still = back.items.filter((id) => here.has(id));
+      if (still.length) setPicked((was) => (was.size ? was : new Set(still)));
+    }
+    if (!next || !n.pickNext || !gone.size || gone.size < n.selected.size) return;
+    const to = nextAfter(n.shown.map((i) => i.id).filter((id) => here.has(id) || gone.has(id)), gone);
     if (to == null) return;
+    setSelected(new Set([to]));
     setAnchor(to);
     setCursor(to);
   };
@@ -805,16 +832,6 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
     while (c.size > 12) c.delete(c.keys().next().value as string);
   }, [items, total, folder, subfolders, trash, loading]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // What has left the page is no longer selected (moved by an undo, put back, a tag taken off in a search, an old tab's
-  // selection): Delete or Move must never reach something that isn't there to be seen.
-  useEffect(() => {
-    if (loading || loadedFor.current !== viewK) return;
-    if (!selected.size) return;
-    const here = new Set(items.map((i) => i.id));
-    const left = [...selected].filter((id) => here.has(id));
-    if (left.length !== selected.size) setSelected(new Set(left));
-  }, [items, loading]); // eslint-disable-line react-hooks/exhaustive-deps
-
   useEffect(() => {
     if (!prefsReady) return;
     let live = true;
@@ -830,9 +847,10 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
       setSubfoldersRaw(cached.subfolders);
       setTrashRaw(cached.trash);
     }
-    // Switching tabs puts back that tab's selection.
+    // Switching tabs puts back that tab's selection (its items: when they have come, see keptSelection).
     const kept = takeSelection(viewKRef.current);
-    setSelected(new Set(kept?.items));
+    keptSelection.current = kept?.items.length ? { key: viewKRef.current, items: kept.items } : null;
+    setSelected(new Set());
     setAnchor(null);
     setCursor(null);
     setQuick(null);
@@ -869,7 +887,10 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
     };
   }, [load, restoreScroll, prefsReady]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  useEffect(() => rememberSelection(viewKRef.current, selected, selFolders), [selected, selFolders]);
+  useEffect(() => {
+    const back = keptSelection.current;
+    rememberSelection(viewKRef.current, back?.key === viewKRef.current && !picked.size ? back.items : picked, selFolders);
+  }, [picked, selFolders]);
   // Remember when each folder was opened (the "Recently opened" sort).
   const openedId = view.kind === 'folder' ? view.id : null;
   const markOpened = fprefs.markOpened;
@@ -1059,8 +1080,6 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
 
   // Items fetched from selected folders (so undo knows their old values).
   const known = useRef(new Map<number, Item>());
-  /** Items by id (a lookup, not a search through the list: with thousands selected, every redraw used to search the list once per selected item). */
-  const itemIndex = useMemo(() => new Map(items.map((i) => [i.id, i])), [items]);
   const itemById = (id: number) => itemIndex.get(id) ?? known.current.get(id);
 
   /** What is open and selected right now, for actions that had to wait for an answer first. */
@@ -1071,7 +1090,7 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
     try {
       await fn();
       // (With a filter on, what changed may not belong here any more: the items are asked for again.)
-      await reload({ quiet: true, around: opts?.around && !now.current.view.filter });
+      await reload({ quiet: true, next: true, around: opts?.around && !now.current.view.filter });
     } catch (e) {
       setError(errText(e));
       // Anything shown ahead of time goes back to how it really is.
@@ -1176,7 +1195,7 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
     });
     bumpMoveStat(target);
     did(`Moved ${plural(ids.length, 'item')} ${toFolder(target === null ? null : nameOfFolder(target), ids.length)}`, () => moveBack(before), () => api.moveItems(ids, target));
-    await reload({ quiet: true, around: (leave || staysWhenMoved) && !view.filter });
+    await reload({ quiet: true, next: true, around: (leave || staysWhenMoved) && !view.filter });
   };
   const setFav = (ids: number[], on: boolean) => act(async () => {
     const before = groupBy(ids, (id) => !!itemById(id)?.favourite);
@@ -1201,7 +1220,7 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
     did(`${plural(ids.length, 'item comes', 'items come')} up ${howOften(w)}`, async () => {
       for (const [old, g] of before) await api.setWeight(g, old);
     }, () => api.setWeight(ids, w));
-    await reload({ quiet: true, around: !view.filter });
+    await reload({ quiet: true, next: true, around: !view.filter });
   };
   /** Originals about to be deleted that have free copies (not being deleted too). */
   const originalsWithCopies = async (ids: number[]): Promise<[Item, Item[]][]> => {
@@ -3661,7 +3680,7 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
       )}
       {dialog?.t === 'tagItems' && (
         <TagWindow ids={dialog.ids} name={dialog.ids.length === 1 ? itemById(dialog.ids[0])?.name : undefined} did={did} onClose={() => setDialog(null)}
-          onChanged={() => void reload({ quiet: true })} onUndo={() => void undo()} onRedo={() => void redo()} />
+          onChanged={() => void reload({ quiet: true, next: true })} onUndo={() => void undo()} onRedo={() => void redo()} />
       )}
       {dialog?.t === 'weight' && (
         <PromptDialog title={`How often ${dialog.ids.length === 1 ? 'it comes' : `these ${plural(dialog.ids.length, 'item')} come`} up`} label="1 is as usual, 2 is twice as often, 0 is never" type="number"
