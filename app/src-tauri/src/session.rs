@@ -931,6 +931,44 @@ mod tests {
     }
 
     #[test]
+    fn looking_at_things_is_no_reason_to_write_the_library() {
+        let t = tempfile::tempdir().unwrap();
+        let (s, _) = create(t.path().to_str().unwrap(), "V", "long enough pw", KDF).unwrap();
+        s.save().unwrap();
+        let written = || std::fs::metadata(s.vault().root().join("meta.db.enc")).unwrap().modified().unwrap();
+        let (before, state, count) = (written(), crate::util::conn_state(&s.db()), s.changes());
+        crate::util::quiet(&s.db(), |c| c.execute("INSERT INTO settings(key, value) VALUES ('ui:x', '1')", []).unwrap());
+        s.mark_dirty_soft();
+        assert_eq!((crate::util::conn_state(&s.db()), s.changes()), (state, count), "nothing remembered is thrown away");
+        std::thread::sleep(Duration::from_millis(20));
+        s.save_if_settled(Duration::ZERO, Duration::ZERO, Duration::ZERO).unwrap();
+        assert_eq!(written(), before, "not written for that alone");
+        assert!(s.is_dirty(), "but not forgotten");
+        s.mark_dirty();
+        s.save_if_settled(Duration::ZERO, Duration::ZERO, Duration::ZERO).unwrap();
+        assert!(!s.is_dirty());
+        assert_ne!(written(), before);
+    }
+
+    #[test]
+    fn a_save_that_fails_stays_known_until_one_works() {
+        let t = tempfile::tempdir().unwrap();
+        let (s, _) = create(t.path().to_str().unwrap(), "V", "long enough pw", KDF).unwrap();
+        let _turn = crate::diskspace::TEST_TURN.lock().unwrap_or_else(|e| e.into_inner());
+        s.mark_dirty();
+        crate::diskspace::set_test_free(t.path(), Some(1000));
+        assert!(s.save().is_err());
+        let first = s.save_trouble().unwrap();
+        assert!(!first.gone && first.why.contains("full") && s.in_trouble());
+        assert!(s.save().is_err());
+        assert_eq!(s.save_trouble().unwrap().since, first.since, "since the first one");
+        crate::diskspace::set_test_free(t.path(), None);
+        s.save().unwrap();
+        assert!(s.save_trouble().is_none());
+        assert!(s.save_summary().contains("2 failed"), "{}", s.save_summary());
+    }
+
+    #[test]
     fn a_full_drive_keeps_changes_and_makes_no_backup() {
         let _turn = crate::diskspace::TEST_TURN.lock().unwrap_or_else(|e| e.into_inner());
         let t = tempfile::tempdir().unwrap();

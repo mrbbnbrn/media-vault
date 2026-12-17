@@ -925,6 +925,93 @@ mod tests {
         check_all_present(&s).unwrap();
     }
 
+    /// A vault with `n` items of 60 kB ("0.bin", "1.bin"…).
+    fn filled(t: &Path, n: usize) -> Session {
+        let (s, _) = session::create(t.to_str().unwrap(), "V", "long enough pw", vault_core::KdfParams::TEST_ONLY).unwrap();
+        for i in 0..n {
+            import::add_bytes(&s, None, &format!("{i}.bin"), &vec![i as u8 + 1; 60_000]).unwrap();
+        }
+        s.save().unwrap();
+        s
+    }
+
+    fn delete_for_good(s: &Session, name: &str) {
+        let id: i64 = s.db().query_row("SELECT id FROM media WHERE original_name = ?", [name], |r| r.get(0)).unwrap();
+        library::trash_items(&s.db(), &[id]).unwrap();
+        let o = library::delete_forever(&s.db(), &[id]).unwrap();
+        s.save().unwrap();
+        import::remove_objects(s, &o);
+    }
+
+    #[test]
+    fn a_missing_thumbnail_is_made_again_and_a_missing_original_is_named() {
+        let t = tempfile::tempdir().unwrap();
+        let s = filled(t.path(), 4);
+        let nothing = "12121212121212121212121212121212";
+        s.db().execute("UPDATE media SET thumb_object_id = ?1, preview_object_id = ?1 WHERE original_name = '1.bin'", [nothing]).unwrap();
+        delete_for_good(&s, "0.bin");
+        let r = reclaim_all_deleted(&s).unwrap();
+        assert!(r.reclaimed_bytes >= 60_000, "{r:?}");
+        let left: i64 = s.db().query_row("SELECT COUNT(*) FROM media WHERE thumb_object_id = ?1 OR preview_object_id = ?1", [nothing], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0, "the library forgot them, so they are made again");
+
+        // An original that isn't there: nothing is rewritten, and it says which one.
+        s.db().execute("UPDATE media SET object_id = ? WHERE original_name = '2.bin'", [nothing]).unwrap();
+        delete_for_good(&s, "3.bin");
+        let why = reclaim_all_deleted(&s).unwrap_err();
+        assert!(why.contains("2.bin"), "{why}");
+        assert_eq!(crate::strays::missing_to_trash(&s).unwrap(), 1);
+        assert!(reclaim_all_deleted(&s).unwrap().reclaimed_bytes >= 60_000);
+    }
+
+    #[test]
+    fn reclaiming_lets_an_import_go_first() {
+        let t = tempfile::tempdir().unwrap();
+        let s = filled(t.path(), 6);
+        delete_for_good(&s, "0.bin");
+        let gate = std::sync::Mutex::new(());
+        let import = AtomicBool::new(true);
+        std::thread::scope(|x| {
+            let waiting = || import.load(Ordering::SeqCst);
+            let job = x.spawn(|| reclaim_button(&s, &AtomicBool::new(false), &gate, &|| import.load(Ordering::SeqCst)));
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert!(gate.try_lock().is_ok(), "the gate is free while an import waits");
+            assert!(!job.is_finished() && waiting());
+            import.store(false, Ordering::SeqCst);
+            assert!(job.join().unwrap().unwrap().reclaimed_bytes >= 60_000);
+        });
+        assert!(gate.try_lock().is_ok());
+    }
+
+    #[test]
+    fn newer_files_survive_an_old_library_that_was_put_back() {
+        let t = tempfile::tempdir().unwrap();
+        let s = filled(t.path(), 4);
+        let root = s.vault().root().to_path_buf();
+        let old = std::fs::read(root.join("meta.db.enc")).unwrap();
+        delete_for_good(&s, "0.bin");
+        reclaim_all_deleted(&s).unwrap();
+        import::add_bytes(&s, None, "new.bin", &[99; 60_000]).unwrap();
+        s.save().unwrap();
+        s.close();
+        s.release();
+        drop(s);
+        std::fs::write(root.join("meta.db.enc"), old).unwrap();
+
+        let s = std::sync::Arc::new(session::unlock(root.to_str().unwrap(), "long enough pw").unwrap());
+        // As right after unlocking, with "Remove deleted files' bytes right away" on.
+        crate::strays::after_unlock(&s);
+        assert_eq!(reclaim_auto(&s, true).unwrap(), ReclaimReport::default(), "not by itself");
+        let found = crate::strays::look(&s).unwrap();
+        assert_eq!((found.count, found.missing), (1, 1), "new.bin has no item, 0.bin has no file");
+        crate::strays::missing_to_trash(&s).unwrap();
+        reclaim_until(&s, &AtomicBool::new(false)).unwrap();
+        assert_eq!(crate::strays::recover(&s, &AtomicBool::new(false), &mut |_, _| {}).unwrap(), (1, 0));
+        let sizes: i64 = s.db().query_row("SELECT SUM(size) FROM media WHERE deleted_at IS NULL", [], |r| r.get(0)).unwrap();
+        assert_eq!(sizes, 4 * 60_000);
+        check_all_present(&s).unwrap();
+    }
+
     #[test]
     fn delete_then_reclaim_keeps_the_rest_intact() {
         let t = tempfile::tempdir().unwrap();
