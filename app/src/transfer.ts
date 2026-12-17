@@ -146,9 +146,10 @@ export function useTransfer(): TransferState {
 }
 
 /** Whether a phone is paired and here: changes only when that changes, not with every step of a transfer. */
+export const phoneLink = (): PhoneLink => link;
 export function usePhoneLink(): PhoneLink {
   useEffect(() => listenForTransfer(), []);
-  return useSyncExternalStore(subscribe, () => link);
+  return useSyncExternalStore(subscribe, phoneLink);
 }
 
 /** The "Send to phone" menu entries' hint and tooltip. */
