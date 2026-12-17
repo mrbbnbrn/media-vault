@@ -13,7 +13,8 @@ use tauri::{AppHandle, Emitter, State};
 
 use crate::session::Session;
 use crate::{Shared, begin_task, blocking, edit_db, edit_db_derived, read_db, sess};
-use crate::{analyse, binbody, exporter, focus, import, picture, protocol, rotate, share7z, similar, sketch, throttle, thumbpages, videotool};
+use crate::transfer::playable;
+use crate::{analyse, binbody, diaglog, exporter, focus, import, picture, protocol, rotate, share7z, similar, sketch, throttle, thumbpages, videotool};
 
 #[derive(serde::Deserialize)]
 struct FileBytesArgs {
@@ -254,11 +255,21 @@ pub(crate) async fn newest_item_id(state: State<'_, Shared>) -> Result<i64, Stri
     read_db(state.inner(), |c| c.query_row("SELECT COALESCE(MAX(id), 0) FROM media", [], |r| r.get(0)).map_err(|e| e.to_string())).await
 }
 
-/// The window couldn't decode this file (e.g. an unsupported video codec),
-/// or it has no picture (music: `duration_ms` = its length, when found).
+/// What failed for this item, and why, in diagnostics.log (its number and kind of file, never its name).
+fn note_failed(c: &rusqlite::Connection, what: &'static str, id: i64, reason: Option<String>) {
+    let Some(why) = reason else { return };
+    let file: String = c
+        .query_row("SELECT kind || ' .' || ext || ', ' || (size >> 20) || ' MB' FROM media WHERE id = ?", [id], |r| r.get(0))
+        .unwrap_or_default();
+    diaglog::note_few(what, 12, &format!("no {what} for item {id} ({file}): {}", diaglog::no_names(&why).chars().take(200).collect::<String>()));
+}
+
+/// Neither the window nor the video tool could read this file, or it has no
+/// picture (music: `duration_ms` = its length, when found; no `reason`).
 #[tauri::command]
-pub(crate) async fn thumb_failed(state: State<'_, Shared>, id: i64, duration_ms: Option<i64>) -> Result<(), String> {
+pub(crate) async fn thumb_failed(state: State<'_, Shared>, id: i64, duration_ms: Option<i64>, reason: Option<String>) -> Result<(), String> {
     edit_db_derived(state.inner(), move |c| {
+        note_failed(c, "thumbnail", id, reason);
         c.execute(
             "UPDATE media SET thumb_object_id = '', duration_ms = COALESCE(?2, duration_ms) WHERE id = ?1 AND thumb_object_id IS NULL",
             rusqlite::params![id, duration_ms.filter(|ms| *ms > 0)],
@@ -267,6 +278,114 @@ pub(crate) async fn thumb_failed(state: State<'_, Shared>, id: i64, duration_ms:
         Ok(())
     })
     .await
+}
+
+/// The second try for a picture or video the window can't show: one frame
+/// decoded by the video tool. Ok(false) = no video tool here.
+#[tauri::command]
+pub(crate) async fn make_thumb_with_tool(state: State<'_, Shared>, id: i64) -> Result<bool, String> {
+    let Some(tool) = videotool::tool_path() else {
+        return Ok(false);
+    };
+    let s = sess(state.inner())?;
+    blocking(move || {
+        let f = videotool::still(&s, &tool, id)?;
+        let (_, webp) = picture::thumbnail(&f.picture)?;
+        store_thumb(&s, id, &webp, f.width, f.height, f.duration_ms, false)?;
+        Ok(true)
+    })
+    .await
+}
+
+/// SQL: not one of the phone's originals the window can't show on purpose
+/// (they have a playable copy beside them: transfer/playable.rs).
+fn not_phone_original() -> String {
+    let exts = playable::PICTURE_EXT.iter().chain(playable::VIDEO_EXT).map(|x| format!("'{x}'")).collect::<Vec<_>>().join(", ");
+    format!("lower(IFNULL(ext, '')) NOT IN ({exts})")
+}
+
+/// "Make the thumbnail again": these items' thumbnails go and are made new by
+/// the usual background work; failed preview clips are tried again too.
+/// Returns how many items that is.
+fn thumbs_again_for(s: &Session, ids: &[i64]) -> Result<usize, String> {
+    let e = |x: rusqlite::Error| x.to_string();
+    let mut old: Vec<String> = Vec::new();
+    let mut n = 0;
+    {
+        let db = s.db();
+        let tx = db.unchecked_transaction().map_err(e)?;
+        {
+            let mut one = tx
+                .prepare(&format!(
+                    "SELECT object_id, thumb_object_id FROM media WHERE id = ? AND deleted_at IS NULL AND kind IN ('image', 'gif', 'video', 'text', 'pdf') AND {}",
+                    not_phone_original()
+                ))
+                .map_err(e)?;
+            // Free copies share the stored file, so they share the thumbnail too.
+            let mut clear = tx
+                .prepare(
+                    "UPDATE media SET thumb_object_id = NULL, sketch = NULL, preview_object_id = NULLIF(preview_object_id, ''), \
+                     tiny_object_id = NULLIF(tiny_object_id, '') WHERE object_id = ?",
+                )
+                .map_err(e)?;
+            for id in ids {
+                let row: Option<(String, Option<String>)> = one.query_row([id], |r| Ok((r.get(0)?, r.get(1)?))).ok();
+                let Some((object, thumb)) = row else { continue };
+                clear.execute([object]).map_err(e)?;
+                old.extend(thumb.filter(|t| !t.is_empty()));
+                n += 1;
+            }
+        }
+        tx.commit().map_err(e)?;
+    }
+    if n > 0 {
+        s.mark_dirty_bg();
+        for t in old {
+            retire_thumbnail(s, Some(t));
+        }
+    }
+    Ok(n)
+}
+
+#[tauri::command]
+pub(crate) async fn thumbs_again(state: State<'_, Shared>, ids: Vec<i64>) -> Result<usize, String> {
+    let s = sess(state.inner())?;
+    blocking(move || {
+        let n = thumbs_again_for(&s, &ids)?;
+        // (Pictures the app couldn't read itself are tried there again as well.)
+        analyse::try_again(&ids);
+        Ok(n)
+    })
+    .await
+}
+
+const RETRY_KEY: &str = "thumbs:retry-2026-12";
+
+/// Once per library: pictures and videos whose thumbnail or preview clips
+/// failed get another chance. Until December 2026 a failure was for ever,
+/// also one for a passing reason (a long wait, a crash), and the video tool
+/// wasn't tried. Returns how many items that was, None when it was done before.
+pub(crate) fn retry_failed_once(s: &Session) -> Result<Option<usize>, String> {
+    let e = |x: rusqlite::Error| x.to_string();
+    let db = s.db();
+    if db.query_row("SELECT 1 FROM settings WHERE key = ?", [RETRY_KEY], |_| Ok(())).is_ok() {
+        return Ok(None);
+    }
+    let n = db
+        .execute(
+            &format!(
+                "UPDATE media SET thumb_object_id = NULLIF(thumb_object_id, ''), preview_object_id = NULLIF(preview_object_id, ''), \
+                 tiny_object_id = NULLIF(tiny_object_id, '') WHERE kind IN ('image', 'gif', 'video') \
+                 AND (thumb_object_id = '' OR preview_object_id = '' OR tiny_object_id = '') AND {}",
+                not_phone_original()
+            ),
+            [],
+        )
+        .map_err(e)?;
+    db.execute("INSERT OR REPLACE INTO settings(key, value) VALUES (?, '1')", [RETRY_KEY]).map_err(e)?;
+    drop(db);
+    s.mark_dirty_bg();
+    Ok(Some(n))
 }
 
 // ---- preview clips (made by the window, or by the video tool) -----------------------------
@@ -369,8 +488,9 @@ pub(crate) async fn save_preview(state: State<'_, Shared>, request: tauri::ipc::
 }
 
 #[tauri::command]
-pub(crate) async fn preview_failed(state: State<'_, Shared>, id: i64) -> Result<(), String> {
+pub(crate) async fn preview_failed(state: State<'_, Shared>, id: i64, reason: Option<String>) -> Result<(), String> {
     edit_db_derived(state.inner(), move |c| {
+        note_failed(c, "preview clip", id, reason);
         c.execute("UPDATE media SET preview_object_id = '' WHERE id = ? AND preview_object_id IS NULL", [id])
             .map_err(|e| e.to_string())?;
         Ok(())
@@ -401,19 +521,32 @@ pub(crate) async fn tiny_failed(state: State<'_, Shared>, id: i64) -> Result<(),
     .await
 }
 
-/// Make the tiny clip with the video tool (when it is installed): pieces of
-/// `piece` seconds starting at `starts`. Ok(false) = no video tool here (the
-/// window makes it instead). Nothing touches the disk (videotool.rs).
+/// Which of the two were made and stored.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MadePreviews {
+    strip: bool,
+    tiny: bool,
+}
+
+/// Make a video's frame strip and / or tiny clip with the video tool (when it
+/// is installed), in one go: see videotool::PreviewPlan. None = no video tool
+/// here (the window makes them instead). Nothing touches the disk (videotool.rs).
 #[tauri::command]
-pub(crate) async fn make_tiny_with_tool(state: State<'_, Shared>, id: i64, starts: Vec<f64>, piece: f64) -> Result<bool, String> {
+pub(crate) async fn make_previews_with_tool(state: State<'_, Shared>, id: i64, plan: videotool::PreviewPlan) -> Result<Option<MadePreviews>, String> {
     let Some(tool) = videotool::tool_path() else {
-        return Ok(false);
+        return Ok(None);
     };
     let s = sess(state.inner())?;
     blocking(move || {
-        let bytes = videotool::make_tiny(&s, &tool, id, &starts, piece)?;
-        store_preview_object(&s, id, "tiny_object_id", &bytes)?;
-        Ok(true)
+        let made = videotool::make_previews(&s, &tool, id, &plan)?;
+        if let Some(strip) = &made.strip {
+            store_preview_object(&s, id, "preview_object_id", picture::strip_as_webp(strip).as_ref().unwrap_or(strip))?;
+        }
+        if let Some(tiny) = &made.tiny {
+            store_preview_object(&s, id, "tiny_object_id", tiny)?;
+        }
+        Ok(Some(MadePreviews { strip: made.strip.is_some(), tiny: made.tiny.is_some() }))
     })
     .await
 }
@@ -643,14 +776,11 @@ pub(crate) async fn rotate_replace(state: State<'_, Shared>, request: tauri::ipc
     .await
 }
 
-/// A video: only its rotation changes (needs the video tool).
+/// A video: only its rotation changes, inside the file (unusual files need the video tool).
 #[tauri::command]
 pub(crate) async fn rotate_video(state: State<'_, Shared>, item: i64, quarter: u8) -> Result<rotate::Turned, String> {
-    let tool = videotool::tool_path().ok_or(
-        "Saving a video's rotation needs the video tool, which isn't installed. It comes with the full Media Vault package (tools\\ffmpeg.exe next to the app).",
-    )?;
     let s = sess(state.inner())?;
-    blocking(move || videotool::rotate_video(&s, &tool, item, quarter)).await
+    blocking(move || videotool::rotate_video(&s, videotool::tool_path().as_deref(), item, quarter)).await
 }
 
 /// Ctrl+Z: the file from before the rotation comes back.
@@ -738,6 +868,67 @@ mod store_tests {
         s.save().unwrap();
         assert!(!stored(&first));
         assert!(stored(&thumb_of(&s, id)));
+    }
+
+    /// What is stored for an item: (thumbnail, preview strip, tiny clip).
+    fn made(s: &Session, id: i64) -> (Option<String>, Option<String>, Option<String>) {
+        s.db().query_row("SELECT thumb_object_id, preview_object_id, tiny_object_id FROM media WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap()
+    }
+
+    #[test]
+    fn a_thumbnail_is_made_again_when_asked() {
+        let t = tempfile::tempdir().unwrap();
+        let s = vault(t.path());
+        let id = import::add_bytes(&s, None, "a.mp4", b"a video, let's say").unwrap();
+        let copy = crate::organize::free_copy(&s.db(), &[id], None).unwrap()[0];
+        let phone = import::add_bytes(&s, None, "b.mov", b"a phone's original").unwrap();
+        store_thumb(&s, id, b"a black frame", None, None, None, false).unwrap();
+        store_preview_object(&s, id, "preview_object_id", b"a good strip").unwrap();
+        let old = thumb_of(&s, id);
+        let strip = made(&s, id).1;
+        s.db().execute("UPDATE media SET kind = 'video', tiny_object_id = '' WHERE id IN (?, ?)", [id, copy]).unwrap();
+        s.db().execute("UPDATE media SET kind = 'video', thumb_object_id = '' WHERE id = ?", [phone]).unwrap();
+        s.save().unwrap();
+
+        assert_eq!(thumbs_again_for(&s, &[id, phone, 999]).unwrap(), 1);
+        // The copy shares it; what was made well stays, what had failed is tried again.
+        assert_eq!(made(&s, id), (None, strip.clone(), None));
+        assert_eq!(made(&s, copy), (None, strip, None));
+        assert_eq!(made(&s, phone).0.as_deref(), Some(""), "the phone's original keeps its own tile");
+        // The old picture goes with the save, not before.
+        let stored = |o: &ObjectId| s.vault().list_objects(ObjectKind::Thumbnail).unwrap().contains(o);
+        assert!(stored(&old));
+        s.save().unwrap();
+        assert!(!stored(&old));
+    }
+
+    #[test]
+    fn old_failures_get_one_more_chance() {
+        let t = tempfile::tempdir().unwrap();
+        let s = vault(t.path());
+        let add = |name: &str, kind: &str, thumb: &str, strip: &str| {
+            let id = import::add_bytes(&s, None, name, name.as_bytes()).unwrap();
+            s.db()
+                .execute("UPDATE media SET kind = ?1, thumb_object_id = ?2, preview_object_id = ?3, tiny_object_id = ?3 WHERE id = ?4", rusqlite::params![kind, thumb, strip, id])
+                .unwrap();
+            id
+        };
+        let failed = add("a.mp4", "video", "", "");
+        let half = add("b.mp4", "video", "aa", "");
+        let fine = add("c.jpg", "image", "bb", "cc");
+        let phone = add("d.MOV", "video", "", "");
+        let song = add("e.mp3", "audio", "", "");
+        assert_eq!(retry_failed_once(&s).unwrap(), Some(2));
+        let some = |x: &str| Some(x.to_string());
+        assert_eq!(made(&s, failed), (None, None, None));
+        assert_eq!(made(&s, half), (some("aa"), None, None));
+        assert_eq!(made(&s, fine), (some("bb"), some("cc"), some("cc")));
+        assert_eq!(made(&s, phone).0, some(""));
+        assert_eq!(made(&s, song).0, some(""), "music never has one");
+        // Once: what fails from now on stays so.
+        s.db().execute("UPDATE media SET thumb_object_id = '' WHERE id = ?", [failed]).unwrap();
+        assert_eq!(retry_failed_once(&s).unwrap(), None);
+        assert_eq!(made(&s, failed).0, some(""));
     }
 
     #[test]

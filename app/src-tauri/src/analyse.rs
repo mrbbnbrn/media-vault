@@ -252,6 +252,17 @@ fn not_here(id: i64) {
     }
 }
 
+/// These are tried here again (their thumbnails are wanted new).
+pub(crate) fn try_again(ids: &[i64]) {
+    let mut g = NOT_HERE.lock().unwrap_or_else(|x| x.into_inner());
+    let before = g.len();
+    g.retain(|id| !ids.contains(id));
+    if g.len() != before {
+        drop(g);
+        *HERE_SQL.lock().unwrap_or_else(|x| x.into_inner()) = None;
+    }
+}
+
 /// Everything for one item.
 fn work(s: &Session, t: &Task, caps: Caps, emit: &dyn Fn(i64)) -> ItemReport {
     let start = Instant::now();

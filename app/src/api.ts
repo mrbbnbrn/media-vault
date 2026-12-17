@@ -205,8 +205,12 @@ export const api = {
   /** Older JPEG thumbnails to make again as WebP; `next` = looked at everything up to this id. */
   thumbsToWebp: (after: number, upto: number, limit: number) => call<{ tasks: { id: number; kind: Kind }[]; next: number }>('thumbs_to_webp', { after, upto, limit }),
   countToSharpen: (after: number, upto: number) => call<number>('count_to_sharpen', { after, upto }),
-  /** No thumbnail (couldn't be made, or music: `durationMs` = its length when found). */
-  thumbFailed: (id: number, durationMs: number | null = null) => call<void>('thumb_failed', { id, durationMs }),
+  /** No thumbnail (couldn't be made: `reason`, for the log; or music: `durationMs` = its length when found). */
+  thumbFailed: (id: number, durationMs: number | null = null, reason: string | null = null) => call<void>('thumb_failed', { id, durationMs, reason }),
+  /** Make the thumbnail with the video tool (for files the window can't read); false = no video tool installed. */
+  makeThumbWithTool: (id: number) => call<boolean>('make_thumb_with_tool', { id }),
+  /** "Make the thumbnail again": these go and the background work makes them new. Returns how many that is. */
+  thumbsAgain: (ids: number[]) => call<number>('thumbs_again', { ids }),
   /** The playable copy (JPEG / MP4) of an original received from the phone; null: none (any more). */
   playableCopy: (id: number) => call<number | null>('playable_copy', { id }),
 
@@ -241,12 +245,12 @@ export const api = {
   previewsNeeded: (limit: number, prefer: number[]) =>
     call<{ id: number; durationMs: number | null; needStrip: boolean; needTiny: boolean }[]>('previews_needed', { limit, prefer }),
   savePreview: (id: number, data: Bytes) => callRaw<void>('save_preview', { id }, data),
-  previewFailed: (id: number) => call<void>('preview_failed', { id }),
+  previewFailed: (id: number, reason: string | null = null) => call<void>('preview_failed', { id, reason }),
   /** A tiny preview video made by the window (WebM or MP4 bytes). */
   saveTiny: (id: number, data: Bytes) => callRaw<void>('save_tiny', { id }, data),
   tinyFailed: (id: number) => call<void>('tiny_failed', { id }),
-  /** Make the tiny clip with the video tool; false = no video tool installed. */
-  makeTinyWithTool: (id: number, starts: number[], piece: number) => call<boolean>('make_tiny_with_tool', { id, starts, piece }),
+  /** Make the strip and / or the tiny clip with the video tool, in one go; null = no video tool installed. */
+  makePreviewsWithTool: (id: number, plan: PreviewPlan) => call<{ strip: boolean; tiny: boolean } | null>('make_previews_with_tool', { id, plan }),
 
   // outside-vault player
   scanLocal: (paths: string[]) => call<LocalSet>('scan_local', { paths }),
@@ -463,6 +467,19 @@ export const api = {
   rotateUndo: (turned: Turned) => call<void>('rotate_undo', { turned }),
 };
 
+/** What the video tool makes of a video for the grid (previews.ts previewPlan). */
+export interface PreviewPlan {
+  /** Where each piece starts (seconds). */
+  starts: number[];
+  /** The tiny clip: this much of each piece (seconds). */
+  piece: number;
+  /** The frame strip: `per` frames from each piece, one every `step` seconds. */
+  step: number;
+  per: number;
+  strip: boolean;
+  tiny: boolean;
+}
+
 /** What "Save rotation" changed (handed back to undo it). */
 export interface Turned {
   item: number;
@@ -471,6 +488,8 @@ export interface Turned {
   copies: number;
   /** Nothing was re-encoded. */
   lossless: boolean;
+  /** The old file, as an item in the trash (when encoding it again lost something). */
+  kept?: number | null;
   oldObject: string;
   newObject: string;
   oldThumb: string | null;
@@ -488,8 +507,6 @@ async function rotateReplace(request: { itemId: number; quarter: number; lossles
   try {
     return await invoke<Turned>('rotate_replace', upscaleBody(request as unknown as UpscaleRequest, file));
   } catch (e) {
-  /** The old file, as an item in the trash (when encoding it again lost something). */
-  kept?: number | null;
     throw new Error(typeof e === 'string' ? e : String(e));
   }
 }

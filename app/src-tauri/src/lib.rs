@@ -58,6 +58,7 @@ mod growth;
 mod import;
 mod integrity;
 mod library;
+mod mp4box; // exact changes to MP4 files: a rotation in place, the index of one written to a pipe
 mod foldertrash; // deleting folders but keeping their favourites and free copies
 mod meta;
 mod protocol;
@@ -252,6 +253,12 @@ fn start_background(inner: Shared, s: Arc<Session>) {
                 import::remove_objects(&s2, &o);
                 cmd_library::reclaim_soon(inner.clone(), s2.clone());
             }
+        }
+        // Thumbnails and preview clips that failed in older builds: one more try, once per library.
+        match cmd_media::retry_failed_once(&s2) {
+            Ok(Some(n)) if n > 0 => diaglog::note(&format!("{n} items whose thumbnail or preview clip had failed are tried again")),
+            Err(x) => diaglog::note(&format!("failed thumbnails couldn't be queued again: {x}")),
+            _ => {}
         }
         // Files kept for undoing rotations last time (the undo list is new now).
         let _ = rotate::clean_retired(&s2);
@@ -701,12 +708,14 @@ pub fn run() {
             cmd_media::newest_item_id,
             cmd_media::save_thumb,
             cmd_media::thumb_failed,
+            cmd_media::make_thumb_with_tool,
+            cmd_media::thumbs_again,
             cmd_media::previews_needed,
             cmd_media::save_preview,
             cmd_media::preview_failed,
             cmd_media::save_tiny,
             cmd_media::tiny_failed,
-            cmd_media::make_tiny_with_tool,
+            cmd_media::make_previews_with_tool,
             cmd_vault::cache_info,
             cmd_misc::ui_get,
             transfer::playable::playable_copy,

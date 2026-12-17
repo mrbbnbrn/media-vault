@@ -5,28 +5,36 @@
 //! tiny web server inside the app (127.0.0.1 only, a random port and a
 //! random secret path, with Range support so MP4s with their index at the
 //! end work) and writes its result to stdout, which is read into memory and
-//! stored encrypted. Small text (a filter script) goes through stdin.
+//! stored encrypted. Small text (a filter script) goes through stdin. A run
+//! with two results (a preview clip and its frame strip) sends the second
+//! one back to the same little server.
+//!
+//! H.264 is encoded by the graphics card (NVENC) when a one-frame test of it
+//! works, else by the processor. MP4s come out of the pipe in many pieces;
+//! they get an index before they are stored (mp4box.rs), so they open at once.
 //!
 //! The tool is `tools/ffmpeg(.exe)` next to the app, or the file named by
 //! the MV_FFMPEG environment variable.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use vault_core::{ObjectId, ObjectKind};
 use zeroize::Zeroizing;
 
+use crate::diaglog;
 use crate::import;
 use crate::library;
+use crate::mp4box;
 use crate::session::Session;
 
 /// Most pictures one animation can be made from.
@@ -90,10 +98,29 @@ pub struct Tool {
     encoders: Vec<String>,
     /// ffmpeg 7 and newer read option values from files with "-/option".
     new_options: bool,
+    /// Whether the graphics card encodes H.264 here (tried once, with one frame).
+    card: OnceLock<bool>,
 }
 
+/// The tools asked so far, by path, with their file's size and date (a new file is asked again).
+type Known = BTreeMap<PathBuf, (Option<(u64, SystemTime)>, Arc<Tool>)>;
+static KNOWN: Mutex<Known> = Mutex::new(BTreeMap::new());
+
 impl Tool {
-    pub fn probe(path: &Path) -> Result<Tool, String> {
+    /// What the tool at `path` is and can do. Asked once (it takes two starts of it).
+    pub fn probe(path: &Path) -> Result<Arc<Tool>, String> {
+        let stamp = std::fs::metadata(path).ok().and_then(|m| Some((m.len(), m.modified().ok()?)));
+        if let Some((known, tool)) = KNOWN.lock().unwrap_or_else(|e| e.into_inner()).get(path)
+            && *known == stamp
+        {
+            return Ok(tool.clone());
+        }
+        let tool = Arc::new(Tool::ask(path)?);
+        KNOWN.lock().unwrap_or_else(|e| e.into_inner()).insert(path.to_path_buf(), (stamp, tool.clone()));
+        Ok(tool)
+    }
+
+    fn ask(path: &Path) -> Result<Tool, String> {
         let out = |args: &[&str]| -> Result<String, String> {
             let o = command(path)
                 .args(args)
@@ -120,7 +147,26 @@ impl Tool {
                 (flags.len() == 6 && flags != "------" && name != "=").then(|| name.to_string())
             })
             .collect();
-        Ok(Tool { path: path.to_path_buf(), new_options: version_is_7_or_newer(&version), version, encoders })
+        Ok(Tool { path: path.to_path_buf(), new_options: version_is_7_or_newer(&version), version, encoders, card: OnceLock::new() })
+    }
+
+    /// The graphics card encodes H.264: the tool has NVENC and one black frame came out of it.
+    fn card(&self) -> bool {
+        *self.card.get_or_init(|| {
+            if !self.has("h264_nvenc") {
+                return false;
+            }
+            let mut a: Vec<String> = ["-f", "lavfi", "-i", "color=c=black:s=320x240:r=25", "-frames:v", "1"].map(String::from).to_vec();
+            a.extend(h264_args(self, true, 20, 1_000_000));
+            a.extend(["-pix_fmt", "yuv420p", "-f", "h264", "pipe:1"].map(String::from));
+            let start = Instant::now();
+            let r = run(self, Run::small("graphics card test"), &a, None, &|| start.elapsed() > Duration::from_secs(20), &mut |_| {});
+            diaglog::note(&match &r {
+                Ok(_) => "video tool: the graphics card encodes H.264".to_string(),
+                Err(e) => format!("video tool: the processor encodes H.264, the graphics card can't: {}", diaglog::no_names(e)),
+            });
+            r.is_ok()
+        })
     }
 
     fn has(&self, encoder: &str) -> bool {
@@ -146,6 +192,30 @@ pub enum Source {
     /// Bytes already in memory (tests).
     #[cfg(test)]
     Bytes(Arc<Zeroizing<Vec<u8>>>),
+    /// The other way round: ffmpeg sends a second result here.
+    Sink(Arc<Sink>),
+}
+
+/// Takes one result sent to the server (at most [`SINK_MAX`] bytes).
+#[derive(Default)]
+pub struct Sink {
+    got: Mutex<Option<Zeroizing<Vec<u8>>>>,
+    done: Condvar,
+}
+
+const SINK_MAX: usize = 64 << 20;
+
+impl Sink {
+    fn put(&self, bytes: Zeroizing<Vec<u8>>) {
+        *self.got.lock().unwrap_or_else(|e| e.into_inner()) = Some(bytes);
+        self.done.notify_all();
+    }
+
+    /// What was sent; waits a moment for the last of it.
+    fn take(&self, wait: Duration) -> Option<Zeroizing<Vec<u8>>> {
+        let g = self.got.lock().unwrap_or_else(|e| e.into_inner());
+        self.done.wait_timeout_while(g, wait, |g| g.is_none()).unwrap_or_else(|e| e.into_inner()).0.take()
+    }
 }
 
 /// Serves items to ffmpeg on 127.0.0.1 under a random secret path. Stops
@@ -160,6 +230,12 @@ pub struct Server {
 
 impl Server {
     pub fn start() -> io::Result<Server> {
+        Server::with_patience(Some(Duration::from_secs(60)))
+    }
+
+    /// `patience`: how long ffmpeg may leave what it is sent unread before the connection
+    /// is closed (None: for ever). Closing it looks to ffmpeg like the end of the video.
+    fn with_patience(patience: Option<Duration>) -> io::Result<Server> {
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         let addr = listener.local_addr()?;
         let secret = hex::encode(vault_core::crypto::random_bytes::<16>());
@@ -174,7 +250,7 @@ impl Server {
                 let Ok(conn) = conn else { continue };
                 let (f3, sec3) = (f2.clone(), sec2.clone());
                 std::thread::spawn(move || {
-                    let _ = handle(conn, &sec3, &f3);
+                    let _ = handle(conn, &sec3, &f3, patience);
                 });
             }
         });
@@ -200,9 +276,9 @@ impl Drop for Server {
     }
 }
 
-fn handle(conn: TcpStream, secret: &str, files: &Mutex<HashMap<String, Source>>) -> io::Result<()> {
+fn handle(conn: TcpStream, secret: &str, files: &Mutex<HashMap<String, Source>>, patience: Option<Duration>) -> io::Result<()> {
     conn.set_read_timeout(Some(Duration::from_secs(20)))?;
-    conn.set_write_timeout(Some(Duration::from_secs(60)))?;
+    conn.set_write_timeout(patience)?;
     let mut rd = BufReader::new(conn.try_clone()?);
     let mut w = conn;
     let mut first = String::new();
@@ -231,7 +307,8 @@ fn handle(conn: TcpStream, secret: &str, files: &Mutex<HashMap<String, Source>>)
     let mut parts = first.split_whitespace();
     let method = parts.next().unwrap_or("");
     let path = parts.next().unwrap_or("");
-    if method != "GET" && method != "HEAD" {
+    let sends = matches!(method, "POST" | "PUT");
+    if !sends && method != "GET" && method != "HEAD" {
         return reply(&mut w, "405 Method Not Allowed", &[]);
     }
     let src = path
@@ -242,8 +319,22 @@ fn handle(conn: TcpStream, secret: &str, files: &Mutex<HashMap<String, Source>>)
     let Some(src) = src else {
         return reply(&mut w, "404 Not Found", &[]);
     };
+    if let Source::Sink(sink) = &src
+        && sends
+    {
+        // A result made from everything that went in: ready when the whole run is (no time limit here;
+        // ffmpeg ending closes the connection).
+        w.set_read_timeout(None)?;
+        let bytes = read_chunked(&mut rd)?;
+        sink.put(bytes);
+        return reply(&mut w, "200 OK", &[]);
+    }
+    if sends || matches!(src, Source::Sink(_)) {
+        return reply(&mut w, "405 Method Not Allowed", &[]);
+    }
     let head_only = method == "HEAD";
     match src {
+        Source::Sink(_) => Ok(()), // (answered above)
         Source::Object(s, oid) => {
             if s.is_closed() {
                 return reply(&mut w, "403 Forbidden", &[]);
@@ -270,6 +361,31 @@ fn reply(w: &mut TcpStream, status: &str, extra: &[String]) -> io::Result<()> {
     }
     h.push_str("\r\n");
     w.write_all(h.as_bytes())
+}
+
+/// A request body in HTTP chunks (how ffmpeg sends a result whose size it doesn't know yet), whole or not at all.
+fn read_chunked(r: &mut impl BufRead) -> io::Result<Zeroizing<Vec<u8>>> {
+    let bad = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what.to_string());
+    let mut out = Zeroizing::new(Vec::new());
+    loop {
+        let mut line = String::new();
+        r.read_line(&mut line)?;
+        let size = usize::from_str_radix(line.trim().split(';').next().unwrap_or(""), 16).map_err(|_| bad("not a chunk"))?;
+        if size == 0 {
+            return Ok(out);
+        }
+        if size > SINK_MAX - out.len() {
+            return Err(bad("too big"));
+        }
+        let at = out.len();
+        out.resize(at + size, 0);
+        r.read_exact(&mut out[at..])?;
+        let mut end = [0u8; 2];
+        r.read_exact(&mut end)?;
+        if end != *b"\r\n" {
+            return Err(bad("not a chunk's end"));
+        }
+    }
 }
 
 /// "bytes=a-b", "bytes=a-" or "bytes=-n" → inclusive (start, end).
@@ -331,16 +447,91 @@ fn send<R: Read + Seek>(w: &mut TcpStream, mut r: R, len: u64, range: Option<&st
 
 // ---- running ffmpeg -------------------------------------------------------------------
 
+/// What a run is for: its name in diagnostics.log, and whether it is a small
+/// background job (previews, thumbnails): those run at a lower priority, are
+/// given up sooner when ffmpeg gets stuck on a broken file, and are only in
+/// the log when they failed or took long.
+#[derive(Clone, Copy)]
+struct Run {
+    what: &'static str,
+    small: bool,
+}
+
+impl Run {
+    const fn big(what: &'static str) -> Run {
+        Run { what, small: false }
+    }
+    const fn small(what: &'static str) -> Run {
+        Run { what, small: true }
+    }
+    /// No new output for this long: stuck. (The big ones can be stopped by hand, and some
+    /// read a whole film before anything comes out.)
+    fn stall(self) -> Duration {
+        if self.small { Duration::from_secs(180) } else { Duration::MAX }
+    }
+}
+
 /// Run ffmpeg with `args`; its output (stdout) comes back in memory.
 /// `on_time` gets the seconds of output made so far.
 fn run(
     tool: &Tool,
+    job: Run,
     args: &[String],
     stdin: Option<Vec<u8>>,
     stop: &dyn Fn() -> bool,
     on_time: &mut dyn FnMut(f64),
 ) -> Result<Zeroizing<Vec<u8>>, String> {
-    let mut child = command(&tool.path)
+    let start = Instant::now();
+    let r = run_quietly(tool, job, args, stdin, stop, on_time);
+    let secs = start.elapsed().as_secs_f64();
+    let (what, card) = (job.what, if args.iter().any(|a| a == "h264_nvenc") { " on the graphics card" } else { "" });
+    match &r {
+        Err(e) if e == STOPPED => {}
+        Ok(o) if !job.small || secs > 30.0 => diaglog::note(&format!("video tool: {what}{card} took {secs:.1} s, {} KB", o.len() >> 10)),
+        Ok(_) => {}
+        Err(e) => diaglog::note_few("video tool", 12, &format!("video tool: {what}{card} failed after {secs:.1} s: {}", diaglog::no_names(e))),
+    }
+    r
+}
+
+/// A run that encodes H.264: by the graphics card when it can, and by the
+/// processor when that fails (too small or too big a picture, no free encoder,
+/// an old driver). `args` makes the arguments for either.
+fn run_h264(
+    tool: &Tool,
+    job: Run,
+    args: &dyn Fn(bool) -> Vec<String>,
+    stdin: Option<Vec<u8>>,
+    stop: &dyn Fn() -> bool,
+    on_time: &mut dyn FnMut(f64),
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    if tool.card() {
+        match run(tool, job, &args(true), stdin.clone(), stop, on_time) {
+            Err(e) if e != STOPPED => {}
+            done => return done,
+        }
+    }
+    run(tool, job, &args(false), stdin, stop, on_time)
+}
+
+fn run_quietly(
+    tool: &Tool,
+    job: Run,
+    args: &[String],
+    stdin: Option<Vec<u8>>,
+    stop: &dyn Fn() -> bool,
+    on_time: &mut dyn FnMut(f64),
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    let mut cmd = command(&tool.path);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        if job.small {
+            // CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS
+            cmd.creation_flags(0x0800_0000 | 0x0000_4000);
+        }
+    }
+    let mut child = cmd
         .args(["-hide_banner", "-nostdin", "-loglevel", "error", "-progress", "pipe:2", "-nostats"])
         .args(args)
         .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
@@ -358,6 +549,8 @@ fn run(
     let too_big = Arc::new(AtomicBool::new(false));
     let mut out_pipe = child.stdout.take().ok_or("no output")?;
     let tb = too_big.clone();
+    let made = Arc::new(AtomicU64::new(0));
+    let m2 = made.clone();
     let reader = std::thread::spawn(move || {
         let mut out = Zeroizing::new(Vec::new());
         let mut buf = vec![0u8; 256 * 1024];
@@ -370,6 +563,7 @@ fn run(
                         break;
                     }
                     out.extend_from_slice(&buf[..n]);
+                    m2.fetch_add(n as u64, Ordering::Relaxed);
                 }
             }
         }
@@ -405,10 +599,17 @@ fn run(
     });
 
     let mut stopped = false;
+    let mut stuck = false;
+    let mut last = ((0, 0), Instant::now());
     let status = loop {
-        if stop() || too_big.load(Ordering::SeqCst) {
+        let now = (made.load(Ordering::Relaxed), time_us.load(Ordering::Relaxed));
+        if now != last.0 {
+            last = (now, Instant::now());
+        }
+        stuck = stuck || last.1.elapsed() > job.stall();
+        if stop() || stuck || too_big.load(Ordering::SeqCst) {
             let _ = child.kill();
-            stopped = true;
+            stopped = !stuck;
         }
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
@@ -425,6 +626,9 @@ fn run(
     let errors = messages.join().unwrap_or_default();
     if too_big.load(Ordering::SeqCst) {
         return Err("the result would be too big (over 4 GB)".into());
+    }
+    if stuck {
+        return Err("the video tool got stuck on it".into());
     }
     if stopped {
         return Err(STOPPED.into());
@@ -449,15 +653,40 @@ fn run(
 
 const STOPPED: &str = "stopped";
 
-/// Size of the first video stream, from ffmpeg's description of the input.
-fn probe_size(tool: &Tool, url: &str) -> Option<(u32, u32)> {
-    let o = command(&tool.path)
+/// ffmpeg's description of an input (its streams, size, length, rotation); empty when there is none.
+fn describe(tool: &Tool, url: &str) -> String {
+    let child = command(&tool.path)
         .args(["-hide_banner", "-nostdin", "-i", url])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&o.stderr);
+        .stderr(Stdio::piped())
+        .spawn();
+    let Ok(mut child) = child else { return String::new() };
+    let pipe = child.stderr.take();
+    let text = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        if let Some(p) = pipe {
+            let _ = p.take(1 << 20).read_to_end(&mut out);
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    });
+    // A broken file can keep it busy for ever.
+    let start = Instant::now();
+    while matches!(child.try_wait(), Ok(None)) {
+        if start.elapsed() > Duration::from_secs(60) {
+            let _ = child.kill();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    text.join().unwrap_or_default()
+}
+
+/// Size of the first video stream, from ffmpeg's description of the input.
+fn probe_size(tool: &Tool, url: &str) -> Option<(u32, u32)> {
+    size_in(&describe(tool, url))
+}
+
+fn size_in(text: &str) -> Option<(u32, u32)> {
     let line = text.lines().find(|l| l.contains("Stream #") && l.contains("Video:"))?;
     line.split([',', ' ', '[', ']', '(', ')']).find_map(|tok| {
         let (w, h) = tok.split_once('x')?;
@@ -673,11 +902,19 @@ fn even_scale() -> &'static str {
     "scale=trunc(iw/2)*2:trunc(ih/2)*2"
 }
 
-/// H.264 settings for the encoders this ffmpeg has (best first). `crf` is for
-/// libx264; the others get a bitrate for about the same look.
-fn h264_args(tool: &Tool, crf: u32, bitrate: u64) -> Vec<String> {
+/// H.264 settings: for the graphics card (`card`, see [`run_h264`]), else for the
+/// encoders this ffmpeg has (best first). `crf` is for libx264, and the card's
+/// constant quality is one step from it; the others get a bitrate for about the same look.
+fn h264_args(tool: &Tool, card: bool, crf: u32, bitrate: u64) -> Vec<String> {
     let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-    if tool.has("libx264") {
+    if card {
+        let mut a = s(&["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-b:v", "0", "-cq"]);
+        a.push((crf + 1).to_string());
+        // No B-frames (their delay can't be written to a pipe, see `cut_args`), and a
+        // keyframe every two seconds or so: its own default is one every 250 frames.
+        a.extend(s(&["-bf", "0", "-g", "60"]));
+        a
+    } else if tool.has("libx264") {
         let mut a = s(&["-c:v", "libx264", "-preset", "medium", "-crf"]);
         a.push(crf.to_string());
         a.extend(s(&["-profile:v", "high"]));
@@ -703,7 +940,7 @@ fn bitrate_for(w: Option<i64>, h: Option<i64>, fps: f64, bits_per_pixel: f64) ->
 
 const FRAG_MP4: &str = "frag_keyframe+empty_moov+default_base_moof";
 
-fn convert_args(tool: &Tool, row: &Row, target: Target, url: &str) -> Result<Vec<String>, String> {
+fn convert_args(tool: &Tool, row: &Row, target: Target, url: &str, card: bool) -> Result<Vec<String>, String> {
     if !targets_for(&row.kind).contains(&target) {
         return Err(match row.kind.as_str() {
             "image" => format!("a picture can't become {}", target.label()),
@@ -725,7 +962,7 @@ fn convert_args(tool: &Tool, row: &Row, target: Target, url: &str) -> Result<Vec
         Target::Mp4 => {
             push(&mut a, &["-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn"]);
             push(&mut a, &["-vf", &format!("{},format=yuv420p", even_scale())]);
-            a.extend(h264_args(tool, 20, bitrate_for(row.width, row.height, 30.0, 0.12)));
+            a.extend(h264_args(tool, card, 20, bitrate_for(row.width, row.height, 30.0, 0.12)));
             push(&mut a, &["-c:a", "aac", "-b:a", "160k", "-movflags", FRAG_MP4, "-f", "mp4", "pipe:1"]);
         }
         Target::Webm => {
@@ -823,14 +1060,21 @@ pub fn run_convert(
         progress(&ToolProgress { task: "convert", done: i, total, name: row.name.clone(), fraction: i as f64 / total.max(1) as f64 });
         let res = (|| -> Result<i64, String> {
             let url = serve_row(&server, s, &row, i)?;
-            let args = convert_args(&tool, &row, req.target, &url)?;
+            let args = convert_args(&tool, &row, req.target, &url, false)?;
             let dur = row.duration_ms.filter(|d| *d > 0).map(|d| d as f64 / 1000.0);
-            let out = run(&tool, &args, None, &stop, &mut |t| {
+            let mut on_time = |t: f64| {
                 if let Some(d) = dur {
                     let f = (t / d).clamp(0.0, 1.0);
                     progress(&ToolProgress { task: "convert", done: i, total, name: row.name.clone(), fraction: (i as f64 + f) / total.max(1) as f64 });
                 }
-            })?;
+            };
+            let job = Run::big("converting");
+            let out = if req.target == Target::Mp4 {
+                let with = |card: bool| if card { convert_args(&tool, &row, req.target, &url, true).unwrap_or_else(|_| args.clone()) } else { args.clone() };
+                mp4box::add_index(run_h264(&tool, job, &with, None, &stop, &mut on_time)?)
+            } else {
+                run(&tool, job, &args, None, &stop, &mut on_time)?
+            };
             let name = new_name(&row.name, req.target.ext());
             let duration = (!req.target.is_picture()).then_some(row.duration_ms).flatten();
             let new_id = save_result(s, row.folder, &name, &out, Some(row.id), None, duration)?;
@@ -1036,10 +1280,8 @@ pub fn run_animation(
     args.push(if tool.new_options { "-/filter_complex".into() } else { "-filter_complex_script".into() });
     args.push("pipe:0".into());
     args.extend(["-map".to_string(), "[out]".to_string()]);
-    if gif {
-        args.extend(["-loop".into(), if req.loop_forever { "0".into() } else { "-1".into() }]);
-        args.extend(["-f".into(), "gif".into(), "pipe:1".into()]);
-    } else {
+    let for_mp4 = |card: bool| {
+        let mut args = args.clone();
         let crf = match req.quality {
             Quality::Low => 28,
             Quality::Medium => 23,
@@ -1051,17 +1293,26 @@ pub fn run_animation(
             Quality::High => 0.15,
         };
         let fps = rate.0 as f64 / rate.1 as f64;
-        args.extend(h264_args(&tool, crf, bitrate_for(Some(w as i64), Some(h as i64), fps, bpp)));
+        args.extend(h264_args(&tool, card, crf, bitrate_for(Some(w as i64), Some(h as i64), fps, bpp)));
         args.extend(["-pix_fmt", "yuv420p", "-movflags", FRAG_MP4, "-f", "mp4", "pipe:1"].map(String::from));
-    }
+        args
+    };
 
     let total_s = rows.len() as f64 * spp_ms as f64 / 1000.0;
     let label = format!("{} pictures", rows.len());
     progress(&ToolProgress { task: "animation", done: 0, total: 1, name: label.clone(), fraction: 0.0 });
     let stop = || cancel.load(Ordering::SeqCst) || s.is_closed();
-    let out = run(&tool, &args, Some(graph.into_bytes()), &stop, &mut |t| {
+    let mut on_time = |t: f64| {
         progress(&ToolProgress { task: "animation", done: 0, total: 1, name: label.clone(), fraction: (t / total_s).clamp(0.0, 0.99) });
-    });
+    };
+    let (job, graph) = (Run::big("animation"), Some(graph.into_bytes()));
+    let out = if gif {
+        let mut a = args.clone();
+        a.extend(["-loop", if req.loop_forever { "0" } else { "-1" }, "-f", "gif", "pipe:1"].map(String::from));
+        run(&tool, job, &a, graph, &stop, &mut on_time)
+    } else {
+        run_h264(&tool, job, &for_mp4, graph, &stop, &mut on_time).map(mp4box::add_index)
+    };
     drop(server);
     let out = match out {
         Ok(o) => o,
@@ -1136,10 +1387,20 @@ pub fn can_rotate(ext: &str) -> bool {
     matches!(ext, "mp4" | "m4v")
 }
 
+/// The rotation changed inside the file (mp4box.rs): the same file but for 36
+/// bytes of its header, so nothing can get lost and it takes no video tool.
+/// None: an unusual file, for which the tool is needed.
+fn rotate_in_place(s: &Session, row: &Row, quarter: u8) -> Result<Option<crate::rotate::Turned>, String> {
+    let oid = ObjectId::from_hex(&row.object).map_err(|e| e.to_string())?;
+    let mut r = s.vault().open_object(ObjectKind::Media, &oid).map_err(|e| e.to_string())?;
+    let Some(patch) = mp4box::turn(&mut r, quarter) else { return Ok(None) };
+    let turned = mp4box::Patched::new(r, patch).map_err(|e| e.to_string())?;
+    crate::rotate::replace_from(s, row.id, turned, quarter, true).map(Some)
+}
+
 /// Save a video turned `quarter` clockwise quarter turns: only the rotation in
-/// the file changes, nothing is re-encoded. Through memory, like converting.
-pub fn rotate_video(s: &Arc<Session>, tool_path: &Path, item: i64, quarter: u8) -> Result<crate::rotate::Turned, String> {
-    let tool = Tool::probe(tool_path)?;
+/// the file changes, nothing is re-encoded.
+pub fn rotate_video(s: &Arc<Session>, tool_path: Option<&Path>, item: i64, quarter: u8) -> Result<crate::rotate::Turned, String> {
     let row = load_row(s, item).map_err(|e| format!("It can't be rotated: {e}."))?;
     if row.kind != "video" {
         return Err("Only videos are rotated this way.".into());
@@ -1147,24 +1408,25 @@ pub fn rotate_video(s: &Arc<Session>, tool_path: &Path, item: i64, quarter: u8) 
     if !can_rotate(&row.ext) {
         return Err(format!("Saving the rotation works for MP4 videos; this one is {}.", row.ext.to_uppercase()));
     }
+    if let Some(t) = rotate_in_place(s, &row, quarter)? {
+        return Ok(t);
+    }
+    let tool = Tool::probe(tool_path.ok_or(
+        "This video is put together in an unusual way: saving its rotation needs the video tool, which isn't installed. It comes with the full Media Vault package (tools\\ffmpeg.exe next to the app).",
+    )?)?;
     let server = Server::start().map_err(|e| format!("The video tool couldn't be prepared ({e})."))?;
     let url = serve_row(&server, s, &row, 0)?;
-    let probe = command(&tool.path)
-        .args(["-hide_banner", "-nostdin", "-i", &url])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .output()
-        .map_err(|e| format!("The video tool couldn't be started ({e})."))?;
-    let ccw = rotated_angle(rotation_in(&String::from_utf8_lossy(&probe.stderr)), quarter);
+    let ccw = rotated_angle(rotation_in(&describe(&tool, &url)), quarter);
     let stop = || s.is_closed();
-    let out = match run(&tool, &rotate_args(&url, ccw, true), None, &stop, &mut |_| {}) {
+    let job = Run::big("rotation");
+    let out = match run(&tool, job, &rotate_args(&url, ccw, true), None, &stop, &mut |_| {}) {
         Ok(o) => o,
         // Subtitles MP4 can't hold: without them.
-        Err(e) if e != STOPPED => run(&tool, &rotate_args(&url, ccw, false), None, &stop, &mut |_| {}).map_err(|_| format!("Couldn't save the rotation: {e}."))?,
+        Err(e) if e != STOPPED => run(&tool, job, &rotate_args(&url, ccw, false), None, &stop, &mut |_| {}).map_err(|_| format!("Couldn't save the rotation: {e}."))?,
         Err(e) => return Err(e),
     };
     drop(server);
-    crate::rotate::replace(s, item, &out, quarter, true)
+    crate::rotate::replace(s, item, &mp4box::add_index(out), quarter, true)
 }
 
 // ---- cutting a part of a video out as an MP4 (with its sound) ----------------------------
@@ -1208,14 +1470,14 @@ enum CutWay {
 /// playing straight away). Seeking before `-i`: jumps straight there; when
 /// re-encoding, ffmpeg still starts on the exact frame; when copying it starts
 /// at the keyframe before. A video without sound simply gets none ("0:a:0?").
-fn cut_args(tool: &Tool, url: &str, start: f64, len: f64, way: CutWay, size: (Option<i64>, Option<i64>)) -> Vec<String> {
+fn cut_args(tool: &Tool, url: &str, start: f64, len: f64, way: CutWay, size: (Option<i64>, Option<i64>), card: bool) -> Vec<String> {
     let mut a: Vec<String> = vec!["-ss".into(), format!("{start:.3}"), "-t".into(), format!("{len:.3}"), "-i".into(), url.into()];
     let push = |a: &mut Vec<String>, v: &[&str]| a.extend(v.iter().map(|x| x.to_string()));
     push(&mut a, &["-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn", "-map_chapters", "-1"]);
     match way {
         CutWay::Exact => {
             push(&mut a, &["-vf", &format!("{},format=yuv420p", even_scale())]);
-            a.extend(h264_args(tool, 18, bitrate_for(size.0, size.1, 30.0, 0.2)));
+            a.extend(h264_args(tool, card, 18, bitrate_for(size.0, size.1, 30.0, 0.2)));
             // No B-frames: a stream can't carry the edit list that would hide their delay, so
             // the picture would start a few frames after the sound.
             push(&mut a, &["-bf", "0", "-c:a", "aac", "-b:a", "192k"]);
@@ -1279,18 +1541,20 @@ pub fn run_cut(s: &Arc<Session>, tool_path: &Path, req: &CutRequest, cancel: &At
             progress(&ToolProgress { task: "cut", done: 0, total: 1, name: row.name.clone(), fraction: (t / len).clamp(0.0, 1.0) });
         };
         let size = (row.width, row.height);
+        let job = Run::big("cutting");
         let out = if req.exact {
-            run(&tool, &cut_args(&tool, &url, start, len, CutWay::Exact, size), None, &stop, &mut on_time)?
+            run_h264(&tool, job, &|card| cut_args(&tool, &url, start, len, CutWay::Exact, size, card), None, &stop, &mut on_time)?
         } else {
-            match run(&tool, &cut_args(&tool, &url, start, len, CutWay::Copy { audio_aac: false }, size), None, &stop, &mut on_time) {
+            match run(&tool, job, &cut_args(&tool, &url, start, len, CutWay::Copy { audio_aac: false }, size, false), None, &stop, &mut on_time) {
                 Ok(o) => o,
                 Err(e) if e == STOPPED => return Err(e),
                 // Sound an MP4 can't hold (e.g. Vorbis from a WebM): only the sound is made again.
-                Err(_) => run(&tool, &cut_args(&tool, &url, start, len, CutWay::Copy { audio_aac: true }, size), None, &stop, &mut on_time)
+                Err(_) => run(&tool, job, &cut_args(&tool, &url, start, len, CutWay::Copy { audio_aac: true }, size, false), None, &stop, &mut on_time)
                     .map_err(|e| if e == STOPPED { e } else { format!("“Fast” doesn't work for this video's format ({e}). Try “Exact”.") })?,
             }
         };
         drop(server);
+        let out = mp4box::add_index(out);
         let dims = match (row.width, row.height) {
             (Some(w), Some(h)) if w > 0 && h > 0 && !req.exact => Some((w as u32, h as u32)),
             (Some(w), Some(h)) if w > 0 && h > 0 => Some((even(w as f64), even(h as f64))),
@@ -1319,75 +1583,221 @@ pub fn run_cut(s: &Arc<Session>, tool_path: &Path, req: &CutRequest, cancel: &At
 pub const TINY_LONG_SIDE: u32 = 426;
 const TINY_FPS: u32 = 24;
 
-/// ffmpeg arguments for a tiny preview clip: `piece` seconds from each start,
-/// joined, small, silent, to stdout. H.264 in a fragmented MP4 when this ffmpeg
-/// has an H.264 encoder (the Windows window decodes it in hardware), else VP9
-/// or VP8 in WebM.
-fn tiny_args(tool: &Tool, url: &str, starts: &[f64], piece: f64) -> Result<Vec<String>, String> {
+/// Cells of a frame strip, and the long side of one (previews.ts, tinyclip.ts).
+const STRIP: (usize, usize) = (8, 6);
+const STRIP_CELL: u32 = 240;
+
+/// What to make of a video for the grid, planned by the window (previews.ts),
+/// so both ways (here, or in the window) take the same moments.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewPlan {
+    /// Where each piece starts (seconds).
+    pub starts: Vec<f64>,
+    /// The tiny clip: this much of each piece (seconds).
+    pub piece: f64,
+    /// The frame strip: `per` frames from each piece, one every `step` seconds.
+    pub step: f64,
+    pub per: usize,
+    /// Which of the two are wanted.
+    pub strip: bool,
+    pub tiny: bool,
+}
+
+impl PreviewPlan {
+    fn sane(&self) -> bool {
+        let n = self.starts.len();
+        (1..=8).contains(&n)
+            && self.starts.iter().all(|t| t.is_finite() && *t >= 0.0)
+            && (self.strip || self.tiny)
+            && (!self.tiny || (0.2..=10.0).contains(&self.piece))
+            && (!self.strip || (self.step.is_finite() && self.step > 0.0 && self.step * self.per as f64 <= 20.0 && n * self.per == STRIP.0 * STRIP.1))
+    }
+}
+
+/// ffmpeg arguments for a video's tiny preview clip and / or its frame strip,
+/// in one run: the pieces are decoded once and used for both. The clip (joined
+/// pieces, small, silent) goes to stdout: H.264 in a fragmented MP4 when this
+/// ffmpeg has an H.264 encoder (the Windows window decodes it in hardware),
+/// else VP9 or VP8 in WebM. The strip (one picture of 8 × 6 frames) goes to
+/// `sink` when both are made, else to stdout.
+fn preview_args(tool: &Tool, url: &str, p: &PreviewPlan, sink: &str) -> Result<Vec<String>, String> {
     let mut a: Vec<String> = Vec::new();
-    for s in starts {
+    let long = (if p.tiny { p.piece } else { 0.0 }).max(if p.strip { p.step * p.per as f64 } else { 0.0 });
+    for s in &p.starts {
         // Input seeking: jumps to the keyframe before, then decodes only from there.
-        a.extend(["-ss".into(), format!("{s:.3}"), "-t".into(), format!("{piece:.3}"), "-i".into(), url.to_string()]);
+        a.extend(["-ss".into(), format!("{s:.3}"), "-t".into(), format!("{long:.3}"), "-i".into(), url.to_string()]);
     }
-    let l = TINY_LONG_SIDE;
+    // At most `side` on the long side, never bigger than the video, even numbers.
+    let small = |side: u32| format!("scale=w='if(gte(iw,ih),{side},-2)':h='if(gte(iw,ih),-2,{side})':flags=bicubic,setsar=1");
     let mut graph = String::new();
-    for i in 0..starts.len() {
-        graph.push_str(&format!(
-            "[{i}:v:0]scale=w='if(gte(iw,ih),{l},-2)':h='if(gte(iw,ih),-2,{l})':flags=bicubic,setsar=1,fps={TINY_FPS},format=yuv420p[v{i}];"
-        ));
-    }
-    for i in 0..starts.len() {
-        graph.push_str(&format!("[v{i}]"));
-    }
-    graph.push_str(&format!("concat=n={}:v=1:a=0[out]", starts.len()));
-    let push = |a: &mut Vec<String>, v: &[&str]| a.extend(v.iter().map(|x| x.to_string()));
-    push(&mut a, &["-filter_complex", &graph, "-map", "[out]", "-an", "-sn", "-dn", "-map_metadata", "-1"]);
-    // A keyframe at the start of every piece.
-    let gop = ((piece * TINY_FPS as f64).round() as u32).max(1).to_string();
-    if tool.has("libx264") || tool.has("libopenh264") || tool.has("h264_mf") {
-        a.extend(h264_args(tool, 30, 350_000));
-        if tool.has("libx264") {
-            // Smaller and quicker for a clip this size.
-            if let Some(i) = a.iter().position(|x| x == "medium") {
-                a[i] = "veryfast".into();
-            }
-            if let Some(i) = a.iter().position(|x| x == "high") {
-                a[i] = "main".into();
-            }
+    for i in 0..p.starts.len() {
+        let (clip, strip) = if p.tiny && p.strip {
+            graph.push_str(&format!("[{i}:v:0]split[a{i}][b{i}];"));
+            (format!("[a{i}]"), format!("[b{i}]"))
+        } else {
+            (format!("[{i}:v:0]"), format!("[{i}:v:0]"))
+        };
+        if p.tiny {
+            graph.push_str(&format!("{clip}trim=duration={:.3},{},fps={TINY_FPS},format=yuv420p[v{i}];", p.piece, small(TINY_LONG_SIDE)));
         }
-        push(&mut a, &["-g", &gop, "-movflags", FRAG_MP4, "-f", "mp4", "pipe:1"]);
-    } else if tool.has("libvpx-vp9") {
-        push(&mut a, &["-c:v", "libvpx-vp9", "-b:v", "0", "-crf", "40", "-deadline", "realtime", "-cpu-used", "8", "-row-mt", "1"]);
-        push(&mut a, &["-g", &gop, "-f", "webm", "pipe:1"]);
-    } else if tool.has("libvpx") {
-        push(&mut a, &["-c:v", "libvpx", "-b:v", "400k", "-deadline", "realtime", "-cpu-used", "8"]);
-        push(&mut a, &["-g", &gop, "-f", "webm", "pipe:1"]);
-    } else {
-        return Err("this copy of the video tool can't make small videos".into());
+        if p.strip {
+            // The frame that is showing at each moment ("up": never one that comes later), and always `per` of them.
+            let (rate, per) = (1.0 / p.step, p.per);
+            graph.push_str(&format!(
+                "{strip}fps=fps={rate:.6}:start_time=0:round=up,tpad=stop_mode=clone:stop={per},trim=end_frame={per},{},format=yuv420p[s{i}];",
+                small(STRIP_CELL)
+            ));
+        }
+    }
+    let joined = |l: &str| (0..p.starts.len()).map(|i| format!("[{l}{i}]")).collect::<String>() + &format!("concat=n={}:v=1:a=0", p.starts.len());
+    let mut ends = Vec::new();
+    if p.tiny {
+        ends.push(format!("{}[out]", joined("v")));
+    }
+    if p.strip {
+        ends.push(format!("{},tile={}x{}[strip]", joined("s"), STRIP.0, STRIP.1));
+    }
+    graph.push_str(&ends.join(";"));
+    let push = |a: &mut Vec<String>, v: &[&str]| a.extend(v.iter().map(|x| x.to_string()));
+    push(&mut a, &["-filter_complex", &graph]);
+    if p.tiny {
+        push(&mut a, &["-map", "[out]", "-an", "-sn", "-dn", "-map_metadata", "-1"]);
+        // A keyframe at the start of every piece.
+        let gop = ((p.piece * TINY_FPS as f64).round() as u32).max(1).to_string();
+        if tool.has("libx264") || tool.has("libopenh264") || tool.has("h264_mf") {
+            a.extend(h264_args(tool, false, 30, 350_000));
+            if tool.has("libx264") {
+                // Smaller and quicker for a clip this size.
+                if let Some(i) = a.iter().position(|x| x == "medium") {
+                    a[i] = "veryfast".into();
+                }
+                if let Some(i) = a.iter().position(|x| x == "high") {
+                    a[i] = "main".into();
+                }
+            }
+            push(&mut a, &["-g", &gop, "-movflags", FRAG_MP4, "-f", "mp4", "pipe:1"]);
+        } else if tool.has("libvpx-vp9") {
+            push(&mut a, &["-c:v", "libvpx-vp9", "-b:v", "0", "-crf", "40", "-deadline", "realtime", "-cpu-used", "8", "-row-mt", "1"]);
+            push(&mut a, &["-g", &gop, "-f", "webm", "pipe:1"]);
+        } else if tool.has("libvpx") {
+            push(&mut a, &["-c:v", "libvpx", "-b:v", "400k", "-deadline", "realtime", "-cpu-used", "8"]);
+            push(&mut a, &["-g", &gop, "-f", "webm", "pipe:1"]);
+        } else {
+            return Err("this copy of the video tool can't make small videos".into());
+        }
+    }
+    if p.strip {
+        push(&mut a, &["-map", "[strip]", "-frames:v", "1"]);
+        if tool.has("libwebp") {
+            push(&mut a, &["-c:v", "libwebp", "-quality", "80", "-f", "webp"]);
+        } else {
+            push(&mut a, &["-c:v", "mjpeg", "-q:v", "3", "-pix_fmt", "yuvj420p", "-f", "image2pipe"]);
+        }
+        a.push(if p.tiny { sink.to_string() } else { "pipe:1".into() });
     }
     Ok(a)
 }
 
-/// Make a tiny preview clip of a video with ffmpeg, in memory. The pieces
-/// are chosen by the window (previews.ts), so both ways make the same clip.
-pub fn make_tiny(s: &Arc<Session>, tool_path: &Path, item: i64, starts: &[f64], piece: f64) -> Result<Vec<u8>, String> {
-    if starts.is_empty() || starts.len() > 8 || !(0.2..=10.0).contains(&piece) || starts.iter().any(|t| !t.is_finite() || *t < 0.0) {
+/// A video's small stand-ins for the grid, in memory.
+#[derive(Default)]
+pub struct Previews {
+    /// The frame strip (WebP, or JPEG).
+    pub strip: Option<Zeroizing<Vec<u8>>>,
+    /// The tiny clip (MP4, or WebM).
+    pub tiny: Option<Zeroizing<Vec<u8>>>,
+}
+
+/// Make a video's tiny preview clip and / or frame strip with ffmpeg, in memory.
+pub fn make_previews(s: &Arc<Session>, tool_path: &Path, item: i64, plan: &PreviewPlan) -> Result<Previews, String> {
+    if !plan.sane() {
         return Err("Those pieces don't make a preview clip.".into());
     }
     let tool = Tool::probe(tool_path)?;
     let row = load_row(s, item)?;
     if row.kind != "video" {
-        return Err("Only videos get a tiny clip.".into());
+        return Err("Only videos get preview clips.".into());
     }
     let server = Server::start().map_err(|e| format!("The video tool couldn't be prepared ({e})."))?;
     let url = serve_row(&server, s, &row, 0)?;
+    let sink = Arc::new(Sink::default());
+    let to = server.add("strip", Source::Sink(sink.clone()));
     let stop = || s.is_closed();
-    let out = run(&tool, &tiny_args(&tool, &url, starts, piece)?, None, &stop, &mut |_| {})?;
+    let out = run(&tool, Run::small("preview clips"), &preview_args(&tool, &url, plan, &to)?, None, &stop, &mut |_| {})?;
+    let mut made = Previews::default();
+    if plan.tiny {
+        if plan.strip {
+            // (Sent before ffmpeg ended; the last of it may still be on its way in.)
+            made.strip = sink.take(Duration::from_secs(10));
+        }
+        made.tiny = Some(out);
+    } else {
+        made.strip = Some(out);
+    }
     drop(server);
-    if crate::protocol::tiny_mime(&out).is_none() {
+    if made.tiny.as_ref().is_some_and(|b| crate::protocol::tiny_mime(b).is_none()) || made.strip.as_ref().is_some_and(|b| crate::picture::image_mime(b).is_none()) {
         return Err("the video tool made something unexpected".into());
     }
-    Ok(out.to_vec())
+    Ok(made)
+}
+
+// ---- one frame, for a thumbnail --------------------------------------------------------------
+
+/// A frame of a video (or a picture) the window couldn't show, with what is known about the file.
+pub struct Still {
+    pub picture: crate::picture::Rgb,
+    /// As it is shown (after its rotation).
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    pub duration_ms: Option<i64>,
+}
+
+/// "Duration: 00:01:02.50" in ffmpeg's description, in milliseconds.
+fn duration_in(text: &str) -> Option<i64> {
+    let t = text.split("Duration: ").nth(1)?.split([',', ' ']).next()?;
+    let mut p = t.split(':');
+    let (h, m, s) = (p.next()?.parse::<f64>().ok()?, p.next()?.parse::<f64>().ok()?, p.next()?.parse::<f64>().ok()?);
+    let ms = ((h * 3600.0 + m * 60.0 + s) * 1000.0).round() as i64;
+    (ms > 0).then_some(ms)
+}
+
+/// One frame decoded by ffmpeg (about 10 % in, at most 5 s, as the window takes
+/// it), for items the window's own decoders can't read.
+pub fn still(s: &Arc<Session>, tool_path: &Path, item: i64) -> Result<Still, String> {
+    let tool = Tool::probe(tool_path)?;
+    let row = load_row(s, item)?;
+    if !matches!(row.kind.as_str(), "video" | "gif" | "image") {
+        return Err("Only pictures and videos have a frame to show.".into());
+    }
+    let server = Server::start().map_err(|e| format!("The video tool couldn't be prepared ({e})."))?;
+    let url = serve_row(&server, s, &row, 0)?;
+    let about = describe(&tool, &url);
+    let duration_ms = if row.kind == "video" { duration_in(&about).or(row.duration_ms) } else { None };
+    let at = duration_ms.map_or(0.0, |ms| (ms as f64 / 10_000.0).min(5.0));
+    let frame = |at: f64| {
+        let mut a: Vec<String> = Vec::new();
+        if at > 0.05 {
+            a.extend(["-ss".into(), format!("{at:.3}")]);
+        }
+        a.extend(["-i".into(), url.clone()]);
+        if !is_tiled_picture(&row.ext) {
+            a.extend(["-map".into(), "0:v:0".into()]);
+        }
+        a.extend(["-frames:v".into(), "1".into(), "-vf".into()]);
+        a.push("scale=w='if(gte(iw,ih),min(640,iw),-1)':h='if(gte(iw,ih),-1,min(640,ih))':flags=lanczos,format=rgb24".into());
+        a.extend(["-c:v", "png", "-f", "image2pipe", "pipe:1"].map(String::from));
+        run(&tool, Run::small("a frame for a thumbnail"), &a, None, &|| s.is_closed(), &mut |_| {})
+    };
+    // (Nothing there, e.g. the stated length is wrong: the very first frame.)
+    let png = match frame(at) {
+        Err(e) if e != STOPPED && at > 0.05 => frame(0.0)?,
+        r => r?,
+    };
+    drop(server);
+    let picture = crate::picture::decode(&png)?;
+    let quarter = (rotation_in(&about) / 90.0).round() as i64 % 2 != 0;
+    let size = size_in(&about).map(|(w, h)| if quarter { (h as i64, w as i64) } else { (w as i64, h as i64) });
+    Ok(Still { picture, width: size.map(|x| x.0), height: size.map(|x| x.1), duration_ms })
 }
 
 /// Prepared 3D (video3d.rs): ffmpeg decoding a video item's frames as raw RGBA at
@@ -1401,7 +1811,9 @@ pub(crate) fn spawn_frames(s: &Arc<Session>, tool_path: &Path, item: i64, w: u32
     if row.kind != "video" {
         return Err("Only videos are prepared this way.".into());
     }
-    let server = Server::start().map_err(|e| format!("The video tool couldn't be prepared ({e})."))?;
+    // ffmpeg waits while the models work on a block of frames (a minute and more with the big ones): with
+    // the usual time limit its input was closed, it took that for the end of the video, and the rest had no 3D.
+    let server = Server::with_patience(None).map_err(|e| format!("The video tool couldn't be prepared ({e})."))?;
     let url = serve_row(&server, s, &row, 0)?;
     let mut c = command(&tool.path);
     c.args(["-hide_banner", "-nostdin", "-nostats", "-loglevel", "info"]);
@@ -1469,7 +1881,10 @@ mod tests {
         let s = vault(&t);
         let video = make(&ffmpeg, &["-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30:duration=12", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "60", "-f", "mp4", "-movflags", "frag_keyframe+empty_moov", "pipe:1"]);
         let id = import::add_bytes(&s, None, "clip.mp4", &video).unwrap();
-        let out = make_tiny(&s, &ffmpeg, id, &[1.0, 4.0, 7.0, 10.0], 1.25).unwrap();
+        let plan = PreviewPlan { starts: vec![1.0, 4.0, 7.0, 10.0], piece: 1.25, step: 0.125, per: 12, strip: false, tiny: true };
+        let made = make_previews(&s, &ffmpeg, id, &plan).unwrap();
+        assert!(made.strip.is_none());
+        let out = made.tiny.unwrap().to_vec();
         assert_eq!(crate::protocol::tiny_mime(&out), Some("video/mp4"));
         assert!(out.len() < 400_000, "{} bytes", out.len());
         assert!(decodes(&ffmpeg, &out));
@@ -1478,8 +1893,117 @@ mod tests {
         let server = Server::start().unwrap();
         let url = server.add("t.mp4", Source::Bytes(Arc::new(Zeroizing::new(out))));
         assert_eq!(probe_size(&tool, &url), Some((426, 240)));
-        assert!(make_tiny(&s, &ffmpeg, id, &[], 1.0).is_err());
-        assert!(make_tiny(&s, &ffmpeg, id, &[f64::NAN], 1.0).is_err());
+        for bad in [
+            PreviewPlan { starts: vec![], ..plan.clone() },
+            PreviewPlan { starts: vec![f64::NAN], ..plan.clone() },
+            PreviewPlan { strip: true, per: 7, ..plan.clone() },
+            PreviewPlan { strip: true, step: 0.0, ..plan.clone() },
+            PreviewPlan { tiny: false, ..plan.clone() },
+        ] {
+            assert!(make_previews(&s, &ffmpeg, id, &bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// Grey of the middle of strip cell `k`.
+    fn cell_grey(p: &crate::picture::Rgb, k: usize) -> f64 {
+        let (cw, ch) = (p.w / STRIP.0, p.h / STRIP.1);
+        let (x0, y0) = (k % STRIP.0 * cw + cw / 4, k / STRIP.0 * ch + ch / 4);
+        let mut sum = 0.0;
+        for y in y0..y0 + ch / 2 {
+            for x in x0..x0 + cw / 2 {
+                sum += p.px[(y * p.w + x) * 3 + 1] as f64;
+            }
+        }
+        sum / (ch / 2 * (cw / 2)) as f64
+    }
+
+    #[test]
+    fn strip_and_clip_come_out_of_one_run_at_the_right_moments() {
+        let Some(ffmpeg) = test_tool() else {
+            eprintln!("ffmpeg not found: skipped");
+            return;
+        };
+        let t = tempfile::tempdir().unwrap();
+        let s = vault(&t);
+        // A video that gets brighter by the second, so a frame's grey says when it is from.
+        let grey = |secs: u32| {
+            make(&ffmpeg, &[
+                "-f", "lavfi", "-i", &format!("color=c=black:size=320x180:rate=25:duration={secs},geq=lum='16+200*T/{secs}':cb=128:cr=128"),
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "50", "-f", "mp4", "-movflags", "frag_keyframe+empty_moov", "pipe:1",
+            ])
+        };
+        for (secs, plan) in [
+            (20, PreviewPlan { starts: vec![2.0, 6.6, 11.2, 15.8], piece: 1.5, step: 0.125, per: 12, strip: true, tiny: true }),
+            (4, PreviewPlan { starts: vec![0.0], piece: 3.95, step: 4.0 / 48.0, per: 48, strip: true, tiny: true }),
+        ] {
+            let id = import::add_bytes(&s, None, &format!("{secs}.mp4"), &grey(secs)).unwrap();
+            let both = make_previews(&s, &ffmpeg, id, &plan).unwrap();
+            assert!(decodes(&ffmpeg, &both.tiny.unwrap()));
+            let strip = crate::picture::decode(&both.strip.unwrap()).unwrap();
+            assert_eq!((strip.w % STRIP.0, strip.h % STRIP.1), (0, 0));
+            assert!((strip.w / STRIP.0) as u32 == STRIP_CELL);
+            // The grey against that of the first cell: how much later each one is.
+            let at = |k: usize| plan.starts[k / plan.per] + (k % plan.per) as f64 * plan.step;
+            let per_second = (cell_grey(&strip, 47) - cell_grey(&strip, 0)) / (at(47) - at(0));
+            assert!(per_second > 5.0, "{per_second}");
+            for k in 0..48 {
+                let late = (cell_grey(&strip, k) - cell_grey(&strip, 0)) / per_second - (at(k) - at(0));
+                // (A grey step is a tenth of a second in the long one.)
+                assert!(late.abs() < if secs > 10 { 0.25 } else { 0.09 }, "cell {k} of {secs} s is {late:.3} s off");
+            }
+            // The strip alone (the clip is there already): the same moments.
+            let only = make_previews(&s, &ffmpeg, id, &PreviewPlan { tiny: false, ..plan.clone() }).unwrap();
+            assert!(only.tiny.is_none());
+            let again = crate::picture::decode(&only.strip.unwrap()).unwrap();
+            assert!((cell_grey(&again, 20) - cell_grey(&strip, 20)).abs() < 2.0);
+        }
+    }
+
+    #[test]
+    fn a_frame_for_videos_the_window_cannot_show() {
+        let Some(ffmpeg) = test_tool() else {
+            eprintln!("ffmpeg not found: skipped");
+            return;
+        };
+        let t = tempfile::tempdir().unwrap();
+        let s = vault(&t);
+        let video = make(&ffmpeg, &["-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=25:duration=3", "-c:v", "mpeg4", "-f", "mp4", "-movflags", "frag_keyframe+empty_moov", "pipe:1"]);
+        let id = import::add_bytes(&s, None, "clip.mp4", &video).unwrap();
+        let f = still(&s, &ffmpeg, id).unwrap();
+        assert_eq!((f.picture.w, f.picture.h), (640, 360));
+        assert_eq!((f.width, f.height), (Some(1280), Some(720)));
+        assert!(f.duration_ms.is_some_and(|ms| (2900..=3200).contains(&ms)), "{:?}", f.duration_ms);
+        let broken = import::add_bytes(&s, None, "broken.mp4", b"\0\0\0\x18ftypisom and then nothing").unwrap();
+        assert!(still(&s, &ffmpeg, broken).is_err());
+        assert_eq!(duration_in("  Duration: 01:02:03.50, start: 0.0"), Some(3_723_500));
+        assert_eq!(duration_in("  Duration: N/A, start: 0.0"), None);
+    }
+
+    #[test]
+    fn results_sent_in_pieces_arrive_whole_or_not_at_all() {
+        let read = |b: &[u8]| read_chunked(&mut BufReader::new(b)).map(|v| v.to_vec());
+        assert_eq!(read(b"5\r\nhello\r\n1\r\n!\r\n0\r\n\r\n").unwrap(), b"hello!");
+        for bad in [&b"5\r\nhel"[..], b"5\r\nhello\r\n", b"zz\r\n", b"5\r\nhelloXX0\r\n", b"", b"ffffffff\r\n"] {
+            assert!(read(bad).is_err(), "{}", String::from_utf8_lossy(bad));
+        }
+        // Only to the place made for it, and nothing can be read from there.
+        let sv = Server::start().unwrap();
+        let sink = Arc::new(Sink::default());
+        let url = sv.add("strip", Source::Sink(sink.clone()));
+        let path = url.split_once(&sv.addr.to_string()).unwrap().1.to_string();
+        let ask = |head: String, body: &[u8]| {
+            let mut c = TcpStream::connect(sv.addr).unwrap();
+            c.write_all(head.as_bytes()).unwrap();
+            c.write_all(body).unwrap();
+            let mut out = Vec::new();
+            let _ = c.read_to_end(&mut out);
+            String::from_utf8_lossy(&out).into_owned()
+        };
+        assert!(ask(format!("POST {path}x HTTP/1.1\r\n\r\n"), b"").starts_with("HTTP/1.1 404"));
+        assert!(ask(format!("GET {path} HTTP/1.1\r\n\r\n"), b"").starts_with("HTTP/1.1 405"));
+        assert!(sink.take(Duration::ZERO).is_none());
+        assert!(ask(format!("POST {path} HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"), b"3\r\nabc\r\n0\r\n\r\n").starts_with("HTTP/1.1 200"));
+        assert_eq!(sink.take(Duration::from_secs(5)).unwrap().to_vec(), b"abc");
     }
 
     #[test]
@@ -1535,28 +2059,44 @@ mod tests {
             String::from_utf8_lossy(&o.stdout).lines().filter(|l| !l.starts_with('#')).map(|l| l.rsplit(',').next().unwrap_or("").trim().to_string()).collect::<Vec<_>>().join(",")
         };
 
-        let r = rotate_video(&s, &ff, id, 1).unwrap();
-        assert!(r.lossless);
+        // In the file itself: no video tool needed, and nothing but the matrix changes.
+        let r = rotate_video(&s, None, id, 1).unwrap();
+        assert!(r.lossless && r.kept.is_none());
         assert_eq!((r.width, r.height), (Some(90), Some(160)));
         let (_, _, turned) = object(&s, id);
         assert_eq!(rotation_in(&probe(&turned)), -90.0, "a quarter turn clockwise");
         assert!(decodes(&ff, &turned));
         assert_eq!(packets(&turned), packets(&video), "the frames are copied, not re-encoded");
         assert!(probe(&turned).contains("Audio:"), "the sound stays");
+        assert_eq!(turned.len(), video.len());
+        assert!(turned.iter().zip(&video).filter(|(a, b)| a != b).count() <= 36);
 
         // Turning again builds on the stored rotation.
-        let r2 = rotate_video(&s, &ff, id, 1).unwrap();
+        let r2 = rotate_video(&s, Some(&ff), id, 1).unwrap();
         assert_eq!(rotation_in(&probe(&object(&s, id).2)).abs(), 180.0);
         crate::rotate::undo(&s, &r2).unwrap();
         crate::rotate::undo(&s, &r).unwrap();
         assert_eq!(object(&s, id).2, video, "back to the original file");
 
         let webm = import::add_bytes(&s, None, "x.webm", &make(&ff, &["-f", "lavfi", "-i", "testsrc=size=32x32:rate=5:duration=1", "-c:v", "libvpx", "-f", "webm", "pipe:1"])).unwrap();
-        assert!(rotate_video(&s, &ff, webm, 1).unwrap_err().contains("MP4"));
+        assert!(rotate_video(&s, Some(&ff), webm, 1).unwrap_err().contains("MP4"));
+
+        // Two pictures in one file: the video tool does it, and without it the file stays as it is.
+        let two_path = t.path().join("two.mp4");
+        make(&ff, &[
+            "-f", "lavfi", "-i", "testsrc=size=160x90:rate=10:duration=1", "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=10:duration=1",
+            "-map", "0:v", "-map", "1:v", "-c:v", "mpeg4", "-y", two_path.to_str().unwrap(),
+        ]);
+        let two = std::fs::read(&two_path).unwrap();
+        let id = import::add_bytes(&s, None, "two.mp4", &two).unwrap();
+        assert!(rotate_video(&s, None, id, 1).unwrap_err().contains("video tool"));
+        assert_eq!(object(&s, id).2, two);
+        rotate_video(&s, Some(&ff), id, 1).unwrap();
+        assert_eq!(rotation_in(&probe(&object(&s, id).2)), -90.0);
     }
 
     fn fake_tool(encoders: &[&str]) -> Tool {
-        Tool { path: PathBuf::from("ffmpeg"), version: "7.1".into(), encoders: encoders.iter().map(|e| e.to_string()).collect(), new_options: true }
+        Tool { path: PathBuf::from("ffmpeg"), version: "7.1".into(), encoders: encoders.iter().map(|e| e.to_string()).collect(), new_options: true, card: OnceLock::new() }
     }
 
     #[test]
@@ -1567,11 +2107,11 @@ mod tests {
             width: None, height: None, duration_ms: None,
         };
         for ext in ["heic", "heif", "avif"] {
-            let a = convert_args(&tool, &row(ext), Target::Jpg, "u").unwrap();
+            let a = convert_args(&tool, &row(ext), Target::Jpg, "u", false).unwrap();
             assert!(!a.iter().any(|x| x == "-map"), "{ext}: {a:?}");
             assert!(a.windows(2).any(|w| w == ["-frames:v", "1"]) && a.last().unwrap() == "pipe:1");
         }
-        let a = convert_args(&tool, &row("bmp"), Target::Jpg, "u").unwrap();
+        let a = convert_args(&tool, &row("bmp"), Target::Jpg, "u", false).unwrap();
         assert!(a.windows(2).any(|w| w == ["-map", "0:v:0"]));
         assert_eq!(new_name("IMG_0001.HEIC", "jpg"), "IMG_0001.jpg");
     }
@@ -1581,23 +2121,26 @@ mod tests {
         let tool = fake_tool(&["libx264", "aac"]);
         let has = |a: &[String], pair: [&str; 2]| a.windows(2).any(|w| w == pair);
         // Exact: seek before -i (fast and still frame-exact when re-encoding), H.264 CRF 18, AAC.
-        let a = cut_args(&tool, "http://x/0.mp4", 12.5, 3.25, CutWay::Exact, (Some(1920), Some(1080)));
+        let a = cut_args(&tool, "http://x/0.mp4", 12.5, 3.25, CutWay::Exact, (Some(1920), Some(1080)), false);
         assert_eq!(&a[..6], &["-ss", "12.500", "-t", "3.250", "-i", "http://x/0.mp4"]);
         assert!(has(&a, ["-c:v", "libx264"]) && has(&a, ["-crf", "18"]) && has(&a, ["-c:a", "aac"]) && has(&a, ["-bf", "0"]));
         assert!(has(&a, ["-map", "0:a:0?"]), "videos without sound work too");
         assert!(has(&a, ["-movflags", FRAG_MP4]) && a.ends_with(&["-f".into(), "mp4".into(), "pipe:1".into()]));
         assert!(!a.iter().any(|x| x == "copy"));
         // Fast: everything copied, timestamps start at zero.
-        let f = cut_args(&tool, "u", 1.0, 2.0, CutWay::Copy { audio_aac: false }, (None, None));
+        let f = cut_args(&tool, "u", 1.0, 2.0, CutWay::Copy { audio_aac: false }, (None, None), false);
         assert_eq!(&f[..6], &["-ss", "1.000", "-t", "2.000", "-i", "u"]);
         assert!(has(&f, ["-c:v", "copy"]) && has(&f, ["-c:a", "copy"]) && has(&f, ["-avoid_negative_ts", "make_zero"]));
         assert!(f.iter().any(|x| x.ends_with("+negative_cts_offsets")));
         assert!(!f.iter().any(|x| x == "-vf" || x == "libx264"));
-        let g = cut_args(&tool, "u", 1.0, 2.0, CutWay::Copy { audio_aac: true }, (None, None));
+        let g = cut_args(&tool, "u", 1.0, 2.0, CutWay::Copy { audio_aac: true }, (None, None), false);
         assert!(has(&g, ["-c:v", "copy"]) && has(&g, ["-c:a", "aac"]));
         // Without libx264: another H.264 encoder with a bitrate.
-        let o = cut_args(&fake_tool(&["libopenh264"]), "u", 0.0, 1.0, CutWay::Exact, (Some(640), Some(360)));
+        let o = cut_args(&fake_tool(&["libopenh264"]), "u", 0.0, 1.0, CutWay::Exact, (Some(640), Some(360)), false);
         assert!(has(&o, ["-c:v", "libopenh264"]));
+        // The graphics card: constant quality, no B-frames.
+        let n = cut_args(&fake_tool(&["libopenh264", "h264_nvenc"]), "u", 0.0, 1.0, CutWay::Exact, (Some(640), Some(360)), true);
+        assert!(has(&n, ["-c:v", "h264_nvenc"]) && has(&n, ["-cq", "19"]) && has(&n, ["-bf", "0"]) && !n.iter().any(|x| x == "libopenh264"));
 
         assert_eq!(cut_range(2.0, 5.0, Some(10_000)), Ok((2.0, 3.0)));
         assert_eq!(cut_range(-1.0, 5.0, None), Ok((0.0, 5.0)));
@@ -1690,6 +2233,14 @@ mod tests {
         assert!((1.95..=2.1).contains(&secs), "{secs}");
         assert!(first.abs() < 0.001, "the picture starts with the sound ({first})");
         assert!(audio);
+
+        // It opens at once: the pieces are listed right after the header (mp4box.rs).
+        let whole = cut(vid, 0.0, 6.0, false);
+        let (_, _, whole) = object(&s, whole.id.unwrap());
+        let place = |k: &[u8; 4]| whole.windows(4).position(|w| w == k).unwrap();
+        assert!(place(b"moov") < place(b"sidx") && place(b"sidx") < place(b"moof"));
+        assert!(decodes(&ff, &whole));
+        assert!((info(&whole).0 - 6.0).abs() < 0.07);
 
         // No sound: still works, and has none.
         for exact in [true, false] {
