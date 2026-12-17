@@ -1331,12 +1331,13 @@ mod tests {
         let (s, _) = create(t.path().to_str().unwrap(), "V", "long enough pw", KdfParams::TEST_ONLY).unwrap();
         s.mark_dirty();
         std::thread::scope(|x| {
-            let held = s.vault_mut();
+            let held = s.db();
             let job = x.spawn(|| s.save());
-            while s.has_user_changes() {
+            let end = Instant::now() + Duration::from_secs(60);
+            while s.has_user_changes() && Instant::now() < end {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            let unsaved = s.is_dirty();
+            let unsaved = s.is_dirty() && !s.has_user_changes();
             drop(held);
             job.join().unwrap().unwrap();
             assert!(unsaved);
