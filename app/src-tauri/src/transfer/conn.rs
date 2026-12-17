@@ -714,6 +714,7 @@ impl Conn {
         // Every item has its ITEM_OK / ITEM_FAILED: the phone may offer more
         // now, while this batch is saved (still "busy").
         self.finishing.fetch_add(1, Ordering::SeqCst);
+        lock(&self.dropped).extend(skip); // the rest of a file that failed part way
         drop(rx);
         self.end_receive();
         batch.tick(&self.rt, true);

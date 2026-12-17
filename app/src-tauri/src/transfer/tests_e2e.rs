@@ -414,8 +414,10 @@ fn pair_find_connect_and_transfer_both_ways() {
     assert!(stored(&s, "big.mov").is_none());
     assert!(!server::status().listening);
     wait_for("the cut-short receive to report", || {
-        done_events(&ev, "receive").iter().any(|d| d["stopped"].as_str() == Some("This vault locked."))
+        done_events(&ev, "receive").iter().any(|d| d["stopped"].as_str() == Some("This vault locked.") && d["locked"] == true)
     });
+    // What the window hears last names nobody.
+    wait_for("the last status", || events(&ev, "transfer-status").last().unwrap()["peers"].as_array().unwrap().is_empty());
 }
 
 #[test]

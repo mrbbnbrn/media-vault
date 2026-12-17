@@ -95,6 +95,13 @@ pub struct Status {
     pub waiting: usize,
 }
 
+impl Status {
+    /// No vault is open (nobody is named).
+    fn off() -> Self {
+        Status { listening: false, port: None, peers: vec![], connected: None, pairing: None, busy: false, waiting: 0 }
+    }
+}
+
 #[derive(Clone, Serialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Progress {
@@ -120,6 +127,8 @@ pub struct Done {
     pub cancelled: bool,
     /// The connection broke off: this many go by themselves when the phone is back.
     pub waiting: usize,
+    /// The vault is locked now (set by `emit_done`): nothing to show any more.
+    pub locked: bool,
     /// Where the received items are.
     pub folder: Option<i64>,
     // For the log: how much, how long, and why files failed (ITEM_FAILED reasons).
@@ -315,7 +324,7 @@ pub fn on_lock() {
 pub fn status() -> Status {
     match current() {
         Some(rt) => rt.status(),
-        None => Status { listening: false, port: None, peers: vec![], connected: None, pairing: None, busy: false, waiting: 0 },
+        None => Status::off(),
     }
 }
 
@@ -635,7 +644,7 @@ impl Rt {
 
     pub fn emit_done(&self, d: &Done) {
         diaglog::note(&d.log_line());
-        self.emit("transfer-done", d);
+        self.emit("transfer-done", &Done { locked: self.is_stopped(), ..d.clone() });
         self.status_changed();
     }
 
@@ -665,8 +674,11 @@ impl Rt {
     }
 
     fn status(&self) -> Status {
+        if self.is_stopped() {
+            return Status::off();
+        }
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner()).clone().filter(|c| !c.is_closed());
-        let peers = if self.s.is_closed() { vec![] } else { self.peers() };
+        let peers = self.peers();
         let l = self.listeners.lock().unwrap_or_else(|e| e.into_inner());
         let pairing = self.pairing.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|p| PairingDto {
             state: p.state.into(),

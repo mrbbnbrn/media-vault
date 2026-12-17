@@ -6,7 +6,7 @@
 import { ActivityRing } from './ActivityRing';
 import { PhoneIcon } from './Icons';
 import { useTransfer } from '../transfer';
-import { progressText } from '../transferlogic';
+import { progressText, waitingShort } from '../transferlogic';
 import { openSettings } from '../settingslink';
 import '../phonetransfer.css';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
@@ -271,10 +271,20 @@ function TabStrip({ tabs, onTab }: { tabs: LibraryTabs; onTab?: () => void }) {
   );
 }
 
-/** "Phone connected" while the phone is (with how far a transfer is); opens Settings → Phone transfer. */
+/** "Phone connected" while the phone is (with how far a transfer is), or what waits for it; opens Settings → Phone transfer. */
 function PhoneMark() {
   const { status, progress } = useTransfer();
-  if (!status?.connected) return null;
+  if (!status?.connected) {
+    if (!status?.waiting) return null;
+    const text = waitingShort(status.waiting);
+    return (
+      <button type="button" className="wt-phone" tabIndex={-1} title={`${text}: they go as soon as it connects. Click for Phone transfer settings.`}
+        aria-label={text} onClick={() => openSettings('phone')}>
+        <PhoneIcon size={14} />
+        <span className="wt-phone-text">{text}</span>
+      </button>
+    );
+  }
   const busy = progress ? progressText(progress) : null;
   return (
     <button type="button" className="wt-phone" tabIndex={-1} title={`${busy ?? 'Phone connected'}: ${status.connected}. Click for Phone transfer settings.`}
