@@ -546,7 +546,9 @@ fn stop_from_the_window_ends_a_receive() {
     assert!(stored(&s, "big.mp4").is_none());
     // The rest of it that was already on its way: dropped without another word
     // (each piece used to be answered as bad data).
-    ph.send(ty::DATA, &[&31u32.to_be_bytes()[..], &big[196_608..]].concat());
+    for c in big[196_608..].chunks(65_536) {
+        ph.send(ty::DATA, &[&31u32.to_be_bytes()[..], c].concat());
+    }
     // The connection stays and takes the next offer.
     ph.send(ty::OFFER, &offer_json(4, &[(32, b"tiny", "t.jpg", "image", -1)]));
     assert_eq!(ph.recv_json(ty::ANSWER)["answers"][0]["a"], "want");
@@ -898,7 +900,9 @@ fn one_file_cant_block_the_rest_for_ever() {
 #[test]
 fn others_store_files_while_one_arrives() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let (t, s, _ev, _pp, mut ph) = connected();
+    let (_t, s, _ev, _pp, mut ph) = connected();
+    let root = s.vault().root().to_path_buf();
+    let part = root.join(vault_core::vault::INCOMING_DIR);
     for (n, len) in [(1u32, 200_000usize), (2, 3_500_000)] {
         let a = bytes(len, 140 + n as u8);
         let name = format!("big{n}.mp4");
@@ -910,6 +914,7 @@ fn others_store_files_while_one_arrives() {
             ph.send(ty::DATA, &[&n.to_be_bytes()[..], c].concat());
         }
         std::thread::sleep(Duration::from_millis(400)); // it has begun
+        assert_eq!(part.exists(), n == 2, "only the big one waits in a file of its own");
         let s2 = s.clone();
         let other = within(10, "storing another file", move || {
             let id = crate::import::add_bytes(&s2, None, &format!("edit{n}.jpg"), &bytes(5000, 150)).unwrap();
@@ -924,10 +929,10 @@ fn others_store_files_while_one_arrives() {
         ph.send(ty::ITEM_END, &mvtp::item_end(n, &sha(&a)));
         assert_eq!(ph.recv().0, ty::ITEM_OK);
         assert!(stored(&s, &name).unwrap().1 == a, "the same bytes");
-        assert!(!t.path().join(vault_core::vault::INCOMING_DIR).exists(), "nothing left over");
+        assert!(!part.exists(), "nothing left over");
     }
     // A big one that is damaged, and one the phone takes back: not a byte stays.
-    let packs = || std::fs::read_dir(t.path().join("packs")).unwrap().flatten().map(|e| e.metadata().unwrap().len()).sum::<u64>();
+    let packs = || std::fs::read_dir(root.join("packs")).unwrap().flatten().map(|e| e.metadata().unwrap().len()).sum::<u64>();
     let before = packs();
     let a = bytes(2_000_000, 160);
     // (Refs as the phone picks them: a CANCEL tells by the number whose item it means.)
@@ -945,7 +950,7 @@ fn others_store_files_while_one_arrives() {
     ph.send_file(r3, b"fine", 64, &sha(b"fine"));
     assert_eq!(ph.recv().0, ty::ITEM_OK);
     assert!(stored(&s, "damaged.mp4").is_none() && stored(&s, "gone.mp4").is_none() && stored(&s, "fine.jpg").is_some());
-    assert!(!t.path().join(vault_core::vault::INCOMING_DIR).exists());
+    assert!(!part.exists());
     server::on_lock();
 }
 
