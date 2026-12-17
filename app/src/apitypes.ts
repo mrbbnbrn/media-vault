@@ -206,6 +206,8 @@ export interface AppConfig {
   todaysPick?: boolean;
   /** The face scan is paused (remembered across restarts). */
   facesPaused?: boolean;
+  /** New pictures are scanned for faces only while nobody is at the computer (what you ask for is scanned at once). */
+  facesAway?: boolean;
 }
 
 // ---- poor faces (begin) ----
@@ -496,6 +498,19 @@ export interface FaceEngineInfo {
   deviceKnown: boolean;
   /** ONNX Runtime comes from the upscaler pack. */
   sharedRuntime: boolean;
+  /** Why the graphics card isn't used (it refused; it is tried again later). */
+  cardProblem?: string | null;
+}
+
+/** "Test" in Settings: a picture with three faces on each device (faceid.rs `check`). */
+export interface FaceEngineCheck {
+  cpuMs: number;
+  /** null: no graphics card that can be tried. */
+  gpuMs: number | null;
+  /** The card couldn't load the models (the processor does it then)… */
+  gpuLoadError: string | null;
+  /** …or loaded them and refused a picture. */
+  gpuRunError: string | null;
 }
 
 export interface FaceEngineStatus {
@@ -545,7 +560,71 @@ export interface SortOffers {
   waiting: number;
   /** Of the items asked about (pictures, GIFs, videos), never scanned for faces. */
   unscanned?: number;
+  /** Of the items asked about, the ones that couldn't be read. */
+  failed?: number;
+  /** How many people you confirmed faces of (0: there is nobody to sort by yet). */
+  people?: number;
   offers: { folder: number; name: string; items: Item[] }[];
+}
+
+/** Why the face scan waits or goes slowly now (facescan.rs). */
+export type FaceScanHold = 'paused' | 'pausedAll' | 'away' | 'video' | 'showing' | 'hands';
+
+/** The whole face scan: the app's own pass and the window's part together (facescan.rs `State`). */
+export interface FaceScan {
+  /** Everything waiting to be scanned. */
+  waiting: number;
+  /** What you asked for: how many items, and how many of them still wait. */
+  asked: number;
+  askedLeft: number;
+  /** The folders you asked for, and whether single items were among it. */
+  folders: number[];
+  singleItems: boolean;
+  /** Since this scan began. */
+  done: number;
+  faces: number;
+  failed: number;
+  secondsLeft: number | null;
+  hold: FaceScanHold | null;
+  device: string | null;
+  /** The faces pack is missing or its models can't start. */
+  problem: string | null;
+}
+
+/** "faces-scan-done": a scan, or the part you asked for, is done. */
+export interface FaceScanDone {
+  asked: boolean;
+  folders: number[];
+  singleItems: boolean;
+  items: number;
+  faces: number;
+  failed: number;
+  seconds: number;
+  device: string | null;
+  /** Other items that still wait. */
+  waiting: number;
+}
+
+/** What was said about a face, to put it back (undo). */
+export interface FaceWas {
+  id: number;
+  person: number | null;
+  auto: boolean;
+  namedAt: number | null;
+  hidden: boolean;
+  rejects: number[];
+}
+
+/** Everything joining two people changed (undo sends it back as it came). */
+export interface PeopleMerge {
+  keep: number;
+  other: number;
+  faces: number[];
+  rejects: number[];
+  rejectsNew: number[];
+  notSameGone: [number, number][];
+  notSameNew: [number, number][];
+  madePerson: boolean;
 }
 
 /** The native analysis pass (analyse.rs). */
@@ -560,6 +639,8 @@ export interface AnalyseStatus {
   /** Items still with something to do. */
   left: number;
   facesLeft: number;
+  /** The face scan as a whole. */
+  scan?: FaceScan;
 }
 
 export interface AnalyseReport {

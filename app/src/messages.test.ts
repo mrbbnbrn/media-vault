@@ -8,7 +8,7 @@ describe('messages with a button', () => {
     const run = vi.fn(() => expect(messagesNow()).toHaveLength(0));
     say('12 items arrived', 'done', { label: 'Open folder', run });
     const [m] = messagesNow();
-    expect(m.action?.label).toBe('Open folder');
+    expect(m.actions?.[0].label).toBe('Open folder');
     act(m);
     expect(run).toHaveBeenCalledTimes(1);
     expect(messagesNow()).toEqual([]);

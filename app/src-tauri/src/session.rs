@@ -14,8 +14,10 @@ use vault_core::{Access, Error, KdfParams, Vault};
 pub const MIN_PASSWORD_CHARS: usize = 8;
 
 /// Changes made only by background work are saved at least this often (and
-/// always when the vault locks or the app closes).
-pub const BACKGROUND_SAVE_EVERY: Duration = Duration::from_secs(60);
+/// always when the vault locks or the app closes). Each save writes the whole
+/// library again, so a long face scan shouldn't do it every minute; after a
+/// crash at most this much of it is done again.
+pub const BACKGROUND_SAVE_EVERY: Duration = Duration::from_secs(300);
 
 /// An unlocked vault. Shared (behind an `Arc`) between commands, the import
 /// worker and the media stream; dropping the last reference wipes the master
@@ -220,6 +222,15 @@ impl Session {
 
     pub fn db(&self) -> MutexGuard<'_, Connection> {
         self.db.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The library if nothing else holds it right now (locking never waits for it).
+    pub fn try_db(&self) -> Option<MutexGuard<'_, Connection>> {
+        match self.db.try_lock() {
+            Ok(g) => Some(g),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
     }
 
     /// False for a vault that opens without a password (it never locks by itself).

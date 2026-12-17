@@ -2,7 +2,7 @@
 //! with it), freed after a while without use.
 //!
 //! Each kind of model has its own slot: 3D photos (depth.rs), subject
-//! outlines (subject.rs) and background fill (inpaint.rs). The slots are
+//! outlines (subject.rs), background fill (inpaint.rs) and faces (faceid.rs). The slots are
 //! separate (their own lock and their own idle timer), so the three models can
 //! all stay loaded at the same time (a 3D photo with its subject lifted off
 //! and the background behind it filled needs all three), and loading or freeing
@@ -12,7 +12,7 @@
 //! Freed: after the slot's idle time without use, when the vault locks and when
 //! the viewer closes (each module's `unload`).
 
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
 pub struct ModelSlot<T> {
@@ -41,8 +41,17 @@ impl<T: Send + 'static> ModelSlot<T> {
     /// Free the model now, unless it is being used this very moment (then the
     /// idle timer frees it later).
     pub fn unload(&self) {
-        if let Ok(mut m) = self.model.try_lock() {
+        if let Some(mut m) = self.if_idle() {
             *m = None;
+        }
+    }
+
+    /// The slot, unless it is being used (a crash while it was used doesn't block it for good).
+    fn if_idle(&self) -> Option<MutexGuard<'_, Option<T>>> {
+        match self.model.try_lock() {
+            Ok(g) => Some(g),
+            Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
         }
     }
 
@@ -53,7 +62,7 @@ impl<T: Send + 'static> ModelSlot<T> {
 
     /// A model is in the slot (or the slot is busy).
     pub fn is_loaded(&self) -> bool {
-        self.model.try_lock().map(|m| m.is_some()).unwrap_or(true)
+        self.if_idle().is_none_or(|m| m.is_some())
     }
 
     /// Frees the model once it has been idle for the slot's idle time, then stops.
@@ -61,16 +70,21 @@ impl<T: Send + 'static> ModelSlot<T> {
         let poll = (self.idle / 6).clamp(Duration::from_millis(10), Duration::from_secs(15));
         std::thread::spawn(move || loop {
             std::thread::sleep(poll);
-            let idle = self.last_use.lock().unwrap_or_else(|e| e.into_inner()).is_none_or(|t| t.elapsed() > self.idle);
-            if idle {
-                if let Ok(mut m) = self.model.try_lock() {
-                    *m = None;
-                } else {
-                    continue; // in use right now: look again later
-                }
-                *self.last_use.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                return;
+            let fresh = |t: Option<Instant>| t.is_some_and(|t| t.elapsed() <= self.idle);
+            if fresh(self.last_used()) {
+                continue;
             }
+            // (In use right now: look again later.)
+            let Some(mut m) = self.if_idle() else { continue };
+            // Both together, in the order `lock` takes them: a use that starts
+            // now can't end up with a model nobody frees.
+            let mut last = self.last_use.lock().unwrap_or_else(|e| e.into_inner());
+            if fresh(*last) {
+                continue;
+            }
+            *m = None;
+            *last = None;
+            return;
         });
     }
 }
@@ -114,5 +128,22 @@ mod tests {
         assert!(FILL.is_loaded());
         DEPTH.unload();
         FILL.unload();
+    }
+
+    #[test]
+    fn a_crash_while_a_model_runs_does_not_keep_it_for_good() {
+        static CRASHED: ModelSlot<String> = ModelSlot::new(Duration::from_secs(30));
+        *CRASHED.lock() = Some("model".into());
+        let r = std::thread::spawn(|| {
+            let _busy = CRASHED.lock();
+            panic!("a model crashed (expected in this test)");
+        })
+        .join();
+        assert!(r.is_err());
+        assert!(CRASHED.is_loaded());
+        CRASHED.unload();
+        assert!(!CRASHED.is_loaded(), "it can still be freed");
+        *CRASHED.lock() = Some("again".into());
+        assert_eq!(CRASHED.lock().as_deref(), Some("again"));
     }
 }

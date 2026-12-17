@@ -67,16 +67,15 @@ export function startIdlePrepare(list: () => string[], want: { depth: boolean; s
           if (d) {
             const k = `d|${depthTag(d)}|${src}`;
             if (!prepared.has(k)) {
-              if (knownDepth(src) === undefined) await depthOf(src);
-              prepared.add(k);
+              // (One that failed isn't done: asked again when idle later.)
+              if (knownDepth(src) || (await depthOf(src))) prepared.add(k);
             }
           }
           if (!idle()) break;
           if (s) {
             const k = `s|${subjectTag(s)}|${src}`;
             if (!prepared.has(k)) {
-              if (knownSubject(src) === undefined) await subjectOf(src);
-              prepared.add(k);
+              if (knownSubject(src) || (await subjectOf(src))) prepared.add(k);
             }
           }
         }
@@ -221,6 +220,10 @@ async function allPasses(): Promise<Pass[]> {
   const detail = depthChoice(p).detail;
   const edges = edgesSetting(p.depthEdges);
   const [dms, sms] = await Promise.all([api.depthModels().catch(() => []), api.subjectModels().catch(() => [])]);
+  // A half-precision model saves its maps under the full one's name: it does the work when both are there.
+  const halfFirst = (a: { gpuOnly?: boolean }, b: { gpuOnly?: boolean }) => Number(!!b.gpuOnly) - Number(!!a.gpuOnly);
+  dms.sort(halfFirst);
+  sms.sort(halfFirst);
   const out: Pass[] = [];
   for (const m of dms.filter((x) => x.installed && !x.problem)) {
     const setup = setupOf(await api.depthInfo(m.id, detail).catch(() => null), edges);
@@ -389,6 +392,7 @@ async function runOne(r: PrepareRequest): Promise<void> {
     set({ total, note: `${passes.length} ${passes.length === 1 ? 'model' : 'models'}, ${pics.length.toLocaleString()} ${pics.length === 1 ? 'picture' : 'pictures'}${r.onlyFaces ? ' with faces' : ''}${left}${already ? `, ${already.toLocaleString()} maps already saved` : ''}.` });
     updateJob(JOB, { total });
     let done = 0;
+    let failed = 0;
     for (const { p, todo } of work) {
       if (stopAsked) break;
       if (todo.length) updateJob(JOB, { detail: `${r.what} · ${p.name}` });
@@ -396,8 +400,8 @@ async function runOne(r: PrepareRequest): Promise<void> {
         // While you use the window, preparing waits between pictures (bgpace.ts).
         await giveWay(() => stopAsked);
         if (stopAsked) break;
-        if (p.kind === 'depth') await depthOf(x.src, false, p.setup);
-        else await subjectOf(x.src, false, p.setup);
+        const made = p.kind === 'depth' ? await depthOf(x.src, false, p.setup) : await subjectOf(x.src, false, p.setup);
+        if (!made) failed += 1;
         done += 1;
         set({ done });
         updateJob(JOB, { done });
@@ -408,7 +412,9 @@ async function runOne(r: PrepareRequest): Promise<void> {
       for (const x of layerTodo) {
         await giveWay(() => stopAsked);
         if (stopAsked) break;
-        await prepareLayers(x, plan).catch(() => {});
+        await prepareLayers(x, plan).catch(() => {
+          failed += 1;
+        });
         done += 1;
         set({ done });
         updateJob(JOB, { done });
@@ -426,7 +432,9 @@ async function runOne(r: PrepareRequest): Promise<void> {
       for (const x of todo) {
         await giveWay(() => stopAsked);
         if (stopAsked) break;
-        await prepareLooks(x, looks).catch(() => {});
+        await prepareLooks(x, looks).catch(() => {
+          failed += 1;
+        });
         done += 1;
         set({ done });
         updateJob(JOB, { done });
@@ -438,7 +446,9 @@ async function runOne(r: PrepareRequest): Promise<void> {
     } else if (!total) {
       set({ note: pics.length ? `Nothing to do: every picture in ${r.what} is already saved for every model.` : `No pictures in ${r.what}.` });
     } else {
-      set({ note: `Done (${r.what}): ${done.toLocaleString()} ${done === 1 ? 'map' : 'maps'} worked out for ${passes.length} ${passes.length === 1 ? 'model' : 'models'}${already ? `, ${already.toLocaleString()} were already saved` : ''}.` });
+      const made = done - failed;
+      if (!made && failed) ok = false;
+      set({ note: `${made ? 'Done' : 'Nothing could be worked out'} (${r.what}): ${made.toLocaleString()} ${made === 1 ? 'map' : 'maps'} worked out for ${passes.length} ${passes.length === 1 ? 'model' : 'models'}${already ? `, ${already.toLocaleString()} were already saved` : ''}${failed ? `. ${failed.toLocaleString()} couldn't be worked out; preparing again tries them again` : ''}.` });
     }
   } catch (e) {
     ok = false;
@@ -451,4 +461,7 @@ async function runOne(r: PrepareRequest): Promise<void> {
 }
 
 // Locking the vault stops it (nothing can be read or saved any more).
-void onLocked(() => stopRebuild()).catch(() => {});
+void onLocked(() => {
+  stopRebuild();
+  prepared.clear();
+}).catch(() => {});

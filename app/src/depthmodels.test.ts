@@ -1,7 +1,7 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { DepthMap } from './api';
 import {
-  applyDepthSetup, depthAhead, depthChoice, depthKey, depthLetGo, depthOf, forgetDepth, knownDepth, pickAhead, setDepthCompute, setupOf, speedText,
+  applyDepthSetup, depthAhead, depthChoice, depthKey, depthLetGo, depthOf, depthTag, forgetDepth, knownDepth, pickAhead, setDepthCompute, setupOf, speedText,
   type DepthSetup,
 } from './depth';
 
@@ -96,6 +96,53 @@ describe('3D photos: depth maps per model', () => {
     expect(await p).toBeNull();
     await m.finish(9); // the old model's answer arrives late
     expect(knownDepth('a.jpg')).toBeUndefined();
+  });
+});
+
+describe('3D photos: half precision and failures', () => {
+  it('a half-precision model’s maps are the full one’s: same name, same edges, another model asked', () => {
+    const half = { available: true, problem: null, folder: null, device: 'gpu' as const, deviceKnown: true, sharedRuntime: false, model: 'da3-mono-large-fp16', savedAs: 'da3-mono-large', inputSide: 518 };
+    const s = setupOf(half)!;
+    expect(s.model).toBe('da3-mono-large-fp16');
+    expect(s.soft).toBe(0.5);
+    expect(depthTag(s)).toBe(depthTag(setupOf({ ...half, model: 'da3-mono-large' })!));
+    // A model that keeps its own maps (its answer names itself) is unchanged.
+    expect(setupOf({ ...half, model: 'v2-small', savedAs: 'v2-small' })).toEqual({ model: 'v2-small', side: 518, detail: 'standard', soft: 1 });
+  });
+
+  it('a picture the model failed on is tried again after a minute, not for every redraw', async () => {
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1_000_000);
+    let asked = 0;
+    setDepthCompute(async () => {
+      asked += 1;
+      if (asked === 1) throw new Error('the graphics card is full');
+      return { w: 1, h: 1, data: new Uint8Array([9]) };
+    });
+    applyDepthSetup(FAST);
+    expect(await depthOf('broken.jpg', true)).toBeNull();
+    expect(await depthOf('broken.jpg', true)).toBeNull();
+    expect(asked).toBe(1);
+    now.mockReturnValue(1_000_000 + 61_000);
+    expect((await depthOf('broken.jpg', true))?.data[0]).toBe(9);
+    expect(asked).toBe(2);
+    now.mockRestore();
+    setDepthCompute(null);
+  });
+
+  it('a picture that can’t be decoded has no depth, now and later', async () => {
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1_000_000);
+    let asked = 0;
+    setDepthCompute(async () => {
+      asked += 1;
+      return null;
+    });
+    applyDepthSetup(FAST);
+    expect(await depthOf('text.jpg', true)).toBeNull();
+    now.mockReturnValue(2_000_000);
+    expect(await depthOf('text.jpg', true)).toBeNull();
+    expect(asked).toBe(1);
+    now.mockRestore();
+    setDepthCompute(null);
   });
 });
 

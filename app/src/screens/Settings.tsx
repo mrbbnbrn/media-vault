@@ -23,7 +23,7 @@ import { setFaceBoxes, useFaceBoxes, useAppConfig, saveAppConfig } from '../pref
 import { useLayer } from '../keylayers';
 import type { SettingsPage } from '../settingslink';
 import { cleanSideWidth, SIDE_DEFAULT } from '../sidebarwidth';
-import { faceScanPaused, onFaceScanPaused, setFaceScanPaused } from '../ml/facescan';
+import { setFaceScanWhen, useFaceScanWhen, type ScanWhen } from '../ml/facescan';
 
 type Section = SettingsPage;
 
@@ -901,35 +901,32 @@ function EngineSection({ cfg, update }: { cfg: AppConfig; update: (c: AppConfig)
   );
 }
 
+/** When pictures nobody asked about are scanned for faces. */
+const SCAN_WHEN: { id: ScanWhen; title: string; desc: string }[] = [
+  { id: 'always', title: 'Always', desc: 'While the app is open. It rests while you use the window and goes slower while a video plays.' },
+  { id: 'away', title: "Only when I'm away", desc: 'Starts when nobody has touched the keyboard or mouse for two minutes, and stops when you are back. Nothing is slowed down while you work, but it takes longer until new faces are found.' },
+  { id: 'paused', title: 'Paused', desc: 'No faces are looked for, also after a restart, until you choose something else, press Carry on in People, or use “Scan for faces”. Faces found so far stay.' },
+];
+
 /** Things the app does by itself in the background: pause them, or turn them off. */
 function BackgroundSection({ cfg, update }: { cfg: AppConfig; update: (c: AppConfig) => Promise<void> }) {
   // The face scan's Pause: the same one as on the People page (and remembered after a restart).
-  const [facesPaused, setFacesPaused] = useState(faceScanPaused());
-  useEffect(() => {
-    const off = onFaceScanPaused(setFacesPaused);
-    return () => void off();
-  }, []);
+  const when = useFaceScanWhen();
   return (
     <>
       <section className="section">
-        <h2>Analysing</h2>
+        <h2>Face scan</h2>
         <p className="muted" style={{ margin: 0, lineHeight: 1.6 }}>
-          New pictures and videos are looked at in the background to find faces. Paused stays paused,
-          also after the app restarts, until you resume.
+          New pictures and videos are looked at in the background to find faces. What you ask for with “Scan for faces” always starts
+          at once and comes first; this is about everything else.
         </p>
-        <div className="setting">
-          <div className="text">
-            <span className="title">{facesPaused ? 'Face scan: paused' : 'Face scan: scanning new pictures'}</span>
-            <span className="desc">
-              {facesPaused
-                ? 'No faces are looked for until you resume. Faces found so far stay.'
-                : 'Faces are looked for in the background (the People page has Pause too).'}
-            </span>
-          </div>
-          <button type="button" className={facesPaused ? 'btn btn-primary' : 'btn'}
-            onClick={() => setFaceScanPaused(!facesPaused)}>
-            {facesPaused ? 'Resume' : 'Pause'}
-          </button>
+        <div role="radiogroup" aria-label="When to scan for faces" className="depth-model-list">
+          {SCAN_WHEN.map((w) => (
+            <label key={w.id} className={`depth-model${when === w.id ? ' on' : ''}`}>
+              <input type="radio" name="scan-when" checked={when === w.id} onChange={() => setFaceScanWhen(w.id)} />
+              <span className="depth-model-text"><b>{w.title}</b><span className="faint">{w.desc}</span></span>
+            </label>
+          ))}
         </div>
       </section>
 

@@ -18,6 +18,7 @@
 import { api, onLocked, type DepthMap, type SubjectInfo, type SubjectMask, type ViewerSettings } from './api';
 import { viewerPrefs } from './prefs';
 import { savedId, savedOr } from './derived';
+import { Failures } from './failures';
 import { pixelsOffThread } from './picturecache';
 
 /** The size used until the chosen model has said its own. */
@@ -36,7 +37,9 @@ export const NEED_OUTLINE = 'This needs a subject outline download: get MediaVau
 /** The download each known model comes in (for "not installed" hints). */
 export const SUBJECT_ZIPS: Record<string, string> = {
   'birefnet-lite': 'MediaVault-subject-birefnet-lite-windows.zip',
+  'birefnet-lite-fp16': 'MediaVault-subject-birefnet-lite-fp16-windows.zip',
   birefnet: 'MediaVault-subject-birefnet-windows.zip',
+  'birefnet-fp16': 'MediaVault-subject-birefnet-fp16-windows.zip',
 };
 
 // ---- the pack and the chosen model ----------------------------------------------------------
@@ -55,6 +58,8 @@ export function effectAmount(v: unknown): number {
 export interface SubjectSetup {
   model: string;
   side: number;
+  /** What its saved outlines are kept under, when that isn't `model` (a half-precision model shares them with the full one). */
+  as?: string;
 }
 
 /** An outline belongs to one picture and one model at one size. */
@@ -64,13 +69,15 @@ export function subjectKey(src: string, s: SubjectSetup): string {
 
 /** The model and size an outline was made with (what a saved outline is saved under). */
 export function subjectTag(s: SubjectSetup): string {
-  return `${s.model}@${s.side}`;
+  return `${s.as ?? s.model}@${s.side}`;
 }
 
 /** The setup from what subject_info said (null when there's no usable model). */
 export function subjectSetupOf(i: SubjectInfo | null): SubjectSetup | null {
   if (!i?.available) return null;
-  return { model: i.model ?? '', side: i.inputSide && i.inputSide > 0 ? i.inputSide : SUBJECT_SIDE };
+  const model = i.model ?? '';
+  const as = i.savedAs || model;
+  return { model, side: i.inputSide && i.inputSide > 0 ? i.inputSide : SUBJECT_SIDE, ...(as !== model ? { as } : {}) };
 }
 
 let setup: SubjectSetup | null = null;
@@ -117,6 +124,13 @@ interface Waiting {
 }
 
 const cache = new Map<string, SubjectMask | null>();
+/** Pictures the model failed on: tried again after a minute. */
+const failed = new Failures();
+/** Known already? (One that failed a while ago isn't: it is tried again.) */
+function known(key: string): boolean {
+  if (cache.get(key) === null && failed.due(key)) cache.delete(key);
+  return cache.has(key);
+}
 const waiting = new Map<string, Waiting>();
 let aheadKeys: string[] = [];
 let running: string | null = null;
@@ -135,6 +149,7 @@ function remember(key: string, m: SubjectMask | null) {
 export function forgetSubjects() {
   generation += 1;
   cache.clear();
+  failed.clear();
   for (const w of waiting.values()) w.resolve.forEach((r) => r(null));
   waiting.clear();
   aheadKeys = [];
@@ -152,7 +167,7 @@ export function subjectOf(src: string, urgent = false, use?: SubjectSetup): Prom
   const s = use ?? setup;
   if (!s) return subjectPack().then(() => (setup ? subjectOf(src, urgent) : null));
   const key = subjectKey(src, s);
-  if (cache.has(key)) {
+  if (known(key)) {
     const m = cache.get(key)!;
     remember(key, m);
     return Promise.resolve(m);
@@ -201,7 +216,7 @@ export function subjectAhead(srcs: string[], max = AHEAD_MAX) {
   aheadKeys = keys;
   for (const src of srcs.slice(0, max)) {
     const k = subjectKey(src, s);
-    if (!cache.has(k) && !waiting.has(k)) waiting.set(k, { src, setup: s, urgent: false, seq: ++seq, resolve: [] });
+    if (!known(k) && !waiting.has(k)) waiting.set(k, { src, setup: s, urgent: false, seq: ++seq, resolve: [] });
   }
   void pump();
 }
@@ -232,16 +247,18 @@ async function pump() {
       const gen = generation;
       running = key;
       let m: SubjectMask | null = null;
+      let broke = false;
       try {
         m = savedId(job.src) == null ? await compute(job.src, job.setup) : await savedOr('outline', subjectTag(job.setup), job.src, () => compute(job.src, job.setup));
       } catch {
-        m = null;
+        broke = true;
       } finally {
         running = null;
       }
       if (gen !== generation) continue;
       const w = waiting.get(key);
       waiting.delete(key);
+      if (broke) failed.note(key);
       remember(key, m);
       w?.resolve.forEach((r) => r(m));
     }

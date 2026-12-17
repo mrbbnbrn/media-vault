@@ -6,7 +6,7 @@
 
 import { errText } from '../text';
 import { useEffect, useState } from 'react';
-import { FitWarning, useModelFit } from './ModelFit';
+import { FitTime, FitWarning, useModelFit } from './ModelFit';
 import { api, type DepthDetail, type DepthInfo, type DepthModel, type ViewerSettings } from '../api';
 import { DEPTH_ZIPS, depthChoice, depthPack, lastSpeed, speedText, testSpeed, type SpeedResult } from '../depth';
 import { saveViewerPrefs, useViewerPrefs } from '../prefs';
@@ -22,6 +22,7 @@ const ABOUT: Record<string, string> = {
   'v2-small': 'quickest, fine on most PCs',
   'v2-small-fp16': 'quickest on the graphics card; falls back to Fast on the processor',
   'da3-mono-large': 'the most accurate depth, needs a good graphics card',
+  'da3-mono-large-fp16': 'the same depth as Best in about half the memory, on the graphics card only; Best stands in on the processor',
 };
 
 /**
@@ -106,7 +107,9 @@ export function DepthModelChoice(props: { value?: ViewerSettings; onChange?: (pa
                 ) : m.problem ? (
                   <span className="depth-model-problem">{m.problem}</span>
                 ) : null}
-                {ok && <FitWarning fit={fit} model={m.id} show={choice.model === m.id || (!choice.model && inUse?.model === m.id)} />}
+                {ok && <FitTime fit={fit} model={m.id} />}
+                {ok && <FitWarning fit={fit} model={m.id} show={choice.model === m.id || (!choice.model && inUse?.model === m.id)}
+                  models={models.filter((x) => !x.video)} onPick={(id) => save({ depthModel: id })} />}
                 {fellBack && <span className="depth-model-problem">Can't be used right now, so {current?.name ?? 'another model'} is used instead.</span>}
                 {speedTests && ok && (speed || speedErr[m.id]) && (
                   <span className={speedErr[m.id] ? 'depth-model-problem' : 'depth-model-speed'}>

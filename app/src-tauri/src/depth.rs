@@ -34,7 +34,6 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -94,9 +93,13 @@ pub struct Manifest {
     #[serde(default)]
     pub licence: Option<String>,
     /// Only for the graphics card (half precision): never run on the processor;
-    /// when the graphics card can't be used, Fast is used instead.
+    /// when the graphics card can't be used, another one is used instead.
     #[serde(default)]
     pub gpu_only: bool,
+    /// The same model as this one, checked to give the same maps (Best in half
+    /// precision → Best): depth worked out with either counts as worked out with both.
+    #[serde(default)]
+    pub saved_as: Option<String>,
     /// A video model: it takes this many frames at once (1 × frames × 3 × side × side) and gives
     /// each frame's depth, steady from frame to frame (Video Depth Anything). Absent = one picture.
     #[serde(default)]
@@ -126,6 +129,7 @@ impl Manifest {
             std: IMAGENET_STD,
             licence: Some("Apache-2.0".into()),
             gpu_only: false,
+            saved_as: None,
             frames: None,
         }
     }
@@ -147,6 +151,9 @@ impl Manifest {
         let id_ok = !self.id.is_empty() && self.id.len() <= 40 && self.id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
         if !id_ok {
             return Err("its depth.json has an odd id".into());
+        }
+        if self.saved_as.as_deref().is_some_and(|s| s.is_empty() || s.len() > 40 || !s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')) {
+            return Err("its depth.json names an odd model it is the same as".into());
         }
         if self.name.trim().is_empty() || self.name.len() > 40 || self.model.len() > 80 {
             return Err("its depth.json has an odd name".into());
@@ -198,24 +205,33 @@ pub const FAST: &str = "v2-small";
 /// Fast in half precision, for the graphics card only.
 pub const FAST16: &str = "v2-small-fp16";
 pub const BEST: &str = "da3-mono-large";
+/// Best in half precision, for the graphics card only (its maps count as Best's).
+pub const BEST16: &str = "da3-mono-large-fp16";
 /// The video model (32 frames at once): never picked on its own, only when chosen (videos).
 pub const VIDEO: &str = "vda-small";
 /// Models no longer offered: "Balanced" (Depth Anything 3 Base, build 42) had no sky
 /// detection, so skies and back walls came out half-near — flatter than Fast. A
 /// pack left installed is ignored (its folder can be deleted).
 pub const RETIRED: [&str; 1] = ["da3-base"];
-const KNOWN: [(&str, &str, &str, &str); 4] = [
+const KNOWN: [(&str, &str, &str, &str); 5] = [
     (FAST, "Fast", "Depth Anything V2 Small", "MediaVault-depth-windows.zip"),
     (FAST16, "Fast (half precision)", "Depth Anything V2 Small (half precision)", "MediaVault-depth-v2-small-fp16-windows.zip"),
     (BEST, "Best", "Depth Anything 3 Mono Large", "MediaVault-depth-da3-mono-large-windows.zip"),
+    (BEST16, "Best (half precision)", "Depth Anything 3 Mono Large (half precision)", "MediaVault-depth-da3-mono-large-fp16-windows.zip"),
     (VIDEO, "Video (steady)", "Video Depth Anything Small", "MediaVault-depth-vda-small-windows.zip"),
 ];
 /// When nothing is chosen (or the choice isn't installed): the best one there is.
-/// (Fast (half precision) is never picked on its own: only when chosen.)
+/// (Fast (half precision) is never picked on its own, only when chosen; Best in
+/// half precision is, where the graphics card can run it: `same_in_half`.)
 const PREFERENCE: [&str; 2] = [BEST, FAST];
 /// When a graphics-card-only model is chosen but can't be used: Fast first.
 const GPU_FALLBACK: [&str; 2] = [FAST, BEST];
-const NO_GPU: &str = "Needs a graphics card that works with DirectML; Fast is used instead.";
+
+/// Why a graphics-card-only model isn't used here.
+fn no_gpu(m: &Manifest) -> String {
+    let instead = if m.saved_as.is_some() { "the full-precision one" } else { "Fast" };
+    format!("Needs a graphics card that works with DirectML; {instead} is used instead.")
+}
 
 /// An installed (or half-installed) pack.
 #[derive(Debug, Clone)]
@@ -301,13 +317,9 @@ pub fn scan(base: Option<&Path>, any_name: bool, single: Option<&Path>, others: 
     }
     let own: Vec<PathBuf> = packs.iter().filter(|p| upscale::runtime_in(&p.dir).is_some()).map(|p| p.dir.clone()).collect();
     for p in &mut packs {
-        p.runtime = if upscale::runtime_in(&p.dir).is_some() {
-            Some(p.dir.clone())
-        } else {
-            own.iter().chain(others.iter()).find(|d| upscale::runtime_in(d).is_some()).cloned()
-        };
+        p.runtime = upscale::runtime_for(&p.dir, own.iter().chain(others.iter()));
         if p.problem.is_none() && p.runtime.is_none() {
-            p.problem = Some("The depth pack is incomplete (onnxruntime is missing).".into());
+            p.problem = Some(format!("The depth pack is incomplete ({}).", upscale::NO_RUNTIME));
         }
         p.gpu = onnxmodel::can_use_gpu(p.runtime.as_deref());
     }
@@ -335,7 +347,8 @@ pub fn packs() -> Vec<Pack> {
 
 /// The pack to use: the chosen one if it's ready, else the best one that is
 /// (Fast first when the choice was a graphics-card-only model that can't run
-/// here). A graphics-card-only model is never picked unless chosen.
+/// here, or the model it is the same as). A graphics-card-only model is never
+/// picked unless chosen, or unless it is the same as the one picked.
 pub fn choose<'a>(packs: &'a [Pack], wanted: &str) -> Option<&'a Pack> {
     let ready = |id: &str| packs.iter().find(|p| p.manifest.id == id && p.usable());
     if !wanted.is_empty()
@@ -343,10 +356,17 @@ pub fn choose<'a>(packs: &'a [Pack], wanted: &str) -> Option<&'a Pack> {
     {
         return Some(p);
     }
-    let gpu_choice = packs.iter().any(|p| p.manifest.id == wanted && p.manifest.gpu_only) || wanted == FAST16;
+    let found = packs.iter().find(|p| p.manifest.id == wanted);
+    // Chosen in half precision and it can't run: the same model in full.
+    let full = found.and_then(|p| p.manifest.saved_as.as_deref()).or((wanted == BEST16).then_some(BEST));
+    if let Some(p) = full.and_then(ready) {
+        return Some(p);
+    }
+    let gpu_choice = found.is_some_and(|p| p.manifest.gpu_only) || wanted == FAST16;
     let order: &[&str] = if gpu_choice { &GPU_FALLBACK } else { &PREFERENCE };
+    let same_in_half = |id: &str| packs.iter().find(|p| p.usable() && p.manifest.gpu_only && p.manifest.saved_as.as_deref() == Some(id));
     // (A video model is only ever used when chosen.)
-    order.iter().find_map(|id| ready(id)).or_else(|| packs.iter().find(|p| p.usable() && !p.manifest.gpu_only && p.manifest.frames.is_none()))
+    order.iter().find_map(|id| same_in_half(id).or_else(|| ready(id))).or_else(|| packs.iter().find(|p| p.usable() && !p.manifest.gpu_only && p.manifest.frames.is_none()))
 }
 
 /// "standard" or "high" (anything else is standard).
@@ -402,6 +422,8 @@ pub struct DepthInfo {
     /// The model in use (the chosen one, or the best installed when that isn't there).
     pub model: Option<String>,
     pub model_name: Option<String>,
+    /// Its saved maps are kept under this model's name (`savedAs`, else its own id).
+    pub saved_as: Option<String>,
     /// Pictures are sent at this size (square).
     pub input_side: usize,
     /// The detail actually used ("standard" for fixed-size models).
@@ -443,9 +465,9 @@ fn friendly(e: &str) -> String {
 }
 
 /// The known models (installed or not) and any other packs found, in the order
-/// Fast, Fast (half precision), Best, others.
+/// Fast, Best (each with its half-precision one after it), Video, others.
 pub fn catalogue(packs: &[Pack], base: Option<&Path>) -> Vec<ModelEntry> {
-    let broken = BROKEN.lock().unwrap().clone();
+    let broken = BROKEN.now();
     let entry = |p: &Pack, zip: Option<&str>| ModelEntry {
         id: p.manifest.id.clone(),
         name: p.manifest.name.clone(),
@@ -456,7 +478,7 @@ pub fn catalogue(packs: &[Pack], base: Option<&Path>) -> Vec<ModelEntry> {
             .problem
             .clone()
             .or_else(|| broken.get(&p.manifest.id).cloned())
-            .or_else(|| (p.manifest.gpu_only && !p.gpu).then(|| NO_GPU.to_string())),
+            .or_else(|| (p.manifest.gpu_only && !p.gpu).then(|| no_gpu(&p.manifest))),
         size_bytes: p.size_bytes,
         dynamic: p.manifest.dynamic(),
         zip: zip.map(String::from),
@@ -483,7 +505,7 @@ pub fn catalogue(packs: &[Pack], base: Option<&Path>) -> Vec<ModelEntry> {
                 standard_side: DEFAULT_SIDE,
                 high_side: DEFAULT_SIDE,
                 licence: Some("Apache-2.0".into()),
-                gpu_only: id == FAST16,
+                gpu_only: id == FAST16 || id == BEST16,
                 video: id == VIDEO,
             },
         })
@@ -511,12 +533,13 @@ pub fn info(wanted: &str, detail: Detail) -> DepthInfo {
         shared_runtime: false,
         model: None,
         model_name: None,
+        saved_as: None,
         input_side: DEFAULT_SIDE,
         detail: Detail::Standard.name().into(),
         dynamic: false,
         frames: None,
     };
-    let broken = BROKEN.lock().unwrap().clone();
+    let broken = BROKEN.now();
     let ready: Vec<Pack> = all.iter().filter(|p| !broken.contains_key(&p.manifest.id)).cloned().collect();
     let Some(pack) = choose(&ready, wanted) else {
         // Say what's wrong with the pack that's there, if there is one.
@@ -527,7 +550,7 @@ pub fn info(wanted: &str, detail: Detail) -> DepthInfo {
         };
     };
     let rt = pack.runtime.clone().unwrap_or_else(|| pack.dir.clone());
-    let known = LAST_DEVICE.lock().unwrap().get(&pack.manifest.id).copied();
+    let known = LAST_DEVICE.of(&pack.manifest.id);
     let guess = onnxmodel::device_guess(&rt);
     let detail = if pack.manifest.dynamic() { detail } else { Detail::Standard };
     DepthInfo {
@@ -539,6 +562,7 @@ pub fn info(wanted: &str, detail: Detail) -> DepthInfo {
         shared_runtime: rt != pack.dir,
         model: Some(pack.manifest.id.clone()),
         model_name: Some(pack.manifest.name.clone()),
+        saved_as: Some(pack.manifest.saved_as.clone().unwrap_or_else(|| pack.manifest.id.clone())),
         input_side: input_side(&pack.manifest, detail),
         detail: detail.name().into(),
         dynamic: pack.manifest.dynamic(),
@@ -567,18 +591,20 @@ struct Loaded {
 /// This module's own slot: kept loaded alongside the other kinds of model (modelslot.rs).
 static MODEL: ModelSlot<Loaded> = ModelSlot::new(IDLE_UNLOAD);
 /// Graphics card (true) or processor, per model, once it has run.
-static LAST_DEVICE: Mutex<BTreeMap<String, bool>> = Mutex::new(BTreeMap::new());
-/// Models whose runtime or file couldn't start at all (shown in Settings), per model.
-static BROKEN: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
-
+static LAST_DEVICE: onnxmodel::Devices = onnxmodel::Devices::new();
+/// Models whose runtime or file couldn't start (shown in Settings, tried again after a while), per model.
+static BROKEN: onnxmodel::Broken = onnxmodel::Broken::new();
 
 fn load(pack: &Pack, side: usize, gpu: bool) -> Result<Loaded, String> {
-    let rt = pack.runtime.as_ref().ok_or("The depth pack is incomplete (onnxruntime is missing).")?;
+    let rt = pack.runtime.as_ref().ok_or_else(|| format!("The depth pack is incomplete ({}).", upscale::NO_RUNTIME))?;
     let env = upscale::start_runtime(rt).map_err(|e| friendly(&e))?;
-    let session = upscale::open_session(env, &pack.dir.join(&pack.manifest.file), gpu).map_err(|e| friendly(&e))?;
+    let m = &pack.manifest;
+    let file = pack.dir.join(&m.file);
+    // (A video model is a small file that works on many frames at once.)
+    let pool = if m.frames.is_some() { upscale::Pool::GiveBack } else { upscale::Pool::for_file(&file, m.gpu_only) };
+    let session = upscale::open_session(env, &file, gpu, pool).map_err(|e| friendly(&e))?;
     // Models of any size get exactly the size asked for; fixed ones keep their own
     // (a video model's frames are the size its depth.json gives).
-    let m = &pack.manifest;
     let side = if m.dynamic() || m.frames.is_some() { (side, side) } else { onnxmodel::session_side(&session, side) };
     let batch_ok = (onnxmodel::input_dims(&session).first().copied().unwrap_or(1) > 1).then_some(true);
     Ok(Loaded { session, key: (m.id.clone(), side.0), side, output: m.output, mean: m.mean, std: m.std, gpu, clip: m.clip(), batch_ok })
@@ -609,17 +635,18 @@ fn key_of(pack: &Pack, detail: Detail) -> (String, usize) {
 /// kept: another model or detail frees the one loaded first. `loaded_ms` is
 /// set to how long loading took (0 when it was loaded already). A
 /// graphics-card-only model never goes to the processor: when the graphics
-/// card fails it is marked as not usable here (so Fast is chosen instead).
-fn with_model<T>(pack: &Pack, detail: Detail, loaded_ms: &mut f64, f: &mut dyn FnMut(&mut Loaded) -> Result<T, String>) -> Result<T, String> {
+/// card fails it is marked as not usable for a while (so another one is chosen
+/// instead). `count`: how many pictures this run is for.
+fn with_model<T>(pack: &Pack, detail: Detail, count: usize, loaded_ms: &mut f64, f: &mut dyn FnMut(&mut Loaded) -> Result<T, String>) -> Result<T, String> {
     let id = pack.manifest.id.clone();
-    let no_gpu = |e: &str| {
-        let why = format!("{NO_GPU} ({e})");
-        BROKEN.lock().unwrap_or_else(|x| x.into_inner()).insert(id.clone(), why.clone());
+    let refused = |e: &str| {
+        let why = format!("{} ({e})", no_gpu(&pack.manifest));
+        BROKEN.note(&id, &why);
         why
     };
     let gpu_only = pack.manifest.gpu_only;
     if gpu_only && !pack.gpu {
-        return Err(no_gpu("no graphics card here"));
+        return Err(refused("no graphics card here"));
     }
     let key = key_of(pack, detail);
     let side = key.1;
@@ -629,8 +656,9 @@ fn with_model<T>(pack: &Pack, detail: Detail, loaded_ms: &mut f64, f: &mut dyn F
         id: &id,
         key: &key,
         measured_as: Some(&measured),
+        count,
         try_gpu: pack.gpu,
-        gpu_only: if gpu_only { Some(&no_gpu) } else { None },
+        gpu_only: if gpu_only { Some(&refused) } else { None },
         failed: "3D photos couldn't run.",
     };
     let records = onnxmodel::Records { last_device: &LAST_DEVICE, broken: &BROKEN };
@@ -929,7 +957,7 @@ fn run_one(m: &mut Loaded, rgba: &[u8], w: usize, h: usize, soft: f32) -> Result
 
 fn pack_for(wanted: &str) -> Result<Pack, String> {
     let all = packs();
-    let broken = BROKEN.lock().unwrap().clone();
+    let broken = BROKEN.now();
     let ready: Vec<Pack> = all.iter().filter(|p| !broken.contains_key(&p.manifest.id)).cloned().collect();
     choose(&ready, wanted)
         .cloned()
@@ -941,7 +969,7 @@ fn why_not(p: &Pack, broken: &BTreeMap<String, String>) -> String {
     p.problem
         .clone()
         .or_else(|| broken.get(&p.manifest.id).cloned())
-        .or_else(|| (p.manifest.gpu_only && !p.gpu).then(|| NO_GPU.to_string()))
+        .or_else(|| (p.manifest.gpu_only && !p.gpu).then(|| no_gpu(&p.manifest)))
         .unwrap_or_else(|| "The depth pack isn't installed.".into())
 }
 
@@ -952,10 +980,10 @@ pub fn estimate(rgba: &[u8], w: usize, h: usize, wanted: &str, detail: Detail, s
     }
     let pack = pack_for(wanted)?;
     let mut load_ms = 0.0;
-    match with_model(&pack, detail, &mut load_ms, &mut |m| run_one(m, rgba, w, h, soft)) {
+    match with_model(&pack, detail, 1, &mut load_ms, &mut |m| run_one(m, rgba, w, h, soft)) {
         // The graphics card couldn't run the half-precision model: Fast (or the best there is) instead.
         Err(e) if pack.manifest.gpu_only => match pack_for(wanted) {
-            Ok(next) if next.manifest.id != pack.manifest.id => with_model(&next, detail, &mut load_ms, &mut |m| run_one(m, rgba, w, h, soft)),
+            Ok(next) if next.manifest.id != pack.manifest.id => with_model(&next, detail, 1, &mut load_ms, &mut |m| run_one(m, rgba, w, h, soft)),
             _ => Err(e),
         },
         r => r,
@@ -973,9 +1001,9 @@ pub fn estimate_many(rgba: &[u8], count: usize, w: usize, h: usize, wanted: &str
     let frames: Vec<&[u8]> = rgba.chunks_exact(one).collect();
     let pack = pack_for(wanted)?;
     let mut load_ms = 0.0;
-    match with_model(&pack, detail, &mut load_ms, &mut |m| run_many(m, &frames, w, h, soft)) {
+    match with_model(&pack, detail, count, &mut load_ms, &mut |m| run_many(m, &frames, w, h, soft)) {
         Err(e) if pack.manifest.gpu_only => match pack_for(wanted) {
-            Ok(next) if next.manifest.id != pack.manifest.id => with_model(&next, detail, &mut load_ms, &mut |m| run_many(m, &frames, w, h, soft)),
+            Ok(next) if next.manifest.id != pack.manifest.id => with_model(&next, detail, count, &mut load_ms, &mut |m| run_many(m, &frames, w, h, soft)),
             _ => Err(e),
         },
         r => r,
@@ -1027,7 +1055,8 @@ pub fn benchmark(id: &str, detail: Detail) -> Result<Benchmark, String> {
     let picture = test_picture(side);
     let mut load_ms = 0.0;
     let mut device = false;
-    let ms = with_model(pack, detail, &mut load_ms, &mut |m| {
+    // (Three runs, the first a slow one.)
+    let ms = with_model(pack, detail, 3 * pack.manifest.frames.unwrap_or(1), &mut load_ms, &mut |m| {
         device = m.gpu;
         run_one(m, &picture, side, side, 1.0)?;
         let start = Instant::now();
@@ -1442,7 +1471,7 @@ mod tests {
         let packs = scan(Some(base), false, None, &[]);
         let list = catalogue(&packs, Some(base));
         let ids: Vec<&str> = list.iter().map(|e| e.id.as_str()).collect();
-        assert_eq!(ids, [FAST, FAST16, BEST, VIDEO, BAL, "extra"]);
+        assert_eq!(ids, [FAST, FAST16, BEST, BEST16, VIDEO, BAL, "extra"]);
         let fast = &list[0];
         assert!(!fast.installed && !fast.dynamic && fast.zip.as_deref() == Some("MediaVault-depth-windows.zip"));
         assert!(fast.problem.as_deref().unwrap().contains("MediaVault-depth-windows.zip"));
@@ -1451,8 +1480,9 @@ mod tests {
         assert!(!half.installed && half.gpu_only && half.zip.as_deref() == Some("MediaVault-depth-v2-small-fp16-windows.zip"));
         assert_eq!((half.name.as_str(), half.standard_side), ("Fast (half precision)", 518));
         assert!(half.folder.as_deref().unwrap().ends_with("depth-v2-small-fp16"));
-        assert!(list[3].video && !list[3].installed);
-        let bal = &list[4];
+        assert!(list[3].gpu_only && !list[3].installed && list[3].zip.as_deref() == Some("MediaVault-depth-da3-mono-large-fp16-windows.zip"));
+        assert!(list[4].video && !list[4].installed);
+        let bal = &list[5];
         assert!(bal.installed && bal.problem.is_none() && bal.dynamic && bal.size_bytes > 0);
         assert_eq!((bal.standard_side, bal.high_side), (518, 756));
         assert!(!list[2].installed && list[2].folder.as_deref().unwrap().ends_with("depth-da3-mono-large"));
@@ -1504,6 +1534,37 @@ mod tests {
         let e = list.iter().find(|e| e.id == FAST16).unwrap();
         assert!(e.installed && e.gpu_only && e.problem.as_deref().unwrap().contains("graphics card"), "{:?}", e.problem);
         assert!(why_not(packs.iter().find(|p| p.manifest.id == FAST16).unwrap(), &BTreeMap::new()).contains("graphics card"));
+    }
+
+    /// Best in half precision is the same model: used for Best where the card can, and its maps count as Best's.
+    #[test]
+    fn best_in_half_precision_stands_in_for_best() {
+        let full = r#"{"id":"da3-mono-large","name":"Best","model":"DA3","file":"model.onnx","output":"depth","standardSide":518}"#;
+        let half = r#"{"id":"da3-mono-large-fp16","name":"Best (half precision)","model":"DA3","file":"model.onnx","output":"depth","standardSide":518,"gpuOnly":true,"savedAs":"da3-mono-large"}"#;
+        assert!(Manifest::parse(half.replace(r#""savedAs":"da3-mono-large""#, r#""savedAs":"../x""#).as_bytes()).is_err());
+        let t = tempfile::tempdir().unwrap();
+        let base = t.path();
+        make_pack(base, "depth", None, &[MODEL_FILE, runtime_file()]);
+        make_pack(base, "depth-da3-mono-large", Some(full), &["model.onnx"]);
+        make_pack(base, "depth-da3-mono-large-fp16", Some(half), &["model.onnx"]);
+        let mut packs = scan(Some(base), false, None, &[]);
+        let pick = |p: &[Pack], w: &str| choose(p, w).map(|p| p.manifest.id.clone());
+        // No card that can run it: the full one, also when the half one was chosen (not Fast).
+        packs.iter_mut().for_each(|p| p.gpu = false);
+        assert_eq!(pick(&packs, "").as_deref(), Some(BEST));
+        assert_eq!(pick(&packs, BEST16).as_deref(), Some(BEST));
+        // With one: Automatic uses it; a full one chosen by hand stays.
+        packs.iter_mut().for_each(|p| p.gpu = true);
+        assert_eq!(pick(&packs, "").as_deref(), Some(BEST16));
+        assert_eq!(pick(&packs, BEST16).as_deref(), Some(BEST16));
+        assert_eq!(pick(&packs, BEST).as_deref(), Some(BEST));
+        assert_eq!(pick(&packs, FAST).as_deref(), Some(FAST));
+        // The half one alone is enough for Automatic; not installed at all: the full one.
+        let only: Vec<Pack> = packs.iter().filter(|p| p.manifest.id == BEST16).cloned().collect();
+        assert_eq!(pick(&only, "").as_deref(), Some(BEST16));
+        let without: Vec<Pack> = packs.iter().filter(|p| p.manifest.id != BEST16).cloned().collect();
+        assert_eq!(pick(&without, BEST16).as_deref(), Some(BEST));
+        assert!(no_gpu(&packs.iter().find(|p| p.manifest.id == BEST16).unwrap().manifest).contains("full-precision"));
     }
 
     #[test]

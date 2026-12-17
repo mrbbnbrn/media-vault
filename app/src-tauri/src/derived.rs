@@ -434,8 +434,10 @@ pub struct FaceSplit {
     pub no_faces: Vec<i64>,
     /// Scanned, and only poor faces.
     pub only_poor: Vec<i64>,
-    /// Not scanned for faces (yet), or the scan failed: never counted as faceless.
+    /// Not scanned for faces (yet): never counted as faceless.
     pub unscanned: Vec<i64>,
+    /// Couldn't be read by the scan: not waited for, and never counted as faceless.
+    pub failed: Vec<i64>,
 }
 
 pub fn face_split(conn: &Connection, items: &[i64]) -> Result<FaceSplit, String> {
@@ -457,6 +459,8 @@ pub fn face_split(conn: &Connection, items: &[i64]) -> Result<FaceSplit, String>
             let (id, state, all, ok) = row.map_err(e)?;
             if ok > 0 {
                 out.with_faces.push(id);
+            } else if state == -1 {
+                out.failed.push(id);
             } else if state != 1 {
                 out.unscanned.push(id);
             } else if all == 0 {
@@ -806,9 +810,10 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let s = vault(t.path());
         crate::poorfaces::set_test_rule(Some(crate::poorfaces::PoorRule { min_px: 40.0, min_sharp: 0.0, max_turn: 90.0 }));
-        let ids: Vec<i64> = (0..6).map(|_| item(&s, "image")).collect();
+        let ids: Vec<i64> = (0..7).map(|_| item(&s, "image")).collect();
         let db = s.db();
         db.execute("UPDATE media SET faces_state = 1 WHERE id <> ?", [ids[5]]).unwrap();
+        db.execute("UPDATE media SET faces_state = -1 WHERE id = ?", [ids[6]]).unwrap();
         let face = |m: i64, px: f64, hidden: i64| {
             db.execute("INSERT INTO faces(media_id, x, y, w, h, score, descriptor, px, hidden) VALUES (?1, 0, 0, 1, 1, 1, x'00', ?2, ?3)", params![m, px, hidden]).unwrap();
         };
@@ -824,6 +829,7 @@ mod tests {
         assert_eq!(sp.only_poor, vec![ids[1]]);
         assert_eq!(sp.no_faces, vec![ids[2]]);
         assert_eq!(sp.unscanned, vec![ids[5]]);
+        assert_eq!(sp.failed, vec![ids[6]], "couldn't be read: nothing left to wait for");
         crate::poorfaces::set_test_rule(None);
     }
 

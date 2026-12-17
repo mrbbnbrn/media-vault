@@ -317,45 +317,70 @@ struct MeasureProgress {
     job: String,
     done: usize,
     total: usize,
+    /// The faces measured since the last message, to show already.
+    measured: Vec<FaceMeasure>,
+}
+
+/// Pictures read and measured side by side.
+fn workers() -> usize {
+    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).saturating_sub(1).clamp(1, 3)
 }
 
 /// Measure faces (sharpness, looking at the camera, the five points),
 /// remembered for the session: faces measured before come back at once.
-/// Sends "face-measure-progress" ({ job, done, total }) about ten times a second.
-pub fn measure(s: &crate::session::Session, job: &str, ids: &[i64], progress: &mut dyn FnMut(usize, usize)) -> Result<Vec<FaceMeasure>, String> {
+/// Sends "face-measure-progress" ({ job, done, total, measured }) about ten times a second.
+/// `progress` also gets the faces just measured, so the best so far can be shown.
+pub fn measure(s: &crate::session::Session, job: &str, ids: &[i64], progress: &mut dyn FnMut(usize, usize, &[FaceMeasure])) -> Result<Vec<FaceMeasure>, String> {
     let key = s.vault().root().display().to_string();
     let known = cached(&key, ids);
     let todo: Vec<i64> = ids.iter().copied().filter(|i| !known.contains_key(i)).collect();
-    let faces = faces_by_id(&s.db(), &todo)?;
+    // By picture, in the order asked for.
     let mut by_media: Vec<(i64, Vec<PersonFace>)> = Vec::new();
-    for f in faces {
-        match by_media.iter_mut().find(|(m, _)| *m == f.media_id) {
-            Some((_, l)) => l.push(f),
-            None => by_media.push((f.media_id, vec![f])),
-        }
+    let mut at: HashMap<i64, usize> = HashMap::new();
+    for f in faces_by_id(&s.db(), &todo)? {
+        let k = *at.entry(f.media_id).or_insert_with(|| {
+            by_media.push((f.media_id, Vec::new()));
+            by_media.len() - 1
+        });
+        by_media[k].1.push(f);
     }
     let total = ids.len();
-    let mut done = known.len();
-    progress(done, total);
-    let pack = crate::faceid::info().available;
-    let mut points = |rgba: &[u8], w: usize, h: usize| if pack { crate::faceid::points(rgba, w, h).ok() } else { None };
     let mut out: Vec<FaceMeasure> = known.into_values().collect();
-    for (media, list) in by_media {
-        if stopped(job) || s.is_closed() {
-            break;
+    progress(out.len(), total, &out);
+    let pack = crate::faceid::info().available;
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|sc| {
+        let (send, receive) = std::sync::mpsc::channel::<Vec<FaceMeasure>>();
+        for _ in 0..workers().min(by_media.len()) {
+            let (send, next, by_media) = (send.clone(), &next, &by_media);
+            sc.spawn(move || {
+                let mut points = |rgba: &[u8], w: usize, h: usize| if pack { crate::faceid::points(rgba, w, h).ok() } else { None };
+                while let Some((media, list)) = by_media.get(next.fetch_add(1, std::sync::atomic::Ordering::SeqCst)) {
+                    if stopped(job) || s.is_closed() {
+                        return;
+                    }
+                    let measured = match decode_item(s, *media) {
+                        Ok(pic) => measure_picture(&pic, list, &mut points),
+                        Err(_) => list
+                            .iter()
+                            .map(|f| FaceMeasure { id: f.id, sharp: 0.0, front: None, points: None, face_px: f.face_px, score: 0.0, failed: true })
+                            .collect(),
+                    };
+                    if send.send(measured).is_err() {
+                        return;
+                    }
+                }
+            });
         }
-        let measured = match decode_item(s, media) {
-            Ok(pic) => measure_picture(&pic, &list, &mut points),
-            Err(_) => list
-                .iter()
-                .map(|f| FaceMeasure { id: f.id, sharp: 0.0, front: None, points: None, face_px: f.face_px, score: 0.0, failed: true })
-                .collect(),
-        };
-        remember(&key, &measured);
-        done += measured.len();
-        out.extend(measured);
-        progress(done.min(total), total);
-    }
+        drop(send); // (the loop below ends when the last worker does)
+        for measured in receive {
+            if !s.is_closed() {
+                remember(&key, &measured);
+            }
+            out.extend(measured.iter().cloned());
+            progress(out.len().min(total), total, &measured);
+        }
+    });
     Ok(out)
 }
 
@@ -387,9 +412,11 @@ pub async fn face_crops_measure(app: AppHandle, state: State<'_, crate::Shared>,
     }
     tauri::async_runtime::spawn_blocking(move || {
         let mut t = crate::throttle::Throttle::new();
-        measure(&s, &job, &ids, &mut |done, total| {
+        let mut new: Vec<FaceMeasure> = Vec::new();
+        measure(&s, &job, &ids, &mut |done, total, measured| {
+            new.extend(measured.iter().cloned());
             if t.ready(done >= total) {
-                let _ = app.emit("face-measure-progress", MeasureProgress { job: job.clone(), done, total });
+                let _ = app.emit("face-measure-progress", MeasureProgress { job: job.clone(), done, total, measured: std::mem::take(&mut new) });
             }
         })
     })

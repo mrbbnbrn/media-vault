@@ -32,6 +32,12 @@ export interface Job {
   quiet?: boolean;
   cancel?: () => void;
   cancelLabel?: string;
+  /** Seconds left when the job knows better than the bar (null = can't be said yet). */
+  left?: number | null;
+  /** It doesn't go on by itself now ("paused · 928 left"): said instead of the count; the ring and the taskbar leave it out. */
+  held?: string | null;
+  /** A second button beside Stop (Pause / Carry on). */
+  act?: { label: string; icon: 'pause' | 'play'; run: () => void };
   /** Finished: kept a few seconds so the ring can fade out. */
   endedAt?: number;
   failed?: boolean;
@@ -88,7 +94,7 @@ export function beginJob(j: Omit<Job, 'startedAt' | 'done' | 'total' | 'unit'> &
 }
 
 /** Progress of a running job (starts it with `init` if it isn't there yet). */
-export function updateJob(id: string, p: Partial<Pick<Job, 'done' | 'total' | 'fraction' | 'detail' | 'label'>>, init?: Omit<Job, 'id' | 'startedAt' | 'done' | 'total' | 'unit'> & { unit?: string }) {
+export function updateJob(id: string, p: Partial<Pick<Job, 'done' | 'total' | 'fraction' | 'detail' | 'label' | 'left' | 'held' | 'act'>>, init?: Omit<Job, 'id' | 'startedAt' | 'done' | 'total' | 'unit'> & { unit?: string }) {
   const j = jobs.find((x) => x.id === id && !x.endedAt);
   if (!j) {
     if (init) beginJob({ id, ...init, ...p });
@@ -112,6 +118,8 @@ export function endJob(id: string, r: { failed?: boolean; summary?: string } = {
     j.fraction = 1;
   }
   j.cancel = undefined;
+  j.act = undefined;
+  j.held = undefined;
   // Housekeeping (thumbnails…) only when it went wrong.
   if (!j.quiet || j.failed) {
     recent = [{ id: j.id, label: j.label, summary: r.summary ?? (j.failed ? `${j.label}: stopped` : `${j.label}: done`), failed: j.failed, at: j.endedAt }, ...recent].slice(0, 8);
@@ -154,6 +162,7 @@ export function overall(list: Job[]): number {
 
 /** Seconds left, once it has run long enough to say. */
 export function secondsLeft(j: Job, now: number): number | null {
+  if (j.left !== undefined) return j.left;
   const f = jobFraction(j);
   const ran = (now - j.startedAt) / 1000;
   if (f == null || f <= 0.02 || f >= 1 || ran < 4) return null;
@@ -216,7 +225,7 @@ function flashError() {
 /** The taskbar button: overall progress of the long jobs, red for a moment after a failure. */
 function taskbar() {
   if (!inTauri) return;
-  const live = jobs.filter((j) => j.long && !j.endedAt);
+  const live = jobs.filter((j) => j.long && !j.endedAt && !j.held);
   const err = Date.now() < errorUntil;
   let state: { status: 'none' | 'normal' | 'indeterminate' | 'error'; progress?: number };
   if (live.length) {

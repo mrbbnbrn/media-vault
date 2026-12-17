@@ -24,6 +24,12 @@ export function peopleInText(text: string, folders: Pick<FolderCard, 'id' | 'nam
   return ids.length >= 2 ? ids : null;
 }
 
+/** Those whose name has every word of `text` in it (all of them when it's empty). */
+export function matching<T>(list: T[], text: string, nameOf: (x: T) => string): T[] {
+  const words = foldName(text).split(/\s+/).filter(Boolean);
+  return words.length ? list.filter((x) => words.every((w) => foldName(nameOf(x)).includes(w))) : list;
+}
+
 /** Ticked faces: your own clicks win over the default (sure = ticked). */
 export function ticks(list: Pick<Suggestion, 'faceId' | 'sure'>[], choices: Map<number, boolean>, allOn = false): { ticked: number[]; unticked: number[] } {
   const ticked: number[] = [];

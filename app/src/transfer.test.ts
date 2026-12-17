@@ -38,13 +38,13 @@ describe('what the window makes of the transfer events', () => {
     setFolderOpener(opened);
     emit('transfer-done', done({ done: 3, folder: 77, failed: [['a', 'x'], ['b', 'y']] }));
     const [bad, ok] = messagesNow(); // problems on top
-    expect([ok.kind, ok.action?.label, bad.kind, bad.action?.label]).toEqual(['done', 'Open folder', 'problem', 'Show which']);
+    expect([ok.kind, ok.actions?.[0].label, bad.kind, bad.actions?.[0].label]).toEqual(['done', 'Open folder', 'problem', 'Show which']);
     act(ok);
     expect(opened.mock.calls.map((c) => c[0])).toEqual([77]);
     // Nothing arrived: nothing to open.
     dismiss(bad.id);
     emit('transfer-done', done({ have: 2, folder: 77 }));
-    expect(messagesNow().map((m) => m.action)).toEqual([undefined]);
+    expect(messagesNow().map((m) => m.actions)).toEqual([undefined]);
   });
 
   it('after locking nothing about the vault is shown', () => {

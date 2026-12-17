@@ -271,10 +271,10 @@ export const mock = {
       }
       case 'faces_split': {
         // Demo: every third picture has faces, every third has none, a few only poor ones, the rest unscanned.
-        const sp: FaceSplit = { withFaces: [], noFaces: [], onlyPoor: [], unscanned: [] };
+        const sp: FaceSplit = { withFaces: [], noFaces: [], onlyPoor: [], unscanned: [], failed: [] };
         for (const id of (a.items as number[]) ?? []) {
           const r = id % 6;
-          (r < 2 ? sp.withFaces : r < 4 ? sp.noFaces : r === 4 ? sp.onlyPoor : sp.unscanned).push(id);
+          (id % 29 === 0 ? sp.failed! : r < 2 ? sp.withFaces : r < 4 ? sp.noFaces : r === 4 ? sp.onlyPoor : sp.unscanned).push(id);
         }
         return sp;
       }
@@ -374,6 +374,9 @@ export const mock = {
       case 'bookmarks':
       case 'folder_samples':
       case 'faces_needed':
+      case 'faces_waiting':
+      case 'faces_unreadable':
+      case 'faces_said':
       case 'similar_needed':
       case 'faces_of':
       case 'river_faces':
@@ -394,7 +397,16 @@ export const mock = {
       case 'newest_item_id':
       case 'count_to_sharpen':
       case 'faces_left':
+      case 'faces_queue':
+      case 'faces_put_back':
+      case 'faces_named_elsewhere':
         return 0;
+      case 'faces_engine_check':
+        return { cpuMs: 212, gpuMs: 24, gpuLoadError: null, gpuRunError: null };
+      case 'faces_part_people':
+      case 'models_rest':
+      case 'set_user_busy':
+        return null;
       case 'ui_get':
         return null;
       case 'data_info':

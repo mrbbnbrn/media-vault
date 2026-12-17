@@ -94,6 +94,9 @@ pub fn centroid(model: i64, vs: &[&[f32]]) -> Option<Vec<f32>> {
     Some(m)
 }
 
+/// Asked now and then during the long sums: true = give up (the vault is locking).
+pub type Stop<'a> = &'a (dyn Fn() -> bool + Sync);
+
 // ---- the neighbour graph ------------------------------------------------------------------
 
 /// Look-alikes kept per face.
@@ -165,8 +168,10 @@ impl Graph {
         missing
     }
 
-    /// Add faces (id, fingerprint) and link them with their look-alikes.
-    pub fn add(&mut self, new: Vec<(i64, Vec<f32>)>) {
+    /// Add faces (id, fingerprint) and link them with their look-alikes, on
+    /// half the cores and in the background. False when `stop` ended it: none
+    /// of them were added then.
+    pub fn add(&mut self, new: Vec<(i64, Vec<f32>)>, stop: Stop) -> bool {
         let want = dim(self.model);
         let start = self.ids.len();
         for (id, e) in new {
@@ -181,20 +186,21 @@ impl Graph {
         }
         let end = self.ids.len();
         if end == start {
-            return;
+            return true;
         }
         self.version += (end - start) as u64;
         let (model, link) = (self.model, metric(self.model).link);
-        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(1, 16);
+        let threads = std::thread::available_parallelism().map(|n| n.get() / 2).unwrap_or(1).clamp(1, 6);
         let (emb, alive) = (&self.emb, &self.alive);
         // Each new face against everything before it (old and new): every pair once.
         let found: Vec<Vec<Found>> = std::thread::scope(|sc| {
             let hs: Vec<_> = (0..threads)
                 .map(|t| {
                     sc.spawn(move || {
+                        crate::analyse::polite_thread();
                         let mut out = Vec::new();
                         let mut j = start + t;
-                        while j < end {
+                        while j < end && !stop() {
                             let mut v = Vec::new();
                             let ej = &emb[j];
                             for i in 0..j {
@@ -214,6 +220,10 @@ impl Graph {
                 .collect();
             hs.into_iter().map(|h| h.join().unwrap_or_default()).collect()
         });
+        if stop() {
+            (start..end).for_each(|i| self.kill(i));
+            return false;
+        }
         let mut touched: HashSet<usize> = HashSet::new();
         for (j, v) in found.into_iter().flatten() {
             for (i, s) in v {
@@ -230,6 +240,7 @@ impl Graph {
                 l.truncate(KEEP);
             }
         }
+        true
     }
 
     pub fn idx(&self, id: i64) -> Option<usize> {
@@ -622,7 +633,78 @@ fn owner_of(ctx: &Ctx, input: &Input, person: i64, refs: &HashMap<i64, Vec<usize
     Some(Owner { photos: faces.len(), faces })
 }
 
-pub fn analyse(g: &Graph, input: &Input) -> Analysis {
+/// For every group, the later group most like it (from `at_least` up): `(which, how much)`.
+type Partner = Option<(usize, f32)>;
+
+fn partner_of(model: i64, centres: &[Option<Vec<f32>>], a: usize, at_least: f32) -> Partner {
+    let x = centres[a].as_ref()?;
+    let mut best: Partner = None;
+    for (b, y) in centres.iter().enumerate().skip(a + 1) {
+        if let Some(y) = y {
+            let s = similarity(model, x, y);
+            if s >= at_least && best.is_none_or(|q| s > q.1) {
+                best = Some((b, s));
+            }
+        }
+    }
+    best
+}
+
+/// Join groups that are the same person split in two: again and again the two
+/// most alike, until none are alike enough. `centre` gives a group's average
+/// face. Every group remembers its best partner, so after a join only what
+/// changed is compared again (comparing everyone with everyone after each join
+/// took minutes with a few thousand groups). False when `stop` ended it.
+fn join_alike(model: i64, at_least: f32, cl: &mut [Vec<usize>], centres: &mut [Option<Vec<f32>>], centre: &dyn Fn(&[usize]) -> Option<Vec<f32>>, stop: Stop) -> bool {
+    let mut partner: Vec<Partner> = Vec::with_capacity(cl.len());
+    for a in 0..cl.len() {
+        if stop() {
+            return false;
+        }
+        partner.push(partner_of(model, centres, a, at_least));
+    }
+    loop {
+        if stop() {
+            return false;
+        }
+        // The most alike pair (the first one, when several are equally alike).
+        let mut best: Option<(usize, usize, f32)> = None;
+        for (a, p) in partner.iter().enumerate() {
+            if let Some((b, s)) = *p
+                && best.is_none_or(|q| s > q.2)
+            {
+                best = Some((a, b, s));
+            }
+        }
+        let Some((a, b, _)) = best else { return true };
+        let moved = std::mem::take(&mut cl[b]);
+        cl[a].extend(moved);
+        centres[a] = centre(&cl[a]);
+        centres[b] = None;
+        partner[b] = None;
+        partner[a] = partner_of(model, centres, a, at_least);
+        // Only groups before `b` can have had `a` or `b` as their partner.
+        for c in (0..b).filter(|&c| c != a) {
+            match partner[c] {
+                // Its partner changed or is gone: look again.
+                Some((p, _)) if p == a || p == b => partner[c] = partner_of(model, centres, c, at_least),
+                // The new `a` may be more like it than the one it had.
+                _ if c < a => {
+                    if let (Some(x), Some(y)) = (&centres[c], &centres[a]) {
+                        let s = similarity(model, x, y);
+                        if s >= at_least && partner[c].is_none_or(|(p, q)| s > q || (s == q && a < p)) {
+                            partner[c] = Some((a, s));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// None when `stop` ended it.
+pub fn analyse(g: &Graph, input: &Input, stop: Stop) -> Option<Analysis> {
     let ctx = context(g, input);
     let m = ctx.m;
     let mut out = Analysis::default();
@@ -637,6 +719,9 @@ pub fn analyse(g: &Graph, input: &Input) -> Analysis {
     let mut people_ids: Vec<i64> = input.people.iter().map(|p| p.id).collect();
     people_ids.sort_unstable();
     for &p in &people_ids {
+        if stop() {
+            return None;
+        }
         if refs.get(&p).map_or(0, |r| r.len()) >= FEW {
             continue;
         }
@@ -681,7 +766,10 @@ pub fn analyse(g: &Graph, input: &Input) -> Analysis {
     let mut leftover: Vec<usize> = Vec::new();
     let mut order: Vec<(&usize, &usize)> = ctx.at.iter().collect();
     order.sort_unstable();
-    for (&i, &k) in order {
+    for (n, (&i, &k)) in order.into_iter().enumerate() {
+        if n % 256 == 0 && stop() {
+            return None;
+        }
         let f = &input.faces[k];
         if ctx.confirmed(f).is_some() || ctx.named_elsewhere(f) {
             continue;
@@ -781,23 +869,8 @@ pub fn analyse(g: &Graph, input: &Input) -> Analysis {
     cl.sort_by_key(|c| c.iter().min().copied());
     // Join groups that are the same person split in two.
     let mut centres: Vec<Option<Vec<f32>>> = cl.iter().map(|c| centroid(g.model, &emb_of(c))).collect();
-    loop {
-        let mut best: Option<(usize, usize, f32)> = None;
-        for a in 0..cl.len() {
-            for b in a + 1..cl.len() {
-                if let (Some(x), Some(y)) = (&centres[a], &centres[b]) {
-                    let s = similarity(g.model, x, y);
-                    if s >= m.merge && best.is_none_or(|q| s > q.2) {
-                        best = Some((a, b, s));
-                    }
-                }
-            }
-        }
-        let Some((a, b, _)) = best else { break };
-        let moved = std::mem::take(&mut cl[b]);
-        cl[a].extend(moved);
-        centres[a] = centroid(g.model, &emb_of(&cl[a]));
-        centres[b] = None;
+    if !join_alike(g.model, m.merge, &mut cl, &mut centres, &|c| centroid(g.model, &emb_of(c)), stop) {
+        return None;
     }
     for (c, centre) in cl.into_iter().zip(centres) {
         let Some(centre) = centre else { continue };
@@ -854,7 +927,7 @@ pub fn analyse(g: &Graph, input: &Input) -> Analysis {
         }
     }
     out.merges.sort_by(|a, b| b.2.total_cmp(&a.2));
-    out
+    Some(out)
 }
 
 #[cfg(test)]
@@ -894,7 +967,7 @@ mod tests {
             for &p in who {
                 let id = self.next;
                 self.next += 1;
-                self.g.add(vec![(id, fp(p, id as u64))]);
+                self.g.add(vec![(id, fp(p, id as u64))], &|| false);
                 self.faces.push(FaceMeta { id, media, folder, person: None, auto: false, hidden: false, video: false, poor: false });
                 ids.push(id);
             }
@@ -906,7 +979,7 @@ mod tests {
             f.auto = false;
         }
         fn run(&self) -> Analysis {
-            analyse(&self.g, &Input { faces: &self.faces, people: &self.people, rejects: &self.rejects, not_same: &self.not_same })
+            analyse(&self.g, &Input { faces: &self.faces, people: &self.people, rejects: &self.rejects, not_same: &self.not_same }, &|| false).unwrap()
         }
     }
 
@@ -925,13 +998,13 @@ mod tests {
     #[test]
     fn graph_links_lookalikes_and_forgets_removed_faces() {
         let mut g = Graph::new(1);
-        g.add((0..20).map(|i| (i, fp((i % 2) as usize, i as u64))).collect());
+        g.add((0..20).map(|i| (i, fp((i % 2) as usize, i as u64))).collect(), &|| false);
         assert_eq!(g.len(), 20);
         let i0 = g.idx(0).unwrap();
         assert!(g.neighbours(i0).all(|(j, _)| g.id(j) % 2 == 0), "only the same person is close");
         assert_eq!(g.neighbours(i0).count(), 9);
         // Wrong length or duplicates are ignored.
-        g.add(vec![(0, fp(0, 99)), (500, vec![1.0; 3])]);
+        g.add(vec![(0, fp(0, 99)), (500, vec![1.0; 3])], &|| false);
         assert_eq!(g.len(), 20);
         let present: HashSet<i64> = (0..18).chain([100]).collect();
         assert_eq!(g.sync(&present), vec![100]);
@@ -941,11 +1014,11 @@ mod tests {
         // Back from the trash, or a changed fingerprint: added again.
         let back: HashSet<i64> = (0..20).collect();
         assert_eq!(g.sync(&back), vec![18, 19]);
-        g.add(vec![(18, fp(0, 18)), (19, fp(1, 19))]);
+        g.add(vec![(18, fp(0, 18)), (19, fp(1, 19))], &|| false);
         g.forget(&[3]);
         assert!(g.idx(3).is_none());
         assert_eq!(g.sync(&back), vec![3]);
-        g.add(vec![(3, fp(0, 3))]);
+        g.add(vec![(3, fp(0, 3))], &|| false);
         assert_eq!(g.len(), 20);
         assert!(g.neighbours(g.idx(3).unwrap()).all(|(j, _)| g.id(j) % 2 == 0));
         assert_eq!(g.neighbours(g.idx(3).unwrap()).count(), 10, "now like the ten even faces");
@@ -969,7 +1042,7 @@ mod tests {
     #[test]
     fn a_saved_graph_reads_back_the_same_and_drops_changed_faces() {
         let mut g = Graph::new(1);
-        g.add((0..40).map(|i| (i, fp((i % 4) as usize, i as u64))).collect());
+        g.add((0..40).map(|i| (i, fp((i % 4) as usize, i as u64))).collect(), &|| false);
         g.sync(&(0..38).collect()); // two gone: left out of the saved graph
         let bytes = g.to_bytes();
         let all = |skip: &[i64]| -> HashMap<i64, Vec<f32>> { (0..38).filter(|i| !skip.contains(i)).map(|i| (i, fp((i % 4) as usize, i as u64))).collect() };
@@ -985,7 +1058,7 @@ mod tests {
         assert_eq!(cur.keys().copied().collect::<Vec<_>>(), vec![6]);
         assert!(back.idx(5).is_none() && back.idx(6).is_none());
         assert!(links(&back).iter().all(|(_, v)| v.iter().all(|(j, _)| *j != 5 && *j != 6)));
-        back.add(cur.into_iter().collect());
+        back.add(cur.into_iter().collect(), &|| false);
         assert!(back.idx(6).is_some());
         // Another model, other settings or damaged bytes: not used.
         assert!(Graph::from_bytes(0, &bytes, &mut all(&[])).is_none());
@@ -999,7 +1072,7 @@ mod tests {
     #[test]
     fn whispers_split_people() {
         let mut g = Graph::new(1);
-        g.add((0..30).map(|i| (i, fp((i % 3) as usize, i as u64))).collect());
+        g.add((0..30).map(|i| (i, fp((i % 3) as usize, i as u64))).collect(), &|| false);
         let nodes: Vec<usize> = (0..30).map(|i| g.idx(i).unwrap()).collect();
         let l = whispers(&g, &nodes, 0.42);
         for a in 0..30 {
@@ -1146,5 +1219,82 @@ mod tests {
         assert_eq!((a.merges[0].0, a.merges[0].1), (x, y));
         w.not_same.insert((x, y));
         assert!(w.run().merges.is_empty());
+    }
+
+    /// The old way: after every join, every group against every other again.
+    fn join_slowly(model: i64, at_least: f32, cl: &mut [Vec<usize>], centres: &mut [Option<Vec<f32>>], centre: &dyn Fn(&[usize]) -> Option<Vec<f32>>) {
+        loop {
+            let mut best: Option<(usize, usize, f32)> = None;
+            for a in 0..cl.len() {
+                for b in a + 1..cl.len() {
+                    if let (Some(x), Some(y)) = (&centres[a], &centres[b]) {
+                        let s = similarity(model, x, y);
+                        if s >= at_least && best.is_none_or(|q| s > q.2) {
+                            best = Some((a, b, s));
+                        }
+                    }
+                }
+            }
+            let Some((a, b, _)) = best else { break };
+            let moved = std::mem::take(&mut cl[b]);
+            cl[a].extend(moved);
+            centres[a] = centre(&cl[a]);
+            centres[b] = None;
+        }
+    }
+
+    #[test]
+    fn groups_join_exactly_as_before_only_quicker() {
+        let mut joined = 0;
+        for round in 0..40u64 {
+            // Fingerprints around a few centres, loosely: some pairs join, some just don't.
+            // Small steps make equal similarities likely (who goes first matters then).
+            let (n, people, dims) = (60 + (round as usize % 3) * 40, 12, 12);
+            let mut x = round.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            let mut step = |m: u64| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x % m
+            };
+            let faces: Vec<Vec<f32>> = (0..n)
+                .map(|_| {
+                    let p = step(people) as usize;
+                    let mut v: Vec<f32> = (0..dims).map(|d| if d == p { 1.0 } else { (step(5) as f32 - 2.0) * 0.2 }).collect();
+                    crate::faceid_math::normalize(&mut v);
+                    v
+                })
+                .collect();
+            let centre = |c: &[usize]| centroid(1, &c.iter().map(|&i| &faces[i][..]).collect::<Vec<_>>());
+            let start: Vec<Vec<usize>> = (0..n).map(|i| vec![i]).collect();
+            let centres: Vec<Option<Vec<f32>>> = start.iter().map(|c| centre(c)).collect();
+            let (mut a, mut ca) = (start.clone(), centres.clone());
+            let (mut b, mut cb) = (start, centres);
+            assert!(join_alike(1, 0.5, &mut a, &mut ca, &centre, &|| false));
+            join_slowly(1, 0.5, &mut b, &mut cb, &centre);
+            assert_eq!(a, b, "round {round}");
+            assert_eq!(ca, cb, "round {round}");
+            joined += a.iter().filter(|c| c.is_empty()).count();
+        }
+        assert!(joined > 400, "the test joins a lot: {joined}");
+    }
+
+    #[test]
+    fn locking_ends_the_sums_at_once_and_leaves_nothing_half_done() {
+        let mut g = Graph::new(1);
+        assert!(g.add(vec![(1, fp(0, 1)), (2, fp(0, 2))], &|| false));
+        assert!(!g.add((10..40).map(|i| (i, fp(0, i as u64))).collect(), &|| true));
+        assert_eq!(g.len(), 2);
+        assert_eq!(g.neighbours(g.idx(1).unwrap()).count(), 1, "only the other old one");
+        // They are still to be added.
+        let all: HashSet<i64> = (1..=2).chain(10..40).collect();
+        assert_eq!(g.sync(&all).len(), 30);
+        let mut w = World::new();
+        for m in 1..=5 {
+            w.photo(m, None, &[3]);
+        }
+        let input = Input { faces: &w.faces, people: &w.people, rejects: &w.rejects, not_same: &w.not_same };
+        assert!(analyse(&w.g, &input, &|| true).is_none());
+        assert!(analyse(&w.g, &input, &|| false).is_some());
     }
 }

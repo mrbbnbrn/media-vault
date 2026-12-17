@@ -40,7 +40,8 @@ import { openRect, revealInGrid, setLibraryReveal, sourceElement, visibleRect } 
 import { bandPick, folderPick, returnPick } from '../selection';
 import { ExportDialog, LoginBanner, TaskCards, hasTaskCards } from '../components/Safety';
 import { CoverImg, leaveCard, setHoveredCard } from '../components/CoverImg';
-import { kickFaceScanner, noteFaceProgress } from '../ml/facescan';
+import { askFaceScan, kickFaceScanner, noteFaceProgress } from '../ml/facescan';
+import { noteFolders } from '../folderbus';
 import { useTaskPart } from '../tasks';
 import { prepareFolder, prepareFolders, prepareItems } from '../prepare';
 import { Delete3DData, type Delete3DTarget } from '../components/Delete3DData';
@@ -94,6 +95,7 @@ const QuickSort = lazyPart(() => import('../components/QuickSort').then((m) => m
 const TagManager = lazyPart(() => import('../components/TagManager').then((m) => m.TagManager));
 const DeleteOriginalDialog = lazyPart(() => import('../components/OrganizeDialogs').then((m) => m.DeleteOriginalDialog));
 const MergeDialog = lazyPart(() => import('../components/OrganizeDialogs').then((m) => m.MergeDialog));
+const NamedElsewhere = lazyPart(() => import('../components/OrganizeDialogs').then((m) => m.NamedElsewhere));
 const NoteDialog = lazyPart(() => import('../components/OrganizeDialogs').then((m) => m.NoteDialog));
 const MemoriesView = lazyPart(() => import('../components/Memories').then((m) => m.MemoriesView));
 const ConvertDialog = lazyPart(() => import('../components/ConvertDialog').then((m) => m.ConvertDialog));
@@ -315,6 +317,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
   // Choosing what the banner shows (the item being repositioned).
   const [bannerEditOf, setBannerEditOf] = useState<number | null>(null);
   // Folders where face search was turned off (their subfolders too; faces.rs).
+  useEffect(() => noteFolders(folders), [folders]);
   const [facesOff, setFacesOff] = useState<Set<number>>(() => new Set());
   useEffect(() => {
     api.facesOffFolders().then((l) => setFacesOff(new Set(l))).catch(() => {});
@@ -1524,9 +1527,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
     await api.setPersonFolder(f.id, on);
     did(on ? `“${f.name}” is now a person folder` : `“${f.name}” is no longer a person folder`, () => api.setPersonFolder(f.id, !on));
     if (on) {
-      const n = await api.facesQueue({ folder: f.id });
-      kickFaceScanner();
-      if (n) setNote({ text: `Scanning ${plural(n, 'item')} in “${f.name}” for faces. See People.`, at: 0 });
+      await askFaceScan({ folder: f.id }, `“${f.name}”`);
     }
   });
   /** The folder (itself or one it is inside) where preview clips were turned off, if any. */
@@ -1610,9 +1611,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
   };
   const scanFaces = async (req: { ids?: number[]; folder?: number }, what: string) => {
     try {
-      const n = await api.facesQueue(req);
-      kickFaceScanner();
-      setNote({ text: n ? `Scanning ${plural(n, 'item')} in ${what} for faces. Results appear in People.` : `${what} has been scanned already.`, at: 0 });
+      await askFaceScan(req, what);
     } catch (e) {
       setError(errText(e));
     }
@@ -2990,7 +2989,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
 
           {view.kind === 'people' && (
             <PeopleView folders={folders} onChanged={() => { void reload({ quiet: true }); nav.refresh().catch(() => {}); }} onOpenItem={(it) => openInFolder(it, true)} onTimeline={(id) => setView({ kind: 'timeline', person: id })}
-              onOpenTab={tabs ? (v) => tabs.open(v) : undefined} />
+              onOpenTab={tabs ? (v) => tabs.open(v) : undefined} onOpenFolder={(id) => setView({ kind: 'folder', id })} />
           )}
 
           {view.kind === 'memories' && (
@@ -3210,7 +3209,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
           onClose={() => setDialog(null)} onPick={(f) => moveFolder(dialog.folder, f)} />
       )}
       {dialog?.t === 'deleteFolder' && dialog.keep && (
-        <FolderKeepDialog title={`Move “${dialog.folder.name}” to the trash?`} folders={1} keep={dialog.keep} onClose={() => setDialog(null)}
+        <FolderKeepDialog title={`Move “${dialog.folder.name}” to the trash?`} folders={1} keep={dialog.keep} note={<NamedElsewhere folders={[dialog.folder.id]} />} onClose={() => setDialog(null)}
           onKeep={() => trashFoldersKeeping([dialog.folder])} onDeleteAll={() => trashFolder(dialog.folder)} />
       )}
       {dialog?.t === 'deleteFolder' && !dialog.keep && (
@@ -3218,6 +3217,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
           onConfirm={() => trashFolder(dialog.folder)}>
           The folder, its {dialog.folder.subfolders} subfolder(s) and all {dialog.folder.items.toLocaleString()} item(s) inside go to the trash.
           You can restore them from there for 30 days, or press Ctrl+Z right away. Your original files outside the vault are not touched.
+          <NamedElsewhere folders={[dialog.folder.id]} />
         </ConfirmDialog>
       )}
       {dialog?.t === 'delFaces' && (
@@ -3261,7 +3261,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
       )}
       {dialog?.t === 'separate' && (
         <SeparateFaces folder={dialog.folder} items={dialog.items} what={dialog.what} folders={folders} onClose={() => setDialog(null)}
-          onScan={async (ids) => { await api.facesQueue({ ids }); kickFaceScanner(); }}
+          onScan={async (ids) => { await askFaceScan({ ids }, plural(ids.length, 'item')); }}
           onApply={(items, target, copy) => separate(dialog.folder.id, items, target, copy)} />
       )}
       {dialog?.t === 'del3d' && (
@@ -3317,7 +3317,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
         ].filter(Boolean);
         if (dialog.keep) {
           return (
-            <FolderKeepDialog title={`Move ${parts.join(' and ')} to the trash?`} folders={dialog.folders.length} keep={dialog.keep}
+            <FolderKeepDialog title={`Move ${parts.join(' and ')} to the trash?`} folders={dialog.folders.length} keep={dialog.keep} note={<NamedElsewhere folders={dialog.folders.map((f) => f.id)} />}
               onClose={() => setDialog((d) => (d?.t === 'deleteMany' ? null : d))}
               lead={`${dialog.folders.slice(0, 6).map((f) => `“${f.name}”`).join(', ')}${dialog.folders.length > 6 ? ' …' : ''}.`}
               onKeep={() => trashFoldersKeeping(dialog.folders, dialog.items)} onDeleteAll={() => askTrash(dialog.folders, dialog.items)} />
@@ -3329,6 +3329,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
             onConfirm={() => askTrash(dialog.folders, dialog.items)}>
             {dialog.folders.length > 0 && <>{dialog.folders.slice(0, 6).map((f) => `“${f.name}”`).join(', ')}{dialog.folders.length > 6 ? ' …' : ''}. </>}
             Everything goes to the trash, where you can restore it for 30 days, or press Ctrl+Z right away.
+            {dialog.folders.length > 0 && <NamedElsewhere folders={dialog.folders.map((f) => f.id)} />}
           </ConfirmDialog>
         );
       })()}

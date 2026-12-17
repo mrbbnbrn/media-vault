@@ -48,13 +48,24 @@ pub fn distance(a: &[f32], b: &[f32]) -> f32 {
 use crate::util::now_secs as now;
 
 /// Something holding the open library (the session, or a bare database in tests).
-pub trait Lib {
+pub trait Lib: Sync {
     fn conn(&self) -> MutexGuard<'_, Connection>;
     /// Which vault (so remembered work is never mixed up between vaults).
     fn key(&self) -> String;
     /// Something was written that should be saved.
     fn changed(&self) {}
+    /// The library, unless something else holds it right now.
+    fn try_conn(&self) -> Option<MutexGuard<'_, Connection>> {
+        Some(self.conn())
+    }
+    /// The vault is locked: long work on it ends.
+    fn closed(&self) -> bool {
+        false
+    }
 }
+
+/// Work that ended because the vault was locked meanwhile.
+const LOCKED: &str = "The vault was locked.";
 
 impl Lib for crate::session::Session {
     fn conn(&self) -> MutexGuard<'_, Connection> {
@@ -66,6 +77,12 @@ impl Lib for crate::session::Session {
     fn changed(&self) {
         // Look-alike graphs and automatic names: made again at any time.
         self.mark_dirty_bg();
+    }
+    fn try_conn(&self) -> Option<MutexGuard<'_, Connection>> {
+        self.try_db()
+    }
+    fn closed(&self) -> bool {
+        self.is_closed()
     }
 }
 
@@ -120,13 +137,19 @@ fn scannable_ids(conn: &Connection, req: &ScanRequest) -> R<Vec<i64>> {
     Ok(out)
 }
 
-/// Put items in the scan queue. Returns how many will be scanned.
+/// Put items in the scan queue. Returns how many will be scanned. Items that
+/// couldn't be read before get another try when a folder or some items are
+/// asked for (not when everything is: the same files would fail every time).
 pub fn queue(conn: &Connection, req: &ScanRequest) -> R<usize> {
-    let tx = conn.unchecked_transaction().map_err(e)?;
+    let tx = crate::util::Step::begin(conn).map_err(e)?;
     let mut n = 0;
     // One update for all of them (not one per item).
     for w in scannable_where(conn, req)? {
-        let again = if req.again { "" } else { " AND faces_state IN (0, 2)" };
+        let again = match (req.again, req.all) {
+            (true, _) => "",
+            (_, true) => " AND faces_state IN (0, 2)",
+            _ => " AND faces_state IN (0, 2, -1)",
+        };
         n += tx.execute(&format!("UPDATE media SET faces_state = 2 WHERE {w}{again}"), []).map_err(e)?;
     }
     tx.commit().map_err(e)?;
@@ -143,9 +166,10 @@ pub struct ScanTask {
     pub duration_ms: Option<i64>,
 }
 
-/// The scan queue, items on screen first (reads only the queued items: db.rs "speed indexes").
+/// The scan queue, what you asked for and items on screen first (reads only
+/// the queued items: db.rs "speed indexes").
 pub(crate) fn needed_sql() -> String {
-    format!("SELECT id, kind, duration_ms FROM media WHERE faces_state = 2 AND deleted_at IS NULL{} ORDER BY {}id LIMIT ?", off_sql(), crate::focus::order())
+    format!("SELECT id, kind, duration_ms FROM media WHERE faces_state = 2 AND deleted_at IS NULL{} ORDER BY {}id LIMIT ?", off_sql(), crate::facescan::order())
 }
 
 pub fn needed(conn: &Connection, limit: i64) -> R<Vec<ScanTask>> {
@@ -258,7 +282,7 @@ pub fn save(conn: &Connection, media: i64, faces: &[FaceIn], model: i64) -> R<us
     // Poor faces: a face's height in the item's own pixels (the picture
     // looked at may have been made smaller first).
     let item_h: Option<f64> = conn.query_row("SELECT height FROM media WHERE id = ?", [media], |r| r.get(0)).optional().map_err(e)?.flatten();
-    let tx = conn.unchecked_transaction().map_err(e)?;
+    let tx = crate::util::Step::begin(conn).map_err(e)?;
     tx.execute("DELETE FROM faces WHERE media_id = ?", [media]).map_err(e)?;
     let mut used: HashSet<i64> = HashSet::new();
     let mut n = 0;
@@ -314,6 +338,30 @@ pub fn failed(conn: &Connection, media: i64, model: i64) -> R<()> {
     Ok(())
 }
 
+/// Which of these items still wait to be scanned.
+pub fn waiting(conn: &Connection, ids: &[i64]) -> R<Vec<i64>> {
+    conn.prepare(&format!("SELECT id FROM media WHERE faces_state = 2 AND id IN ({}) ORDER BY id", crate::util::id_list(ids)))
+        .map_err(e)?
+        .query_map([], |r| r.get(0))
+        .map_err(e)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(e)
+}
+
+/// Items whose faces couldn't be looked for: a folder's (with its subfolders), or all of them.
+pub fn unreadable(conn: &Connection, folder: Option<i64>) -> R<Vec<i64>> {
+    let inside = match folder {
+        Some(f) => format!(" AND folder_id IN ({})", crate::util::id_list(&library::descendants(conn, &[f])?)),
+        None => String::new(),
+    };
+    conn.prepare(&format!("SELECT id FROM media WHERE faces_state = -1 AND deleted_at IS NULL{inside} ORDER BY id"))
+        .map_err(e)?
+        .query_map([], |r| r.get(0))
+        .map_err(e)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(e)
+}
+
 pub fn set_person(conn: &Connection, folder: i64, on: bool) -> R<()> {
     conn.execute("UPDATE folders SET person = ? WHERE id = ?", params![on as i64, folder]).map_err(e)?;
     Ok(())
@@ -356,6 +404,51 @@ pub fn upgrade(conn: &Connection) -> R<usize> {
         [],
     )
     .map_err(e)
+}
+
+/// Items outside these folders (and everything in them) that show someone
+/// whose person folder is among them: deleting the folders for good would
+/// take those names away.
+pub fn named_elsewhere(conn: &Connection, folders: &[i64]) -> R<usize> {
+    let tree = crate::util::id_list(&library::descendants(conn, folders)?);
+    let n: i64 = conn
+        .query_row(
+            &format!(
+                "SELECT COUNT(DISTINCT f.media_id) FROM faces f JOIN media m ON m.id = f.media_id \
+                 WHERE f.person_id IN (SELECT id FROM folders WHERE person = 1 AND id IN ({tree})) AND m.deleted_at IS NULL AND IFNULL(m.folder_id, -1) NOT IN ({tree})"
+            ),
+            [],
+            |r| r.get(0),
+        )
+        .map_err(e)?;
+    Ok(n as usize)
+}
+
+/// A copy of an item gets its faces too, with their names, measurements and
+/// the answers about them (it shows the same people).
+pub fn copy_faces(conn: &Connection, from: i64, to: i64) -> R<()> {
+    let old: Vec<i64> = conn
+        .prepare_cached("SELECT id FROM faces WHERE media_id = ? ORDER BY id")
+        .map_err(e)?
+        .query_map([from], |r| r.get(0))
+        .map_err(e)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(e)?;
+    for face in old {
+        conn.prepare_cached(
+            "INSERT INTO faces(media_id, frame_ms, x, y, w, h, score, descriptor, person_id, model, auto, named_at, hidden, px, sharp, turn) \
+             SELECT ?2, frame_ms, x, y, w, h, score, descriptor, person_id, model, auto, named_at, hidden, px, sharp, turn FROM faces WHERE id = ?1",
+        )
+        .map_err(e)?
+        .execute([face, to])
+        .map_err(e)?;
+        let new = conn.last_insert_rowid();
+        conn.prepare_cached("INSERT INTO face_rejects(face_id, folder_id) SELECT ?2, folder_id FROM face_rejects WHERE face_id = ?1")
+            .map_err(e)?
+            .execute([face, new])
+            .map_err(e)?;
+    }
+    Ok(())
 }
 
 // ---- the analysis, kept between calls -----------------------------------------------------------
@@ -428,14 +521,15 @@ fn load_graph(lib: &dyn Lib, model: i64, present: &HashSet<i64>) -> R<Graph> {
     let mut graph = saved.and_then(|b| Graph::from_bytes(model, &b, &mut current)).unwrap_or_else(|| Graph::new(model));
     let mut rest: Vec<(i64, Vec<f32>)> = current.into_iter().collect();
     rest.sort_unstable_by_key(|x| x.0);
-    graph.add(rest);
+    if lib.closed() || !graph.add(rest, &|| lib.closed()) {
+        return Err(LOCKED.into());
+    }
     Ok(graph)
 }
 
 /// Save the graphs that changed into the library.
-fn save_graphs(lib: &dyn Lib, cache: &mut Cache) -> R<()> {
-    let conn = lib.conn();
-    let tx = conn.unchecked_transaction().map_err(e)?;
+fn save_graphs(lib: &dyn Lib, conn: &Connection, cache: &mut Cache) -> R<()> {
+    let tx = crate::util::Step::begin(conn).map_err(e)?;
     let models: Vec<i64> = cache.models.keys().copied().collect();
     tx.execute(&format!("DELETE FROM face_graph WHERE model NOT IN ({})", models.iter().map(|m| m.to_string()).chain(["-99".into()]).collect::<Vec<_>>().join(",")), [])
         .map_err(e)?;
@@ -460,16 +554,19 @@ fn graphs_unsaved(c: &Cache) -> bool {
 }
 
 /// Save the look-alike graphs now if they changed (the vault is locking).
-/// Never waits: if they are being worked on right now, locking goes first
-/// (what was saved before is used next time, plus the faces new since).
+/// Never waits: if they are being worked on right now, or something else holds
+/// the library, locking goes first (what was saved before is used next time,
+/// plus the faces new since).
 pub fn keep_graphs(lib: &dyn Lib) {
     let mut cache = match CACHE.try_lock() {
         Ok(c) => c,
         Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => return,
     };
-    if let Some(c) = cache.as_mut().filter(|c| c.key == lib.key() && graphs_unsaved(c)) {
-        let _ = save_graphs(lib, c);
+    if let Some(c) = cache.as_mut().filter(|c| c.key == lib.key() && graphs_unsaved(c))
+        && let Some(conn) = lib.try_conn()
+    {
+        let _ = save_graphs(lib, &conn, c);
     }
 }
 
@@ -482,11 +579,21 @@ pub fn warm(lib: &dyn Lib) -> R<()> {
 
 static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
 
-/// Forget everything kept in memory (the vault locked).
+/// Forget everything kept in memory (the vault locked). Never waits: while
+/// the faces are being worked on, that work sees that its vault is closed and
+/// ends, and what it kept goes right after it.
 pub fn forget_cache() {
-    *CACHE.lock().unwrap_or_else(|x| x.into_inner()) = None;
     LAST_REFRESH.lock().unwrap_or_else(|x| x.into_inner()).clear();
     OFF_SQL.lock().unwrap_or_else(|x| x.into_inner()).clear();
+    FORGOTTEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    *CENTRES.lock().unwrap_or_else(|x| x.into_inner()) = None;
+    match CACHE.try_lock() {
+        Ok(mut c) => *c = None,
+        Err(std::sync::TryLockError::Poisoned(p)) => *p.into_inner() = None,
+        Err(std::sync::TryLockError::WouldBlock) => {
+            std::thread::spawn(|| *CACHE.lock().unwrap_or_else(|x| x.into_inner()) = None);
+        }
+    }
 }
 
 /// Everything the analysis needs from the library (no fingerprints).
@@ -646,7 +753,9 @@ fn analyse_all(lib: &dyn Lib) -> R<(Vec<ModelView>, Facts)> {
         let missing = st.graph.sync(&present);
         if !missing.is_empty() {
             let loaded = blobs(&lib.conn(), &missing)?;
-            st.graph.add(loaded);
+            if !st.graph.add(loaded, &|| lib.closed()) {
+                return Err(LOCKED.into());
+            }
         }
         unsaved |= st.graph.version != st.saved_version;
         // The analysis is worked out again when the facts or the graph changed.
@@ -654,7 +763,8 @@ fn analyse_all(lib: &dyn Lib) -> R<(Vec<ModelView>, Facts)> {
         let analysis = match &st.last {
             Some((f, a)) if *f == fp => a.clone(),
             _ => {
-                let a = Arc::new(fg::analyse(&st.graph, &fg::Input { faces: metas, people: &facts.people, rejects: &facts.rejects, not_same: &facts.not_same }));
+                let input = fg::Input { faces: metas, people: &facts.people, rejects: &facts.rejects, not_same: &facts.not_same };
+                let a = Arc::new(fg::analyse(&st.graph, &input, &|| lib.closed()).ok_or(LOCKED)?);
                 st.last = Some((fp, a.clone()));
                 a
             }
@@ -662,7 +772,7 @@ fn analyse_all(lib: &dyn Lib) -> R<(Vec<ModelView>, Facts)> {
         views.push(ModelView { model, analysis });
     }
     if unsaved && cache.saved_at.is_none_or(|t| t.elapsed() >= SAVE_GRAPH_EVERY) {
-        save_graphs(lib, cache)?;
+        save_graphs(lib, &lib.conn(), cache)?;
     }
     Ok((views, facts))
 }
@@ -671,7 +781,7 @@ fn analyse_all(lib: &dyn Lib) -> R<(Vec<ModelView>, Facts)> {
 /// "not important" people hidden). Returns how many faces changed.
 fn apply(conn: &Connection, views: &[ModelView]) -> R<usize> {
     let t = now();
-    let tx = conn.unchecked_transaction().map_err(e)?;
+    let tx = crate::util::Step::begin(conn).map_err(e)?;
     let mut n = 0;
     for v in views {
         for &(face, person, _) in &v.analysis.auto_set {
@@ -1147,18 +1257,94 @@ pub struct Accepted {
     pub tagged: usize,
 }
 
+/// The name of this person's folder. A folder that isn't a person (any more)
+/// is refused: faces named after it would drop out of People altogether.
 fn person_name(conn: &Connection, person: i64) -> R<String> {
-    conn.query_row("SELECT name FROM folders WHERE id = ? AND deleted_at IS NULL", [person], |r| r.get(0))
+    let row: Option<(String, i64)> = conn
+        .query_row("SELECT name, person FROM folders WHERE id = ? AND deleted_at IS NULL", [person], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()
-        .map_err(e)?
-        .ok_or_else(|| "That person's folder no longer exists.".into())
+        .map_err(e)?;
+    match row {
+        None => Err("That person's folder no longer exists.".into()),
+        Some((name, 0)) => Err(format!("“{name}” isn't a person folder. Right-click it → Faces → Person folder, then try again.")),
+        Some((name, _)) => Ok(name),
+    }
+}
+
+// ---- undo: who faces were before ---------------------------------------------------------------
+
+/// What was said about a face, to put it back.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FaceWas {
+    pub id: i64,
+    pub person: Option<i64>,
+    pub auto: bool,
+    pub named_at: Option<i64>,
+    pub hidden: bool,
+    /// "Not this person" answers.
+    pub rejects: Vec<i64>,
+}
+
+/// What is said about these faces now (asked for before naming, hiding or
+/// rejecting them, so that can be undone).
+pub fn said_about(conn: &Connection, ids: &[i64]) -> R<Vec<FaceWas>> {
+    let mut out: Vec<FaceWas> = Vec::with_capacity(ids.len());
+    let mut at: HashMap<i64, usize> = HashMap::new();
+    for part in ids.chunks(500) {
+        let list = crate::util::id_list(part);
+        let mut st = conn.prepare(&format!("SELECT id, person_id, auto, named_at, hidden FROM faces WHERE id IN ({list})")).map_err(e)?;
+        let rows = st
+            .query_map([], |r| {
+                Ok(FaceWas { id: r.get(0)?, person: r.get(1)?, auto: r.get::<_, i64>(2)? != 0, named_at: r.get(3)?, hidden: r.get::<_, i64>(4)? != 0, rejects: Vec::new() })
+            })
+            .map_err(e)?;
+        for w in rows {
+            let w = w.map_err(e)?;
+            at.insert(w.id, out.len());
+            out.push(w);
+        }
+        let mut st = conn.prepare(&format!("SELECT face_id, folder_id FROM face_rejects WHERE face_id IN ({list}) ORDER BY folder_id")).map_err(e)?;
+        for row in st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))).map_err(e)? {
+            let (face, folder) = row.map_err(e)?;
+            if let Some(&k) = at.get(&face) {
+                out[k].rejects.push(folder);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Undo: these faces are who they were. Faces and folders gone meanwhile are
+/// skipped. Returns how many were put back.
+pub fn put_back(conn: &Connection, was: &[FaceWas]) -> R<usize> {
+    let tx = crate::util::Step::begin(conn).map_err(e)?;
+    let mut n = 0;
+    for w in was {
+        let done = tx
+            .execute(
+                "UPDATE faces SET person_id = (SELECT id FROM folders WHERE id = ?2), auto = ?3, named_at = ?4, hidden = ?5 WHERE id = ?1",
+                params![w.id, w.person, w.auto as i64, w.named_at, w.hidden as i64],
+            )
+            .map_err(e)?;
+        if done == 0 {
+            continue;
+        }
+        n += done;
+        tx.execute("DELETE FROM face_rejects WHERE face_id = ?", [w.id]).map_err(e)?;
+        for p in &w.rejects {
+            tx.execute("INSERT OR IGNORE INTO face_rejects(face_id, folder_id) SELECT ?1, id FROM folders WHERE id = ?2", [w.id, *p]).map_err(e)?;
+        }
+    }
+    tx.commit().map_err(e)?;
+    Ok(n)
 }
 
 /// "These faces are this person": confirmed (it learns from them). Files
 /// are not moved or changed; the person's page shows them wherever they are.
 pub fn accept(conn: &Connection, face_ids: &[i64], person: i64) -> R<Accepted> {
     person_name(conn, person)?;
-    let tx = conn.unchecked_transaction().map_err(e)?;
+    let tx = crate::util::Step::begin(conn).map_err(e)?;
     let t = now();
     let mut n = 0;
     for fid in face_ids {
@@ -1171,7 +1357,7 @@ pub fn accept(conn: &Connection, face_ids: &[i64], person: i64) -> R<Accepted> {
 
 /// "Not this person": never suggested or named as them again.
 pub fn reject(conn: &Connection, face_ids: &[i64], person: i64) -> R<()> {
-    let tx = conn.unchecked_transaction().map_err(e)?;
+    let tx = crate::util::Step::begin(conn).map_err(e)?;
     for fid in face_ids {
         tx.execute("INSERT OR IGNORE INTO face_rejects(face_id, folder_id) VALUES (?, ?)", [*fid, person]).map_err(e)?;
         tx.execute("UPDATE faces SET person_id = NULL, auto = 0, named_at = NULL WHERE id = ? AND person_id = ?", [*fid, person]).map_err(e)?;
@@ -1191,7 +1377,7 @@ pub fn new_person(conn: &Connection, name: &str, parent: Option<i64>, face_ids: 
 /// "Not important" (or show again): hidden faces are never suggested or
 /// named; their group is listed under Hidden people.
 pub fn hide(conn: &Connection, face_ids: &[i64], hidden: bool) -> R<usize> {
-    let tx = conn.unchecked_transaction().map_err(e)?;
+    let tx = crate::util::Step::begin(conn).map_err(e)?;
     let mut n = 0;
     for fid in face_ids {
         n += if hidden {
@@ -1205,21 +1391,109 @@ pub fn hide(conn: &Connection, face_ids: &[i64], hidden: bool) -> R<usize> {
     Ok(n)
 }
 
+/// Everything joining two people changed, so it can be undone.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PeopleMerge {
+    pub keep: i64,
+    pub other: i64,
+    /// Faces that were `other`.
+    pub faces: Vec<i64>,
+    /// Faces that were said not to be `other`, and those of them for whom "not `keep`" is new.
+    pub rejects: Vec<i64>,
+    pub rejects_new: Vec<i64>,
+    /// "Not the same person" answers taken away and added.
+    pub not_same_gone: Vec<(i64, i64)>,
+    pub not_same_new: Vec<(i64, i64)>,
+    /// `keep` wasn't a person folder before.
+    pub made_person: bool,
+}
+
 /// Two person folders are the same person: `other`'s faces (and "not this
-/// person" answers) go to `keep`; `other` stays as an ordinary folder.
-pub fn merge_people(conn: &Connection, keep: i64, other: i64) -> R<usize> {
+/// person" and "not the same person" answers) go to `keep`; `other` stays as an
+/// ordinary folder.
+pub fn merge_people(conn: &Connection, keep: i64, other: i64) -> R<PeopleMerge> {
     if keep == other {
         return Err("That's the same person.".into());
     }
     person_name(conn, keep)?;
     person_name(conn, other)?;
-    let tx = conn.unchecked_transaction().map_err(e)?;
-    let n = tx.execute("UPDATE faces SET person_id = ? WHERE person_id = ?", [keep, other]).map_err(e)?;
-    tx.execute("INSERT OR IGNORE INTO face_rejects(face_id, folder_id) SELECT face_id, ? FROM face_rejects WHERE folder_id = ?", [keep, other]).map_err(e)?;
-    tx.execute("DELETE FROM face_rejects WHERE folder_id = ?", [other]).map_err(e)?;
-    tx.execute("UPDATE folders SET person = 0 WHERE id = ?", [other]).map_err(e)?;
+    let tx = crate::util::Step::begin(conn).map_err(e)?;
+    let m = join_people(&tx, keep, other)?;
     tx.commit().map_err(e)?;
-    Ok(n)
+    Ok(m)
+}
+
+/// The same inside a transaction (or a folder merge, organize.rs): `other` is
+/// a person folder, `keep` becomes one if it isn't.
+pub(crate) fn join_people(tx: &Connection, keep: i64, other: i64) -> R<PeopleMerge> {
+    let ids = |sql: &str| -> R<Vec<i64>> { tx.prepare(sql).map_err(e)?.query_map([other], |r| r.get(0)).map_err(e)?.collect::<rusqlite::Result<_>>().map_err(e) };
+    let mut m = PeopleMerge { keep, other, ..Default::default() };
+    m.faces = ids("SELECT id FROM faces WHERE person_id = ?")?;
+    tx.execute("UPDATE faces SET person_id = ? WHERE person_id = ?", [keep, other]).map_err(e)?;
+    m.rejects = ids("SELECT face_id FROM face_rejects WHERE folder_id = ?")?;
+    for &face in &m.rejects {
+        // (Not for a face that is named as them: one answer would contradict the other.)
+        let new = tx
+            .execute(
+                "INSERT OR IGNORE INTO face_rejects(face_id, folder_id) SELECT id, ?2 FROM faces WHERE id = ?1 AND IFNULL(person_id, -1) <> ?2",
+                [face, keep],
+            )
+            .map_err(e)?;
+        if new > 0 {
+            m.rejects_new.push(face);
+        }
+    }
+    tx.execute("DELETE FROM face_rejects WHERE folder_id = ?", [other]).map_err(e)?;
+    m.not_same_gone = tx
+        .prepare("SELECT a, b FROM face_not_same WHERE a = ?1 OR b = ?1")
+        .map_err(e)?
+        .query_map([other], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(e)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(e)?;
+    tx.execute("DELETE FROM face_not_same WHERE a = ?1 OR b = ?1", [other]).map_err(e)?;
+    for &(a, b) in &m.not_same_gone {
+        let third = if a == other { b } else { a };
+        let pair = (third.min(keep), third.max(keep));
+        if third != keep && tx.execute("INSERT OR IGNORE INTO face_not_same(a, b) VALUES (?, ?)", [pair.0, pair.1]).map_err(e)? > 0 {
+            m.not_same_new.push(pair);
+        }
+    }
+    m.made_person = tx.execute("UPDATE folders SET person = 1 WHERE id = ? AND person = 0", [keep]).map_err(e)? > 0;
+    tx.execute("UPDATE folders SET person = 0 WHERE id = ?", [other]).map_err(e)?;
+    Ok(m)
+}
+
+/// Undo of `merge_people`: the faces that were `other` (and weren't named
+/// anew since) are again, with the answers about them.
+pub fn part_people(conn: &Connection, m: &PeopleMerge) -> R<()> {
+    let tx = crate::util::Step::begin(conn).map_err(e)?;
+    split_people(&tx, m)?;
+    tx.commit().map_err(e)
+}
+
+pub(crate) fn split_people(tx: &Connection, m: &PeopleMerge) -> R<()> {
+    tx.execute("UPDATE folders SET person = 1 WHERE id = ?", [m.other]).map_err(e)?;
+    if m.made_person {
+        tx.execute("UPDATE folders SET person = 0 WHERE id = ?", [m.keep]).map_err(e)?;
+    }
+    for face in &m.faces {
+        tx.execute("UPDATE faces SET person_id = ?1 WHERE id = ?2 AND person_id = ?3", [m.other, *face, m.keep]).map_err(e)?;
+    }
+    for face in &m.rejects_new {
+        tx.execute("DELETE FROM face_rejects WHERE face_id = ? AND folder_id = ?", [*face, m.keep]).map_err(e)?;
+    }
+    for face in &m.rejects {
+        tx.execute("INSERT OR IGNORE INTO face_rejects(face_id, folder_id) SELECT id, ?2 FROM faces WHERE id = ?1", [*face, m.other]).map_err(e)?;
+    }
+    for (a, b) in &m.not_same_new {
+        tx.execute("DELETE FROM face_not_same WHERE a = ? AND b = ?", [a, b]).map_err(e)?;
+    }
+    for (a, b) in &m.not_same_gone {
+        tx.execute("INSERT OR IGNORE INTO face_not_same(a, b) VALUES (?, ?)", [a, b]).map_err(e)?;
+    }
+    Ok(())
 }
 
 /// "Not the same person": never offered for merging again.
@@ -1353,7 +1627,7 @@ pub fn delete_item_faces(conn: &Connection, ids: &[i64]) -> R<usize> {
 
 /// Forgets the faces of the items `items` (an SQL list of media ids) and marks them unscanned.
 fn delete_faces_of(conn: &Connection, items: &str) -> R<usize> {
-    let tx = conn.unchecked_transaction().map_err(e)?;
+    let tx = crate::util::Step::begin(conn).map_err(e)?;
     tx.execute(&format!("DELETE FROM face_rejects WHERE face_id IN (SELECT id FROM faces WHERE media_id IN ({items}))"), []).map_err(e)?;
     // "Not the same person" answers are about person folders, not faces: they stay.
     let n = tx.execute(&format!("DELETE FROM faces WHERE media_id IN ({items})"), []).map_err(e)?;
@@ -1384,7 +1658,7 @@ pub fn after_import(conn: &Connection, since: i64) -> R<Vec<i64>> {
     if in_use == 0 || ids.is_empty() {
         return Ok(Vec::new());
     }
-    let tx = conn.unchecked_transaction().map_err(e)?;
+    let tx = crate::util::Step::begin(conn).map_err(e)?;
     for id in &ids {
         tx.execute("UPDATE media SET faces_state = 2 WHERE id = ? AND faces_state = 0", [id]).map_err(e)?;
     }
@@ -1409,6 +1683,10 @@ pub struct SortOffers {
     pub waiting: usize,
     /// Of these items (pictures, GIFs, videos), never scanned and not queued.
     pub unscanned: usize,
+    /// Of these items, the ones that couldn't be read.
+    pub failed: usize,
+    /// How many people you confirmed faces of (0: there is nobody to sort by yet).
+    pub people: usize,
     pub offers: Vec<SortOffer>,
     #[serde(skip)]
     pub changed: usize,
@@ -1452,36 +1730,57 @@ pub fn sort_scoped(lib: &dyn Lib, ids: &[i64], folder: Option<i64>) -> R<SortOff
 
 fn offers_for(lib: &dyn Lib, ids: &[i64], min: usize) -> R<SortOffers> {
     let (views, facts) = analyse_all(lib)?;
+    let people = facts.people.iter().filter(|p| views.iter().any(|v| v.analysis.confirmed.get(&p.id).is_some_and(|n| *n > 0))).count();
     let conn = lib.conn();
     let changed = apply(&conn, &views)?;
-    let items = library::items_by_ids(&conn, ids)?;
-    let mut waiting = 0;
-    let mut unscanned = 0;
-    for chunk in ids.chunks(500) {
-        let marks = vec!["?"; chunk.len()].join(",");
-        let sql = format!("SELECT COUNT(*) FROM media WHERE deleted_at IS NULL AND faces_state = 2 AND id IN ({marks})");
-        waiting += conn.query_row(&sql, params_from_iter(chunk.iter()), |r| r.get::<_, i64>(0)).map_err(e)? as usize;
-        let sql = format!("SELECT COUNT(*) FROM media WHERE deleted_at IS NULL AND faces_state = 0 AND kind IN ('image', 'gif', 'video') AND id IN ({marks})");
-        unscanned += conn.query_row(&sql, params_from_iter(chunk.iter()), |r| r.get::<_, i64>(0)).map_err(e)? as usize;
+    let (mut waiting, mut unscanned, mut failed) = (0, 0, 0);
+    // Where each item is, and who is in it: read in one go and matched in
+    // memory. (Asking about every item and every person one by one held the
+    // whole library for minutes.)
+    let mut folder_of: HashMap<i64, Option<i64>> = HashMap::with_capacity(ids.len());
+    let mut who: HashMap<i64, HashSet<i64>> = HashMap::new();
+    for part in ids.chunks(500) {
+        let list = crate::util::id_list(part);
+        let mut st = conn.prepare(&format!("SELECT id, folder_id, faces_state, kind IN ('image', 'gif', 'video') FROM media WHERE deleted_at IS NULL AND id IN ({list})")).map_err(e)?;
+        for row in st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?, r.get::<_, i64>(2)?, r.get::<_, bool>(3)?))).map_err(e)? {
+            let (id, folder, state, scannable) = row.map_err(e)?;
+            folder_of.insert(id, folder);
+            match state {
+                2 => waiting += 1,
+                0 if scannable => unscanned += 1,
+                -1 => failed += 1,
+                _ => {}
+            }
+        }
+        // ("+": by the item; SQLite would rather read everything of every person.)
+        let mut st = conn.prepare(&format!("SELECT DISTINCT person_id, media_id FROM faces WHERE media_id IN ({list}) AND +person_id IS NOT NULL")).map_err(e)?;
+        for row in st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))).map_err(e)? {
+            let (person, media) = row.map_err(e)?;
+            who.entry(person).or_default().insert(media);
+        }
     }
-    let mut offers = Vec::new();
+    let mut found: Vec<(&PersonMeta, Vec<i64>)> = Vec::new();
     for p in &facts.people {
-        let mut list: Vec<Item> = Vec::new();
-        for it in &items {
-            if it.folder_id.is_some_and(|f| p.inside.contains(&f)) {
-                continue;
-            }
-            let has: i64 = conn.query_row("SELECT COUNT(*) FROM faces WHERE media_id = ? AND person_id = ?", [it.id, p.id], |r| r.get(0)).map_err(e)?;
-            if has > 0 {
-                list.push(it.clone());
-            }
-        }
+        let Some(theirs) = who.get(&p.id) else { continue };
+        // In the order they were given.
+        let list: Vec<i64> = ids
+            .iter()
+            .copied()
+            .filter(|id| theirs.contains(id) && folder_of.get(id).is_some_and(|f| !f.is_some_and(|f| p.inside.contains(&f))))
+            .collect();
         if list.len() >= min {
-            offers.push(SortOffer { folder: p.id, name: facts.names[&p.id].clone(), items: list });
+            found.push((p, list));
         }
     }
+    let needed: Vec<i64> = found.iter().flat_map(|x| x.1.iter().copied()).collect::<HashSet<_>>().into_iter().collect();
+    let items: HashMap<i64, Item> = library::items_by_ids(&conn, &needed)?.into_iter().map(|i| (i.id, i)).collect();
+    drop(conn);
+    let mut offers: Vec<SortOffer> = found
+        .into_iter()
+        .map(|(p, list)| SortOffer { folder: p.id, name: facts.names[&p.id].clone(), items: list.iter().filter_map(|id| items.get(id).cloned()).collect() })
+        .collect();
     offers.sort_by_key(|o| std::cmp::Reverse(o.items.len()));
-    Ok(SortOffers { waiting, unscanned, offers, changed })
+    Ok(SortOffers { waiting, unscanned, failed, people, offers, changed })
 }
 
 // ---- faces of items ---------------------------------------------------------------------------
@@ -1543,7 +1842,7 @@ pub fn faces_of_with(conn: &Connection, media: i64, hidden: bool) -> R<Vec<FaceB
 /// "not important", "this isn't X" answers) and scan them again from
 /// scratch. Returns how many faces were forgotten.
 pub fn reset(conn: &Connection, media: &[i64]) -> R<usize> {
-    let tx = conn.unchecked_transaction().map_err(e)?;
+    let tx = crate::util::Step::begin(conn).map_err(e)?;
     let mut n = 0;
     for &m in media {
         tx.execute("DELETE FROM face_rejects WHERE face_id IN (SELECT id FROM faces WHERE media_id = ?1)", [m]).map_err(e)?;
@@ -1580,30 +1879,123 @@ pub fn unsure_items(conn: &Connection, person: i64) -> R<Vec<Item>> {
     Ok(out)
 }
 
-/// Every person's average face (per model), from up to 200 of their faces
-/// outside `except_media` (named by you first, then the newest).
-fn person_centres(conn: &Connection, except_media: i64) -> R<Vec<(i64, i64, Vec<f32>)>> {
-    let mut by: HashMap<(i64, i64), Vec<Vec<f32>>> = HashMap::new();
+/// Every person's average face, per model: the sum of up to 200 of their faces
+/// (named by you first, then the newest), and which ones those are.
+struct Average {
+    sum: Vec<f64>,
+    faces: HashSet<i64>,
+}
+
+/// Kept between questions: reading every named face's fingerprint for every
+/// "Who is it?" took longer than finding the answer.
+struct Centres {
+    /// The library as it was (util::conn_state)…
+    state: (u64, u64),
+    /// …and who was named as whom: other changes don't matter.
+    key: u64,
+    by: Arc<HashMap<(i64, i64), Average>>,
+}
+static CENTRES: Mutex<Option<Centres>> = Mutex::new(None);
+/// How often everything was forgotten: averages worked out while the vault
+/// locked aren't kept.
+static FORGOTTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Faces an average is made of at most.
+const AVERAGE_OF: usize = 200;
+
+/// Changes when a face gets or loses a name, is found anew, or a person folder
+/// comes or goes (read from the index alone).
+fn names_key(conn: &Connection) -> R<u64> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (crate::util::conn_token(conn), crate::poorfaces::poor_sql("f")).hash(&mut h);
+    for sql in ["SELECT person_id, id FROM faces WHERE person_id IS NOT NULL ORDER BY person_id, id", "SELECT id, 0 FROM folders WHERE person = 1 AND deleted_at IS NULL ORDER BY id"] {
+        let mut st = conn.prepare_cached(sql).map_err(e)?;
+        for row in st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))).map_err(e)? {
+            row.map_err(e)?.hash(&mut h);
+        }
+        0u8.hash(&mut h);
+    }
+    Ok(h.finish())
+}
+
+fn averages(conn: &Connection) -> R<Arc<HashMap<(i64, i64), Average>>> {
+    // (Locked only for a moment each time: locking the vault empties it too.)
+    let kept = || CENTRES.lock().unwrap_or_else(|x| x.into_inner());
+    let forgotten = || FORGOTTEN.load(std::sync::atomic::Ordering::SeqCst);
+    let since = forgotten();
+    let state = crate::util::conn_state(conn);
+    if let Some(c) = kept().as_ref().filter(|c| c.state == state) {
+        return Ok(c.by.clone());
+    }
+    let key = names_key(conn)?;
+    if let Some(c) = kept().as_mut().filter(|c| c.key == key) {
+        c.state = state;
+        return Ok(c.by.clone());
+    }
+    let mut by: HashMap<(i64, i64), Average> = HashMap::new();
     // Poor faces named automatically don't teach (ones you named do).
     let mut st = conn
         .prepare(&format!(
-            "SELECT f.person_id, f.model, f.descriptor FROM faces f JOIN folders d ON d.id = f.person_id JOIN media m ON m.id = f.media_id \
-             WHERE d.person = 1 AND d.deleted_at IS NULL AND m.deleted_at IS NULL AND f.hidden = 0 AND f.media_id <> ? AND NOT {} ORDER BY f.auto, f.id DESC",
+            "SELECT f.person_id, f.model, f.id, f.descriptor FROM faces f JOIN folders d ON d.id = f.person_id JOIN media m ON m.id = f.media_id \
+             WHERE d.person = 1 AND d.deleted_at IS NULL AND m.deleted_at IS NULL AND f.hidden = 0 AND NOT {} ORDER BY f.auto, f.id DESC",
             crate::poorfaces::poor_sql("f")
         ))
         .map_err(e)?;
-    let rows = st.query_map([except_media], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, from_blob(&r.get::<_, Vec<u8>>(2)?)))).map_err(e)?;
-    for r in rows {
-        let (p, m, d) = r.map_err(e)?;
-        let v = by.entry((p, m)).or_default();
-        if v.len() < 200 {
-            v.push(d);
+    let mut rows = st.query([]).map_err(e)?;
+    while let Some(r) = rows.next().map_err(e)? {
+        let key = (r.get::<_, i64>(0).map_err(e)?, r.get::<_, i64>(1).map_err(e)?);
+        let a = by.entry(key).or_insert_with(|| Average { sum: Vec::new(), faces: HashSet::new() });
+        if a.faces.len() >= AVERAGE_OF {
+            continue;
+        }
+        let d = from_blob(&r.get::<_, Vec<u8>>(3).map_err(e)?);
+        if a.sum.is_empty() {
+            a.sum = vec![0.0; d.len()];
+        }
+        if d.len() == a.sum.len() {
+            a.sum.iter_mut().zip(&d).for_each(|(s, v)| *s += *v as f64);
+            a.faces.insert(r.get(2).map_err(e)?);
         }
     }
-    Ok(by
-        .into_iter()
-        .filter_map(|((p, m), v)| fg::centroid(m, &v.iter().map(|x| &x[..]).collect::<Vec<_>>()).map(|c| (p, m, c)))
-        .collect())
+    let by = Arc::new(by);
+    let mut k = kept();
+    if forgotten() == since {
+        *k = Some(Centres { state, key, by: by.clone() });
+    }
+    drop(k);
+    Ok(by)
+}
+
+/// Every person's average face (per model), from their faces outside `except_media`.
+fn person_centres(conn: &Connection, except_media: i64) -> R<Vec<(i64, i64, Vec<f32>)>> {
+    let mine: Vec<(i64, Vec<f32>)> = conn
+        .prepare_cached("SELECT id, descriptor FROM faces WHERE media_id = ?")
+        .map_err(e)?
+        .query_map([except_media], |r| Ok((r.get(0)?, from_blob(&r.get::<_, Vec<u8>>(1)?))))
+        .map_err(e)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(e)?;
+    Ok(averages(conn)?.iter().filter_map(|(&(p, m), a)| average_without(m, a, &mine).map(|c| (p, m, c))).collect())
+}
+
+/// The average face without these (the photo being looked at doesn't vouch for itself).
+fn average_without(model: i64, a: &Average, out: &[(i64, Vec<f32>)]) -> Option<Vec<f32>> {
+    let mut sum = a.sum.clone();
+    let mut n = a.faces.len();
+    for (id, d) in out {
+        if a.faces.contains(id) && d.len() == sum.len() {
+            sum.iter_mut().zip(d).for_each(|(s, v)| *s -= *v as f64);
+            n -= 1;
+        }
+    }
+    if n == 0 {
+        return None;
+    }
+    let mut c: Vec<f32> = sum.iter().map(|s| (s / n as f64) as f32).collect();
+    if model == fg::ARCFACE.model {
+        crate::faceid_math::normalize(&mut c);
+    }
+    Some(c)
 }
 
 /// "Who is it?" for one face: how likely each person is (0–99, the same
@@ -2096,6 +2488,219 @@ mod tests {
         assert!(person_matches(&l.conn(), news[3]).unwrap().is_empty());
     }
 
+    /// Someone in a photo of their own, with one face; returns (item, face).
+    fn photo_of(c: &Connection, folder: Option<i64>, who: usize, seed: u64) -> (i64, i64) {
+        let m = add(c, folder);
+        save(c, m, &[arc(who, seed, 0.3)], ARCFACE).unwrap();
+        (m, faces_of(c, m).unwrap()[0].id)
+    }
+
+    fn people(c: &Connection, names: &[&str]) -> Vec<i64> {
+        names
+            .iter()
+            .map(|n| {
+                let f = library::create_folder(c, None, n).unwrap();
+                set_person(c, f, true).unwrap();
+                f
+            })
+            .collect()
+    }
+
+    #[test]
+    fn naming_hiding_and_not_them_can_be_undone() {
+        let c = db::create_empty().unwrap();
+        let p = people(&c, &["Anna", "Bea"]);
+        let faces: Vec<i64> = (0..4).map(|k| photo_of(&c, None, 1, k).1).collect();
+        accept(&c, &faces[..1], p[1]).unwrap();
+        reject(&c, &faces[1..2], p[0]).unwrap();
+        hide(&c, &faces[2..3], true).unwrap();
+        let before = said_about(&c, &faces).unwrap();
+        assert_eq!(before.len(), 4);
+        assert_eq!((before[0].person, &before[1].rejects[..], before[2].hidden), (Some(p[1]), &[p[0]][..], true));
+        // One wrong click names them all…
+        accept(&c, &faces, p[0]).unwrap();
+        assert!(said_about(&c, &faces).unwrap().iter().all(|w| w.person == Some(p[0]) && !w.hidden && w.rejects.is_empty()));
+        // …and back, exactly as it was.
+        assert_eq!(put_back(&c, &before).unwrap(), 4);
+        assert_eq!(said_about(&c, &faces).unwrap(), before);
+        // A face and a person gone meanwhile are skipped.
+        c.execute("DELETE FROM faces WHERE id = ?", [faces[3]]).unwrap();
+        c.execute("DELETE FROM folders WHERE id = ?", [p[1]]).unwrap();
+        assert_eq!(put_back(&c, &before).unwrap(), 3);
+        let now = said_about(&c, &faces).unwrap();
+        assert_eq!((now.len(), now[0].person, &now[1].rejects[..]), (3, None, &[p[0]][..]));
+    }
+
+    #[test]
+    fn a_face_is_only_named_after_a_person_folder() {
+        let c = db::create_empty().unwrap();
+        let plain = library::create_folder(&c, None, "Holidays").unwrap();
+        let (_, f) = photo_of(&c, None, 1, 1);
+        assert!(accept(&c, &[f], plain).unwrap_err().contains("isn't a person folder"));
+        assert!(accept(&c, &[f], 9999).is_err());
+        assert_eq!(said_about(&c, &[f]).unwrap()[0].person, None);
+        set_person(&c, plain, true).unwrap();
+        accept(&c, &[f], plain).unwrap();
+    }
+
+    #[test]
+    fn joining_two_people_takes_every_answer_along_and_back() {
+        let c = db::create_empty().unwrap();
+        let p = people(&c, &["Anna", "Anna 2", "Carl"]);
+        let (keep, other, third) = (p[0], p[1], p[2]);
+        let mine: Vec<i64> = (0..3).map(|k| photo_of(&c, Some(keep), 1, k).1).collect();
+        let theirs: Vec<i64> = (0..2).map(|k| photo_of(&c, None, 1, 10 + k).1).collect();
+        let stranger = photo_of(&c, None, 3, 20).1;
+        accept(&c, &mine, keep).unwrap();
+        accept(&c, &theirs, other).unwrap();
+        // "Not Anna 2": a stranger, and one of Anna's own photos.
+        reject(&c, &[stranger, mine[0]], other).unwrap();
+        not_same(&c, other, third).unwrap();
+        not_same(&c, keep, other).unwrap();
+        let all: Vec<i64> = mine.iter().chain(&theirs).copied().chain([stranger]).collect();
+        let look = |c: &Connection| -> (Vec<FaceWas>, Vec<(i64, i64)>, Vec<i64>) {
+            let pairs = c.prepare("SELECT a, b FROM face_not_same ORDER BY a, b").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+            (said_about(c, &all).unwrap(), pairs, person_folders(c).unwrap())
+        };
+        let before = look(&c);
+        let m = merge_people(&c, keep, other).unwrap();
+        assert_eq!((m.faces.len(), m.made_person), (2, false));
+        let (said, pairs, folders) = look(&c);
+        assert!(said[..5].iter().all(|w| w.person == Some(keep)));
+        assert_eq!(said[5].rejects, vec![keep], "not them either way");
+        assert!(said[0].rejects.is_empty(), "a photo named as Anna isn't also said not to be her");
+        assert_eq!(pairs, vec![(keep.min(third), keep.max(third))], "still not the same as Carl");
+        assert_eq!(folders, vec![keep, third]);
+        // Undo, also as the window sends it back.
+        let m: PeopleMerge = serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
+        part_people(&c, &m).unwrap();
+        assert_eq!(look(&c), before);
+        assert!(merge_people(&c, keep, keep).is_err());
+        assert!(merge_people(&c, keep, 9999).is_err());
+    }
+
+    #[test]
+    fn sorting_a_big_folder_asks_the_library_once() {
+        let _serial = serial();
+        let l = lib(db::create_empty().unwrap());
+        let (p, ids, named);
+        {
+            let c = l.conn();
+            p = people(&c, &(0..30).map(|i| format!("P{i}")).collect::<Vec<_>>().iter().map(|s| &s[..]).collect::<Vec<_>>());
+            let all: Vec<i64> = (0..3000).map(|_| add(&c, None)).collect();
+            // Every third photo shows one of the 30 (old-model faces: the sums stay small).
+            for (k, m) in all.iter().enumerate().filter(|(k, _)| k % 3 == 0) {
+                save(&c, *m, &[face(k as f32 * 100.0, 0.0)], FACEAPI).unwrap();
+                c.execute("UPDATE faces SET person_id = ? WHERE media_id = ?", [p[k % 30], *m]).unwrap();
+            }
+            failed(&c, all[1], ARCFACE).unwrap();
+            c.execute("UPDATE media SET faces_state = 2 WHERE id = ?", [all[2]]).unwrap();
+            // Three of them are where they belong already.
+            c.execute("UPDATE media SET folder_id = ? WHERE id IN (?, ?)", [p[0], all[0], all[30]]).unwrap();
+            named = all.iter().enumerate().filter(|(k, _)| k % 3 == 0).map(|x| *x.1).collect::<Vec<_>>();
+            ids = all;
+        }
+        let start = std::time::Instant::now();
+        let o = sort_scoped(&l, &ids, None).unwrap();
+        // 90,000 questions took about half a minute here; now it is a few.
+        assert!(start.elapsed() < std::time::Duration::from_secs(15), "{:?}", start.elapsed());
+        assert_eq!((o.waiting, o.failed, o.unscanned, o.people), (1, 1, 1998, 10));
+        assert_eq!(o.offers.len(), 10, "ten of the thirty are in these photos");
+        let offered: HashSet<i64> = o.offers.iter().flat_map(|x| x.items.iter().map(|i| i.id)).collect();
+        let want: HashSet<i64> = named.iter().copied().filter(|id| *id != ids[0] && *id != ids[30]).collect();
+        assert_eq!(offered, want);
+        assert_eq!(o.offers.iter().find(|x| x.folder == p[0]).unwrap().items.len(), 98);
+    }
+
+    #[test]
+    fn who_is_it_remembers_the_average_faces_until_names_change() {
+        let c = db::create_empty().unwrap();
+        let p = people(&c, &["Anna", "Bea"]);
+        let faces: Vec<(i64, i64)> = (0..6).map(|k| photo_of(&c, None, 1, k)).collect();
+        accept(&c, &faces[..4].iter().map(|f| f.1).collect::<Vec<_>>(), p[0]).unwrap();
+        let blob = |id: i64| from_blob(&c.query_row("SELECT descriptor FROM faces WHERE id = ?", [id], |r| r.get::<_, Vec<u8>>(0)).unwrap());
+        // Leaving one photo out gives the average of the others.
+        let got = person_centres(&c, faces[0].0).unwrap();
+        let others: Vec<Vec<f32>> = faces[1..4].iter().map(|f| blob(f.1)).collect();
+        let want = fg::centroid(ARCFACE, &others.iter().map(|v| &v[..]).collect::<Vec<_>>()).unwrap();
+        assert_eq!((got.len(), got[0].0, got[0].1), (1, p[0], ARCFACE));
+        assert!(got[0].2.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-5));
+        // Something else changes: the same averages are used.
+        let kept = averages(&c).unwrap();
+        c.execute("UPDATE media SET favourite = 1 WHERE id = ?", [faces[0].0]).unwrap();
+        assert!(Arc::ptr_eq(&kept, &averages(&c).unwrap()));
+        // Someone gets a name: worked out again.
+        assert_eq!(face_matches(&c, faces[5].1).unwrap().iter().map(|x| x.0).collect::<Vec<_>>(), vec![p[0]]);
+        accept(&c, &[faces[4].1], p[1]).unwrap();
+        assert!(!Arc::ptr_eq(&kept, &averages(&c).unwrap()));
+        assert_eq!(face_matches(&c, faces[5].1).unwrap().len(), 2, "like both now");
+    }
+
+    #[test]
+    fn locking_never_waits_for_the_faces() {
+        let _serial = serial();
+        struct Held<'a>(&'a Mutex<Connection>);
+        impl Lib for Held<'_> {
+            fn conn(&self) -> MutexGuard<'_, Connection> {
+                self.0.lock().unwrap_or_else(|x| x.into_inner())
+            }
+            fn try_conn(&self) -> Option<MutexGuard<'_, Connection>> {
+                self.0.try_lock().ok()
+            }
+            fn key(&self) -> String {
+                format!("held:{:p}", self.0 as *const _)
+            }
+        }
+        let l = lib(db::create_empty().unwrap());
+        {
+            let c = l.conn();
+            for k in 0..4 {
+                photo_of(&c, None, 1, k);
+            }
+        }
+        let held = Held(&l);
+        analyse_all(&held).unwrap();
+        // Another part of the app holds the library and the faces are being worked on: locking goes on.
+        std::thread::scope(|sc| {
+            let (go, wait) = std::sync::mpsc::channel::<()>();
+            let (ready, is_ready) = std::sync::mpsc::channel::<()>();
+            let library = &l;
+            let busy = sc.spawn(move || {
+                let _library = library.lock().unwrap();
+                let _faces = CACHE.lock().unwrap_or_else(|x| x.into_inner());
+                ready.send(()).unwrap();
+                let _ = wait.recv_timeout(std::time::Duration::from_secs(20));
+            });
+            is_ready.recv().unwrap();
+            let start = std::time::Instant::now();
+            keep_graphs(&held);
+            forget_cache();
+            assert!(start.elapsed() < std::time::Duration::from_secs(5), "{:?}", start.elapsed());
+            go.send(()).unwrap();
+            busy.join().unwrap();
+        });
+        // What was kept goes as soon as the work on it ends.
+        let start = std::time::Instant::now();
+        while CACHE.lock().unwrap_or_else(|x| x.into_inner()).is_some() && start.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(CACHE.lock().unwrap_or_else(|x| x.into_inner()).is_none());
+        // Only the library is busy, and there is something to save: not waited for either…
+        analyse_all(&held).unwrap();
+        CACHE.lock().unwrap_or_else(|x| x.into_inner()).as_mut().unwrap().removed = true;
+        let unsaved = || graphs_unsaved(CACHE.lock().unwrap_or_else(|x| x.into_inner()).as_ref().unwrap());
+        {
+            let _library = l.lock().unwrap();
+            keep_graphs(&held);
+        }
+        assert!(unsaved());
+        // …and saved when it is free.
+        keep_graphs(&held);
+        assert!(!unsaved());
+        forget_cache();
+        assert!(CACHE.lock().unwrap_or_else(|x| x.into_inner()).is_none());
+    }
+
     /// The whole thing with the real models on real photos (see faceid.rs
     /// real_faces for what is needed): a person folder with group photos,
     /// "find me", automatic naming elsewhere, grouping of strangers.
@@ -2353,6 +2958,29 @@ mod tests {
         assert_eq!(delete_folder_faces(&c, other).unwrap(), 1);
         let st: i64 = c.query_row("SELECT faces_state FROM media WHERE id = ?", [b], |r| r.get(0)).unwrap();
         assert_eq!(st, 0);
+    }
+
+    #[test]
+    fn what_couldnt_be_read_is_listed_and_tried_again_when_asked() {
+        let _serial = serial();
+        let l = lib(db::create_empty().unwrap());
+        let c = l.conn();
+        let top = library::create_folder(&c, None, "Trip").unwrap();
+        let inner = library::create_folder(&c, Some(top), "Day 1").unwrap();
+        let (a, b, d) = (add(&c, Some(inner)), add(&c, Some(top)), add(&c, None));
+        let ask = |folder: i64| queue(&c, &ScanRequest { folder: Some(folder), ..Default::default() }).unwrap();
+        assert_eq!(ask(top), 2);
+        assert_eq!(waiting(&c, &[a, b, d]).unwrap(), vec![a, b]);
+        save(&c, b, &[], ARCFACE).unwrap();
+        failed(&c, a, ARCFACE).unwrap();
+        failed(&c, d, ARCFACE).unwrap();
+        assert!(waiting(&c, &[a, b, d]).unwrap().is_empty(), "a failed one isn't waited for");
+        assert_eq!((unreadable(&c, Some(top)).unwrap(), unreadable(&c, None).unwrap()), (vec![a], vec![a, d]));
+        // Asking again tries only what failed; "everything not scanned yet" leaves it alone.
+        assert_eq!(queue(&c, &ScanRequest { all: true, ..Default::default() }).unwrap(), 0);
+        assert_eq!(ask(top), 1);
+        assert_eq!(waiting(&c, &[a, b, d]).unwrap(), vec![a]);
+        assert_eq!(unreadable(&c, Some(top)).unwrap(), Vec::<i64>::new());
     }
 
     fn status_queued(c: &Connection) -> i64 {

@@ -8,7 +8,7 @@
 //   say('Everything is saved.', 'done') a result
 //   say('The drive is full', 'problem') a problem (stays longer, red)
 //   say('12 items arrived', 'done', { label: 'Open folder', run: () => … })
-//                                       with a button; pressing it closes the message
+//                                       with a button (or a list of them); pressing it closes the message
 
 import { useSyncExternalStore } from 'react';
 
@@ -24,7 +24,7 @@ export interface Message {
   id: number;
   text: string;
   kind: MessageKind;
-  action?: MessageAction;
+  actions?: MessageAction[];
 }
 
 let list: Message[] = [];
@@ -33,9 +33,10 @@ const subs = new Set<() => void>();
 const changed = () => subs.forEach((f) => f());
 
 /** Show a message; the same text again just moves it to the top instead of repeating it. Returns its id. */
-export function say(text: string, kind: MessageKind = 'note', action?: MessageAction): number {
+export function say(text: string, kind: MessageKind = 'note', action?: MessageAction | MessageAction[]): number {
   const id = nextId++;
-  list = [{ id, text, kind, action }, ...list.filter((m) => m.text !== text)].slice(0, 6);
+  const actions = action ? [action].flat() : [];
+  list = [{ id, text, kind, ...(actions.length ? { actions } : {}) }, ...list.filter((m) => m.text !== text)].slice(0, 6);
   changed();
   return id;
 }
@@ -46,16 +47,16 @@ export function dismiss(id: number) {
   if (list.length !== before) changed();
 }
 
-/** The button of a message was pressed: the message goes, then its action runs. */
-export function act(m: Message) {
+/** A button of a message was pressed: the message goes, then its action runs. */
+export function act(m: Message, a: MessageAction | undefined = m.actions?.[0]) {
   dismiss(m.id);
-  m.action?.run();
+  a?.run();
 }
 
 /** The vault was locked: messages that lead into it (their button, the names in them) go with it. Plain problems stay. */
 export function dropVaultMessages() {
   const before = list.length;
-  list = list.filter((m) => m.kind === 'problem' && !m.action);
+  list = list.filter((m) => m.kind === 'problem' && !m.actions);
   if (list.length !== before) changed();
 }
 

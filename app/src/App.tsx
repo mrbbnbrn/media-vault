@@ -10,7 +10,7 @@ const inTauriNow = () => inTauri;
 import { applyAccent } from './theme';
 import { requestLock, setLockAsker, startKeepOpen } from './keepopen';
 import { ConfirmDialog } from './components/Dialogs';
-import { saveAppConfig, setPrefsConfig, useAppConfig } from './prefs';
+import { configIsNewest, configMark, currentConfig, saveAppConfig, setPrefsConfig, useAppConfig } from './prefs';
 import { applyLook, setZoom, zoomKey } from './look';
 import { clearUndo } from './undo';
 import { clearViewMemory } from './viewmemory';
@@ -202,11 +202,14 @@ export function App() {
   }, []);
   const refreshRef = useRef<(() => Promise<unknown>) | null>(null);
   const refresh = useCallback(async () => {
+    const mark = configMark();
     const s = await api.getState();
+    // Something was changed here meanwhile: what was asked for before is older than that.
+    if (!configIsNewest(mark)) s.config = currentConfig() ?? s.config;
     setApp(s);
     setPrefsConfig(s.config);
     // The face scan's Pause is remembered across restarts.
-    followFaceScanPause(!!s.config.facesPaused);
+    followFaceScanPause(!!s.config.facesPaused, !!s.config.facesAway);
     applyAccent(s.config.accent);
     applyLook(s.config.look);
     lookConfig.current = s.config;

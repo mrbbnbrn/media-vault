@@ -194,7 +194,7 @@ pub fn explain(conn: &Connection, id: i64, filter: &ItemFilter) -> R<Explanation
         let inside: HashSet<i64> = library::descendants(conn, &[*p])?.into_iter().collect();
         let in_folder = item.folder_id.is_some_and(|f| inside.contains(&f));
         let faces: i64 = conn
-            .query_row("SELECT COUNT(*) FROM faces WHERE media_id = ? AND person_id = ?", [id, *p], |r| r.get(0))
+            .query_row("SELECT COUNT(*) FROM faces WHERE media_id = ? AND +person_id = ?", [id, *p], |r| r.get(0))
             .map_err(e)?;
         let name: String = conn
             .query_row("SELECT name FROM folders WHERE id = ?", [*p], |r| r.get(0))

@@ -299,6 +299,12 @@ export async function runSelfTestIfRequested(): Promise<boolean> {
   if (people) {
     const engine = await checkFaceEngine();
     if (engine?.native.available) {
+      // A 4:3 picture with three faces on each device: the sizes a real scan sends.
+      await step('face recognition (processor and graphics card)', async () => {
+        const c = await timeout(api.facesEngineCheck(), 240_000, 'face check');
+        if (c.gpuRunError) throw new Error(`the graphics card loaded the models but refused a picture: ${c.gpuRunError}`);
+        return `processor ${Math.round(c.cpuMs)} ms, graphics card ${c.gpuMs != null ? `${Math.round(c.gpuMs)} ms` : c.gpuLoadError ? `couldn't load them (${c.gpuLoadError})` : 'none'}`;
+      });
       await step('face recognition (native pass)', async () => {
         await api.facesQueue({ ids: [people.id] });
         const t = performance.now();

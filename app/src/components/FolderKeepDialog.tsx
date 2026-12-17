@@ -14,6 +14,8 @@ export function FolderKeepDialog(props: {
   keep: FoldersProtected;
   /** Extra line (e.g. the folders' names). */
   lead?: string;
+  /** More to know before deciding (photos elsewhere named after these folders). */
+  note?: React.ReactNode;
   onKeep: () => Promise<void> | void;
   onDeleteAll: () => Promise<void> | void;
   onClose: () => void;
@@ -40,6 +42,7 @@ export function FolderKeepDialog(props: {
           <li><b>Delete all:</b> everything goes to the trash.</li>
         </ul>
         Either way you can restore from the trash for 30 days, or press Ctrl+Z right away.
+        {props.note}
       </div>
       {err && <div className="error" role="alert">{err}</div>}
       <div className="row" style={{ justifyContent: 'flex-end' }} onKeyDown={(e) => {

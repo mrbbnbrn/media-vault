@@ -23,11 +23,11 @@ export function MessageStack() {
 }
 
 function MessageCard({ m, paused }: { m: Message; paused: boolean }) {
-  useAutoDismiss(m.id, () => dismiss(m.id), m.kind === 'problem' ? PROBLEM_MS : m.kind === 'done' ? RESULT_MS : NOTE_MS, paused);
+  useAutoDismiss(m.id, () => dismiss(m.id), m.kind === 'problem' || m.actions ? PROBLEM_MS : m.kind === 'done' ? RESULT_MS : NOTE_MS, paused);
   return (
     <div className={`undo-toast msg msg-${m.kind}`} role={m.kind === 'problem' ? 'alert' : 'status'}>
       <span className="msg-text">{m.text}</span>
-      {m.action && <button type="button" className="btn btn-sm" onClick={() => act(m)}>{m.action.label}</button>}
+      {m.actions?.map((a) => <button key={a.label} type="button" className="btn btn-sm" onClick={() => act(m, a)}>{a.label}</button>)}
       <button type="button" className="link" aria-label="Dismiss" onClick={() => dismiss(m.id)}><CloseIcon size={12} /></button>
     </div>
   );

@@ -64,12 +64,7 @@ pub fn free_copy(conn: &Connection, ids: &[i64], folder: Option<i64>) -> R<Vec<i
         let new_id = tx.last_insert_rowid();
         copy_tags(&tx, id, new_id)?;
         // What the app already found out about the picture applies to the copy too.
-        tx.execute(
-            "INSERT INTO faces(media_id, frame_ms, x, y, w, h, score, descriptor, person_id, model, auto, named_at, hidden) \
-             SELECT ?2, frame_ms, x, y, w, h, score, descriptor, person_id, model, auto, named_at, hidden FROM faces WHERE media_id = ?1",
-            params![id, new_id],
-        )
-        .map_err(e)?;
+        crate::faces::copy_faces(&tx, id, new_id)?;
         out.push(new_id);
     }
     tx.commit().map_err(e)?;
@@ -191,14 +186,15 @@ fn copy_one(s: &Session, id: i64, folder: Option<i64>) -> Result<i64, String> {
         let tx = Step::begin(&db).map_err(e)?;
         tx.execute(
             &format!(
-                "INSERT INTO media(object_id, thumb_object_id, preview_object_id, tiny_object_id, folder_id, original_name, {COPY_COLS}) \
-                 SELECT ?2, ?3, ?4, ?6, ?5, original_name, {COPY_COLS} FROM media WHERE id = ?1"
+                "INSERT INTO media(object_id, thumb_object_id, preview_object_id, tiny_object_id, folder_id, original_name, faces_state, faces_model, {COPY_COLS}) \
+                 SELECT ?2, ?3, ?4, ?6, ?5, original_name, faces_state, faces_model, {COPY_COLS} FROM media WHERE id = ?1"
             ),
             params![id, new_obj, new_thumb, new_preview, folder, new_tiny],
         )
         .map_err(e)?;
         let new_id = tx.last_insert_rowid();
         copy_tags(&tx, id, new_id)?;
+        crate::faces::copy_faces(&tx, id, new_id)?;
         tx.commit().map_err(e)?;
         Ok(new_id)
     })();
@@ -433,9 +429,63 @@ pub struct Merged {
     pub emptied: Vec<i64>,
     /// Identical files you chose to trash.
     pub trashed: Vec<i64>,
+    /// Person folders that were joined (their faces and answers).
+    #[serde(default)]
+    pub people: Vec<crate::faces::PeopleMerge>,
+    /// Person folders left where they are, empty: the target isn't a person,
+    /// and their names on faces would have been lost with them.
+    #[serde(default)]
+    pub kept_people: Vec<i64>,
+    /// Tags (item or subfolder, tag) that came from a merged-away folder and were written onto what moved.
+    #[serde(default)]
+    pub item_tags: Vec<(i64, i64)>,
+    #[serde(default)]
+    pub folder_tags: Vec<(i64, i64)>,
 }
 
-fn merge_into(conn: &Connection, src: i64, dst: i64, m: &mut Merged) -> R<()> {
+fn is_person(conn: &Connection, folder: i64) -> R<bool> {
+    conn.query_row("SELECT person FROM folders WHERE id = ?", [folder], |r| r.get::<_, i64>(0)).map(|p| p != 0).map_err(e)
+}
+
+/// The tags of these folders themselves.
+fn own_folder_tags(conn: &Connection, folder: i64) -> R<Vec<i64>> {
+    conn.prepare("SELECT tag_id FROM folder_tags WHERE folder_id = ? ORDER BY tag_id")
+        .map_err(e)?
+        .query_map([folder], |r| r.get(0))
+        .map_err(e)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(e)
+}
+
+/// The tags everything in this folder has through it and the folders it is in.
+fn tags_given_by(conn: &Connection, folder: i64) -> R<HashSet<i64>> {
+    let mut out = HashSet::new();
+    let mut seen = HashSet::new();
+    let mut at = Some(folder);
+    while let Some(f) = at.filter(|f| seen.insert(*f)) {
+        out.extend(own_folder_tags(conn, f)?);
+        at = conn.query_row("SELECT parent_id FROM folders WHERE id = ?", [f], |r| r.get(0)).optional().map_err(e)?.flatten();
+    }
+    Ok(out)
+}
+
+/// `carried`: tags of merged-away folders further up, which everything in
+/// `src` had through them. `make_person`: `dst` may become a person folder.
+fn merge_into(conn: &Connection, src: i64, dst: i64, carried: &[i64], make_person: bool, m: &mut Merged) -> R<()> {
+    // The folder's tags go with it: what moves gets those its new place doesn't give it.
+    let mut tags = own_folder_tags(conn, src)?;
+    tags.extend(carried.iter().filter(|t| !tags.contains(t)).copied().collect::<Vec<_>>());
+    let given = tags_given_by(conn, dst)?;
+    let extra: Vec<i64> = tags.iter().copied().filter(|t| !given.contains(t)).collect();
+    // Who its faces are goes to the target (and "not them" answers with it).
+    let mut stays = false;
+    if is_person(conn, src)? {
+        if make_person || is_person(conn, dst)? {
+            m.people.push(crate::faces::join_people(conn, dst, src)?);
+        } else {
+            stays = true;
+        }
+    }
     let items: Vec<i64> = conn
         .prepare("SELECT id FROM media WHERE folder_id = ? AND deleted_at IS NULL")
         .map_err(e)?
@@ -446,6 +496,11 @@ fn merge_into(conn: &Connection, src: i64, dst: i64, m: &mut Merged) -> R<()> {
     for id in items {
         conn.execute("UPDATE media SET folder_id = ? WHERE id = ?", params![dst, id]).map_err(e)?;
         m.items.push((id, Some(src)));
+        for &t in &extra {
+            if conn.execute("INSERT OR IGNORE INTO media_tags(media_id, tag_id) VALUES (?, ?)", [id, t]).map_err(e)? > 0 {
+                m.item_tags.push((id, t));
+            }
+        }
     }
     let kids: Vec<(i64, String)> = conn
         .prepare("SELECT id, name FROM folders WHERE parent_id = ? AND deleted_at IS NULL")
@@ -456,12 +511,21 @@ fn merge_into(conn: &Connection, src: i64, dst: i64, m: &mut Merged) -> R<()> {
         .map_err(e)?;
     for (k, name) in kids {
         match child_named(conn, dst, &name)? {
-            Some(d) if d != k => merge_into(conn, k, d, m)?,
+            Some(d) if d != k => merge_into(conn, k, d, &tags, true, m)?,
             _ => {
                 conn.execute("UPDATE folders SET parent_id = ? WHERE id = ?", params![dst, k]).map_err(e)?;
                 m.folders.push((k, Some(src)));
+                for &t in &extra {
+                    if conn.execute("INSERT OR IGNORE INTO folder_tags(folder_id, tag_id) VALUES (?, ?)", [k, t]).map_err(e)? > 0 {
+                        m.folder_tags.push((k, t));
+                    }
+                }
             }
         }
+    }
+    if stays {
+        m.kept_people.push(src);
+        return Ok(());
     }
     library::trash_folder(conn, src)?;
     m.emptied.push(src);
@@ -474,8 +538,14 @@ pub fn merge(conn: &Connection, target: i64, sources: &[i64], trash: &[i64]) -> 
     check_merge(conn, target, sources)?;
     // (Not one transaction: the trash helpers use their own.)
     let mut m = Merged::default();
+    // One person merged into an ordinary folder: that folder is the person
+    // now. Several different ones: the folder can't be all of them.
+    let mut persons = 0;
     for &s in sources {
-        merge_into(conn, s, target, &mut m)?;
+        persons += is_person(conn, s)? as usize;
+    }
+    for &s in sources {
+        merge_into(conn, s, target, &[], persons == 1, &mut m)?;
     }
     if !trash.is_empty() {
         library::trash_items(conn, trash)?;
@@ -497,6 +567,15 @@ pub fn unmerge(conn: &Connection, m: &Merged) -> R<()> {
     }
     if !m.trashed.is_empty() {
         library::restore_items(tx, &m.trashed)?;
+    }
+    for (i, t) in &m.item_tags {
+        tx.execute("DELETE FROM media_tags WHERE media_id = ? AND tag_id = ?", [i, t]).map_err(e)?;
+    }
+    for (f, t) in &m.folder_tags {
+        tx.execute("DELETE FROM folder_tags WHERE folder_id = ? AND tag_id = ?", [f, t]).map_err(e)?;
+    }
+    for p in m.people.iter().rev() {
+        crate::faces::split_people(tx, p)?;
     }
     Ok(())
 }
@@ -794,6 +873,154 @@ mod tests {
         assert_eq!(library::get_item(&c, a).unwrap().folder_id, Some(t_rome));
         let all = library::all_folders(&c).unwrap();
         assert_eq!(all.iter().find(|f| f.id == s_paris).unwrap().parent_id, Some(s));
+    }
+
+    fn face(c: &Connection, media: i64, person: Option<i64>) -> i64 {
+        c.execute(
+            "INSERT INTO faces(media_id, x, y, w, h, score, descriptor, model, person_id, px, sharp, turn) VALUES (?1, 0.1, 0.1, 0.2, 0.2, 0.9, x'00', 1, ?2, 120, 40, 7)",
+            params![media, person],
+        )
+        .unwrap();
+        c.last_insert_rowid()
+    }
+
+    /// Everything a merge may touch, to compare before and after an undo.
+    fn everything(c: &Connection) -> Vec<String> {
+        let mut out = Vec::new();
+        for sql in [
+            "SELECT 'item ' || id || ' in ' || IFNULL(folder_id, 'top') || ' ' || (deleted_at IS NOT NULL) FROM media ORDER BY id",
+            "SELECT 'folder ' || id || ' in ' || IFNULL(parent_id, 'top') || ' person ' || person || ' gone ' || (deleted_at IS NOT NULL) FROM folders ORDER BY id",
+            "SELECT 'face ' || id || ' is ' || IFNULL(person_id, 'nobody') FROM faces ORDER BY id",
+            "SELECT 'not ' || face_id || ' ' || folder_id FROM face_rejects ORDER BY 1",
+            "SELECT 'two ' || a || ' ' || b FROM face_not_same ORDER BY 1",
+            "SELECT 'tagged ' || media_id || ' ' || tag_id FROM media_tags ORDER BY 1",
+            "SELECT 'folder tagged ' || folder_id || ' ' || tag_id FROM folder_tags ORDER BY 1",
+        ] {
+            let mut st = c.prepare(sql).unwrap();
+            out.extend(st.query_map([], |r| r.get::<_, String>(0)).unwrap().map(|x| x.unwrap()));
+        }
+        out
+    }
+
+    fn person_of(c: &Connection, face: i64) -> Option<i64> {
+        c.query_row("SELECT person_id FROM faces WHERE id = ?", [face], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn merging_person_folders_keeps_who_is_who() {
+        let c = db::create_empty().unwrap();
+        let person = |name: &str| {
+            let f = library::create_folder(&c, None, name).unwrap();
+            crate::faces::set_person(&c, f, true).unwrap();
+            f
+        };
+        let (a, a2, carl) = (person("Anna"), person("Anna 2"), person("Carl"));
+        let inside = add(&c, "1.jpg", Some(a2), "o1", "s1");
+        let elsewhere = add(&c, "2.jpg", None, "o2", "s2");
+        let (f1, f2, f3) = (face(&c, inside, Some(a2)), face(&c, elsewhere, Some(a2)), face(&c, elsewhere, None));
+        crate::faces::reject(&c, &[f3], a2).unwrap();
+        crate::faces::not_same(&c, a2, carl).unwrap();
+        assert_eq!(crate::faces::named_elsewhere(&c, &[a2]).unwrap(), 1);
+        let before = everything(&c);
+        let m = merge(&c, a, &[a2], &[]).unwrap();
+        assert_eq!((person_of(&c, f1), person_of(&c, f2), person_of(&c, f3)), (Some(a), Some(a), None));
+        let left: i64 = c.query_row("SELECT (SELECT COUNT(*) FROM face_rejects WHERE folder_id = ?1) + (SELECT COUNT(*) FROM face_not_same WHERE a = ?1 OR b = ?1)", [a2], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0, "nothing is left on the folder that goes");
+        // Emptying the trash takes no name away now.
+        c.execute_batch("SAVEPOINT gone").unwrap();
+        c.execute("DELETE FROM folders WHERE id = ?", [a2]).unwrap();
+        assert_eq!(person_of(&c, f2), Some(a));
+        c.execute_batch("ROLLBACK TO gone; RELEASE gone").unwrap();
+        // Undo (as the window sends it back): exactly as before.
+        let m: Merged = serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
+        unmerge(&c, &m).unwrap();
+        assert_eq!(everything(&c), before);
+        // What an older window kept for undo still reads.
+        let old: Merged = serde_json::from_str(r#"{"items":[],"folders":[],"emptied":[],"trashed":[]}"#).unwrap();
+        assert!(old.people.is_empty());
+    }
+
+    #[test]
+    fn people_merged_into_an_ordinary_folder() {
+        let c = db::create_empty().unwrap();
+        let plain = library::create_folder(&c, None, "Family").unwrap();
+        let person = |name: &str| {
+            let f = library::create_folder(&c, None, name).unwrap();
+            crate::faces::set_person(&c, f, true).unwrap();
+            let m = add(&c, "p.jpg", Some(f), &format!("o{f}"), &format!("s{f}"));
+            (f, face(&c, m, Some(f)), m)
+        };
+        let (anna, bea) = (person("Anna"), person("Bea"));
+        let before = everything(&c);
+        // Two different people: the folder can't be both, so theirs stay (empty) and the names with them.
+        let m = merge(&c, plain, &[anna.0, bea.0], &[]).unwrap();
+        assert_eq!((m.kept_people.clone(), m.emptied.len(), m.people.len()), (vec![anna.0, bea.0], 0, 0));
+        assert_eq!((person_of(&c, anna.1), person_of(&c, bea.1)), (Some(anna.0), Some(bea.0)));
+        assert_eq!(library::get_item(&c, anna.2).unwrap().folder_id, Some(plain));
+        assert!(library::all_folders(&c).unwrap().iter().any(|f| f.id == anna.0));
+        unmerge(&c, &m).unwrap();
+        assert_eq!(everything(&c), before);
+        // One person: the folder is that person from now on.
+        let m = merge(&c, plain, &[anna.0], &[]).unwrap();
+        assert_eq!(person_of(&c, anna.1), Some(plain));
+        assert!(is_person(&c, plain).unwrap() && !is_person(&c, anna.0).unwrap());
+        unmerge(&c, &m).unwrap();
+        assert_eq!(everything(&c), before);
+    }
+
+    #[test]
+    fn a_merged_folders_tags_stay_on_what_moved() {
+        let c = db::create_empty().unwrap();
+        let t = library::create_folder(&c, None, "Trips").unwrap();
+        let t_rome = library::create_folder(&c, Some(t), "Rome").unwrap();
+        let s = library::create_folder(&c, None, "Old").unwrap();
+        let s_rome = library::create_folder(&c, Some(s), "Rome").unwrap();
+        let s_paris = library::create_folder(&c, Some(s), "Paris").unwrap();
+        library::tag_folder(&c, t, &["travel".into()]).unwrap();
+        library::tag_folder(&c, s, &["travel".into(), "2019".into()]).unwrap();
+        library::tag_folder(&c, s_rome, &["sun".into()]).unwrap();
+        let (x, r, p) = (add(&c, "x.jpg", Some(s), "o1", "1"), add(&c, "r.jpg", Some(s_rome), "o2", "2"), add(&c, "p.jpg", Some(s_paris), "o3", "3"));
+        library::tag_items(&c, &[x], &["2019".into()]).unwrap();
+        let all = |id: i64| -> Vec<String> {
+            let t = library::item_tags(&c, id).unwrap();
+            let mut v: Vec<String> = t.own.iter().cloned().chain(t.inherited.iter().map(|i| i.0.clone())).collect();
+            v.sort();
+            v.dedup();
+            v
+        };
+        let tags_before = [all(x), all(r), all(p)];
+        assert_eq!(tags_before[1], vec!["2019", "sun", "travel"]);
+        let before = everything(&c);
+        let m = merge(&c, t, &[s], &[]).unwrap();
+        assert_eq!(library::get_item(&c, r).unwrap().folder_id, Some(t_rome));
+        assert_eq!([all(x), all(r), all(p)], tags_before, "each item has the tags it had");
+        assert_eq!(library::item_tags(&c, p).unwrap().own.len(), 0, "Paris moved whole: its folder has the tag, not every item");
+        unmerge(&c, &m).unwrap();
+        assert_eq!(everything(&c), before);
+    }
+
+    #[test]
+    fn copies_keep_the_faces_found_in_them() {
+        let c = db::create_empty().unwrap();
+        let anna = library::create_folder(&c, None, "Anna").unwrap();
+        crate::faces::set_person(&c, anna, true).unwrap();
+        let a = add(&c, "a.jpg", None, "o1", "s1");
+        c.execute("UPDATE media SET faces_state = 1, faces_model = 1 WHERE id = ?", [a]).unwrap();
+        let (named, other) = (face(&c, a, Some(anna)), face(&c, a, None));
+        crate::faces::reject(&c, &[other], anna).unwrap();
+        let copy = free_copy(&c, &[a], None).unwrap()[0];
+        let look = |media: i64| -> Vec<(Option<i64>, f64, f64, f64, i64)> {
+            c.prepare("SELECT person_id, px, sharp, turn, (SELECT COUNT(*) FROM face_rejects r WHERE r.face_id = f.id) FROM faces f WHERE media_id = ? ORDER BY id")
+                .unwrap()
+                .query_map([media], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        assert_eq!(look(copy), vec![(Some(anna), 120.0, 40.0, 7.0, 0), (None, 120.0, 40.0, 7.0, 1)]);
+        assert_eq!(look(a), look(copy));
+        assert_eq!(c.query_row("SELECT faces_state FROM media WHERE id = ?", [copy], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        let _ = named;
     }
 
     #[test]

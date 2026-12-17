@@ -50,6 +50,7 @@ mod focus;
 // Native face recognition (optional pack: tools/faces): InsightFace buffalo_l.
 mod faceid;
 mod faceid_math;
+mod facescan; // the face scan as you see it: what you asked for first, one progress line, what it found
 mod facegraph;
 // Poor faces: too small, blurry or turned to be trusted (judged from Settings → Faces).
 mod poorfaces;
@@ -353,7 +354,7 @@ async fn edit_db_bg<T: Send + 'static>(
 
 /// A change from background work that can always be made again (thumbnail
 /// failures, fingerprints, face scans): saved with your
-/// next edit, or within a minute (session::BACKGROUND_SAVE_EVERY).
+/// next edit, or within a few minutes (session::BACKGROUND_SAVE_EVERY).
 async fn edit_db_derived<T: Send + 'static>(
     inner: &Shared,
     f: impl FnOnce(&rusqlite::Connection) -> Result<T, String> + Send + 'static,
@@ -419,7 +420,7 @@ fn start_watcher(app: AppHandle, inner: Shared) {
             // While you are using the window, at the latest after 20 s: saving
             // holds the library for a moment, and thumbnails would wait for it.
             // What background work alone changed (all of which can be made
-            // again) is saved at most once a minute, or with your next edit.
+            // again) is saved every few minutes, or with your next edit.
             let max_wait = if userbusy::busy() { 20 } else { 5 };
             // After a failed save, the next try waits longer each time (2 s, 5 s, 15 s, then a minute).
             let tried = backoff
@@ -637,6 +638,7 @@ pub fn run() {
             userbusy::set_user_busy,
             gpuroom::models_log,
             gpuroom::models_fit,
+            gpuroom::models_rest,
             diaglog::diag_note,
             cmd_library::library_folders,
             cmd_library::library_page,
@@ -734,6 +736,7 @@ pub fn run() {
             cmd_misc::engine_retry,
             cmd_faces::set_person_folder,
             cmd_faces::faces_queue,
+            cmd_faces::faces_unreadable,
             cmd_faces::faces_needed,
             cmd_faces::faces_left,
             cmd_faces::faces_save,
@@ -759,11 +762,17 @@ pub fn run() {
             cmd_faces::faces_find_owner,
             cmd_faces::faces_hide,
             cmd_faces::faces_merge_people,
+            cmd_faces::faces_part_people,
+            cmd_faces::faces_named_elsewhere,
+            cmd_faces::faces_waiting,
+            cmd_faces::faces_said,
+            cmd_faces::faces_put_back,
             cmd_faces::faces_not_same,
             cmd_faces::faces_after_import,
             cmd_faces::faces_sort_offers,
             cmd_faces::faces_sort_all,
             faceid::faces_detect,
+            faceid::faces_engine_check,
             faceid::faces_points,
             // a person's faces cut out (facecrops.rs)
             facecrops::face_crops_list,
