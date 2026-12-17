@@ -129,8 +129,11 @@ pub fn unused(s: &Session) -> Result<Vec<ObjectId>, String> {
             .map_err(e)?
             .collect::<rusqlite::Result<_>>()
             .map_err(e)?;
-        // Kept for undoing a rotation: the app removes these itself.
-        used.extend(rotate::retired(&db)?.media);
+        // Kept for undoing a rotation: the app removes these itself, when it can tell that they aren't needed.
+        let kept = rotate::retired(&db)?.media;
+        if !kept.is_empty() && !rotate::may_be_needed(s, &db)? {
+            used.extend(kept);
+        }
         used
     };
     let v = s.vault();

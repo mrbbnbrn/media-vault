@@ -1445,7 +1445,9 @@ pub fn rotate_video(s: &Arc<Session>, tool_path: Option<&Path>, item: i64, quart
         Err(e) => return Err(e),
     };
     drop(server);
-    crate::rotate::replace(s, item, &mp4box::add_index(out), quarter, true)
+    // Only the first picture track, the sound and (if it can) the subtitles were
+    // copied: the file from before goes to the trash, not away.
+    crate::rotate::replace(s, item, &mp4box::add_index(out), quarter, false)
 }
 
 // ---- cutting a part of a video out as an MP4 (with its sound) ----------------------------
@@ -2110,8 +2112,12 @@ mod tests {
         let id = import::add_bytes(&s, None, "two.mp4", &two).unwrap();
         assert!(rotate_video(&s, None, id, 1).unwrap_err().contains("video tool"));
         assert_eq!(object(&s, id).2, two);
-        rotate_video(&s, Some(&ff), id, 1).unwrap();
+        let r = rotate_video(&s, Some(&ff), id, 1).unwrap();
         assert_eq!(rotation_in(&probe(&object(&s, id).2)), -90.0);
+        // The tool leaves the second picture out: the file from before is in the trash, whole.
+        assert!(!r.lossless);
+        assert_eq!(object(&s, r.kept.unwrap()).2, two);
+        assert_eq!(crate::rotate::clean_retired(&s).unwrap(), 0, "nothing goes at the next unlock");
     }
 
     fn fake_tool(encoders: &[&str]) -> Tool {
