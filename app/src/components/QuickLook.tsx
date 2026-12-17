@@ -10,7 +10,7 @@ import { copyName, isPhoneOriginal, typeBadge } from '../phoneoriginal';
 import { mediaUrl, thumbUrl, type Item } from '../api';
 import { useViewerPrefs } from '../prefs';
 import { cachedPicture, holdPicture, loadPicture, preloadPictures, viewerOpened, windowBox, type Picture } from '../picturecache';
-import { peekUndo } from '../undo';
+import { isRedoKey, peekRedo, peekUndo, redoText } from '../undo';
 import { ArrowIcon, CloseIcon, FolderIcon, HeartIcon, PlayIcon } from './Icons';
 import { globalKey, useLayer } from '../keylayers';
 import { videoInto } from '../videopool';
@@ -32,6 +32,8 @@ export function QuickLook(props: {
   onDelete?: (item: Item, next: Item | null) => void;
   /** Ctrl+Z: the library's undo. */
   onUndo?: () => void;
+  /** Ctrl+Y: the library's redo. */
+  onRedo?: () => void;
 }) {
   const i = Math.max(0, props.items.findIndex((x) => x.id === props.id));
   const it = props.items[i];
@@ -71,6 +73,11 @@ export function QuickLook(props: {
         const top = peekUndo();
         p.onUndo();
         say(top ? `Undone: ${top.label}` : 'Nothing to undo');
+      } else if (isRedoKey(e) && p.onRedo) {
+        // (The library's own message says it when that can't be done.)
+        const top = peekRedo();
+        if (!e.repeat) p.onRedo();
+        if (top) say(redoText({ label: top.label, done: true }));
       } else {
         // Everything else stays inside quick look (the grid underneath doesn't react), except the app's own keys.
         if (!globalKey(e)) e.stopImmediatePropagation();

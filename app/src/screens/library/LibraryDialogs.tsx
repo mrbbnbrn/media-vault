@@ -8,14 +8,14 @@ import { api, mediaUrl, thumbUrl, type DropSummary, type FolderCard, type Import
 import { Modal } from '../../components/Dialogs';
 import { CloseIcon } from '../../components/Icons';
 import { formatBytes } from '../../theme';
-import { plural } from '../../undo';
+import { plural, type Did } from '../../undo';
 import { emptyWhenGone } from '../../videopool';
 
 const COVER_PAGE = 600;
 
 export function TagItemsDialog(props: {
   ids: number[]; all: TagCount[]; onClose: () => void; onDone: () => Promise<void>;
-  did: (label: string, undo: () => Promise<unknown>) => void;
+  did: Did;
 }) {
   const [own, setOwn] = useState<string[]>([]);
   const [inherited, setInherited] = useState<[string, string][]>([]);
@@ -38,6 +38,8 @@ export function TagItemsDialog(props: {
       if (real.length)
         props.did(`Tagged ${plural(new Set(real.flatMap(([, ids]) => ids)).size, 'item')} “${real.map(([t]) => t).join('”, “')}”`, async () => {
           for (const [t, ids] of real) await api.untagItems(ids, t);
+        }, async () => {
+          for (const [t, ids] of real) await api.tagItems(ids, [t]);
         });
       setText('');
       await load();
@@ -46,7 +48,7 @@ export function TagItemsDialog(props: {
   };
   const remove = async (t: string) => {
     const had = await api.untagItems(props.ids, t);
-    if (had.length) props.did(`Removed tag “${t}” from ${plural(had.length, 'item')}`, () => api.tagItems(had, [t]));
+    if (had.length) props.did(`Removed tag “${t}” from ${plural(had.length, 'item')}`, () => api.tagItems(had, [t]), () => api.untagItems(had, t));
     await load();
     await props.onDone();
   };

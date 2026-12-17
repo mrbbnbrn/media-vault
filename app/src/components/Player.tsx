@@ -35,7 +35,7 @@ import { askFaceScan, kickFaceScanner } from '../ml/facescan';
 import { viewerIsOpen } from '../modelsrest';
 import { saveWay, turn, turnBox, turnedRect, turnedSize, turnedStyle, turnLabel, type Quarter } from '../rotation';
 import { RotateNote, saveRotation, savedText } from '../rotatesave';
-import { peekUndo, pushUndo, undoLast, type UndoEntry } from '../undo';
+import { isRedoKey, peekUndo, pushUndo, redoLast, redoText, undoLast, type UndoEntry } from '../undo';
 import { facesAt, kenBurnsPath, resumeStart, resumeValue, speedKey, volumeStep } from '../viewerlogic';
 import { noteResume } from '../resumebus';
 import { captureVideoFrame, derivedName } from '../clips';
@@ -1777,6 +1777,16 @@ export function Player(props: PlayerProps) {
     setFlash(`Undone: ${label}`);
     await afterUndo(label);
   };
+  /** Ctrl+Y in the full viewer: what was undone last, done again; the viewer follows the same way. */
+  const redoHere = async () => {
+    try {
+      const r = await redoLast();
+      setFlash(redoText(r));
+      if (r?.done) await afterUndo(null);
+    } catch (e) {
+      setFlash(`Couldn't do it again: ${errText(e)}`);
+    }
+  };
   /** After an undo (here or in multi-screen): what came back shows again, what went away leaves, hearts and weights follow. */
   const afterUndo = async (label: string | null) => {
     noteItemsChanged(); // the library loads again when the viewer closes
@@ -1799,6 +1809,7 @@ export function Player(props: PlayerProps) {
       if (gone.current.has(x.key) && !inTrash) {
         gone.current.delete(x.key);
         back.push(x.key);
+        touched.current.add(x.key); // (Ctrl+Y may take it away again)
       } else if (!gone.current.has(x.key) && inTrash) {
         // Undoing took it away (e.g. a copy made here): it leaves the list like a delete.
         gone.current.add(x.key);
@@ -1924,6 +1935,12 @@ export function Player(props: PlayerProps) {
           e.preventDefault();
           undoTurn();
         }
+        return;
+      }
+      if (isRedoKey(e)) {
+        if (!props.undoAll) return;
+        e.preventDefault();
+        if (!e.repeat) void redoHere();
         return;
       }
       if (k === 'r' && !e.ctrlKey && !e.altKey && !e.metaKey && (canEdit || canTurn)) {

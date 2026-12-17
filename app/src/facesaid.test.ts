@@ -10,7 +10,7 @@ vi.mock('./api', async (real) => ({
 }));
 
 import { onFacesPutBack, sayAboutFaces, undoable } from './facesaid';
-import { clearUndo, peekUndo, undoLast } from './undo';
+import { clearUndo, peekUndo, redoLast, undoLast } from './undo';
 
 beforeEach(() => {
   said.calls = [];
@@ -26,6 +26,18 @@ describe('undo for what is said about faces', () => {
     expect(await undoLast()).toBe('Not Anna');
     expect(said.calls.at(-1)).toBe('back 4:7,5:7');
     expect(told).toHaveBeenCalledTimes(1);
+    off();
+  });
+
+  it('done again: what was said then is put back, without asking for it all once more', async () => {
+    const told = vi.fn();
+    const off = onFacesPutBack(told);
+    const run = vi.fn(() => Promise.resolve());
+    await sayAboutFaces([4], 'Not Anna', run);
+    await undoLast();
+    expect(await redoLast()).toEqual({ label: 'Not Anna', done: true });
+    expect(said.calls).toEqual(['said 4', 'said 4', 'back 4:7', 'back 4:7']);
+    expect([run.mock.calls.length, told.mock.calls.length]).toEqual([1, 2]);
     off();
   });
 

@@ -36,7 +36,7 @@ export function NamedElsewhere(props: { folders: number[] }) {
 }
 
 /** Merge several folders into one of them; asks about identical files first. */
-export function MergeDialog(props: { folders: FolderCard[]; onClose: () => void; onDone: (m: Merged, target: FolderCard, sources: FolderCard[]) => void }) {
+export function MergeDialog(props: { folders: FolderCard[]; onClose: () => void; /** `trash`: the extra identical files that went to the trash. */ onDone: (m: Merged, target: FolderCard, sources: FolderCard[], trash: number[]) => void }) {
   const [target, setTarget] = useState(props.folders[0]?.id);
   const [groups, setGroups] = useState<Item[][] | null>(null);
   const [mode, setMode] = useState<'all' | 'one' | 'choose'>('one');
@@ -65,7 +65,7 @@ export function MergeDialog(props: { folders: FolderCard[]; onClose: () => void;
     setBusy(true);
     try {
       const m = await api.mergeFolders(target, sources.map((f) => f.id), trash);
-      props.onDone(m, tgt, sources);
+      props.onDone(m, tgt, sources, trash);
       props.onClose();
     } catch (e) {
       setErr(String(e));

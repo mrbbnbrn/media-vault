@@ -37,7 +37,7 @@ import { SettingsMenu } from './Viewer';
 import { useLayer } from '../keylayers';
 import { say } from '../messages';
 import { favouriteWithUndo, weightWithUndo } from '../vieweractions';
-import { pushUndo, undoLast } from '../undo';
+import { isRedoKey, pushUndo, redoLast, redoText, undoLast } from '../undo';
 import { freeEntry, freeSnapshot, restoreFree, setFreeLayouts, type FreeSnapshot } from '../customLayouts';
 import { onVaultClosed } from '../vaultclosed';
 import { LayoutEditor, MyLayoutsMenu, useFreeLayouts, type EditTarget } from '../components/LayoutEditor';
@@ -355,6 +355,18 @@ export function MultiScreen({ nav, onBack, vault }: { nav: Nav; onBack: () => vo
     }
   };
 
+  /** Ctrl+Y: what was undone last, done again. */
+  const redoHere = async () => {
+    if (!vault) return;
+    try {
+      const r = await redoLast();
+      say(redoText(r), r?.done ? 'done' : 'note');
+      if (r?.done) handles.current.slice(0, n).forEach((h) => h?.undone());
+    } catch (e) {
+      say(`Couldn't do it again: ${errText(e)}`, 'problem');
+    }
+  };
+
   const changeLayout = (id: string) => {
     if (solo != null) exitSolo();
     closeWallSolo();
@@ -384,6 +396,11 @@ export function MultiScreen({ nav, onBack, vault }: { nav: Nav; onBack: () => vo
       if ((e.ctrlKey || e.metaKey) && k === 'z' && !e.shiftKey) {
         e.preventDefault();
         void undoHere();
+        return;
+      }
+      if (isRedoKey(e)) {
+        e.preventDefault();
+        if (!e.repeat) void redoHere();
         return;
       }
       if (k === 'backspace' || (e.altKey && k === 'arrowleft')) {

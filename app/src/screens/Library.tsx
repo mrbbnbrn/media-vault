@@ -79,7 +79,7 @@ import { onVaultClosed } from '../vaultclosed';
 import { sorted, type Order } from '../playlist';
 import { saveAppConfig, setFaceBoxes, useFaceBoxes, useViewerPrefs } from '../prefs';
 import { formatBytes } from '../theme';
-import { clearUndo, plural, pushUndo, undoLast, useUndoTop } from '../undo';
+import { clearRedo, clearUndo, isRedoKey, plural, pushUndo, redoLast, redoText, undoLast, useRedoTop, useUndoTop, type Did } from '../undo';
 import { lazyPart } from '../lazypart';
 import { FaceToolsHost, faceToolOpen, openFaceTool } from '../components/facecrops/launch';
 import { noLayerOpen, setScreenNav } from '../keylayers';
@@ -367,7 +367,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
     const was = bannerOf(f.id);
     api.setBanner(f.id, null).then(() => {
       bannerKnown.current.set(f.id, null);
-      if (was) did('Banner removed', () => api.setBanner(f.id, was.media, was.y).then(reloadBanner));
+      if (was) did('Banner removed', () => api.setBanner(f.id, was.media, was.y).then(reloadBanner), () => api.setBanner(f.id, null).then(reloadBanner));
       reloadBanner();
     }, (err) => setError(errText(err)));
   };
@@ -377,7 +377,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
   // Only whether packing runs (its progress shows in the jobs ring): progress messages don't redraw the library.
   const [storageJob, setStorageJob] = useState(false);
   const [storageMsg, setStorageMsg] = useState<StorageDone | null>(null);
-  const [note, setNote] = useState<{ text: string; at: number } | null>(null);
+  const [note, setNote] = useState<{ text: string; at: number; undone?: boolean } | null>(null);
   const [login, setLogin] = useState<LoginInfo | null>(() => takeLogin());
   const [lookTick, setLookTick] = useState(0);
   // Wi-Fi transfer: "Send to phone" in the menus (transfer.ts). Only whether the phone is there: progress doesn't redraw the library.
@@ -400,6 +400,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
   // Only whether a result card shows: progress messages don't redraw the library.
   const taskCards = useTaskPart(hasTaskCards);
   const undoTop = useUndoTop();
+  const redoTop = useRedoTop();
   const [pick, dismissPick] = useTodaysPick(s.path);
   const preview = cfg.preview ?? 'hover';
   const shape = !!cfg.gridShape;
@@ -822,24 +823,41 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
   // ---- undo -------------------------------------------------------------------------------
 
   /** Record an action that can be undone, and say what happened. */
-  const did = (label: string, undo: () => Promise<unknown>) => {
-    pushUndo(label, undo);
+  const did: Did = (label, undo, redo) => {
+    pushUndo(label, undo, redo);
     setNote({ text: label, at: Date.now() });
+  };
+  /** After an undo or a redo: what shows here follows. */
+  const changedBack = async () => {
+    reloadBanner();
+    // (Look-alikes: what came back joins its group again.)
+    setLookTick((t) => t + 1);
+    await reload({ quiet: true });
+    nav.refresh().catch(() => {});
   };
   const undo = useCallback(async (): Promise<boolean> => {
     try {
       const label = await undoLast();
       if (label) {
-        setNote({ text: `Undone: ${label}`, at: 0 });
-        reloadBanner();
-        // (Look-alikes: what came back joins its group again.)
-        setLookTick((t) => t + 1);
-        await reload({ quiet: true });
-        nav.refresh().catch(() => {});
+        setNote({ text: `Undone: ${label}`, at: 0, undone: true });
+        await changedBack();
       }
       return !!label;
     } catch (e) {
       setError(`Couldn't undo: ${errText(e)}`);
+      return false;
+    }
+  }, [reload]); // eslint-disable-line react-hooks/exhaustive-deps
+  /** Ctrl+Y: what was undone last, done again. */
+  const redo = useCallback(async (): Promise<boolean> => {
+    try {
+      const r = await redoLast();
+      setNote({ text: redoText(r), at: r?.done ? Date.now() : 0 });
+      if (r?.done) await changedBack();
+      return !!r?.done;
+    } catch (e) {
+      setError(`Couldn't do it again: ${errText(e)}`);
+      void reload({ quiet: true });
       return false;
     }
   }, [reload]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -853,6 +871,9 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !e.shiftKey) {
         e.preventDefault();
         undo();
+      } else if (isRedoKey(e)) {
+        e.preventDefault();
+        if (!e.repeat) redo();
       } else if (hiddenSel && (e.key === 'Delete' || e.key === 'F2' || ((e.ctrlKey || e.metaKey) && ['a', 'x', 'c'].includes(e.key.toLowerCase())))) {
         return;
       } else if (e.key === 'Delete' && keyActions.current.anySelected()) {
@@ -897,7 +918,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [undo]);
+  }, [undo, redo]);
   const [noteHover, setNoteHover] = useState(false);
   // The library's cards show in the app's one message column (components/Messages.tsx).
   const [noteSlot, setNoteSlot] = useState<HTMLElement | null>(null);
@@ -1053,7 +1074,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
     });
     bumpMoveStat(target);
     const name = target === null ? 'Top level' : folders.find((f) => f.id === target)?.name ?? 'folder';
-    did(`Moved ${plural(ids.length, 'item')} to “${name}”`, () => moveBack(before));
+    did(`Moved ${plural(ids.length, 'item')} to “${name}”`, () => moveBack(before), () => api.moveItems(ids, target));
     await reload({ quiet: true, around: leave || staysWhenMoved });
   };
   const setFav = (ids: number[], on: boolean) => act(async () => {
@@ -1067,7 +1088,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
     });
     did(on ? `Added ${plural(ids.length, 'item')} to favourites` : `Removed ${plural(ids.length, 'item')} from favourites`, async () => {
       for (const [f, g] of before) await api.setFavourite(g, f);
-    });
+    }, () => api.setFavourite(ids, on));
   }, { around: !(view.kind === 'favourites' && on) });
   const setWeight = async (ids: number[], w: number) => {
     const before = groupBy(ids, (id) => itemById(id)?.weight ?? 1);
@@ -1078,7 +1099,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
     });
     did(`Weight ${w} for ${plural(ids.length, 'item')}`, async () => {
       for (const [old, g] of before) await api.setWeight(g, old);
-    });
+    }, () => api.setWeight(ids, w));
     await reload({ quiet: true, around: true });
   };
   /** Originals about to be deleted that have free copies (not being deleted too). */
@@ -1129,7 +1150,8 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
   const trashFoldersKeeping = async (fs: FolderCard[], items: number[] = []) => {
     const ids = fs.map((f) => f.id);
     const r = await api.deleteFoldersKeeping(ids);
-    did(keptText(r), () => api.restoreTrashed(ids, r.stamp));
+    let stamp = r.stamp;
+    did(keptText(r), () => api.restoreTrashed(ids, stamp), async () => { stamp = (await api.deleteFoldersKeeping(ids)).stamp; });
     setSelFolders(new Set());
     setSelected(new Set());
     // (A folder that went to the trash and is open: back to where it was, top-most first.)
@@ -1145,43 +1167,43 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
   };
   const trashFolder = async (f: FolderCard) => {
     await api.deleteFolder(f.id);
-    did(`Moved “${f.name}” to the trash`, () => api.restoreFolder(f.id));
+    did(`Moved “${f.name}” to the trash`, () => api.restoreFolder(f.id), () => api.deleteFolder(f.id));
     if (!leaveDeleted([f])) await reload({ quiet: true });
     nav.refresh().catch(() => {});
   };
   const moveFolder = async (f: FolderCard, parent: number | null) => {
     await api.moveFolder(f.id, parent);
-    did(`Moved “${f.name}”`, () => api.moveFolder(f.id, f.parentId));
+    did(`Moved “${f.name}”`, () => api.moveFolder(f.id, f.parentId), () => api.moveFolder(f.id, parent));
     await reload({ quiet: true });
   };
   const tagFolder = async (f: FolderCard, list: string[]) => {
     const fresh = list.map((t) => t.trim().replace(/^#/, '')).filter((t) => t && !f.tags.some((x) => x.toLowerCase() === t.toLowerCase()));
     await api.tagFolder(f.id, list);
-    if (fresh.length) did(`Tagged “${f.name}”`, async () => { for (const t of fresh) await api.untagFolder(f.id, t); });
+    if (fresh.length) did(`Tagged “${f.name}”`, async () => { for (const t of fresh) await api.untagFolder(f.id, t); }, () => api.tagFolder(f.id, fresh));
     await reload({ quiet: true });
   };
   const untagFolder = (f: FolderCard, t: string) => act(async () => {
     await api.untagFolder(f.id, t);
-    did(`Removed tag “${t}” from “${f.name}”`, () => api.tagFolder(f.id, [t]));
+    did(`Removed tag “${t}” from “${f.name}”`, () => api.tagFolder(f.id, [t]), () => api.untagFolder(f.id, t));
   });
   const setPinned = (f: FolderCard, on: boolean) => act(async () => {
     await api.setPinned(f.id, on);
-    did(on ? `Pinned “${f.name}”` : `Unpinned “${f.name}”`, () => api.setPinned(f.id, !on));
+    did(on ? `Pinned “${f.name}”` : `Unpinned “${f.name}”`, () => api.setPinned(f.id, !on), () => api.setPinned(f.id, on));
   });
   const setLook = async (f: FolderCard, color: string | null, emoji: string | null) => {
     await api.setFolderLook(f.id, color, emoji);
-    did(`Changed the look of “${f.name}”`, () => api.setFolderLook(f.id, f.color, f.emoji));
+    did(`Changed the look of “${f.name}”`, () => api.setFolderLook(f.id, f.color, f.emoji), () => api.setFolderLook(f.id, color, emoji));
     await reload({ quiet: true });
   };
   const restoreItems = (ids: number[]) => act(async () => {
     const homeless = await api.restoreItems(ids);
-    did(`Restored ${plural(ids.length, 'item')}${homeless ? ` (${homeless} to the top level, their folder is gone)` : ''}`, () => api.deleteItems(ids));
+    did(`Restored ${plural(ids.length, 'item')}${homeless ? ` (${homeless} to the top level, their folder is gone)` : ''}`, () => api.deleteItems(ids), () => api.restoreItems(ids));
     setSelected(new Set());
     nav.refresh().catch(() => {});
   });
   const restoreFolder = (id: number, name: string) => act(async () => {
     await api.restoreFolder(id);
-    did(`Restored “${name}”`, () => api.deleteFolder(id));
+    did(`Restored “${name}”`, () => api.deleteFolder(id), () => api.restoreFolder(id));
     nav.refresh().catch(() => {});
   });
 
@@ -1786,7 +1808,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
 
   const setPersonFolder = (f: FolderCard, on: boolean) => act(async () => {
     await api.setPersonFolder(f.id, on);
-    did(on ? `“${f.name}” is now a person folder` : `“${f.name}” is no longer a person folder`, () => api.setPersonFolder(f.id, !on));
+    did(on ? `“${f.name}” is now a person folder` : `“${f.name}” is no longer a person folder`, () => api.setPersonFolder(f.id, !on), () => api.setPersonFolder(f.id, on));
     if (on) {
       await askFaceScan({ folder: f.id }, `“${f.name}”`);
     }
@@ -1813,7 +1835,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
     };
     await change(off);
     const what = fs.length === 1 ? `“${fs[0].name}”` : plural(fs.length, 'folder');
-    did(off ? `No preview clips are made in ${what} (subfolders too)` : `Preview clips are made in ${what} again`, () => change(!off));
+    did(off ? `No preview clips are made in ${what} (subfolders too)` : `Preview clips are made in ${what} again`, () => change(!off), () => change(off));
   });
   const [previewsAlsoOff, setPreviewsAlsoOff] = useState(true);
   const deletePreviewClips = async (fs: FolderCard[], alsoOff: boolean) => {
@@ -1831,26 +1853,22 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
     }
   };
   const setFaceSearch = (f: FolderCard, off: boolean) => act(async () => {
-    const n = await api.facesFolderOff(f.id, off);
-    setFacesOff((cur) => {
-      const next = new Set(cur);
-      if (off) next.add(f.id);
-      else next.delete(f.id);
-      return next;
-    });
+    const change = async (to: boolean) => {
+      const left = await api.facesFolderOff(f.id, to);
+      setFacesOff((cur) => {
+        const next = new Set(cur);
+        if (to) next.add(f.id);
+        else next.delete(f.id);
+        return next;
+      });
+      return left;
+    };
+    const n = await change(off);
     if (!off) kickFaceScanner();
     const label = off
       ? `Face search is off for “${f.name}”${n ? ` (${plural(n, 'item')} left the scan queue)` : ''}`
       : `Face search is on again for “${f.name}”${n ? ` · scanning ${plural(n, 'item')}` : ''}`;
-    did(label, async () => {
-      await api.facesFolderOff(f.id, !off);
-      setFacesOff((cur) => {
-        const next = new Set(cur);
-        if (off) next.delete(f.id);
-        else next.add(f.id);
-        return next;
-      });
-    });
+    did(label, () => change(!off), () => change(off));
   });
   /** Undo of making a folder. One that has something in it by now stays (undoing must never put your things in the trash). */
   const removeNewFolder = async (id: number) => {
@@ -1863,7 +1881,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
   const newFolder = async (parent: number | null, name: string) => {
     const at = viewKRef.current;
     const id = await api.createFolder(parent, name);
-    did(`Made the folder “${name}”`, () => removeNewFolder(id));
+    did(`Made the folder “${name}”`, () => removeNewFolder(id), () => api.restoreFolder(id));
     await reload({ quiet: true });
     if (viewKRef.current !== at) return;
     setSelected(new Set());
@@ -1929,6 +1947,10 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
           if (items) await moveBack(before);
           const back = await api.moveFolders(moved.map((f) => [f.id, f.parentId]));
           if (back.error) throw new Error(back.error);
+        }, async () => {
+          const again = await api.moveFolders(moved.map((f) => [f.id, target]));
+          if (again.error) throw new Error(again.error);
+          if (items) await api.moveItems(ids, target);
         });
       }
       if (viewKRef.current === at) {
@@ -1956,7 +1978,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
       changes.filter((c) => c.entry.kind === k).map((c): [number, string] => [c.entry.id, fromNew ? c.name : c.entry.name]);
     await api.renameMany(pick('folder', true), pick('item', true));
     did(changes.length === 1 ? `Renamed “${changes[0].entry.name}” to “${changes[0].name}”` : `Renamed ${plural(changes.length, 'thing')}`,
-      () => api.renameMany(pick('folder', false), pick('item', false)));
+      () => api.renameMany(pick('folder', false), pick('item', false)), () => api.renameMany(pick('folder', true), pick('item', true)));
     await reload({ quiet: true });
     nav.refresh().catch(() => {});
   };
@@ -2067,7 +2089,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
         if (p.files.length) await beginImport(p.files, to);
         else if (p.picture) {
           const id = await savePastedPicture(to, p.picture);
-          did('Pasted a picture', () => api.deleteItems([id]));
+          did('Pasted a picture', () => api.deleteItems([id]), () => api.restoreItems([id]));
           kickThumbnails();
           await reload({ quiet: true });
         }
@@ -2104,6 +2126,9 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
     did(`Copied ${what || 'nothing'}`, async () => {
       if (r.items.length) await api.deleteItems(r.items);
       await api.deleteFolders(r.folders);
+    }, async () => {
+      await api.restoreFolders(r.folders);
+      if (r.items.length) await api.restoreItems(r.items);
     });
     kickThumbnails();
     await reload({ quiet: true });
@@ -2146,6 +2171,9 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
       did(`Moved ${plural(ids.length, 'item')} to “${name}”`, async () => {
         for (const [f, g] of before) await api.moveItems(g, f);
         await dropMade();
+      }, async () => {
+        if (made != null) await api.restoreFolder(made);
+        await api.moveItems(ids, to);
       });
     }
     await reload({ quiet: true });
@@ -2173,8 +2201,10 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
       ...(any ? [{ label: 'Choose any folder…', hint: 'search every folder', sepBefore: persons.length + rest.length > 0, onSelect: any }] : []),
     ];
   };
-  const finishMerge = async (m: Merged, target: FolderCard, sources: FolderCard[]) => {
-    did(`Merged ${plural(sources.length, 'folder')} into “${target.name}”`, () => api.unmergeFolders(m));
+  const finishMerge = async (merged: Merged, target: FolderCard, sources: FolderCard[], trash: number[]) => {
+    let m = merged;
+    did(`Merged ${plural(sources.length, 'folder')} into “${target.name}”`, () => api.unmergeFolders(m),
+      async () => { m = await api.mergeFolders(target.id, sources.map((f) => f.id), trash); });
     if (view.kind === 'folder' && sources.some((f) => f.id === view.id || folder?.path.some((c) => c.id === f.id))) setView({ kind: 'folder', id: target.id });
     else await reload({ quiet: true });
     setSelFolders(new Set());
@@ -2182,7 +2212,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
   };
   const saveNote = async (isFolder: boolean, id: number, name: string, note: string | null) => {
     const old = await api.setNote(isFolder, id, note);
-    did(note ? `Saved the note on “${name}”` : `Removed the note on “${name}”`, () => api.setNote(isFolder, id, old));
+    did(note ? `Saved the note on “${name}”` : `Removed the note on “${name}”`, () => api.setNote(isFolder, id, old), () => api.setNote(isFolder, id, note));
     await reload({ quiet: true });
   };
   const showCopies = async (it: Item) => {
@@ -2248,17 +2278,26 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
     if (!fs.length && !selected.size) return;
     askFolderTrash({ t: 'deleteMany', folders: fs, items: [...selected] });
   };
-  /** `fromViewer`: deleted in the viewer, which is already showing the next one; the lists here load again when it closes. */
-  const deleteMany = async (fs: FolderCard[], items: number[], links: CopyLinks[] = [], fromViewer = false) => {
+  /**
+   * `picks`: originals with free copies, each with the copy that becomes the new original first.
+   * `fromViewer`: deleted in the viewer, which is already showing the next one; the lists here load again when it closes.
+   */
+  const deleteMany = async (fs: FolderCard[], items: number[], picks: [number, number][] = [], fromViewer = false) => {
     // Gone from the screen right away (to the trash); the next picture is selected.
     const at = viewKRef.current;
     const gone = items.length > 0 && now.current.view.kind !== 'trash';
     // (The other ones of a picture with free copies show a mark for that: they are asked for again.)
-    const linked = links.length > 0 || items.some((id) => itemIndex.get(id)?.linked);
+    const linked = picks.length > 0 || items.some((id) => itemIndex.get(id)?.linked);
     const putBack = gone ? takeAway(items) : undefined;
-    try {
+    let links: CopyLinks[] = [];
+    const go = async () => {
+      links = [];
+      for (const [old, next] of picks) links.push(await api.promoteCopy(old, next));
       if (fs.length) await api.deleteFolders(fs.map((f) => f.id));
       if (items.length) await api.deleteItems(items);
+    };
+    try {
+      await go();
     } catch (e) {
       putBack?.();
       void reload({ quiet: true });
@@ -2269,7 +2308,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
       await api.restoreFolders(fs.map((f) => f.id));
       if (items.length) await api.restoreItems(items);
       for (const l of links) await api.restoreLinks(l);
-    });
+    }, go);
     noteBannerGone(items);
     if (fs.length && viewKRef.current === at) setSelFolders(new Set());
     if (!gone && viewKRef.current === at) setSelected(new Set());
@@ -2290,6 +2329,9 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
       if (done.length) {
         did(done.length === 1 ? `Moved “${done[0].name}”` : `Moved ${plural(done.length, 'folder')}`, async () => {
           await api.moveFolders(done.map((f) => [f.id, f.parentId]));
+        }, async () => {
+          const again = await api.moveFolders(done.map((f) => [f.id, parent]));
+          if (again.error) throw new Error(again.error);
         });
       }
       setSelFolders(new Set());
@@ -2309,9 +2351,13 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
   const finishExtract = async (f: FolderCard, x: Extracted, remove: boolean) => {
     if (remove) await api.deleteFolder(f.id);
     const n = x.items.length + x.folders.length;
+    let out = x;
     did(`Extracted “${f.name}” (${plural(n, 'thing')} moved up)${remove ? ' and removed it' : ''}`, async () => {
       if (remove) await api.restoreFolder(f.id);
-      await api.unextractFolder(f.id, x);
+      await api.unextractFolder(f.id, out);
+    }, async () => {
+      out = await api.extractFolder(f.id);
+      if (remove) await api.deleteFolder(f.id);
     });
     if (remove && view.kind === 'folder' && view.id === f.id) setView(x.parent == null ? { kind: 'folders' } : { kind: 'folder', id: x.parent });
     else await reload({ quiet: true });
@@ -2389,6 +2435,10 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
       await api.restoreFolderOrder(before);
       await api.moveFolders(moving.map((g) => [g.id, g.parentId]));
       if (unseed) await unseed();
+    }, unseed ? undefined : async () => {
+      const again = await api.moveFolders(moving.map((g) => [g.id, parent]));
+      if (again.error) throw new Error(again.error);
+      await api.setFolderOrder(order);
     });
     await reload({ quiet: true });
     nav.refresh().catch(() => {});
@@ -2401,12 +2451,16 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
     const current = pinned.map((f) => f.id);
     const newlyPinned = group.filter((g) => !g.pinned);
     for (const g of newlyPinned) await api.setPinned(g.id, true);
-    fprefs.setPins(placeIds(current, group.map((g) => g.id), targetId, edge));
+    const pins = placeIds(current, group.map((g) => g.id), targetId, edge);
+    fprefs.setPins(pins);
     const label = newlyPinned.length ? `Pinned ${group.length === 1 ? `“${group[0].name}”` : plural(group.length, 'folder')}` : 'Arranged the pinned folders';
     did(switchedText(label, !!unseed), async () => {
       for (const g of newlyPinned) await api.setPinned(g.id, false);
       fprefs.setPins(wasPins);
       if (unseed) await unseed();
+    }, unseed ? undefined : async () => {
+      for (const g of newlyPinned) await api.setPinned(g.id, true);
+      fprefs.setPins(pins);
     });
     if (newlyPinned.length) await reload({ quiet: true });
   };
@@ -3139,7 +3193,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
                 if (y != null && Math.abs(y - banner.y) > 0.001) {
                   const was = banner.y;
                   api.setBanner(folder.id, banner.media, y).then(() => {
-                    pushUndo('Banner moved', () => api.setBanner(folder.id, banner.media, was).then(reloadBanner));
+                    pushUndo('Banner moved', () => api.setBanner(folder.id, banner.media, was).then(reloadBanner), () => api.setBanner(folder.id, banner.media, y).then(reloadBanner));
                     reloadBanner();
                   }, (err) => setError(errText(err)));
                 }
@@ -3382,8 +3436,11 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
       {showNote && note && (
         <div className="undo-toast" role="status">
           <span className="ellipsis">{note.text}</span>
-          {note.at !== 0 && undoTop && undoTop.label === note.text && (
+          {note.at !== 0 && undoTop && (undoTop.label === note.text || note.text === redoText({ label: undoTop.label, done: true })) && (
             <button type="button" className="btn btn-sm" onClick={undo}><UndoIcon /> Undo <kbd>Ctrl+Z</kbd></button>
+          )}
+          {note.undone && redoTop && (
+            <button type="button" className="btn btn-sm" onClick={redo}>Do it again <kbd>Ctrl+Y</kbd></button>
           )}
           <button type="button" className="link" aria-label="Dismiss" onClick={() => setNote(null)}><CloseIcon size={12} /></button>
         </div>
@@ -3426,7 +3483,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
             go(next?.id ?? null);
             trashRef.current(it.id, () => {}).then((ok) => { if (!ok) go(it.id); }, () => go(it.id));
           }}
-          onUndo={() => void undo()} />
+          onUndo={() => void undo()} onRedo={() => void redo()} />
       )}
 
       {dialog?.t === 'newFolder' && (
@@ -3508,6 +3565,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
           onConfirm={async () => {
             if (dialog.folder != null) await api.deleteFolderForever(dialog.folder);
             else await api.deleteForever(dialog.ids);
+            clearRedo();
             setSelected(new Set());
             await reload({ quiet: true });
           }}>
@@ -3540,7 +3598,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
           const was = bannerOf(f.id);
           bannerKnown.current.delete(f.id);
           await api.setBanner(f.id, id, was?.media === id ? was.y : 0.5);
-          did(was ? 'Banner changed' : 'Banner set', () => api.setBanner(f.id, was?.media ?? null, was?.y).then(reloadBanner));
+          did(was ? 'Banner changed' : 'Banner set', () => api.setBanner(f.id, was?.media ?? null, was?.y).then(reloadBanner), () => api.setBanner(f.id, id, was?.media === id ? was.y : 0.5).then(reloadBanner));
           if (view.kind === 'folder' && view.id === f.id) setBannerEditOf(id); // then drag it to choose what shows
           reloadBanner();
         }} />
@@ -3561,7 +3619,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
           <CoverFrameEditor key={`${f.id}:${f.cover}`} folder={f} onClose={() => setDialog(null)} onSave={async (pos) => {
             const was = f.coverPos ?? null;
             await api.setCoverFrame(f.id, f.cover, pos);
-            did(pos ? `Adjusted the cover of “${f.name}”` : `“${f.name}” cover framed automatically again`, () => api.setCoverFrame(f.id, f.cover, was));
+            did(pos ? `Adjusted the cover of “${f.name}”` : `“${f.name}” cover framed automatically again`, () => api.setCoverFrame(f.id, f.cover, was), () => api.setCoverFrame(f.id, f.cover, pos));
             await reload({ quiet: true });
           }} />
         );
@@ -3609,9 +3667,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
             try {
               if (c.mode === 'all') await deleteMany(d.folders, [...d.ids, ...d.groups.flatMap(([, cs]) => cs.map((x) => x.id))]);
               else {
-                const links: CopyLinks[] = [];
-                for (const [o] of d.groups) links.push(await api.promoteCopy(o.id, c.picks.get(o.id)!));
-                await deleteMany(d.folders, d.ids, links);
+                await deleteMany(d.folders, d.ids, d.groups.map(([o]) => [o.id, c.picks.get(o.id)!]));
               }
               d.done?.(true);
             } catch (err) {
@@ -3622,7 +3678,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
             }
           }} />
       )}
-      {dialog?.t === 'merge' && <MergeDialog folders={dialog.folders} onClose={() => setDialog(null)} onDone={(m, t, src) => { finishMerge(m, t, src); }} />}
+      {dialog?.t === 'merge' && <MergeDialog folders={dialog.folders} onClose={() => setDialog(null)} onDone={(m, t, src, trash) => { finishMerge(m, t, src, trash); }} />}
       {dialog?.t === 'note' && (
         <NoteDialog name={dialog.name} note={dialog.note} onClose={() => setDialog(null)} onSave={(n) => saveNote(dialog.folder, dialog.id, dialog.name, n)} />
       )}
@@ -3646,7 +3702,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
           onSearch={(t) => { setDialog(null); setView({ kind: 'search', tags: [t], names: [], people: [] }); }} />
       )}
       {dialog?.t === 'quickSort' && (
-        <QuickSort source={dialog.folder} folders={folders} moveStats={moveStats.current} onMoved={bumpMoveStat} did={did} undo={undo}
+        <QuickSort source={dialog.folder} folders={folders} moveStats={moveStats.current} onMoved={bumpMoveStat} did={did} undo={undo} redo={redo}
           onClose={(changed) => { setDialog(null); if (changed) { void reload({ quiet: true }); nav.refresh().catch(() => {}); } }} />
       )}
       {dialog?.t === 'duel' && <Duel items={dialog.items} onClose={() => { setDialog(null); void reload({ quiet: true }); }} />}

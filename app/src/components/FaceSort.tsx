@@ -9,14 +9,14 @@ import { askFaceScan, faceScan, onFaceScanDone, useFaceScan } from '../ml/facesc
 import { FaceUnreadableDialog } from './FaceUnreadable';
 import { ScanLine } from './ScanLine';
 import { Modal } from './Dialogs';
-import { plural } from '../undo';
+import { plural, type Did } from '../undo';
 import { CloseIcon, FaceIcon } from './Icons';
 import './people.css';
 import { calmly } from '../calm';
 
 export function FaceSortOffer(props: {
   /** Record an undoable change (Library's toast + Ctrl+Z). */
-  did: (label: string, undo: () => Promise<unknown>) => void;
+  did: Did;
   onChanged: () => void;
 }) {
   useEffect(() => watchImports(), []);
@@ -77,7 +77,7 @@ export function FaceSortOffer(props: {
 }
 
 /** Moves (or free-copies) items into a person's folder, undoably. */
-async function placeInFolder(items: Item[], folder: number, name: string, how: 'move' | 'copy', did: (label: string, undo: () => Promise<unknown>) => void) {
+async function placeInFolder(items: Item[], folder: number, name: string, how: 'move' | 'copy', did: Did) {
   const ids = items.map((i) => i.id);
   if (how === 'move') {
     const before = new Map<number | null, number[]>();
@@ -85,7 +85,7 @@ async function placeInFolder(items: Item[], folder: number, name: string, how: '
     await api.moveItems(ids, folder);
     did(`Moved ${plural(ids.length, 'item')} to “${name}”`, async () => {
       for (const [f, g] of before) await api.moveItems(g, f);
-    });
+    }, () => api.moveItems(ids, folder));
   } else {
     const made = await api.freeCopy(ids, folder);
     did(`Made ${plural(made.length, 'free copy', 'free copies')} in “${name}”`, async () => {
@@ -98,7 +98,7 @@ async function placeInFolder(items: Item[], folder: number, name: string, how: '
 /** "Sort people into their folders": every recognised person, one at a time,
  *  with the photos of them that aren't in their folder yet. Nothing moves
  *  unless you say so. */
-export function SortAllDialog(props: { scope?: SortScope | null; did: (label: string, undo: () => Promise<unknown>) => void; onChanged: () => void; onClose: () => void }) {
+export function SortAllDialog(props: { scope?: SortScope | null; did: Did; onChanged: () => void; onClose: () => void }) {
   const scope = props.scope ?? null;
   const [notScanned, setNotScanned] = useState({ waiting: 0, unscanned: 0, failed: 0, people: 1 });
   const [list, setList] = useState<Offer[] | null>(null);

@@ -4,7 +4,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api, type TagInfo } from '../api';
 import { errText, fold } from '../text';
-import { plural } from '../undo';
+import { plural, type Did } from '../undo';
 import { ConfirmDialog, Modal } from './Dialogs';
 import { CloseIcon, SearchIcon, TagIcon } from './Icons';
 
@@ -14,7 +14,7 @@ export function TagManager(props: {
   onClose: () => void;
   onChanged: () => void;
   onSearch: (tag: string) => void;
-  did: (label: string, undo: () => Promise<unknown>) => void;
+  did: Did;
 }) {
   const [tags, setTags] = useState<TagInfo[] | null>(null);
   const [filter, setFilter] = useState('');
@@ -45,8 +45,8 @@ export function TagManager(props: {
   };
   const doRename = async (t: TagInfo, name: string) => {
     try {
-      const before = await api.renameTag(t.name, name);
-      props.did(`Renamed tag “${t.name}” to “${name}”`, () => api.restoreTag(before, name));
+      let before = await api.renameTag(t.name, name);
+      props.did(`Renamed tag “${t.name}” to “${name}”`, () => api.restoreTag(before, name), async () => { before = await api.renameTag(t.name, name); });
       await after();
     } catch (e) {
       setErr(errText(e));
@@ -65,7 +65,7 @@ export function TagManager(props: {
     setPalette(null);
     try {
       const old = await api.setTagColor(t.name, c);
-      props.did(`Changed the colour of “${t.name}”`, () => api.setTagColor(t.name, old));
+      props.did(`Changed the colour of “${t.name}”`, () => api.setTagColor(t.name, old), () => api.setTagColor(t.name, c));
       await after();
     } catch (e) {
       setErr(errText(e));

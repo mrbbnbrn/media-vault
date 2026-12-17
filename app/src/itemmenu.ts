@@ -44,6 +44,9 @@ export async function trashFromViewer(id: number, going: () => void = () => {}):
   pushUndo('Moved 1 item to the trash', async () => {
     await api.restoreItems([id]);
     noteItemsChanged();
+  }, async () => {
+    await api.deleteItems([id]);
+    noteItemsChanged();
   });
   return true;
 }

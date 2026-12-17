@@ -72,6 +72,8 @@ function cards() {
 const query = (f: any) => world.items.filter((i) => alive(i) && (f?.folder === undefined || i.folderId === f.folder) && (!f?.favouritesOnly || i.favourite));
 const set = (ids: number[], patch: Partial<Item>) => world.items.forEach((i) => { if (ids.includes(i.id)) Object.assign(i, patch); });
 
+/** Folders in the trash. */
+const goneFolders: FakeFolder[] = [];
 /** Calls not answered yet. */
 let open = 0;
 mock.call = async (cmd: string, a: any) => {
@@ -101,7 +103,20 @@ mock.call = async (cmd: string, a: any) => {
         world.folders.push(folder(id, a.name, a.parent));
         return id;
       }
-      case 'delete_folder': world.folders = world.folders.filter((f) => f.id !== a.id); return 0;
+      case 'delete_folder':
+        goneFolders.push(...world.folders.filter((f) => f.id === a.id));
+        world.folders = world.folders.filter((f) => f.id !== a.id);
+        return 0;
+      case 'restore_folder':
+        world.folders.push(...goneFolders.filter((f) => f.id === a.id && !world.folders.includes(f)));
+        return null;
+      case 'free_copy': {
+        const first = 1 + Math.max(...world.items.map((i) => i.id));
+        const made = a.ids.map((id: number, k: number) => ({ ...world.items.find((i) => i.id === id)!, id: first + k, folderId: a.folder, copyOf: id }));
+        world.items.push(...made);
+        return made.map((i: Item) => i.id);
+      }
+      case 'delete_forever': world.items = world.items.filter((i) => !a.ids.includes(i.id)); return a.ids.length;
       case 'folders_protected': return world.protected;
       case 'tag_items': return a.tags.map((t: string) => [t, a.ids]);
       case 'storage_info': return { files: 1, totalBytes: 1, packFiles: 1, reclaimableBytes: 0, looseObjects: 0 };

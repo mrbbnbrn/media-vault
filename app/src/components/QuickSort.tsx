@@ -7,7 +7,7 @@ import { count, errText, fold } from '../text';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onlyShown } from '../kinds';
 import { api, mediaUrl, thumbUrl, type FolderCard, type Item } from '../api';
-import { plural } from '../undo';
+import { isRedoKey, plural, type Did } from '../undo';
 import { FaceIcon, FolderIcon, TagIcon, TrashIcon } from './Icons';
 import { useLayer } from '../keylayers';
 import { emptyWhenGone } from '../videopool';
@@ -22,9 +22,11 @@ export function QuickSort(props: {
   moveStats: Record<number, number>;
   onMoved: (folder: number) => void;
   /** Record an undoable action (the library's Ctrl+Z history). */
-  did: (label: string, undo: () => Promise<unknown>) => void;
+  did: Did;
   /** Undo the last action; false when there was nothing to undo or it didn't work. */
   undo: () => Promise<boolean>;
+  /** Do the last undone action again; false when that isn't possible. */
+  redo: () => Promise<boolean>;
   onClose: (changed: boolean) => void;
 }) {
   const sourceId = props.source?.id ?? null;
@@ -37,6 +39,12 @@ export function QuickSort(props: {
   const [sorted, setSorted] = useState(0);
   const [suggest, setSuggest] = useState<{ folder: number; reason: 'face' | 'look' }[]>([]);
   const history = useRef<Done[]>([]);
+  /** What was undone here, for Ctrl+Y (anything new clears it). */
+  const undone = useRef<Done[]>([]);
+  const note1 = (d: Done) => {
+    history.current.push(d);
+    undone.current = [];
+  };
   // Folders made here: the library's own list only catches up when this closes.
   const [made, setMade] = useState<FolderCard[]>([]);
   const folders = useMemo(() => [...made.filter((m) => !props.folders.some((f) => f.id === m.id)), ...props.folders], [made, props.folders]);
@@ -151,9 +159,9 @@ export function QuickSort(props: {
     const item = cur;
     const at = index;
     await api.moveItems([item.id], folder);
-    props.did(`Moved “${item.name}” to “${name}”`, () => api.moveItems([item.id], item.folderId));
+    props.did(`Moved “${item.name}” to “${name}”`, () => api.moveItems([item.id], item.folderId), () => api.moveItems([item.id], folder));
     props.onMoved(folder);
-    history.current.push({ kind: 'move', item, index: at, label: name });
+    note1({ kind: 'move', item, index: at, label: name });
     changed.current = true;
     setSorted((n) => n + 1);
     setNote(`Sent to “${name}”`);
@@ -176,9 +184,9 @@ export function QuickSort(props: {
     const added = await api.tagItems([item.id], [name]);
     const real = added.some(([, ids]) => ids.length);
     if (real) {
-      props.did(`Tagged “${item.name}” #${name}`, () => api.untagItems([item.id], name));
+      props.did(`Tagged “${item.name}” #${name}`, () => api.untagItems([item.id], name), () => api.tagItems([item.id], [name]));
       // (Only then: undoing "already tagged" would undo the action before it.)
-      history.current.push({ kind: 'tag', item, index, label: name });
+      note1({ kind: 'tag', item, index, label: name });
       changed.current = true;
     }
     setNote(real ? `Tagged #${name}` : `Already tagged #${name}`);
@@ -189,8 +197,8 @@ export function QuickSort(props: {
     const item = cur;
     const at = index;
     await api.deleteItems([item.id]);
-    props.did(`Moved “${item.name}” to the trash`, () => api.restoreItems([item.id]));
-    history.current.push({ kind: 'trash', item, index: at, label: '' });
+    props.did(`Moved “${item.name}” to the trash`, () => api.restoreItems([item.id]), () => api.deleteItems([item.id]));
+    note1({ kind: 'trash', item, index: at, label: '' });
     changed.current = true;
     setSorted((n) => n + 1);
     setNote('Moved to the trash');
@@ -204,6 +212,7 @@ export function QuickSort(props: {
       return;
     }
     history.current.pop();
+    undone.current.push(h);
     if (h.kind !== 'tag') {
       setQueue((qu) => {
         if (!qu) return qu;
@@ -216,6 +225,23 @@ export function QuickSort(props: {
     setIndex(h.index);
     setNote('Undone');
   });
+  const redoLast = () => oneAtATime(async () => {
+    const h = undone.current[undone.current.length - 1];
+    if (!h) return;
+    if (!(await props.redo())) {
+      setNote('Couldn’t do that again');
+      return;
+    }
+    undone.current.pop();
+    history.current.push(h);
+    if (h.kind === 'tag') setIndex(h.index);
+    else {
+      setQueue((qu) => (qu ? qu.filter((x) => x.id !== h.item.id) : qu));
+      setIndex(h.index);
+      setSorted((n) => n + 1);
+    }
+    setNote('Done again');
+  });
   const choose = (o: Opt | undefined) => {
     if (!o) return;
     if (o.t === 'folder') send(o.f.id, o.f.name);
@@ -224,7 +250,10 @@ export function QuickSort(props: {
   };
 
   const onKey = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+    if (isRedoKey(e)) {
+      e.preventDefault();
+      if (!e.repeat) redoLast();
+    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
       e.preventDefault();
       if (!e.repeat) undoLast();
     } else if (e.key === 'Enter') {
@@ -310,7 +339,7 @@ export function QuickSort(props: {
       <div className="qsort-keys faint">
         <span>Enter send</span><span>↑ ↓ pick</span><span>← → skip / back</span>
         <button type="button" className="link" onClick={trash}><TrashIcon size={12} /> Delete = trash</button>
-        <span>Ctrl+Z undo</span><span>#tag tags it</span><span>Esc close</span>
+        <span>Ctrl+Z undo, Ctrl+Y again</span><span>#tag tags it</span><span>Esc close</span>
       </div>
     </div>
   );

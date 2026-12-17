@@ -135,10 +135,11 @@ async function favourite(id: number): Promise<string> {
     const here = session?.items.find((x) => x.id === id);
     if (here) here.favourite = on;
     noteItemsChanged();
-    pushUndo(on ? `Added “${it.name}” to favourites` : `Removed “${it.name}” from favourites`, async () => {
-      await api.setFavourite([id], !on);
+    const set = async (to: boolean) => {
+      await api.setFavourite([id], to);
       noteItemsChanged();
-    });
+    };
+    pushUndo(on ? `Added “${it.name}” to favourites` : `Removed “${it.name}” from favourites`, () => set(!on), () => set(on));
     return on ? `♥ “${it.name}” is a favourite` : `“${it.name}” is no longer a favourite`;
   } catch (e) {
     return `Couldn't change the favourite: ${errText(e)}`;
