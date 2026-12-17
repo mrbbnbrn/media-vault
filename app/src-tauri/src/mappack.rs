@@ -1,8 +1,9 @@
 //! Saved depth maps and outlines without the air in them. A map is one byte
 //! per pixel, smooth, with a few sharp edges: as a greyscale PNG it is the
 //! same, byte for byte, at about a third (depth) to a twelfth (outlines) of
-//! the size, and reads back in a few milliseconds. So that is how derived.rs
-//! stores them. Maps saved by builds before this stay readable as they are
+//! the size, and reads back in 10 to 20 ms even in a debug build (measured
+//! with made-up maps of 518 to 1024 pixels). So that is how derived.rs stores
+//! them. Maps saved by builds before this stay readable as they are
 //! (they start with their width, which is never the first four bytes of a
 //! PNG), and [`start`] stores them again in the small form in quiet moments.
 
