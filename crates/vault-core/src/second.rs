@@ -35,6 +35,7 @@ use std::time::Duration;
 
 use rusqlite::MAIN_DB;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::crypto::{self, Key};
@@ -177,12 +178,28 @@ struct Part {
     offset: u64,
     /// Where it ends: up to here the pack was written and flushed.
     end: u64,
+    /// Fingerprint of what the library names up to there (see [`names_of`]).
+    #[serde(default)]
+    names: String,
 }
 
 impl Part {
     fn of((id, l): &Place) -> Part {
-        Part { last: id.to_hex(), offset: l.offset, end: l.offset + l.len }
+        Part { last: id.to_hex(), offset: l.offset, end: l.offset + l.len, names: String::new() }
     }
+}
+
+/// The objects of a pack up to `end`, as a short fingerprint: the same next
+/// time means that nothing has to be looked up in the copy (which takes long
+/// on a slow drive with many objects).
+fn names_of(live: &[Place], end: u64) -> String {
+    let mut h = Sha256::new();
+    for (id, l) in live.iter().take_while(|(_, l)| end_of(l) <= end) {
+        h.update(id.0);
+        h.update(l.offset.to_le_bytes());
+        h.update(l.len.to_le_bytes());
+    }
+    hex::encode(&h.finalize()[..16])
 }
 
 /// second-copy.json.
@@ -308,7 +325,11 @@ pub(crate) fn settle(root: &Path, master: &Key) -> Result<()> {
     if here.is_some() && here == state.next && opens(&main, master) {
         return Ok(());
     }
-    undo_moves(root, &mut state)?;
+    // Only those that were really moved (and noted so: the names of the others may be taken in a moment).
+    let packs = root.join(PACK_DIR);
+    state.moved.retain(|_, to| packs.join(to).is_file());
+    write_whole(&root.join(STATE_FILE), &serde_json::to_vec_pretty(&state)?)?;
+    undo_moves(&packs, &mut state)?;
     write_whole(&root.join(STATE_FILE), &serde_json::to_vec_pretty(&state)?)?;
     Ok(())
 }
@@ -438,15 +459,14 @@ fn free_number(packs: &Path, kind: ObjectKind) -> io::Result<u32> {
 }
 
 /// Packs moved aside for a new library that isn't in place: back to their names.
-fn undo_moves(root: &Path, state: &mut State) -> Result<()> {
-    let packs = root.join(PACK_DIR);
+fn undo_moves(packs: &Path, state: &mut State) -> Result<()> {
     for (name, aside) in std::mem::take(&mut state.moved) {
         let (at, from) = (packs.join(&name), packs.join(&aside));
         if from.is_file() {
             if at.is_file() {
                 // The unfinished new one: nothing names it.
                 let Some((kind, _)) = parse_pack_name(&name) else { continue };
-                put_in_place(&at, &packs.join(pack_file_name(kind, free_number(&packs, kind)?)))?;
+                put_in_place(&at, &packs.join(pack_file_name(kind, free_number(packs, kind)?)))?;
             }
             put_in_place(&from, &at)?;
         }
@@ -803,20 +823,21 @@ impl Job<'_> {
         let mut tries = 0;
         loop {
             self.step()?;
-            // (A save replaces the file in one step: an open one stays whole.)
-            let mut src = patiently(|| File::open(&from))?;
+            // Read in one go: a save that wants to replace the file isn't kept waiting by a slow copy.
+            let (bytes, saved_at) = patiently(|| {
+                let mut f = File::open(&from)?;
+                let mut b = Vec::new();
+                f.read_to_end(&mut b)?;
+                Ok((b, f.metadata()?.modified()))
+            })?;
             let mut dst = patiently(|| File::create(&to))?;
-            let mut buf = vec![0u8; PIECE as usize];
-            loop {
-                let n = src.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
+            for part in bytes.chunks(PIECE as usize) {
                 self.step()?;
-                dst.write_all(&buf[..n])?;
+                dst.write_all(part)?;
             }
+            drop(bytes);
             // It keeps when its content was saved.
-            if let Ok(t) = src.metadata().and_then(|m| m.modified()) {
+            if let Ok(t) = saved_at {
                 let _ = dst.set_modified(t);
             }
             dst.sync_all()?;
@@ -877,14 +898,18 @@ impl Job<'_> {
         let Some(part) = [noted, named].into_iter().flatten().find(|p| has(p)) else { return (0, None) };
         // What the vault's library names of that has to be there. (Seen before: what the copy's library names too.)
         let before = live.partition_point(|(_, l)| end_of(l) <= part.end);
-        let there = live[..before]
-            .iter()
-            .take_while(|(id, l)| {
-                old.binary_search_by_key(&l.offset, |(_, o)| o.offset).is_ok_and(|i| old[i] == (*id, *l))
-                    || has(&Part::of(&(*id, *l)))
-                    || self.state.lost.contains(&id.to_hex())
-            })
-            .count();
+        let there = if part.names == names_of(live, part.end) {
+            before
+        } else {
+            live[..before]
+                .iter()
+                .take_while(|(id, l)| {
+                    old.binary_search_by_key(&l.offset, |(_, o)| o.offset).is_ok_and(|i| old[i] == (*id, *l))
+                        || has(&Part::of(&(*id, *l)))
+                        || self.state.lost.contains(&id.to_hex())
+                })
+                .count()
+        };
         if there == before {
             if before == live.len() {
                 return (part.end, Some(part)); // all there
@@ -917,7 +942,9 @@ impl Job<'_> {
     fn where_they_are(&self, index: &[Place]) -> Vec<Place> {
         let mut moved = HashMap::new();
         for (name, to) in &self.state.moved {
-            if let (Some((kind, n)), Some((_, m))) = (parse_pack_name(name), parse_pack_name(to)) {
+            if let (Some((kind, n)), Some((_, m))) = (parse_pack_name(name), parse_pack_name(to))
+                && self.pack(to).is_file()
+            {
                 moved.insert((kind as u8, n), m);
             }
         }
@@ -957,16 +984,16 @@ impl Job<'_> {
             self.save_state()?;
         }
         self.step()?;
-        let mut file = patiently(|| OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path))?;
         if f.from == 0 {
-            file.set_len(0)?;
-            file.write_all(&pack_header(f.kind))?;
-        } else {
-            file.set_len(f.from)?;
-            file.seek(SeekFrom::Start(f.from))?;
+            // With its header at once: one that isn't a pack would stop everyone who looks through the packs.
+            write_whole(&path, &pack_header(f.kind))?;
         }
+        let from = f.from.max(PACK_HEADER_LEN);
+        let mut file = patiently(|| OpenOptions::new().read(true).write(true).open(&path))?;
+        file.set_len(from)?;
+        file.seek(SeekFrom::Start(from))?;
         let count = self.count.clone();
-        let mut sink = Sink { w: BufWriter::with_capacity(PIECE as usize, file), at: f.from.max(PACK_HEADER_LEN), since: 0, failed: false, count: &count };
+        let mut sink = Sink { w: BufWriter::with_capacity(PIECE as usize, file), at: from, since: 0, failed: false, count: &count };
         let there = match patiently(|| File::open(self.src.packs.path(f.kind, f.n))) {
             Ok(x) => Some(x),
             Err(e) if e.kind() == io::ErrorKind::NotFound && self.src.answers() => None,
@@ -974,6 +1001,7 @@ impl Job<'_> {
         };
         let size = there.as_ref().and_then(|x| x.metadata().ok()).map_or(0, |m| m.len());
         let start = sink.at;
+        let mut last = f.part.clone();
         for (id, loc) in f.live.iter().filter(|(_, l)| end_of(l) > f.from) {
             self.step()?;
             // Not in the vault where it should be: worth a place here only if it is good somewhere.
@@ -990,14 +1018,22 @@ impl Job<'_> {
                 Kept::Healed => {}
                 Kept::Lost => self.note_lost(id, loc),
             }
-            self.state.packs.insert(name.clone(), Part::of(&(*id, *loc)));
+            last = Some(Part::of(&(*id, *loc)));
             if sink.since >= CHECKPOINT {
                 sink.flush()?;
-                self.save_state()?;
+                self.got_to(&name, f.live, last.clone())?;
             }
         }
         sink.flush()?;
         self.out.copied += sink.at - start;
+        self.got_to(&name, f.live, last)
+    }
+
+    /// A pack was written and flushed up to this object.
+    fn got_to(&mut self, name: &str, live: &[Place], last: Option<Part>) -> Run<()> {
+        if let Some(p) = last {
+            self.state.packs.insert(name.into(), Part { names: names_of(live, p.end), ..p });
+        }
         self.save_state()
     }
 
@@ -1230,6 +1266,10 @@ impl Job<'_> {
         for e in fs::read_dir(self.dir.join(PACK_DIR))? {
             let e = e?;
             let name = e.file_name();
+            if name.to_str().is_some_and(|s| s.ends_with(".pack.tmp")) {
+                let _ = fs::remove_file(e.path()); // the first bytes of a pack, cut short
+                continue;
+            }
             let Some((name, (kind, n))) = name.to_str().and_then(|s| Some((s, parse_pack_name(s)?))) else { continue };
             if keep.contains(&(kind as u8, n)) {
                 continue;
@@ -1314,7 +1354,9 @@ impl Job<'_> {
         };
         self.check_headers()?;
         // (Cut short just before an update was done: the library is the new one already.)
-        let index = if library_id(&main) == self.state.next { library.index } else { self.where_they_are(&library.index) };
+        let here = library_id(&main);
+        let noted = here.is_some() && here == self.state.library;
+        let index = if here == self.state.next { library.index } else { self.where_they_are(&library.index) };
         self.count.total.set(index.iter().map(|(_, l)| l.len).sum());
         (self.how.progress)(0, self.count.total.get());
         let mut in_a_row = 0;
@@ -1350,7 +1392,8 @@ impl Job<'_> {
                 }
             };
             if bad && wanted {
-                if !self.is_that_pack(&index, loc) {
+                let that_pack = (noted && self.state.packs.contains_key(&pack_file_name(loc.kind, loc.pack))) || self.is_that_pack(&index, loc);
+                if !that_pack {
                     // Something else altogether is in its place: all of it is copied again.
                     out.needs_update = true;
                     self.forget(loc);
@@ -1378,7 +1421,8 @@ impl Job<'_> {
         self.state.packs.remove(&pack_file_name(loc.kind, loc.pack));
     }
 
-    /// At least one object of this pack is where the copy's library says: it is that pack, only damaged.
+    /// (When the notes don't say.) At least one object of this pack is where
+    /// the copy's library has it: it is that pack, only damaged.
     fn is_that_pack(&self, index: &[Place], loc: &Location) -> bool {
         let Ok(mut f) = File::open(self.pack(&pack_file_name(loc.kind, loc.pack))) else { return false };
         index
