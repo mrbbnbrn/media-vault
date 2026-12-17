@@ -2,9 +2,9 @@ name: model runtime
 
 # One copy of ONNX Runtime + DirectML for every model pack (faces, upscaler,
 # 3D models) as its own small download, MediaVault-runtime-windows.zip,
-# unzipping to MediaVault\tools\runtime\. The app looks there first; packs that
-# bring their own copy keep working, and packs made without one ("runtime" off
-# in their workflows) need this one or any other pack that has it.
+# unzipping to MediaVault\tools\runtime\. The app looks there first. The packs
+# are made without their own copy ("runtime" in their workflows puts it in) and
+# need this one; older packs that brought a copy keep working, and serve the others.
 # Run by hand (Actions → model runtime → Run workflow), or with git alone by pushing a
 # branch packs/runtime/<anything>.
 on:

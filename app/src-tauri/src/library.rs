@@ -507,7 +507,7 @@ fn make_person_covers(conn: &Connection) -> R<HashMap<i64, i64>> {
         .prepare(
             // At most 200 faces per person (confirmed ones first): people
             // recognised in thousands of photos stay quick. Which faces comes
-            // first, then their fingerprints (2 KB each) are read for only those.
+            // first, then their fingerprints (half a KB each) are read for only those.
             "WITH best AS (SELECT fid FROM ( \
                SELECT f.id AS fid, ROW_NUMBER() OVER (PARTITION BY f.person_id ORDER BY f.auto, f.id DESC) AS k \
                FROM faces f JOIN folders d ON d.id = f.person_id JOIN media m ON m.id = f.media_id \
@@ -523,7 +523,7 @@ fn make_person_covers(conn: &Connection) -> R<HashMap<i64, i64>> {
     type Face = (i64, f32, f32, Vec<f32>);
     let mut by_person: HashMap<i64, Vec<Face>> = HashMap::new();
     for (p, m, w, sc, d) in rows {
-        by_person.entry(p).or_default().push((m, w, sc, crate::faces::from_blob(&d)));
+        by_person.entry(p).or_default().push((m, w, sc, vault_core::prints::unpack(&d)));
     }
     let mut out = HashMap::new();
     for (p, faces) in by_person {

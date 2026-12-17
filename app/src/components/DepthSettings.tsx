@@ -12,6 +12,7 @@ import { autoSoft, depthPack, depthSetup, edgesSetting, MOTION_LABELS, MOTION_SH
 import { saveViewerPrefs } from '../prefs';
 import { DepthModelChoice } from './DepthModels';
 import { SubjectModelChoice } from './SubjectModels';
+import { packText } from '../packs';
 import { NO_SUBJECT_PACK, subjectPack } from '../subject';
 import { Modal } from './Dialogs';
 import { InpaintModelChoice } from './InpaintModels';
@@ -216,13 +217,13 @@ function EdgesSlider({ prefs }: { prefs: ViewerSettings }) {
 export function DepthSettingsDialog({ prefs, onClose }: { prefs: ViewerSettings; onClose: () => void }) {
   const on = !!prefs.depthAuto;
   const shape = motionChoice(prefs.depthShape);
-  // Whether the depth pack is there (asked anew each time the window opens).
-  const [packOk, setPackOk] = useState<boolean | null>(null);
-  const [subjectOk, setSubjectOk] = useState<boolean | null>(null);
+  // What is missing for the depth and the subject effects, if anything (asked anew each time the window opens).
+  const [noDepth, setNoDepth] = useState<string | null>(null);
+  const [noSubject, setNoSubject] = useState<string | null>(null);
   useEffect(() => {
     let alive = true;
-    depthPack(true).then((i) => alive && setPackOk(i ? i.available : null));
-    subjectPack(true).then((i) => alive && setSubjectOk(i ? i.available : null));
+    depthPack(true).then((i) => alive && setNoDepth(i && !i.available ? packText(i.problem, NO_DEPTH_PACK) : null));
+    subjectPack(true).then((i) => alive && setNoSubject(i && !i.available ? packText(i.problem, NO_SUBJECT_PACK) : null));
     return () => {
       alive = false;
     };
@@ -237,8 +238,8 @@ export function DepthSettingsDialog({ prefs, onClose }: { prefs: ViewerSettings;
             <input type="checkbox" checked={on} onChange={(e) => saveViewerPrefs({ depthAuto: e.target.checked })} /> 3D photos (gentle depth motion)
           </label>
           <span className="faint" style={{ fontSize: 12 }}>
-            {packOk === false ? NO_DEPTH_PACK
-              : 'Still pictures move gently in depth, the near things against the far ones. The movement never stops and carries on from one picture to the next (in slideshows and when you go to the next picture), like moving the mouse yourself. The 3D button (picture follows the mouse) takes over while it is on. Pictures without a depth map yet show as usual until it is ready.'}
+            {noDepth
+              ?? 'Still pictures move gently in depth, the near things against the far ones. The movement never stops and carries on from one picture to the next (in slideshows and when you go to the next picture), like moving the mouse yourself. The 3D button (picture follows the mouse) takes over while it is on. Pictures without a depth map yet show as usual until it is ready.'}
           </span>
         </span>
 
@@ -302,8 +303,8 @@ export function DepthSettingsDialog({ prefs, onClose }: { prefs: ViewerSettings;
         {/* Subject effects (still pictures only): Lift-off. */}
         <span style={{ alignSelf: 'start', paddingTop: 12, fontWeight: 600 }}>Subject effects</span>
         <span className="faint" style={{ fontSize: 12, paddingTop: 12 }}>
-          {subjectOk === false ? NO_SUBJECT_PACK
-            : 'For still pictures (not GIFs or videos). The subject is found offline; both work with or without the 3D motion and the 3D mouse.'}
+          {noSubject
+            ?? 'For still pictures (not GIFs or videos). The subject is found offline; both work with or without the 3D motion and the 3D mouse.'}
         </span>
         <span />
         <span className="row" style={{ flexWrap: 'wrap', gap: 4 }}>
@@ -317,7 +318,7 @@ export function DepthSettingsDialog({ prefs, onClose }: { prefs: ViewerSettings;
                 {/* Picture layers (still pictures with an outline). */}
         <span style={{ alignSelf: 'start', paddingTop: 12, fontWeight: 600 }}>Picture layers</span>
         <span className="faint" style={{ fontSize: 12, paddingTop: 12 }}>
-          {subjectOk === false ? NO_SUBJECT_PACK : 'For still pictures, using the subject outline. Each is also in the viewer’s 3D ▾ menu.'}
+          {noSubject ?? 'For still pictures, using the subject outline. Each is also in the viewer’s 3D ▾ menu.'}
         </span>
         <span />
         <span className="row" style={{ flexWrap: 'wrap', gap: 4 }}>

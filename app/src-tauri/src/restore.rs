@@ -91,8 +91,9 @@ pub fn restore(s: &Session, name: &str) -> Result<(), String> {
         .ok_or("That backup isn't there any more.")?;
     // Decrypted in memory only, and checked before anything changes.
     let bytes = s.vault().read_db_backup(&path).map_err(|_| "That backup is damaged, so it can't be put back.".to_string())?;
-    let back = db::deserialize(&bytes).map_err(|_| "That backup is damaged, so it can't be put back.".to_string())?;
+    let back = db::load(&bytes).map_err(|_| "That backup is damaged, so it can't be put back.".to_string())?;
     drop(bytes);
+    let back = db::upgrade(back).map_err(friendly)?;
 
     // No other save may run meanwhile (or land afterwards with the old library).
     let _saves = s.hold_saves();

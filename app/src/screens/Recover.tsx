@@ -3,6 +3,7 @@ import { api } from '../api';
 import type { Nav } from '../App';
 import { Busy, ErrorBox, TopBar } from '../components/Chrome';
 import { BackIcon } from '../components/Icons';
+import { UpgradeNote, useUpgrading } from '../components/Upgrading';
 import { useHiddenFromCapture } from '../secretscreen';
 
 /** Count words the way the backend does: ignores numbering and punctuation. */
@@ -18,6 +19,7 @@ export function Recover({ nav, path }: { nav: Nav; path: string }) {
   const [text, setText] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const upgrading = useUpgrading(busy);
   const n = countWords(text);
   useHiddenFromCapture();
 
@@ -57,9 +59,10 @@ export function Recover({ nav, path }: { nav: Nav; path: string }) {
             <span className="faint mono" style={{ fontSize: 12, color: n > 24 ? 'var(--warn)' : undefined }}>{n} / 24 words</span>
           </div>
           <ErrorBox error={error} />
+          <UpgradeNote on={upgrading} />
           <div className="row" style={{ justifyContent: 'flex-end' }}>
             <button type="submit" className="btn btn-primary" disabled={busy || n !== 24}>
-              {busy ? <Busy label="Checking…" /> : 'Unlock'}
+              {busy ? <Busy label={upgrading ? 'Updating the library…' : 'Checking…'} /> : 'Unlock'}
             </button>
           </div>
         </form>

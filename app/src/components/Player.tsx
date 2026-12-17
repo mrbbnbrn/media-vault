@@ -59,6 +59,7 @@ import { aheadCount, edgesStrength } from '../layers';
 import { notePictures } from '../derived';
 import { layersAhead, startIdlePrepare } from '../prepare';
 import { inpaintChoice, inpaintPack, noFillText } from '../inpaint';
+import { packText } from '../packs';
 import { subjectPng } from '../plate';
 import { lazyPart } from '../lazypart';
 import { beginStep, endStep, stepRunning } from '../perf';
@@ -1411,7 +1412,7 @@ export function Player(props: PlayerProps) {
     if (on) {
       const info = await subjectPack(true);
       if (!info?.available) {
-        setFlash(NO_SUBJECT_PACK);
+        setFlash(packText(info?.problem, NO_SUBJECT_PACK));
         return;
       }
       setSubjectPackOk(true);
@@ -1428,7 +1429,7 @@ export function Player(props: PlayerProps) {
     if (on) {
       const info = await subjectPack(true);
       if (!info?.available) {
-        setFlash(NEED_OUTLINE);
+        setFlash(packText(info?.problem, NEED_OUTLINE));
         return;
       }
       setSubjectPackOk(true);
@@ -1436,12 +1437,12 @@ export function Player(props: PlayerProps) {
       if (needs.depth) {
         const d = await depthPack(true);
         if (d?.available) setDepthPackOk(true);
-        else text = `${text} · ${NO_DEPTH_PACK}`;
+        else text = `${text} · ${packText(d?.problem, NO_DEPTH_PACK)}`;
       }
       const fill = inpaintChoice(prefs);
       if (needs.fill && fill) {
         const fi = await inpaintPack(fill, true);
-        if (!fi?.available) text = noFillText(fill);
+        if (!fi?.available) text = packText(fi?.problem, noFillText(fill));
       }
     }
     saveViewerPrefs(patch);
@@ -1459,7 +1460,7 @@ export function Player(props: PlayerProps) {
     if (!item || item.kind !== 'image' || item.itemId == null || savingSubject) return;
     const it = item;
     const info = await subjectPack(true);
-    if (!info?.available) return setFlash(NEED_OUTLINE);
+    if (!info?.available) return setFlash(packText(info?.problem, NEED_OUTLINE));
     setSubjectPackOk(true);
     setSavingSubject(true);
     setFlash('Cutting out the subject…');
@@ -1514,7 +1515,7 @@ export function Player(props: PlayerProps) {
     if (on) {
       const info = await depthPack(true);
       if (!info?.available) {
-        setFlash(NO_DEPTH_PACK);
+        setFlash(packText(info?.problem, NO_DEPTH_PACK));
         return;
       }
       setDepthPackOk(true);
@@ -1527,7 +1528,7 @@ export function Player(props: PlayerProps) {
     if (on) {
       const info = await depthPack(true);
       if (!info?.available) {
-        setFlash(NO_DEPTH_PACK);
+        setFlash(packText(info?.problem, NO_DEPTH_PACK));
         return;
       }
       setDepthPackOk(true);

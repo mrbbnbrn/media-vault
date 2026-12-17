@@ -490,9 +490,17 @@ fn written_ms(path: &Path) -> Option<u64> {
     Some(t.duration_since(UNIX_EPOCH).ok()?.as_millis() as u64)
 }
 
-/// When a backup was made, from its name (meta-<ms>.db.enc).
+/// In the name of the copy made right before an older library was upgraded.
+const BEFORE_UPGRADE: &str = "-before-upgrade";
+
+/// When a backup was made, from its name (`meta-<ms>.db.enc` or `meta-<ms>-before-upgrade.db.enc`).
 pub fn backup_ms(path: &Path) -> Option<u64> {
-    path.file_name()?.to_str()?.strip_prefix("meta-")?.strip_suffix(".db.enc")?.parse().ok()
+    let name = path.file_name()?.to_str()?.strip_prefix("meta-")?.strip_suffix(".db.enc")?;
+    name.strip_suffix(BEFORE_UPGRADE).unwrap_or(name).parse().ok()
+}
+
+fn is_before_upgrade(path: &Path) -> bool {
+    path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".db.enc") && n.contains(BEFORE_UPGRADE))
 }
 
 /// The file is fine as far as we know, another program just has it open (or
@@ -937,6 +945,29 @@ impl Vault {
             Ok(written)
         })?;
         Ok((id, written))
+    }
+
+    /// Store other bytes for an object the app made itself (a thumbnail or
+    /// other derived data), under the id it has: the same thing in a smaller
+    /// form. What was there before stays in its pack until space is reclaimed,
+    /// and that only ever happens after the library saying where the new bytes
+    /// are was saved. So until then, and after a crash, the old bytes are
+    /// found; either copy is right, also for an older library that is put back.
+    pub fn replace_object(&self, kind: ObjectKind, id: &ObjectId, bytes: &[u8]) -> Result<()> {
+        self.require_write()?;
+        if kind != ObjectKind::Thumbnail || !self.packs.contains(id) {
+            return Err(Error::Invalid("only data the app made itself, in a pack, can be stored again".into()));
+        }
+        let plain = self.writes_plain();
+        self.packs.append_again(kind, *id, |w| {
+            let mut ow = ObjectWriter::new(w, *id, kind, DEFAULT_CHUNK_LOG2)?;
+            ow.set_plain(plain);
+            ow.skip_hash();
+            ow.write_all(bytes)?;
+            ow.finish(&self.master)?;
+            Ok(())
+        })?;
+        Ok(())
     }
 
     /// An id for a new object, remembered as stored in this session.
@@ -1747,7 +1778,7 @@ impl Vault {
         }
         self.db_damaged.store(false, Ordering::SeqCst);
         let backup = match min_gap {
-            Some(gap) => self.back_up_db(gap),
+            Some(gap) => self.back_up_db(gap, ""),
             None => BackupMade::NotDue,
         };
         self.write_db_file(sqlite_bytes)?;
@@ -1755,8 +1786,8 @@ impl Vault {
     }
 
     /// Copy the library file as it is on disk to meta-backups/, when the
-    /// newest copy is older than `min_gap`.
-    fn back_up_db(&self, min_gap: Duration) -> BackupMade {
+    /// newest copy is older than `min_gap`. `what` goes into its name.
+    fn back_up_db(&self, min_gap: Duration, what: &str) -> BackupMade {
         let current = self.root.join(DB_FILE);
         let made = (|| -> Result<bool> {
             if !current.is_file() {
@@ -1774,7 +1805,7 @@ impl Vault {
                 return Ok(false);
             }
             // Never an existing name (two saves within a millisecond).
-            let name = backups.join(format!("meta-{:015}.db.enc", now.max(newest.map_or(0, |n| n + 1))));
+            let name = backups.join(format!("meta-{:015}{what}.db.enc", now.max(newest.map_or(0, |n| n + 1))));
             // The library file is never changed in place (a save writes a new
             // one and renames it), so a second name for it is a copy that takes
             // no time. Where the drive can't do that (exFAT), it is copied,
@@ -1810,12 +1841,13 @@ impl Vault {
     /// Right after the library passed its check, before anything is saved
     /// (and so before an upgrade of an older library reaches the disk): keep
     /// the file as it is as a backup, known to be good. Not again within ten
-    /// minutes, unless `always`.
-    pub fn back_up_checked(&self, always: bool) -> BackupMade {
+    /// minutes, unless it is about to be upgraded: that copy is always made,
+    /// and stays for some weeks whatever comes after it.
+    pub fn back_up_checked(&self, upgrading: bool) -> BackupMade {
         if self.require_write().is_err() || self.fell_back() {
             return BackupMade::NotDue;
         }
-        self.back_up_db(if always { Duration::ZERO } else { Duration::from_secs(600) })
+        if upgrading { self.back_up_db(Duration::ZERO, BEFORE_UPGRADE) } else { self.back_up_db(Duration::from_secs(600), "") }
     }
 
     /// How many backups stay from now on (fewer when the drive is short of space).
@@ -1827,8 +1859,13 @@ impl Vault {
         let keep = *self.keep.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(list) = self.db_backups() else { return };
         let made: Vec<u64> = list.iter().map(|p| backup_ms(p).unwrap_or(0)).collect();
-        for i in backups_to_drop(&made, now_millis() as u64, keep) {
-            let _ = fs::remove_file(&list[i]);
+        let now = now_millis() as u64;
+        // The library as it was before the last upgrade: for as long as the weekly copies stay.
+        let before = list.iter().rposition(|p| is_before_upgrade(p)).filter(|i| now.saturating_sub(made[*i]) < keep.weeks * 7 * DAY_MS);
+        for i in backups_to_drop(&made, now, keep) {
+            if Some(i) != before {
+                let _ = fs::remove_file(&list[i]);
+            }
         }
     }
 

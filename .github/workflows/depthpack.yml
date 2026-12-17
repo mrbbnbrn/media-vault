@@ -9,8 +9,8 @@ name: depth pack
 #   depth_anything_v2_vits.onnx    Depth Anything V2 Small (Apache-2.0; only the Small model is,
 #                                  Base/Large/Giant are CC-BY-NC-4.0), exported to ONNX (518 × 518)
 #                                  by the Depth-Anything-ONNX project (Apache-2.0), release v2.0.0, checked
-#   onnxruntime.dll, DirectML.dll  official NuGet packages, checked against nuget.org
-#                                  (the same versions as the upscaler and faces packs, so any one can serve all)
+#   onnxruntime.dll, DirectML.dll  only with "runtime" ticked: normally they come once for all
+#                                  packs in MediaVault-runtime-windows.zip (runtimepack.yml)
 #   LICENSES.txt, README.txt, SHA256SUMS.txt, VERSION.txt
 on:
   workflow_dispatch:
@@ -18,6 +18,10 @@ on:
       tag:
         description: Release tag (default depth-<today>)
         required: false
+      runtime:
+        description: Put ONNX Runtime + DirectML in the zip too (normally off, they come once for all models in MediaVault-runtime-windows.zip, see runtimepack.yml)
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -49,6 +53,7 @@ jobs:
           ls -la pack
 
       - name: ONNX Runtime with DirectML (official NuGet packages, checked against nuget.org)
+        if: inputs.runtime
         run: |
           set -euo pipefail
           mkdir -p nuget && cd nuget
@@ -76,7 +81,7 @@ jobs:
           set -euo pipefail
           O=nuget/microsoft.ml.onnxruntime.directml
           D=nuget/microsoft.ai.directml
-          lic() { find "$1" -maxdepth 1 -iname "$2" | head -1; }
+          lic() { [ ! -d "$1" ] || find "$1" -maxdepth 1 -iname "$2" | head -1; }
           {
             echo "MEDIA VAULT — 3D PHOTOS (DEPTH) PACK: LICENCES"
             echo "=============================================="
@@ -87,10 +92,12 @@ jobs:
             echo "    Exported to ONNX by the Depth-Anything-ONNX project (https://github.com/fabio-sim/Depth-Anything-ONNX,"
             echo "    Apache-2.0), unchanged from $DEPTH_URL"
             echo "    (SHA-256 $DEPTH_SHA256)."
-            echo "onnxruntime.dll          ONNX Runtime $ORT_DML_VERSION with DirectML (Microsoft, MIT licence),"
-            echo "    from the NuGet package Microsoft.ML.OnnxRuntime.DirectML $ORT_DML_VERSION."
-            echo "DirectML.dll             DirectML $DIRECTML_VERSION (Microsoft), from the NuGet package"
-            echo "    Microsoft.AI.DirectML $DIRECTML_VERSION; redistributed under its licence below."
+            if [ -f pack/onnxruntime.dll ]; then
+              echo "onnxruntime.dll          ONNX Runtime $ORT_DML_VERSION with DirectML (Microsoft, MIT licence),"
+              echo "    from the NuGet package Microsoft.ML.OnnxRuntime.DirectML $ORT_DML_VERSION."
+              echo "DirectML.dll             DirectML $DIRECTML_VERSION (Microsoft), from the NuGet package"
+              echo "    Microsoft.AI.DirectML $DIRECTML_VERSION; redistributed under its licence below."
+            fi
             echo
             for f in w/depth-anything-v2-LICENSE.txt w/depth-anything-onnx-LICENSE.txt "$(lic $O 'LICENSE*')" "$(lic $O 'ThirdPartyNotices*')" "$(lic $D 'LICENSE*')" "$(lic $D 'ThirdPartyNotices*')"; do
               [ -n "$f" ] && [ -f "$f" ] || continue
@@ -107,12 +114,14 @@ jobs:
             "Depth Anything V2 Small works out how far away each part of a picture is." \
             "Everything runs offline, on the graphics card (DirectML) when it can, otherwise on the processor." \
             "Nothing decrypted is ever written to disk." > pack/README.txt
+          [ -f pack/onnxruntime.dll ] || printf '%s\r\n' "" \
+            "It also needs MediaVault-runtime-windows.zip, the part all models share (once; unzip it the same way)." >> pack/README.txt
           tag="${{ github.event.inputs.tag }}"
           [ -n "$tag" ] || tag="depth-$(date -u +%Y-%m-%d)"
           echo "TAG=$tag" >> "$GITHUB_ENV"
           printf '%s\n' "$tag" "onnxruntime-directml $ORT_DML_VERSION" "directml $DIRECTML_VERSION" \
             "depth anything v2 small (Depth-Anything-ONNX v2.0.0, 518x518)" > pack/VERSION.txt
-          (cd pack && sha256sum *.onnx *.dll > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          (cd pack && sha256sum $(ls *.onnx *.dll 2>/dev/null) > SHA256SUMS.txt && cat SHA256SUMS.txt)
 
       - name: Zip and publish
         env:
@@ -124,6 +133,7 @@ jobs:
           (cd z && zip -qr -6 ../MediaVault-depth-windows.zip MediaVault)
           ls -la MediaVault-depth-windows.zip
           notes="3D photos for slideshows (Depth Anything V2 Small, Apache-2.0; ONNX Runtime $ORT_DML_VERSION with DirectML). Unzip into the same place as the app; it adds MediaVault\\tools\\depth. Then tick Timing ▾ → 3D photos in the viewer."
+          [ -f pack/onnxruntime.dll ] || notes="$notes Also needed, once for all models: MediaVault-runtime-windows.zip (the newest runtime-... release)."
           if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" MediaVault-depth-windows.zip --clobber -R "$GITHUB_REPOSITORY"
           else

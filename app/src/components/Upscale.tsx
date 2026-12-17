@@ -19,6 +19,7 @@ import {
 } from '../api';
 import type { PlayItem } from '../media';
 import { savedNextTo } from '../vieweractions';
+import { packText } from '../packs';
 import { factorText, fivePoints, MODELS, modelLabel, NO_PACK, savedModel, saveModel, upscaleFactor } from '../upscale';
 import { mockUpscaled } from '../upscalecompare';
 import { CloseIcon, SparkleIcon } from './Icons';
@@ -157,7 +158,7 @@ export function useUpscale(o: {
     const hit = cache.current.get(`${it.key}@${it.src}:${m}`);
     if (hit) return setPhase({ kind: 'done', model: m, result: hit, shown: false });
     const pack = info ?? (await (infoOnce ?? Promise.resolve(null)));
-    if (!pack?.available) return setPhase({ kind: 'note', text: pack?.problem && pack.problem !== "The upscaler pack isn't installed." ? `${pack.problem} ${NO_PACK}` : NO_PACK });
+    if (!pack?.available) return setPhase({ kind: 'note', text: packText(pack?.problem, NO_PACK) });
     oRef.current.onStart?.();
     setPhase({ kind: 'busy', model: m, stage: 'reading', fraction: 0 });
     try {
@@ -295,7 +296,7 @@ export function useUpscale(o: {
   const button = (
     <div className="upscale-ctl" role="group" aria-label="AI upscaler">
       <button type="button" className={`pbtn lg wide${done || busy ? ' on' : ''}${missing ? ' dim' : ''}`} aria-pressed={!!(done || busy)}
-        title={missing ? NO_PACK : done ? 'Back to the normal picture (U)' : busy ? 'Stop upscaling (U)' : 'Upscale ×4 with AI, offline (U)'}
+        title={missing ? packText(info?.problem, NO_PACK) : done ? 'Back to the normal picture (U)' : busy ? 'Stop upscaling (U)' : 'Upscale ×4 with AI, offline (U)'}
         onClick={toggle}>
         <SparkleIcon size={16} /> {busy ? 'Upscaling…' : 'Upscale'}
       </button>
@@ -393,7 +394,7 @@ export function UpscalerSection() {
           GFPGAN is for personal use only (its licence doesn't allow commercial use).
         </div>
       ) : (
-        <div className="notice">{info.problem && info.problem !== "The upscaler pack isn't installed." ? `${info.problem} ` : ''}{NO_PACK}</div>
+        <div className="notice">{packText(info.problem, NO_PACK)}</div>
       ))}
     </section>
   );

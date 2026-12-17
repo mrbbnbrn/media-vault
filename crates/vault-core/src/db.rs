@@ -9,9 +9,10 @@ use zeroize::Zeroizing;
 
 use crate::error::{Error, Result};
 use crate::pack::{IndexChange, Location};
+use crate::prints::{self, SavedGraph};
 use crate::stream::{ObjectId, ObjectKind};
 
-pub const SCHEMA_VERSION: i64 = 22;
+pub const SCHEMA_VERSION: i64 = 23;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE folders (
@@ -134,21 +135,56 @@ pub fn serialize(conn: &Connection) -> Result<Zeroizing<Vec<u8>>> {
     Ok(Zeroizing::new(data.to_vec()))
 }
 
-/// Load bytes from `Vault::load_db` into an in-memory database.
+/// Load bytes from `Vault::load_db` into an in-memory database, upgraded to
+/// the current schema.
 pub fn deserialize(bytes: &[u8]) -> Result<Connection> {
-    let mut conn = Connection::open_in_memory()?;
-    conn.deserialize_read_exact(MAIN_DB, bytes, bytes.len(), false)?;
-    configure(&conn)?;
+    upgrade(load(bytes)?)
+}
+
+/// The library as it was saved: checked (sound inside, and not made by a
+/// newer version), but not upgraded yet (see [`upgrade`]).
+pub fn load(bytes: &[u8]) -> Result<Connection> {
+    let conn = open_bytes(bytes)?;
     let check: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
     if check != "ok" {
         return Err(Error::Corrupt(format!("database check failed: {check}")));
     }
-    let v: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    let v = version(&conn)?;
     if v > SCHEMA_VERSION {
         return Err(Error::UnsupportedVersion(v as u32));
     }
-    migrate(&conn)?;
     Ok(conn)
+}
+
+fn open_bytes(bytes: &[u8]) -> Result<Connection> {
+    let mut conn = Connection::open_in_memory()?;
+    conn.deserialize_read_exact(MAIN_DB, bytes, bytes.len(), false)?;
+    configure(&conn)?;
+    Ok(conn)
+}
+
+fn version(conn: &Connection) -> Result<i64> {
+    Ok(conn.pragma_query_value(None, "user_version", |r| r.get(0))?)
+}
+
+/// Bring a library from [`load`] up to the current schema. All of it happens
+/// in memory: the library file only changes when the upgraded one is saved,
+/// whole, in its place. An error leaves nothing but the file as it was.
+pub fn upgrade(conn: Connection) -> Result<Connection> {
+    let from = version(&conn)?;
+    migrate(&conn)?;
+    // What v23 packed left its pages mostly empty: every save would go on writing those.
+    if from < 23 { compacted(conn) } else { Ok(conn) }
+}
+
+/// The library without its empty space, in new memory of just its size (what
+/// a library took once it keeps, however much is deleted from it).
+pub fn compacted(conn: Connection) -> Result<Connection> {
+    if conn.execute_batch("VACUUM").is_err() {
+        return Ok(conn); // (too little memory: it stays as big as it is)
+    }
+    let bytes = conn.serialize(MAIN_DB)?;
+    open_bytes(&bytes)
 }
 
 /// Run one upgrade step as a whole: all of it, or (on any error) none of it.
@@ -680,6 +716,27 @@ fn migrate(conn: &Connection) -> Result<()> {
         }
     }
     // ---- any kind of file (end) ----
+    // ---- a smaller library (begin) ----
+    if v < 23 {
+        // v23: face fingerprints at a quarter of the size and the saved
+        // look-alike graph too (prints.rs), and nothing left of smart search.
+        // Rows are changed a few thousand at a time (SQLite keeps what a step
+        // changes until it ends: in one go that would be the whole library a
+        // second time). Both forms can be read, so even a library that is
+        // upgraded half way is whole, and this step safe to run again.
+        pack_faces(conn)?;
+        in_tx(conn, || {
+            // Smart search was removed long ago. What it had worked out was only
+            // kept for older versions of the app, and those can't open a library
+            // of v23 anyway. The table and the column stay, empty.
+            if has_table(conn, "clip")? {
+                conn.execute_batch("DELETE FROM clip; UPDATE media SET clip_state = 0 WHERE clip_state <> 0;")?;
+            }
+            conn.execute_batch("DROP INDEX IF EXISTS media_need_smart; PRAGMA user_version = 23;")?;
+            Ok(())
+        })?;
+    }
+    // ---- a smaller library (end) ----
     // ---- speed indexes (begin) ----
     // Indexes for the background work queues (looked at every few seconds)
     // and for folder pages. Not a new format: they are made at every opening
@@ -691,7 +748,7 @@ fn migrate(conn: &Connection) -> Result<()> {
         conn.execute_batch("CREATE INDEX IF NOT EXISTS face_rejects_folder ON face_rejects(folder_id);")?;
     }
     if has_table(conn, "faces")? {
-        // The named faces without their fingerprints (2 KB each): what the
+        // The named faces without their fingerprints (half a KB each): what the
         // person folders' covers depend on is added up from this alone.
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS faces_named ON faces(person_id, auto, hidden, media_id) WHERE person_id IS NOT NULL;",
@@ -715,7 +772,6 @@ CREATE INDEX IF NOT EXISTS media_need_sketch ON media(thumb_object_id) WHERE ske
 CREATE INDEX IF NOT EXISTS media_need_taken ON media(id) WHERE taken_at IS NULL;
 CREATE INDEX IF NOT EXISTS media_faces_queued ON media(id) WHERE faces_state = 2;
 CREATE INDEX IF NOT EXISTS media_need_print ON media(id) WHERE phash_state = 0;
-CREATE INDEX IF NOT EXISTS media_need_smart ON media(id) WHERE clip_state = 0;
 CREATE INDEX IF NOT EXISTS media_need_previews ON media(id)
     WHERE kind = 'video' AND (preview_object_id IS NULL OR tiny_object_id IS NULL);
 CREATE INDEX IF NOT EXISTS media_folder_items ON media(folder_id, imported_at, id);
@@ -756,6 +812,62 @@ fn derived_takes_tracks(conn: &Connection) -> Result<bool> {
         |r| r.get(0),
     )?;
     Ok(n > 0)
+}
+
+/// v23: every face's fingerprint and the saved graphs in their smaller form.
+fn pack_faces(conn: &Connection) -> Result<()> {
+    if !has_table(conn, "faces")? {
+        return Ok(());
+    }
+    // A graph names each face with a checksum of its fingerprint: before and after.
+    let graphs: Vec<(i64, Vec<u8>)> = if has_table(conn, "face_graph")? {
+        conn.prepare("SELECT model, data FROM face_graph")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
+    } else {
+        Vec::new()
+    };
+    let mut checks: HashMap<i64, (u64, u64)> = HashMap::new();
+    let mut last = i64::MIN;
+    loop {
+        let some: Vec<(i64, Vec<u8>)> = conn
+            .prepare_cached("SELECT id, descriptor FROM faces WHERE id > ?1 ORDER BY id LIMIT 2000")?
+            .query_map([last], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let Some((end, _)) = some.last() else { break };
+        last = *end;
+        in_tx(conn, || {
+            let mut st = conn.prepare_cached("UPDATE faces SET descriptor = ?2 WHERE id = ?1")?;
+            for (id, was) in &some {
+                let small = prints::smaller(was);
+                if !graphs.is_empty() {
+                    let now = small.as_ref().unwrap_or(was);
+                    checks.insert(*id, (prints::check(&prints::unpack(was)), prints::check(&prints::unpack(now))));
+                }
+                if let Some(b) = small {
+                    st.execute(rusqlite::params![id, b])?;
+                }
+            }
+            Ok(())
+        })?;
+    }
+    for (model, data) in graphs {
+        let graph = SavedGraph::from_bytes(&data).map(|mut g| {
+            for f in &mut g.faces {
+                // (One whose fingerprint wasn't the one the graph was made with stays unknown to it.)
+                if let Some((was, now)) = checks.get(&f.id)
+                    && *was == f.check
+                {
+                    f.check = *now;
+                }
+            }
+            g.to_bytes()
+        });
+        match graph {
+            Some(b) => conn.execute("UPDATE face_graph SET data = ?2 WHERE model = ?1", rusqlite::params![model, b])?,
+            // Not readable: the app makes it again.
+            None => conn.execute("DELETE FROM face_graph WHERE model = ?1", [model])?,
+        };
+    }
+    Ok(())
 }
 
 /// Every kind an item can be (the media table's CHECK from v22 on).
@@ -1250,7 +1362,7 @@ mod tests {
     }
 
     #[test]
-    fn v13_upgrade_counts_and_halves_vectors() {
+    fn v13_upgrade_counts_folders_and_what_smart_search_left_goes_with_v23() {
         let c = create_empty().unwrap();
         c.execute("INSERT INTO folders(id, name, created_at) VALUES (1, 'A', 0)", []).unwrap();
         for (i, deleted) in [(1, None), (2, Some(5)), (3, None)] {
@@ -1260,28 +1372,24 @@ mod tests {
             )
             .unwrap();
         }
-        let v: Vec<f32> = (0..1024).map(|i| ((i as f32) * 0.37).sin() * 0.06).collect();
-        let blob: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
         // Back to how a v12 library looked, then upgrade again.
         c.execute_batch(
             "DROP TRIGGER folder_stats_add; DROP TRIGGER folder_stats_remove; DROP TRIGGER folder_stats_change; DROP TRIGGER folder_stats_gone; \
              DROP TABLE folder_stats; DROP TABLE face_graph; ALTER TABLE clip DROP COLUMN f16; PRAGMA user_version = 12;",
         )
         .unwrap();
-        c.execute("INSERT INTO clip(media_id, vec) VALUES (1, ?)", [&blob]).unwrap();
+        c.execute_batch("INSERT INTO clip(media_id, vec) VALUES (1, zeroblob(2048)); UPDATE media SET clip_state = 1 WHERE id = 1;").unwrap();
         migrate(&c).unwrap();
         assert_eq!(stats(&c), vec![(1, 2, 20)]);
-        let (back, f16): (Vec<u8>, i64) = c.query_row("SELECT vec, f16 FROM clip", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
-        assert_eq!((back.len(), f16), (2048, 1));
-        let got = crate::half::f16_blob_to_f32(&back);
-        assert!(got.iter().zip(&v).all(|(a, b)| (a - b).abs() < 1e-4));
+        assert!(has_column(&c, "clip", "f16").unwrap());
+        let left: i64 = c.query_row("SELECT (SELECT COUNT(*) FROM clip) + (SELECT COUNT(*) FROM media WHERE clip_state <> 0)", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0);
         let ver: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert!(ver >= 13);
+        assert_eq!(ver, SCHEMA_VERSION);
         // Running it again changes nothing.
         c.execute_batch("PRAGMA user_version = 12;").unwrap();
         migrate(&c).unwrap();
         assert_eq!(stats(&c), vec![(1, 2, 20)]);
-        assert_eq!(c.query_row("SELECT vec FROM clip", [], |r| r.get::<_, Vec<u8>>(0)).unwrap(), back);
     }
 
     #[test]

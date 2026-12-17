@@ -47,7 +47,7 @@ pub fn pack_dir() -> Option<PathBuf> {
     Some(std::env::current_exe().ok()?.parent()?.join("tools").join("faces"))
 }
 
-/// Where ONNX Runtime comes from: the shared one, the faces pack itself, else the upscaler pack.
+/// Where ONNX Runtime comes from: the shared one, the faces pack itself, the upscaler pack, else any other pack.
 fn runtime_dir(pack: &Path) -> Option<PathBuf> {
     upscale::runtime_for(pack, upscale::pack_dir().iter())
 }
@@ -85,7 +85,7 @@ pub fn info() -> EngineInfo {
         return missing("The face recognition pack is incomplete (a model is missing).");
     }
     let Some(rt) = runtime_dir(&dir) else {
-        return missing(&format!("The face recognition pack is incomplete ({}).", upscale::NO_RUNTIME));
+        return missing(upscale::NO_RUNTIME);
     };
     if let Some(e) = BROKEN.now().remove(CARD_KEY) {
         return missing(&e);
@@ -129,7 +129,7 @@ static BROKEN: onnxmodel::Broken = onnxmodel::Broken::new();
 static CARD_PROBLEM: Mutex<Option<String>> = Mutex::new(None);
 
 fn load(dir: &Path, gpu: bool) -> Result<Loaded, String> {
-    let rt = runtime_dir(dir).ok_or_else(|| format!("The face recognition pack is incomplete ({}).", upscale::NO_RUNTIME))?;
+    let rt = runtime_dir(dir).ok_or(upscale::NO_RUNTIME)?;
     let env = upscale::start_runtime(&rt).map_err(|e| friendly(&e))?;
     let open = |file: &str| upscale::open_session(env, &dir.join(file), gpu, upscale::Pool::Keep).map_err(|e| friendly(&e));
     Ok(Loaded { det: open(DET_FILE)?, rec: open(REC_FILE)?, gpu })

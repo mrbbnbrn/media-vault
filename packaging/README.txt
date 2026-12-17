@@ -64,11 +64,15 @@ What's in the full package
               recognises the people in your pictures, offline, on the graphics
               card when it can (personal use only, see LICENSES.txt there).
               Without it the People page just explains where to get it.
+  tools\runtime\
+              The part all AI models share (a separate download,
+              MediaVault-runtime-windows.zip, needed once): ONNX Runtime and
+              DirectML. Older model downloads brought their own copy in each
+              folder; those keep working.
   tools\depth\
               3D photos (a separate download, MediaVault-depth-windows.zip):
               still pictures in slideshows move gently in depth (Timing >
-              3D photos). Depth Anything V2 Small, Apache-2.0, offline. Uses
-              its own ONNX Runtime, or the upscaler's or faces pack's.
+              3D photos). Depth Anything V2 Small, Apache-2.0, offline.
               Without it pictures show as usual.
 
 Requirements

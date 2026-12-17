@@ -3,7 +3,7 @@ name: inpaint models
 # Builds the optional "background fill" (inpainting) models as their own
 # downloads, MediaVault-inpaint-<id>-windows.zip, each unzipping to
 # MediaVault\tools\inpaint-<id>\ with model.onnx, inpaint.json (what the app
-# reads), ONNX Runtime + DirectML, and the licences:
+# reads) and the licences:
 #   migan = "MI-GAN" (MI-GAN 512 Places2, Picsart AI Research, MIT: code and weights),
 #   lama  = "LaMa"   (big-lama, Samsung AI Center Moscow, Apache-2.0).
 #
@@ -34,6 +34,10 @@ on:
       tag:
         description: Release tag (default inpaint-models-<today>)
         required: false
+      runtime:
+        description: Put ONNX Runtime + DirectML in the zip too (normally off, they come once for all models in MediaVault-runtime-windows.zip, see runtimepack.yml)
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -119,6 +123,7 @@ jobs:
           retention-days: 14
 
       - name: ONNX Runtime with DirectML (official NuGet packages, checked against nuget.org)
+        if: inputs.runtime
         run: |
           set -euo pipefail
           mkdir -p nuget && cd nuget
@@ -155,7 +160,7 @@ jobs:
           read -r HF HF_REV WORST < <(python -c "import json;d=json.load(open('pack/export.json'));print(d['repo'],d['revision'],round(d['worstPsnr'],1))")
           O=nuget/microsoft.ml.onnxruntime.directml
           D=nuget/microsoft.ai.directml
-          lic() { find "$1" -maxdepth 1 -iname "$2" | head -1; }
+          lic() { [ ! -d "$1" ] || find "$1" -maxdepth 1 -iname "$2" | head -1; }
           {
             echo "MEDIA VAULT — BACKGROUND FILL MODEL \"$NAME\": LICENCES"
             echo "====================================================="
@@ -175,8 +180,10 @@ jobs:
               echo "    model (worst PSNR $WORST dB; details in CONVERSION.json). Changes from the original: the FFT"
               echo "    rewrite and the export to ONNX."
             fi
-            echo "onnxruntime.dll   ONNX Runtime $ORT_DML_VERSION with DirectML (Microsoft, MIT licence)."
-            echo "DirectML.dll      DirectML $DIRECTML_VERSION (Microsoft); redistributed under its licence below."
+            if [ -f pack/onnxruntime.dll ]; then
+              echo "onnxruntime.dll   ONNX Runtime $ORT_DML_VERSION with DirectML (Microsoft, MIT licence)."
+              echo "DirectML.dll      DirectML $DIRECTML_VERSION (Microsoft); redistributed under its licence below."
+            fi
             echo
             files=()
             if [ "$ID" = migan ]; then files+=(MI-GAN/LICENSE MI-GAN/LICENSE-WEIGHTS); else files+=(lama/LICENSE); fi
@@ -197,13 +204,15 @@ jobs:
             "" \
             "Everything runs offline, on the graphics card (DirectML) when it can, otherwise on the processor." \
             "Nothing decrypted is ever written to disk." > pack/README.txt
+          [ -f pack/onnxruntime.dll ] || printf '%s\r\n' "" \
+            "It also needs MediaVault-runtime-windows.zip, the part all models share (once; unzip it the same way)." >> pack/README.txt
           tag="${{ github.event.inputs.tag }}"
           [ -n "$tag" ] || tag="inpaint-models-$(date -u +%Y-%m-%d)"
           echo "TAG=$tag" >> "$GITHUB_ENV"
           src="$MIGAN_REPO@$MIGAN_COMMIT"; [ "$ID" = lama ] && src="$LAMA_REPO@$LAMA_COMMIT"
           printf '%s\n' "$tag" "$TITLE ($HF@$HF_REV, code $src)" "onnxruntime-directml $ORT_DML_VERSION" "directml $DIRECTML_VERSION" > pack/VERSION.txt
           cp pack/export.json pack/CONVERSION.json && rm pack/export.json
-          (cd pack && sha256sum model.onnx *.dll inpaint.json > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          (cd pack && sha256sum $(ls model.onnx *.dll inpaint.json 2>/dev/null) > SHA256SUMS.txt && cat SHA256SUMS.txt)
 
       - name: Zip and publish
         env:
@@ -216,6 +225,7 @@ jobs:
           (cd z && zip -qr -6 "../$zip_name" MediaVault)
           ls -la "$zip_name"
           notes="Optional background fill models for 3D photos (MI-GAN: MIT, small and fast; LaMa: Apache-2.0, better on large areas). Unzip next to the app, then choose it in View ▾ → 3D photo settings → Background fill. MI-GAN = inpaint-migan; LaMa = inpaint-lama."
+          [ -f pack/onnxruntime.dll ] || notes="$notes Also needed, once for all models: MediaVault-runtime-windows.zip (the newest runtime-... release)."
           if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" "$zip_name" --clobber -R "$GITHUB_REPOSITORY"
           else

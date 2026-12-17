@@ -62,6 +62,7 @@ mod growth;
 mod import;
 mod integrity;
 mod library;
+mod mappack;
 mod mp4box; // exact changes to MP4 files: a rotation in place, the index of one written to a pipe
 mod foldertrash; // deleting folders but keeping their favourites and free copies
 mod meta;
@@ -202,7 +203,7 @@ fn install_session(inner: &Shared, s: Session) -> SessionInfo {
 
 /// Work that runs while a vault is open: empty old trash, find dates taken.
 fn start_background(inner: Shared, s: Arc<Session>) {
-    let s2 = s.clone();
+    let (s2, inner2) = (s.clone(), inner.clone());
     std::thread::spawn(move || {
         // Does the library fit the pack files? (An older one, or a crash:
         // what it doesn't know is kept and told.) Before anything is deleted.
@@ -211,7 +212,7 @@ fn start_background(inner: Shared, s: Arc<Session>) {
             return;
         }
         match cmd_library::purge_old_trash(&s2) {
-            Ok(true) => cmd_library::reclaim_soon(inner.clone(), s2.clone()),
+            Ok(true) => cmd_library::reclaim_soon(inner2.clone(), s2.clone()),
             Ok(false) => {}
             Err(x) => diaglog::note(&format!("the 30-day trash clean-up stopped: {x}")),
         }
@@ -234,13 +235,13 @@ fn start_background(inner: Shared, s: Arc<Session>) {
         // Space left in the packs by anything (deleted items, replaced thumbnails,
         // previews and 3D data, an interrupted reclaim): reclaimed after each
         // unlock when worth it (cheap when not; logged in diagnostics.log).
-        storage::reclaim_soon(inner.clone(), s2.clone(), storage::AFTER_UNLOCK);
+        storage::reclaim_soon(inner2.clone(), s2.clone(), storage::AFTER_UNLOCK);
         // The kept folder counts are checked once per unlock (put right if ever wrong).
         if let Ok(false) = vault_core::db::check_folder_stats(&s2.db()) {
             s2.mark_dirty();
         }
         // Viewable copies the last lock cut short.
-        viewable::resume(&inner, &s2);
+        viewable::resume(&inner2, &s2);
     });
     // The grid comes first: the heavy part (the face look-alike graphs) is
     // read just after, in the background, a batch at a time so the library
@@ -254,6 +255,7 @@ fn start_background(inner: Shared, s: Arc<Session>) {
     });
     sketch::backfill(s.clone());
     thumbpages::start(s.clone());
+    mappack::start(inner, s.clone());
     meta::backfill(s);
 }
 
