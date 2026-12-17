@@ -90,7 +90,7 @@ import { arrivedIds, setArrivedHost, showAction } from '../arrived';
 import { openLibraryView } from '../folderlink';
 import { dropFolderTag } from '../tagactions';
 import { inFolderName, inPlace, noSpaceCopies, NO_FOLDER, toFolder } from '../words';
-import { howOften } from '../howoften';
+import { comesUp, howOften } from '../howoften';
 import { clearRedo, clearUndo, isRedoKey, plural, pushUndo, redoLast, redoText, undoLast, useRedoTop, useUndoTop, type Did } from '../undo';
 import { lazyPart } from '../lazypart';
 import { FaceToolsHost, faceToolOpen, openFaceTool } from '../components/facecrops/launch';
@@ -1265,7 +1265,7 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
       void reload({ quiet: true });
       throw e;
     });
-    did(`${plural(ids.length, 'item comes', 'items come')} up ${howOften(w)}`, async () => {
+    did(`${plural(ids.length, 'item')} ${comesUp(w, ids.length !== 1)}`, async () => {
       for (const [old, g] of before) await api.setWeight(g, old);
     }, () => api.setWeight(ids, w));
     await reload({ quiet: true, next: true, around: !view.filter });

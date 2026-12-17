@@ -5,7 +5,7 @@
 // Click or ← / → = pick, ↓ = skip, Ctrl+Z = undo, Esc = close with a summary.
 
 import { errText } from '../text';
-import { howOften } from '../howoften';
+import { ComesUp, howOften } from '../howoften';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, mediaUrl, thumbUrl, type DuelState, type Item } from '../api';
 import { pairKey, pickPair } from '../viewerlogic';
@@ -161,7 +161,7 @@ export function Duel({ items, onClose }: { items: Item[]; onClose: () => void })
         </span>
         <span className="duel-info">
           <span className="ellipsis">{it.name}</span>
-          <span className="faint">Comes up {howOften(r?.weight ?? it.weight)} · {r?.duels ?? 0} {r?.duels === 1 ? 'duel' : 'duels'}</span>
+          <span className="faint">{ComesUp(r?.weight ?? it.weight)} · {r?.duels ?? 0} {r?.duels === 1 ? 'duel' : 'duels'}</span>
         </span>
       </button>
     );

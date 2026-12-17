@@ -86,7 +86,7 @@ import { DepthSettingsDialog } from './DepthSettings';
 import { SETTINGS_3D, WORDS_3D as W, type Words } from '../threedwords';
 import { InfoPanel, infoPanelWasOpen, rememberInfoPanel } from './InfoPanel';
 import { TagWindow } from './TagWindow';
-import { HOW_OFTEN, howOften } from '../howoften';
+import { ComesUp, HOW_OFTEN, howOften } from '../howoften';
 import { useUpscale } from './Upscale';
 import { BookmarksPanel, GifMakerDialog, Mp4CutDialog, PositionBar, preciseTime, ScalingMenu } from './VideoTools';
 import { ImageEditor } from './ImageEditor';
@@ -2499,7 +2499,7 @@ export function Player(props: PlayerProps) {
           </div>
           <div className="row">
             {item?.itemId != null && props.onWeight && (
-              <Dropdown className="btn btn-sm glass" label={<>Comes up {howOften(weight)}</>} title="How often it comes up when the sort is “Random, some more often”"
+              <Dropdown className="btn btn-sm glass" label={ComesUp(weight)} title="How often it comes up when the sort is “Random, some more often”"
                 items={HOW_OFTEN.map((w) => ({ label: howOften(w), checked: w === weight, onSelect: () => changeWeight(w) }))} />
             )}
             {item?.itemId != null && props.onFavourite && (
