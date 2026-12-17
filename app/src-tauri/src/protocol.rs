@@ -213,7 +213,8 @@ fn item_row(s: &Session, id: i64) -> Option<Row> {
         })
         .ok()?;
     let mut g = rows();
-    if g.stamp == Some(stamp) {
+    // (Locked meanwhile: nothing is kept, or it would stay until the next vault opens.)
+    if g.stamp == Some(stamp) && !s.is_closed() {
         if g.rows.len() >= ROWS_KEPT {
             g.rows.clear();
         }
@@ -357,11 +358,14 @@ fn serve_vault_inner(session: Option<&Session>, req: &Request<Vec<u8>>) -> Respo
 
 // ---- decrypted chunks of recently played files ------------------------------------------
 
-/// Files whose chunks are kept, and chunks kept per file. At 1 MiB chunks
-/// that is at most 36 MiB, all in memory (wiped when dropped) and emptied
-/// when the vault locks.
-const CACHE_FILES: usize = 6;
+/// Files remembered (where each one was read up to, so playing on is told
+/// from a seek), chunks kept per file, and bytes of chunks for all of them
+/// together (a wall of videos shares it: the files used longest ago give
+/// theirs up first). All in memory, wiped when dropped, emptied when the
+/// vault locks.
+const CACHE_FILES: usize = 32;
 const CACHE_CHUNKS: usize = 6;
+const CACHE_BYTES: usize = 64 << 20;
 /// After a seek (or the first request) only up to the end of the next chunk
 /// is sent, so the picture comes back quickly; requests that carry on where
 /// the last one ended get up to [`MAX_CHUNK`].
@@ -432,6 +436,10 @@ impl ChunkCache {
             }
             f.chunks.push((index, data));
         }
+        while self.files.iter().flat_map(|f| &f.chunks).map(|(_, c)| c.len()).sum::<usize>() > CACHE_BYTES {
+            let Some(f) = self.files.iter_mut().filter(|f| !f.chunks.is_empty()).min_by_key(|f| f.used) else { break };
+            f.chunks.remove(0);
+        }
     }
 
     pub fn clear(&mut self) {
@@ -443,6 +451,18 @@ static CHUNKS: Mutex<ChunkCache> = Mutex::new(ChunkCache { files: Vec::new(), ti
 
 fn chunks() -> std::sync::MutexGuard<'static, ChunkCache> {
     CHUNKS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Change the cache, unless the vault was locked meanwhile (false): locking
+/// marks the vault closed first and empties the cache after, so looking
+/// under the cache's own lock means nothing decrypted is ever put back.
+fn keep(s: &Session, f: impl FnOnce(&mut ChunkCache)) -> bool {
+    let mut c = chunks();
+    if s.is_closed() {
+        return false;
+    }
+    f(&mut c);
+    true
 }
 
 /// Forget every decrypted chunk and thumbnail page (the vault locked, or
@@ -482,7 +502,9 @@ fn serve_cached(s: &Session, oid: &ObjectId, mime: &str, range: &str) -> Respons
         None => match s.vault().open_object(ObjectKind::Media, oid) {
             Ok(r) => {
                 let (len, cs) = (r.len(), r.header().chunk_size());
-                chunks().add_file(*oid, len, cs);
+                if !keep(s, |c| c.add_file(*oid, len, cs)) {
+                    return plain(StatusCode::FORBIDDEN, "The vault is locked.");
+                }
                 reader = Some(r);
                 (len, cs, u64::MAX)
             }
@@ -537,7 +559,7 @@ fn serve_cached(s: &Session, oid: &ObjectId, mime: &str, range: &str) -> Respons
                 let mut first = None;
                 for (k, d) in v.into_iter().enumerate() {
                     let d = Arc::new(d);
-                    chunks().put(oid, index + k as u64, d.clone());
+                    keep(s, |c| c.put(oid, index + k as u64, d.clone()));
                     if k == 0 {
                         first = Some(d);
                     } else {
@@ -942,7 +964,7 @@ mod tests {
     #[test]
     fn the_cache_keeps_a_few_files_and_chunks() {
         let mut c = ChunkCache::default();
-        let ids: Vec<ObjectId> = (0..8).map(|_| ObjectId::random()).collect();
+        let ids: Vec<ObjectId> = (0..CACHE_FILES + 2).map(|_| ObjectId::random()).collect();
         for id in &ids {
             c.add_file(*id, 100 << 20, 1 << 20);
         }
@@ -954,6 +976,44 @@ mod tests {
         assert_eq!(c.file(&ids[7]).unwrap().chunks.len(), CACHE_CHUNKS);
         assert!(c.get(&ids[7], 3).is_none());
         assert_eq!(c.get(&ids[7], 9).unwrap()[0], 9);
+    }
+
+    #[test]
+    fn a_wall_of_videos_shares_the_chunk_memory() {
+        let mut c = ChunkCache::default();
+        let ids: Vec<ObjectId> = (0..20).map(|_| ObjectId::random()).collect();
+        for id in &ids {
+            c.add_file(*id, 100 << 20, 1 << 20);
+        }
+        for i in 0..CACHE_CHUNKS as u64 {
+            for id in &ids {
+                c.put(id, i, Arc::new(Zeroizing::new(vec![0; 1 << 20])));
+                c.file(id).unwrap().sent_to = i + 1;
+            }
+        }
+        let held: usize = c.files.iter().flat_map(|f| &f.chunks).map(|(_, d)| d.len()).sum();
+        assert!(held <= CACHE_BYTES, "{held}");
+        // Every one of them still knows where it was (playing on isn't taken for a seek).
+        assert!(ids.iter().all(|id| c.file(id).is_some_and(|f| f.sent_to == CACHE_CHUNKS as u64)));
+        // The one used last kept its newest chunk.
+        assert!(c.get(&ids[19], CACHE_CHUNKS as u64 - 1).is_some());
+    }
+
+    #[test]
+    fn nothing_decrypted_is_put_back_after_locking() {
+        let _one = crate::thumbpages::tests::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        let (s, id, _) = vault_with_video(t.path(), 3 << 20);
+        let oid = ObjectId::from_hex(&item_row(&s, id).unwrap().obj).unwrap();
+        // A request got past the first look, then the vault was locked (lock_now: close, then forget).
+        s.close();
+        forget_cache();
+        assert_eq!(serve_cached(&s, &oid, "video/mp4", "bytes=0-").status(), StatusCode::FORBIDDEN);
+        assert!(chunks().file(&oid).is_none());
+        assert!(!keep(&s, |c| c.add_file(oid, 1, 1)));
+        let _ = item_row(&s, id);
+        let g = rows(); // (other tests use it too: only what belongs to this vault counts)
+        assert!(g.stamp.map(|x| x.0) != Some(&s as *const Session as usize) || !g.rows.contains_key(&id));
     }
 
     /// Seek latency through the protocol, before (each request opens the file
