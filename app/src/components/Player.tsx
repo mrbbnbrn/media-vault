@@ -2175,6 +2175,8 @@ export function Player(props: PlayerProps) {
       setFlash(`Couldn't change how often it comes up: ${errText(e)}`);
     });
   };
+  /** Tags have the viewer's own window (T): the slideshow waits for it and the info panel follows. */
+  const ownTags = infoAllowed && !!props.onFavourite;
   // The library's actions for the right-click menu (itemmenu.ts), asked for when it opens.
   const [libMenu, setLibMenu] = useState<MenuItem[]>([]);
   useEffect(() => {
@@ -2182,7 +2184,7 @@ export function Player(props: PlayerProps) {
     if (!menu || item?.itemId == null) return;
     let live = true;
     // Left out: what the viewer does itself (open, slideshow, favourite, weight) and what would leave it.
-    libraryItemMenu(item.itemId, ['open', 'play', 'showFolder', 'fav', 'weight', 'delete', 'similar', 'why', 'museum', 'river', 'speed', 'duel'])
+    libraryItemMenu(item.itemId, ['open', 'play', 'showFolder', 'fav', 'weight', 'delete', 'similar', 'why', 'museum', 'river', 'speed', 'duel', ...(ownTags ? ['tags'] : [])])
       .then((m) => live && setLibMenu(m));
     return () => {
       live = false;
@@ -2460,6 +2462,7 @@ export function Player(props: PlayerProps) {
           // The same actions as the library's right-click menu (tags, move, rename, share…).
           ...(inVault && item?.itemId != null ? [
             ...(props.onFavourite ? [{ label: fav ? 'Remove from favourites' : 'Add to favourites', hint: 'F', sepBefore: true, onSelect: () => { setMenu(null); toggleFavourite(); } }] : []),
+            ...(ownTags ? [{ label: 'Tags…', hint: 'T', onSelect: () => { setMenu(null); setTagging({ ids: [item.itemId!], name: item.name }); } }] : []),
             ...libMenu.map((m, k) => (k === 0 ? { ...m, sepBefore: false } : m)),
             ...(!props.compact ? [{ label: 'Move to trash', hint: 'Delete', danger: true, sepBefore: true, onSelect: () => { setMenu(null); deleteCurrent(); } }] : []),
           ] : []),
