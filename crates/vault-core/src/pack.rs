@@ -309,6 +309,9 @@ fn scan_pack_from(path: &Path, from: u64) -> Result<PackScan> {
 
 const KINDS: [ObjectKind; 2] = [ObjectKind::Media, ObjectKind::Thumbnail];
 
+/// A pack's entries, and where the last one ended if an unfinished write follows it.
+type Part = (Vec<(ObjectId, Location)>, Option<u64>);
+
 /// The size of every pack on disk, by kind and number.
 pub type PackSizes = HashMap<(u8, u32), u64>;
 
@@ -560,9 +563,8 @@ impl PackStore {
         }
     }
 
-    /// A pack's entries from `from` on, and where the last one ended if an
-    /// unfinished write follows it. A pack that isn't one is noted and passed over.
-    fn scan_part(&self, kind: ObjectKind, n: u32, from: u64) -> Result<(Vec<(ObjectId, Location)>, Option<u64>)> {
+    /// What is in a pack from `from` on. A pack that isn't one is noted and passed over.
+    fn scan_part(&self, kind: ObjectKind, n: u32, from: u64) -> Result<Part> {
         let path = self.path(kind, n);
         match scan_pack_from(&path, from) {
             Ok((_, _, entries, end)) => {
