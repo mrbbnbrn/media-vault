@@ -2,7 +2,7 @@
 // copy of it (seeking every second or two), scores each moment for sharpness,
 // exposure and faces, and offers the best different-looking ones to save as
 // pictures next to the video. Pixels stay in memory; each saved frame goes
-// straight into the vault, encrypted (add_file_bytes), never to disk.
+// straight into the vault, encrypted (add_copy_bytes), never to disk.
 // The rules are in bestframes.ts.
 
 import { errText } from '../text';
@@ -13,9 +13,10 @@ import {
   type Sample, type Scored,
 } from '../bestframes';
 import { captureVideoFrame } from '../clips';
-import { kickThumbnails, type PlayItem } from '../media';
+import type { PlayItem } from '../media';
+import { savedNextTo } from '../vieweractions';
 import { turnedSize, turnMatrix, type Quarter } from '../rotation';
-import { pushUndo, plural } from '../undo';
+import { plural } from '../undo';
 import { Modal } from './Dialogs';
 import './bestframes.css';
 
@@ -162,27 +163,29 @@ export function BestFramesDialog(props: {
 
   const save = async () => {
     const v = videoRef.current;
-    if (!v || !chosen.length || phase.kind !== 'ready') return;
+    if (!v || !chosen.length || phase.kind !== 'ready' || item.itemId == null) return;
     const names = frameNames(item.name, chosen.map((c) => c.t));
     const ids: number[] = [];
+    let already = 0;
     setPhase({ kind: 'saving', done: 0, total: chosen.length });
     try {
       for (let i = 0; i < chosen.length; i++) {
         if (!(await seek(v, chosen[i].t, 10000))) throw new Error('The video could not be read at that moment.');
         const blob = await captureVideoFrame(v, rot);
-        ids.push(await api.addFileBytes(item.folderId, names[i], new Uint8Array(await blob.arrayBuffer())));
+        const r = await api.addCopyBytes(item.itemId, names[i], new Uint8Array(await blob.arrayBuffer()));
+        if (r.reused) already += 1;
+        else ids.push(r.id);
         if (alive.current) setPhase({ kind: 'saving', done: i + 1, total: chosen.length });
       }
     } catch (e) {
       props.onMessage(`Couldn't save ${ids.length ? 'all the frames' : 'the frames'}: ${errText(e)}`);
     }
     if (ids.length) {
-      kickThumbnails();
-      const what = ids.length === 1 ? `“${names[0]}”` : plural(ids.length, 'frame');
-      pushUndo(`Saved ${what} from “${item.name}”`, () => api.deleteItems(ids));
+      const what = ids.length === 1 ? 'a frame' : plural(ids.length, 'frame');
+      savedNextTo(ids, `${what} from “${item.name}”`);
       props.onSaved?.();
-      props.onMessage(`Saved ${what} next to the video (Ctrl+Z undoes it)`);
-    }
+      props.onMessage(`Saved ${what} next to the video${already ? ` (${already} ${already === 1 ? 'was' : 'were'} there already)` : ''} · Ctrl+Z undoes it`);
+    } else if (already) props.onMessage('Those frames are already next to the video');
     props.onClose();
   };
 

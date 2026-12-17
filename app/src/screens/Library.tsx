@@ -1925,11 +1925,12 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
     if (!fs.length && !selected.size) return;
     askFolderTrash({ t: 'deleteMany', folders: fs, items: [...selected] });
   };
-  const deleteMany = async (fs: FolderCard[], items: number[], links: CopyLinks[] = []) => {
+  /** `fromViewer`: deleted in the viewer, which is already showing the next one; the lists here load again when it closes. */
+  const deleteMany = async (fs: FolderCard[], items: number[], links: CopyLinks[] = [], fromViewer = false) => {
     // Gone from the screen right away (to the trash).
     if (items.length && view.kind !== 'trash') patchItems(items, () => null);
     try {
-      await api.deleteFolders(fs.map((f) => f.id));
+      if (fs.length) await api.deleteFolders(fs.map((f) => f.id));
       if (items.length) await api.deleteItems(items);
     } catch (e) {
       void reload({ quiet: true });
@@ -1943,7 +1944,10 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
     });
     setSelFolders(new Set());
     setSelected(new Set());
-    if (!leaveDeleted(fs)) await reload({ quiet: true });
+    if (fromViewer) {
+      if (frozen) itemsStale.current = true;
+      else void reload({ quiet: true });
+    } else if (!leaveDeleted(fs)) await reload({ quiet: true });
     nav.refresh().catch(() => {});
   };
   const moveFolders = async (fs: FolderCard[], parent: number | null) => {
@@ -2272,19 +2276,20 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
     return menuOf(mediaActions([], [id], it, people).filter((a) => !leaveOut.includes(a.id)));
   };
   // …and its Delete key, the same way as here (asks first about an original with free copies).
-  const trashRef = useRef<(id: number) => Promise<boolean>>(async () => false);
-  trashRef.current = async (id) => {
-    const groups = await originalsWithCopies([id]).catch(() => []);
+  const trashRef = useRef<(id: number, going: () => void) => Promise<boolean>>(async () => false);
+  trashRef.current = async (id, going) => {
+    const groups = await originalsWithCopies([id]);
     if (groups.length) {
       // Asks first (it has free copies); the viewer moves on once you've chosen.
       return new Promise<boolean>((resolve) => setDialog({ t: 'deleteOriginal', groups, ids: [id], folders: [], done: resolve }));
     }
-    await deleteMany([], [id]);
+    going();
+    await deleteMany([], [id], [], true);
     return true;
   };
   useEffect(() => {
     setItemMenuProvider((id, leaveOut) => itemMenuRef.current(id, leaveOut));
-    setItemTrasher((id) => trashRef.current(id));
+    setItemTrasher((id, going) => trashRef.current(id, going));
     return () => {
       setItemMenuProvider(null);
       setItemTrasher(null);
@@ -3150,7 +3155,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
               if (id != null) { setCursor(id); setSelected(new Set([id])); setAnchor(id); }
             };
             go(next?.id ?? null);
-            trashRef.current(it.id).then((ok) => { if (!ok) go(it.id); }, () => go(it.id));
+            trashRef.current(it.id, () => {}).then((ok) => { if (!ok) go(it.id); }, () => go(it.id));
           }}
           onUndo={() => void undo()} />
       )}
@@ -3335,7 +3340,9 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
               d.done?.(true);
             } catch (err) {
               d.done?.(false);
-              setError(errText(err));
+              // (Asked for from the viewer: said over it.)
+              if (d.done) say(`Couldn't delete it: ${errText(err)}`, 'problem');
+              else setError(errText(err));
             }
           }} />
       )}

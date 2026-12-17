@@ -13,9 +13,9 @@ import {
   adjustPixels, ASPECTS, aspectRatio, clampAngle, dragCrop, editedName, editMatrix, fitAspect, frameSize, FULL, hasAdjust,
   isRotationOnly, isUnchanged, MAX_ANGLE, mul, NO_ADJUST, NO_EDIT, outputSize, turnEdit, type Adjust, type Aspect, type Edit, type Handle, type Matrix,
 } from '../imageedit';
-import { kickThumbnails, noteItemsChanged, type PlayItem } from '../media';
+import type { PlayItem } from '../media';
+import { savedNextTo } from '../vieweractions';
 import { saveWay, type Quarter } from '../rotation';
-import { pushUndo } from '../undo';
 import { CloseIcon, FlipIcon, RotateIcon } from './Icons';
 import { useLayer } from '../keylayers';
 
@@ -232,12 +232,8 @@ export function ImageEditor(props: {
       const name = editedName(item.name, fmt.ext);
       const saved = await api.addCopyBytes(item.itemId, name, new Uint8Array(made.data), out.w, out.h);
       await api.diagNote(`editor save: saved (${saved.reused ? 'already there' : 'new item'})`);
-      if (!saved.reused) {
-        pushUndo(`Saved “${name}”`, () => api.deleteItems([saved.id]));
-        props.onSaved?.();
-      }
-      kickThumbnails();
-      noteItemsChanged();
+      savedNextTo(saved.reused ? [] : [saved.id], `“${name}”`);
+      if (!saved.reused) props.onSaved?.();
       props.onMessage(saved.reused ? `“${name}” was already in this folder` : `Saved “${name}” next to the original · Ctrl+Z undoes it`);
       props.onClose();
       void api.diagNote('editor save: editor closed');
@@ -270,7 +266,7 @@ export function ImageEditor(props: {
       <aside className="ie-panel">
         <div className="row-between">
           <h2 className="ie-title">Edit picture</h2>
-          <button type="button" className="btn btn-icon btn-sm ghost" aria-label="Cancel (Esc)" title="Cancel (Esc)" onClick={props.onClose}><CloseIcon size={12} /></button>
+          <button type="button" className="btn btn-icon btn-sm ghost" aria-label="Cancel (Esc)" title="Cancel (Esc)" disabled={!!busy} onClick={props.onClose}><CloseIcon size={12} /></button>
         </div>
         <p className="faint ie-note">Saved as a new picture next to the original, at full size. The original doesn't change.</p>
 

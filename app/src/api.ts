@@ -147,8 +147,8 @@ export const api = {
   /** Save a file made in the app (frame, GIF) into a folder; returns the new item id. */
   addFileBytes: (folder: number | null, name: string, data: Uint8Array) =>
     callRaw<number>('add_file_bytes', { folder, name }, data),
-  /** Save a picture made from item `from` (the picture editor's copy) next to it, with its date and tags. */
-  addCopyBytes: (from: number, name: string, data: Uint8Array, width: number, height: number) =>
+  /** Save something made from item `from` (an edited copy, a frame, a cut-out, a GIF) next to it, with its date and tags. */
+  addCopyBytes: (from: number, name: string, data: Uint8Array, width: number | null = null, height: number | null = null) =>
     callRaw<SavedCopy>('add_copy_bytes', { from, name, width, height }, data),
   moveItems: (ids: number[], folder: number | null) => call<number>('move_items', { ids, folder }),
   setFavourite: (ids: number[], on: boolean) => call<void>('set_favourite', { ids, on }),

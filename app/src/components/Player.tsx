@@ -13,12 +13,15 @@
 
 import { GifBar } from './GifBar';
 import { errText } from '../text';
+import { say } from '../messages';
+import { savedNextTo } from '../vieweractions';
+import { useHidden } from './gridmedia';
 import { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState, type ReactNode, type Ref } from 'react';
 import { setPlaying as reportPlaying } from '../activity';
 import { copyName, isPhoneOriginal, typeBadge } from '../phoneoriginal';
 import { extOfName, storedOnly } from '../kinds';
 import { AudioView, FileView } from './StoredItems';
-import { api, previewUrl, type Bookmark, type FaceBox, type ViewerSettings } from '../api';
+import { api, previewUrl, type Bookmark, type FaceBox, type SavedCopy, type ViewerSettings } from '../api';
 import { beatStatusText, useBeatSync } from '../beats';
 import { clipBox, cssFit, type Box } from '../flip';
 import { BlurBackdrop } from './BlurBackdrop';
@@ -141,6 +144,8 @@ export interface PlayerProps {
   /** The item's folder for the info panel (e.g. its name, as a link). */
   folderOf?: (item: PlayItem) => React.ReactNode;
   onCurrent?: (item: PlayItem | null) => void;
+  /** An item was deleted here (or came back with an undo: `gone` false). */
+  onGone?: (item: PlayItem, gone: boolean) => void;
   /** While the slideshow runs: each item it shows; null when it has reached the end (repeat off). */
   onSlideshowAt?: (item: PlayItem | null) => void;
   /** Shrink into the mini player (button and M). */
@@ -161,6 +166,8 @@ export interface PlayerProps {
 }
 
 const WEIGHTS = [0, 0.5, 1, 2, 3, 5, 10];
+/** A picture that never gets on screen can't hold a slideshow longer than this (ms). */
+const SHOW_WAIT_MS = 10_000;
 const NO_LOOP = { a: null, b: null } as { a: number | null; b: number | null };
 
 export function Player(props: PlayerProps) {
@@ -168,9 +175,11 @@ export function Player(props: PlayerProps) {
   const prefs = useViewerPrefs();
   const listRef = useRef<Playlist<PlayItem> | null>(null);
   const [cur, setCur] = useState<PlayItem | null>(null);
-  const [tick, setTick] = useState(0); // bumps when the same item restarts
+  const [again, setAgain] = useState(0); // bumps when the same item stays for another turn (its time starts over)
   const [paused, setPaused] = useState(false);
   const [slideshow, setSlideshow] = useState(!!props.autoSlideshow);
+  /** Bumps when the only song there is plays again. */
+  const [audioAgain, setAudioAgain] = useState(0);
   const [overrides, setOverrides] = useState<Record<string, Partial<PlayItem>>>({});
   const [failedHere, setFailed] = useState(false);
   const [imgInfo, setImgInfo] = useState<ImageInfo | null>(null);
@@ -218,7 +227,10 @@ export function Player(props: PlayerProps) {
   const lastWheelStep = useRef(0);
   const wheelAcc = useRef(0);
   const zoomed = zoom.s > 1.001;
-  const halted = paused || !!props.hold;
+  // Out of sight (minimised…): pictures wait, so nothing is opened, counted as viewed or moved on
+  // that nobody sees. Videos and music go on (you may be listening).
+  const hidden = useHidden();
+  const halted = paused || !!props.hold || (hidden && !!cur && cur.kind !== 'video' && cur.kind !== 'audio');
   const mini = !!props.mini;
   const [vidSize, setVidSize] = useState<{ w: number; h: number } | null>(null);
   const [stageWH, setStageWH] = useState({ w: 0, h: 0 });
@@ -320,15 +332,18 @@ export function Player(props: PlayerProps) {
     setMenu(null);
     setRot(0);
     scanToken.current += 1;
-  }, [item?.key]);
+    // Pausing one video (or stepping through it, or a window that paused it) doesn't pause the next
+    // one. A slideshow you paused stays paused.
+    if (!slideshow) setPaused(false);
+  }, [item?.key]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Counts as viewed after a couple of seconds on screen (main viewer only).
   useEffect(() => {
-    if (!props.keys || item?.itemId == null) return;
+    if (!props.keys || item?.itemId == null || hidden) return;
     const id = item.itemId;
     const t = setTimeout(() => api.markViewed(id).catch(() => {}), 2000);
     return () => clearTimeout(t);
-  }, [item?.key, props.keys]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [item?.key, props.keys, hidden]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Bookmarks of the current video.
   const loadBookmarks = useCallback(() => {
@@ -353,21 +368,44 @@ export function Player(props: PlayerProps) {
   const gone = useRef(new Set<string>());
   /** How many were deleted here (the "N of total" count and the edges leave them out). */
   const [goneCount, setGoneCount] = useState(0);
+  /** Deletes still on their way (the same one is never sent twice; an undo waits for them). */
+  const deleting = useRef(new Map<string, Promise<void>>());
+  /** The list without what was deleted here. */
+  const notGone = () => props.items.filter((x) => !gone.current.has(x.key));
+  /** It leaves the list; the next one shows if it was on screen. */
+  const takeOut = (p: Playlist<PlayItem>, key: string) => {
+    gone.current.add(key);
+    const now = p.remove(key);
+    setGoneCount(gone.current.size);
+    if (!p.length) return props.onClose?.();
+    setFailed(false);
+    setCur(now);
+  };
   const deleteCurrent = () => {
     const p = listRef.current;
     const c = p?.current();
-    if (!p || !c || c.itemId == null) return;
-    trashFromViewer(c.itemId).then((ok) => {
-      if (!ok || listRef.current !== p) return;
-      gone.current.add(c.key);
-      const rest = props.items.filter((x) => !gone.current.has(x.key));
-      if (!rest.length) return props.onClose?.();
-      const nextKey = p.peek(1).find((x) => !gone.current.has(x.key))?.key ?? p.peekBack(1).find((x) => !gone.current.has(x.key))?.key;
-      p.setItems(rest, nextKey);
-      setCur(p.current());
-      setGoneCount(gone.current.size);
+    if (!p || !c || c.itemId == null || deleting.current.has(c.key) || gone.current.has(c.key)) return;
+    let after: string | null | undefined;
+    // On to the next one as soon as it is sure that it goes, not once the library has finished.
+    const moveOn = () => {
+      if (after !== undefined || listRef.current !== p) return;
+      takeOut(p, c.key);
+      after = p.current()?.key ?? null;
+    };
+    const run = trashFromViewer(c.itemId, moveOn).then((ok) => {
+      if (!ok) return;
+      moveOn();
+      props.onGone?.(c, true);
       setFlash(props.undoAll ? 'Moved to the trash · Ctrl+Z undoes it' : 'Moved to the trash · Ctrl+Z in the library undoes it');
-    });
+    }, (e) => {
+      // Not deleted: back in its place (and on screen again, unless you have gone on meanwhile).
+      if (after !== undefined && listRef.current === p && gone.current.delete(c.key)) {
+        setGoneCount(gone.current.size);
+        setCur(p.insert(c.key, notGone(), (p.current()?.key ?? null) === after));
+      }
+      say(`Couldn't delete “${c.name}”: ${errText(e)}`, 'problem');
+    }).finally(() => deleting.current.delete(c.key));
+    deleting.current.set(c.key, run);
   };
   const go = useCallback((dir: 'next' | 'prev', auto = false, how?: { effect: Effect; fromPx: number }) => {
     const p = listRef.current;
@@ -376,9 +414,11 @@ export function Player(props: PlayerProps) {
     travel.current = dir;
     const n = dir === 'next' ? p.next(auto) : p.prev();
     if (n === null) {
-      // End of the list with repeat off.
-      setSlideshow(false);
-      if (auto) slideshowAt.current?.(null);
+      // The end of the list (or its start) with repeat off: what shows stays.
+      if (auto) {
+        setSlideshow(false);
+        slideshowAt.current?.(null);
+      } else if (before) setFlash(dir === 'next' ? 'This is the last one (repeat is off)' : 'This is the first one');
       return;
     }
     beatMark.current();
@@ -388,12 +428,9 @@ export function Player(props: PlayerProps) {
     }
     setFailed(false);
     if (n.key === before) {
-      setTick((t) => t + 1);
-      const v = videoRef.current;
-      if (v) {
-        v.currentTime = 0;
-        v.play().catch(() => {});
-      }
+      // The only one there is: a picture or GIF just stays for another turn (no blink), videos and music play again.
+      setAgain((t) => t + 1);
+      vh.current.again();
     }
     setCur(n);
   }, []);
@@ -415,11 +452,18 @@ export function Player(props: PlayerProps) {
   const beatDriving = beatOn && !beat.silent && !zoomed;
   const slideClock = useRef(newClock()); // time to next slide
 
+  /** A picture or GIF that has been drawn (everything else shows by itself). */
+  const onScreen = !isPicture || failed || (!!imgInfo && shownKey === item?.key);
   // Pictures and GIFs advance on a timer while the slideshow runs.
   useEffect(() => {
     if (!item || !slideshow || halted || zoomed) return;
     if (beatDriving && !failed) return;
     if (keepOne && !failed) return;
+    if (!onScreen) {
+      // Not drawn yet (a big photo, a busy library): its time starts once it is on screen.
+      const t = setTimeout(() => go('next', true), SHOW_WAIT_MS);
+      return () => clearTimeout(t);
+    }
     let ms = 0;
     if (failed) ms = 1500;
     else if (item.kind === 'image' || item.kind === 'text' || item.kind === 'pdf' || item.kind === 'file') ms = s.imageSeconds * 1000;
@@ -429,7 +473,7 @@ export function Player(props: PlayerProps) {
     } else return;
     // ---- time to next slide (begin): the time already shown carries over a pause ----
     const c = slideClock.current;
-    const key = `${item.key}:${tick}`;
+    const key = `${item.key}:${again}`;
     if (c.key !== key) Object.assign(c, newClock(), { key });
     c.ms = ms;
     c.segments = item.kind === 'gif' && !failed && imgInfo ? gifSegments(s, imgInfo.loopMs) : 1;
@@ -441,7 +485,7 @@ export function Player(props: PlayerProps) {
       c.since = null;
     };
     // ---- time to next slide (end) ----
-  }, [item?.key, tick, slideshow, halted, zoomed, failed, imgInfo, s.imageSeconds, s.gifLoops, s.gifMaxSeconds, go, beatDriving, keepOne]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [item?.key, again, slideshow, halted, zoomed, failed, onScreen, imgInfo, s.imageSeconds, s.gifLoops, s.gifMaxSeconds, go, beatDriving, keepOne]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Very short video stays (under 2 s, down to 0.1 s): checked often, not only when the player reports its time.
   useEffect(() => {
@@ -455,20 +499,20 @@ export function Player(props: PlayerProps) {
       go('next', true);
     }, 25);
     return () => clearInterval(t);
-  }, [item?.key, tick, slideshow, halted, beatDriving, keepOne, s.videoMaxSeconds, go]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [item?.key, again, slideshow, halted, beatDriving, keepOne, s.videoMaxSeconds, go]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // ---- time to next slide (begin): what the ring by the Slideshow button shows ----
   const ringOn = prefs.slideRing !== false && slideshow && !mini && !props.compact;
   const beatBase = useRef(0);
   useEffect(() => {
     beatBase.current = beat.pulse;
-  }, [item?.key, tick]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [item?.key, again]); // eslint-disable-line react-hooks/exhaustive-deps
   const ringNow = useRef<() => RingInfo | null>(() => null);
   ringNow.current = () => {
     if (!item || (keepOne && !failed)) return null;
     if (beatDriving && !failed) return { mode: 'beat', every: beat.every, filled: beatFilled(beat.pulse, beatBase.current, beat.every), running: !halted };
     const c = slideClock.current;
-    if (c.key === `${item.key}:${tick}` && c.ms > 0) return { mode: 'time', frac: clockFrac(c, performance.now()), running: c.since != null, segments: c.segments };
+    if (c.key === `${item.key}:${again}` && c.ms > 0) return { mode: 'time', frac: clockFrac(c, performance.now()), running: c.since != null, segments: c.segments };
     const v = videoRef.current;
     if (isVideo && v && (loop.a == null || loop.b == null)) {
       const f = videoFrac(v.currentTime, videoStart.current, v.duration, s.videoMaxSeconds);
@@ -537,7 +581,11 @@ export function Player(props: PlayerProps) {
       a.cancel();
       kbAnim.current = null;
     };
-  }, [item?.key, tick, kenBurns]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [item?.key, kenBurns]); // eslint-disable-line react-hooks/exhaustive-deps
+  // The same picture stays for another turn: it drifts back the way it came.
+  useEffect(() => {
+    if (again) kbAnim.current?.reverse();
+  }, [again]);
   useEffect(() => {
     const a = kbAnim.current;
     if (!a) return;
@@ -841,6 +889,8 @@ export function Player(props: PlayerProps) {
     return () => clearTimeout(t);
   }, [resumed]);
 
+  /** "Videos start at a random point": never so late that their time would be cut short. */
+  const randomStart = (d: number) => Math.random() * Math.max(0, d - Math.min(s.videoMaxSeconds > 0 ? s.videoMaxSeconds : 30, d / 2));
   const onVideoMeta = () => {
     const v = videoRef.current;
     if (!v) return;
@@ -853,8 +903,7 @@ export function Player(props: PlayerProps) {
       start = back;
       setResumed(back);
     } else if (s.videoRandomStart && d > 10) {
-      const window = Math.min(s.videoMaxSeconds > 0 ? s.videoMaxSeconds : 30, d / 2);
-      start = Math.random() * Math.max(0, d - window);
+      start = randomStart(d);
     }
     v.currentTime = start;
     videoStart.current = start;
@@ -901,6 +950,17 @@ export function Player(props: PlayerProps) {
     }
   };
 
+  /** The same video or song plays again (a list of one). */
+  const onAgain = () => {
+    const v = videoRef.current;
+    if (!v) return setAudioAgain((n) => n + 1);
+    const d = Number.isFinite(v.duration) ? v.duration : 0;
+    const start = s.videoRandomStart && d > 10 ? randomStart(d) : 0;
+    v.currentTime = start;
+    videoStart.current = start;
+    v.play().catch(() => {});
+  };
+
   // The video element is memoised; its handlers always reach this render's state.
   const onVideoShown = () => item && setShownKey(item.key);
   // Timing panel (perf.ts): opening the viewer, and each next item, until it shows.
@@ -914,8 +974,8 @@ export function Player(props: PlayerProps) {
     if (cur.kind === 'text' || cur.kind === 'pdf' || storedOnly(cur.kind)) return shownStep();
     if (!stepRunning('Open picture')) beginStep('Next item', cur.kind);
   }, [cur?.key]); // eslint-disable-line react-hooks/exhaustive-deps
-  const vh = useRef({ meta: onVideoMeta, time: onVideoTime, end: onVideoEnd, shown: onVideoShown });
-  vh.current = { meta: onVideoMeta, time: onVideoTime, end: onVideoEnd, shown: () => { shownStep(); onVideoShown(); } };
+  const vh = useRef({ meta: onVideoMeta, time: onVideoTime, end: onVideoEnd, shown: onVideoShown, again: onAgain });
+  vh.current = { meta: onVideoMeta, time: onVideoTime, end: onVideoEnd, shown: () => { shownStep(); onVideoShown(); }, again: onAgain };
 
   // ---- where the picture is drawn (face boxes, the grow / shrink animation) ------------------
 
@@ -965,7 +1025,9 @@ export function Player(props: PlayerProps) {
     }
     return any ? c : null;
   };
-  const tx = useItemTransition({ layer: txRef, snapshot, itemKey: item?.key, ready: !item || failed || isDoc || storedOnly(item.kind) || shownKey === item.key });
+  /** What is current has been drawn (or can't be). */
+  const itemShown = !item || failed || isDoc || storedOnly(item.kind) || shownKey === item.key;
+  const tx = useItemTransition({ layer: txRef, snapshot, itemKey: item?.key, ready: itemShown });
   const lastEffect = useRef<Effect | null>(null);
   txStart.current = (dir, how) => {
     if (mini) return;
@@ -1076,7 +1138,7 @@ export function Player(props: PlayerProps) {
 
   // The offline AI upscaler (still pictures in the vault, full viewer only).
   const up = useUpscale({ item, enabled: inVault && item?.kind === 'image' && !props.compact && !props.bare && !mini && !failed,
-    keys: !!props.keys, onMessage: setFlash, onStart: () => setPaused(true) });
+    keys: !!props.keys, onMessage: setFlash, onSaved: () => { lastTurn.current = peekUndo(); }, onStart: () => setPaused(true) });
   const upLayer = useRef<HTMLDivElement>(null);
 
   // ---- 3D photos (begin): gentle depth parallax for still pictures ----------------------------
@@ -1268,9 +1330,8 @@ export function Player(props: PlayerProps) {
   useEffect(() => {
     if (!idleOn) return;
     const list = () => {
-      const p = listRef.current;
       // From the picture on screen onwards (in random orders, the list as it is).
-      const next = p ? p.peek(props.items.length) : [];
+      const next = listRef.current?.upcoming() ?? [];
       const all = next.length ? next : props.items;
       return all.filter((x) => x.kind === 'image').map((x) => x.src);
     };
@@ -1317,6 +1378,12 @@ export function Player(props: PlayerProps) {
     saveViewerPrefs(patch);
     setFlash(text);
   };
+  /** Something made from this item was saved next to it: the folder shows it later, and Ctrl+Z right here takes it away again. */
+  const saved = (r: SavedCopy, name: string, where: string) => {
+    savedNextTo(r.reused ? [] : [r.id], `“${name}”`);
+    if (!r.reused) lastTurn.current = peekUndo();
+    setFlash(r.reused ? 'The very same one is already in this folder' : `Saved “${name}” ${where} · Ctrl+Z undoes it`);
+  };
   /** Saves the subject cut out at full size (a PNG with a transparent background) next to the original; Ctrl+Z undoes it. */
   const [savingSubject, setSavingSubject] = useState(false);
   const saveSubject = async () => {
@@ -1332,11 +1399,7 @@ export function Player(props: PlayerProps) {
       if (!mask) throw new Error('No clear subject found in this picture.');
       const blob = await subjectPng(it.src, mask);
       const name = derivedName(it.name, null, 'png', 'subject');
-      const id = await api.addFileBytes(it.folderId, name, new Uint8Array(await blob.arrayBuffer()));
-      kickThumbnails();
-      pushUndo(`Saved “${name}”`, () => api.deleteItems([id]));
-      lastTurn.current = peekUndo();
-      setFlash(`Saved “${name}” next to the original (Ctrl+Z undoes it)`);
+      saved(await api.addCopyBytes(it.itemId!, name, new Uint8Array(await blob.arrayBuffer())), name, 'next to the original');
     } catch (e) {
       setFlash(`Couldn't save the subject: ${errText(e)}`);
     } finally {
@@ -1370,11 +1433,7 @@ export function Player(props: PlayerProps) {
       }
       const bytes = wiggleGif(cap.views, cap.w, cap.h, wiggleOptions(prefs));
       const name = derivedName(it.name, null, 'gif', 'wiggle');
-      const id = await api.addFileBytes(it.folderId, name, bytes);
-      kickThumbnails();
-      pushUndo(`Saved “${name}”`, () => api.deleteItems([id]));
-      lastTurn.current = peekUndo();
-      setFlash(`Saved “${name}” (${(bytes.length / 1e6).toFixed(1)} MB) in this folder · Ctrl+Z undoes it`);
+      saved(await api.addCopyBytes(it.itemId!, name, bytes, cap.w, cap.h), name, `(${(bytes.length / 1e6).toFixed(1)} MB) in this folder`);
     } catch (e) {
       setFlash(`Couldn't save the wiggle: ${errText(e)}`);
     } finally {
@@ -1549,9 +1608,7 @@ export function Player(props: PlayerProps) {
         name = derivedName(item.name, null, 'png', `frame ${gifFrame.index + 1}`);
       }
       if (!blob) throw new Error('Nothing to save yet.');
-      await api.addFileBytes(item.folderId, name, new Uint8Array(await blob.arrayBuffer()));
-      kickThumbnails();
-      setFlash(`Saved “${name}” in this folder`);
+      saved(await api.addCopyBytes(item.itemId, name, new Uint8Array(await blob.arrayBuffer())), name, 'in this folder');
     } catch (e) {
       setFlash(`Couldn't save the frame: ${errText(e)}`);
     }
@@ -1633,6 +1690,8 @@ export function Player(props: PlayerProps) {
    */
   const undoHere = async () => {
     let label: string | null;
+    // A delete still on its way is what you want back.
+    await Promise.allSettled([...deleting.current.values()]);
     try {
       label = await undoLast();
     } catch (e) {
@@ -1657,18 +1716,18 @@ export function Player(props: PlayerProps) {
     }));
     if (listRef.current !== p) return;
     const patch: Record<string, Partial<PlayItem>> = {};
-    let back: string | null = null;
-    let left = false;
+    const back: string[] = [];
+    const left: string[] = [];
     for (const x of looked) {
       if (!x?.full) continue;
       const inTrash = x.full.deletedAt != null;
       if (gone.current.has(x.key) && !inTrash) {
         gone.current.delete(x.key);
-        back = x.key;
+        back.push(x.key);
       } else if (!gone.current.has(x.key) && inTrash) {
         // Undoing took it away (e.g. a copy made here): it leaves the list like a delete.
         gone.current.add(x.key);
-        left = true;
+        left.push(x.key);
       }
       patch[x.key] = { favourite: x.full.favourite, weight: x.full.weight };
       x.it.weight = x.full.weight; // the play order uses it right away
@@ -1678,14 +1737,16 @@ export function Player(props: PlayerProps) {
       for (const [k, v] of Object.entries(patch)) n[k] = { ...n[k], ...v };
       return n;
     });
-    if (back || left) {
-      const rest = props.items.filter((x) => !gone.current.has(x.key));
-      if (!rest.length) return props.onClose?.();
-      // The item that came back shows again.
-      p.setItems(rest, back ?? (now && !gone.current.has(now.key) ? now.key : rest[0].key));
-      setCur(p.current());
+    if (back.length || left.length) {
+      for (const k of left) p.remove(k);
+      // What came back shows again; everything else of the round stays as it was.
+      for (const k of back) p.insert(k, notGone());
       setGoneCount(gone.current.size);
-      if (back) setFlash(`Undone: ${label} · it's back`);
+      if (!p.length) return props.onClose?.();
+      setFailed(false);
+      setCur(p.current());
+      for (const x of looked) if (x && (back.includes(x.key) || left.includes(x.key))) props.onGone?.(x.it, left.includes(x.key));
+      if (back.length) setFlash(`Undone: ${label} · it's back`);
     }
   };
 
@@ -1830,7 +1891,8 @@ export function Player(props: PlayerProps) {
         }
       } else if (k === 'delete' && inVault && !e.ctrlKey && !e.altKey && !e.shiftKey && !props.compact) {
         e.preventDefault();
-        deleteCurrent();
+        // Held down, it would go on through the folder; and never one you haven't seen yet.
+        if (!e.repeat && itemShown) deleteCurrent();
       } else if (k === 'escape' && bmOpen) setBmOpen(false);
       else if (k === 'escape' && (rect || zoomed)) {
         setRect(null);
@@ -1906,7 +1968,7 @@ export function Player(props: PlayerProps) {
     if (item.kind === 'text') return <TextView key={item.key} src={item.src} zoom={docZoom} onError={() => setFailed(true)} />;
     if (item.kind === 'pdf') return <PdfView key={item.key} src={item.src} zoom={docZoom} onError={() => setFailed(true)} />;
     return null;
-  }, [item?.key, item?.src, failed, phoneCopy, s.fit, s.transition, tick, docZoom, pixelVideo, keepOne, rot, rot ? stageWH.w : 0, rot ? stageWH.h : 0, isAudio && halted]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [item?.key, item?.src, failed, phoneCopy, s.fit, s.transition, audioAgain, docZoom, pixelVideo, keepOne, rot, rot ? stageWH.w : 0, rot ? stageWH.h : 0, isAudio && halted]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const fav = item?.favourite ?? false;
   const toggleFavourite = () => {
@@ -2089,7 +2151,7 @@ export function Player(props: PlayerProps) {
           <div ref={txRef} className="tx-layer">
           <div ref={kbRef} className="kb-layer">
             {isPicture && item && !failed ? (
-              <ImageStage key={item.key + tick} ref={imgRef} src={item.src} kind={isGif ? 'gif' : 'image'} name={item.name} fit={s.fit} zoom={zoom} rot={rot}
+              <ImageStage key={item.key} ref={imgRef} src={item.src} kind={isGif ? 'gif' : 'image'} name={item.name} fit={s.fit} zoom={zoom} rot={rot}
                 size={item.width && item.height ? { w: item.width, h: item.height } : null}
                 prefs={prefs} paused={halted} className={anim}
                 onInfo={(i) => { shownStep(); setImgInfo(i); setShownKey(item.key); }} onFrame={(i, n) => setGifFrame({ index: i, count: n })}
@@ -2098,7 +2160,7 @@ export function Player(props: PlayerProps) {
               <div className="zoom-layer" style={{ transform: `translate(${zoom.x}px, ${zoom.y}px) scale(${zoom.s})` }}>{media}</div>
             )}
             {lookBox && item && drawn && (
-              <MediaLooks key={`look:${item.key}:${tick}`} mirror={lookMirror} echo={lookEcho} rot={rot} W={stageWH.w} H={stageWH.h} area={lookBox}
+              <MediaLooks key={`look:${item.key}`} mirror={lookMirror} echo={lookEcho} rot={rot} W={stageWH.w} H={stageWH.h} area={lookBox}
                 running={!halted} live={isVideo || animated}
                 source={() => {
                   if (isVideo) return videoRef.current ? { el: videoRef.current, box: drawn } : null;
@@ -2110,7 +2172,7 @@ export function Player(props: PlayerProps) {
             )}
             {/* 3D photos (begin) */}
             {depth3d && item && depthNatural && (
-              <Depth3D key={`3d:${item.key}:${tick}:${depthByMouse ? 'mouse' : 'motion'}:${depthModelKey}:${depthMotion || !subjectOn ? 'depth' : 'flat'}`} src={item.src} natural={depthNatural} fit={s.fit}
+              <Depth3D key={`3d:${item.key}:${depthByMouse ? 'mouse' : 'motion'}:${depthModelKey}:${depthMotion || !subjectOn ? 'depth' : 'flat'}`} src={item.src} natural={depthNatural} fit={s.fit}
                 subject={subjectOn ? { lift: depthLift ? effectAmount(prefs.depthLiftAmount) : 0 } : look && look.lift > 0 ? { lift: look.lift } : undefined}
                 subjectModel={subjectModelKey} depth={depthMotion || !subjectOn}
                 layers={layersHere ? {
@@ -2381,20 +2443,14 @@ export function Player(props: PlayerProps) {
           </div>
         </div>
       )}
-      {gifMaker && item && isVideo && (
-        <GifMakerDialog name={item.name} src={item.src} folder={item.folderId} at={time.at} dur={time.dur} loop={loop}
+      {gifMaker && item && isVideo && item.itemId != null && (
+        <GifMakerDialog itemId={item.itemId} name={item.name} src={item.src} at={time.at} dur={time.dur} loop={loop}
           videoWidth={videoRef.current?.videoWidth ?? 480} onClose={() => setGifMaker(false)}
-          onSaved={(n) => { kickThumbnails(); noteItemsChanged(); lastTurn.current = peekUndo(); setFlash(`Saved “${n}” in this folder · Ctrl+Z undoes it`); }} />
+          onSaved={(r, n) => saved(r, n, 'in this folder')} />
       )}
       {mp4Cut && item && isVideo && item.itemId != null && (
         <Mp4CutDialog itemId={item.itemId} name={item.name} at={time.at} dur={time.dur} loop={loop} onClose={() => setMp4Cut(false)}
-          onSaved={(n, reused) => {
-            kickThumbnails();
-            noteItemsChanged();
-            setFlash(reused ? `“${n}” was already in this folder` : `Saved “${n}” in this folder · Ctrl+Z undoes it`);
-            // Ctrl+Z right here in the viewer takes it away again (like a saved rotation).
-            if (!reused) lastTurn.current = peekUndo();
-          }} />
+          onSaved={(r, n) => saved(r, n, 'in this folder')} />
       )}
       {editing && item && canEdit && (
         <ImageEditor key={item.key} item={item} startQuarter={editing.quarter} onClose={() => setEditing(null)}
