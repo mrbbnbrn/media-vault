@@ -8,6 +8,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use rusqlite::OptionalExtension;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 
@@ -317,11 +318,12 @@ fn thumbs_again_for(s: &Session, ids: &[i64]) -> Result<usize, String> {
         {
             let mut one = tx
                 .prepare(&format!(
-                    "SELECT object_id, thumb_object_id FROM media WHERE id = ? AND deleted_at IS NULL AND kind IN ('image', 'gif', 'video', 'text', 'pdf') AND {}",
+                    "SELECT object_id FROM media WHERE id = ? AND deleted_at IS NULL AND kind IN ('image', 'gif', 'video', 'text', 'pdf') AND {}",
                     not_phone_original()
                 ))
                 .map_err(e)?;
-            // Free copies share the stored file, so they share the thumbnail too.
+            // Free copies share the stored file: theirs are made again too (nearly always the same one).
+            let mut had = tx.prepare("SELECT DISTINCT thumb_object_id FROM media WHERE object_id = ? AND IFNULL(thumb_object_id, '') <> ''").map_err(e)?;
             let mut clear = tx
                 .prepare(
                     "UPDATE media SET thumb_object_id = NULL, sketch = NULL, preview_object_id = NULLIF(preview_object_id, ''), \
@@ -329,10 +331,11 @@ fn thumbs_again_for(s: &Session, ids: &[i64]) -> Result<usize, String> {
                 )
                 .map_err(e)?;
             for id in ids {
-                let row: Option<(String, Option<String>)> = one.query_row([id], |r| Ok((r.get(0)?, r.get(1)?))).ok();
-                let Some((object, thumb)) = row else { continue };
-                clear.execute([object]).map_err(e)?;
-                old.extend(thumb.filter(|t| !t.is_empty()));
+                let Some(object) = one.query_row([id], |r| r.get::<_, String>(0)).optional().map_err(e)? else { continue };
+                for t in had.query_map([&object], |r| r.get(0)).map_err(e)? {
+                    old.push(t.map_err(e)?);
+                }
+                clear.execute([&object]).map_err(e)?;
                 n += 1;
             }
         }
@@ -886,6 +889,9 @@ mod store_tests {
         store_preview_object(&s, id, "preview_object_id", b"a good strip").unwrap();
         let old = thumb_of(&s, id);
         let strip = made(&s, id).1;
+        // A copy that (rarely) has one of its own: that goes too.
+        let (own, _) = s.vault().add_object(ObjectKind::Thumbnail, &b"the copy's own"[..]).unwrap();
+        s.db().execute("UPDATE media SET thumb_object_id = ?1, preview_object_id = ?2 WHERE id = ?3", rusqlite::params![own.to_hex(), strip, copy]).unwrap();
         s.db().execute("UPDATE media SET kind = 'video', tiny_object_id = '' WHERE id IN (?, ?)", [id, copy]).unwrap();
         s.db().execute("UPDATE media SET kind = 'video', thumb_object_id = '' WHERE id = ?", [phone]).unwrap();
         s.save().unwrap();
@@ -897,9 +903,9 @@ mod store_tests {
         assert_eq!(made(&s, phone).0.as_deref(), Some(""), "the phone's original keeps its own tile");
         // The old picture goes with the save, not before.
         let stored = |o: &ObjectId| s.vault().list_objects(ObjectKind::Thumbnail).unwrap().contains(o);
-        assert!(stored(&old));
+        assert!(stored(&old) && stored(&own));
         s.save().unwrap();
-        assert!(!stored(&old));
+        assert!(!stored(&old) && !stored(&own));
     }
 
     #[test]

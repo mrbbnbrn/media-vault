@@ -2288,7 +2288,10 @@ mod tests {
             return p.is_file().then_some(p);
         }
         let name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
-        std::env::var_os("PATH").and_then(|paths| std::env::split_paths(&paths).map(|d| d.join(name)).find(|p| p.is_file()))
+        let found = std::env::var_os("PATH").and_then(|paths| std::env::split_paths(&paths).map(|d| d.join(name)).find(|p| p.is_file()));
+        // The checks on GitHub install it on Linux: there these tests must run, not pass by being skipped.
+        assert!(found.is_some() || !cfg!(target_os = "linux") || std::env::var_os("CI").is_none(), "ffmpeg isn't installed here");
+        found
     }
 
     fn vault(t: &tempfile::TempDir) -> Arc<Session> {
