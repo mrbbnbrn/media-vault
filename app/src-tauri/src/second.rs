@@ -1272,7 +1272,7 @@ mod tests {
             next_job: Default::default(),
             selftest: Mutex::default(),
             tasks: Mutex::default(),
-            engine: crate::engine::EngineInfo { mode: "system".into(), available: false, version: None },
+            engine: crate::engine::EngineInfo { mode: "system".into(), available: false, version: None, build: "dev".into() },
         })
     }
 
