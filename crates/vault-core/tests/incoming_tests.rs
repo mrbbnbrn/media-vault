@@ -64,6 +64,7 @@ fn others_store_files_while_a_big_one_arrives() {
     assert_eq!(w.plaintext_len, big.len() as u64);
     assert_eq!(w.sha256_hex, vault_core::stream::sha256_of(&big[..]).unwrap().0);
     assert!(read(&v, &id) == big, "the same bytes");
+    assert!(v.is_stored_now(&id), "on its way in: not a file without an item while it has no row yet");
     assert!(!root.join(INCOMING_DIR).exists(), "its part is gone");
     save(&v, &conn);
     drop(v);

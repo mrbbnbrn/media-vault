@@ -295,6 +295,8 @@ Decrypting `meta.db.enc` gives a normal SQLite 3 database file. Save it as
   says how far the packs went when the library was saved (the highest pack of each kind and
   where it ended): what is stored beyond that place came after it, so an object there that
   isn't in `objects` is unknown to this library, not deleted by it
+  (`doubtful` in it: packs that were damaged part way before that, which are never deleted).
+  `backups:held`: files in `meta-backups/` that stay for a while whatever their age
 
 Nothing in these tables is needed to get your files back; they can all be
 rebuilt by the app.

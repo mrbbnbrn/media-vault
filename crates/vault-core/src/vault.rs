@@ -609,7 +609,10 @@ impl Vault {
         vault.write_header()?;
         vault.acquire_lock()?;
         vault.packs.check_index(None, false)?;
-        let empty_db = crate::db::serialize(&crate::db::create_empty()?)?;
+        let empty = crate::db::create_empty()?;
+        // It has seen all there is: nothing. (So a crash during the very first import is noticed.)
+        known::store(&empty, &KnownPacks::default())?;
+        let empty_db = crate::db::serialize(&empty)?;
         vault.save_db(&empty_db)?;
         Ok((vault, phrase))
     }
@@ -1525,8 +1528,9 @@ impl Vault {
         self.packs.load_index(crate::db::load_index(conn)?);
         self.set_media_files(crate::db::load_plain_files(conn)?);
         let seen = known::load(conn);
+        let noted = seen.is_some();
         let check = self.packs.check_index(seen, older || self.fell_back() || self.behind_backups())?;
-        if check.needs_mending && seen.is_none() {
+        if check.needs_mending && !noted {
             // Should the app close before that is done, the next one still has to do it.
             known::store(conn, &KnownPacks::default())?;
         }
