@@ -107,6 +107,7 @@ export interface LastPlace {
 
 let lastTimer: ReturnType<typeof setTimeout> | null = null;
 export function rememberPlace(p: LastPlace) {
+  if (p.view.kind === 'arrived') return; // (only known until the vault closes)
   if (lastTimer) clearTimeout(lastTimer);
   lastTimer = setTimeout(() => api.uiSet('last', JSON.stringify(p)).catch(() => {}), 1000);
 }

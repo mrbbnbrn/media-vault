@@ -17,6 +17,8 @@ type Done = { kind: 'move' | 'trash' | 'tag'; item: Item; index: number; label: 
 
 export function QuickSort(props: {
   source: FolderCard | null;
+  /** Exactly these instead of a folder (what an import just brought), and what they are called. */
+  only?: { ids: number[]; name: string };
   folders: FolderCard[];
   /** How often each folder was a destination (most-used buttons). */
   moveStats: Record<number, number>;
@@ -29,7 +31,9 @@ export function QuickSort(props: {
   redo: () => Promise<boolean>;
   onClose: (changed: boolean) => void;
 }) {
-  const sourceId = props.source?.id ?? null;
+  const { only } = props;
+  /** The folder sorted (undefined: these items, wherever they are). */
+  const sourceId = only ? undefined : props.source?.id ?? null;
   const [withSub, setWithSub] = useState(false);
   const [queue, setQueue] = useState<Item[] | null>(null);
   const [index, setIndex] = useState(0);
@@ -64,7 +68,7 @@ export function QuickSort(props: {
   };
   const input = useRef<HTMLInputElement>(null);
   const changed = useRef(false);
-  const memKey = `quicksort:${sourceId ?? 'top'}`;
+  const memKey = only ? null : `quicksort:${sourceId ?? 'top'}`;
 
   // The most-used folders, fixed for this session so buttons don't jump around.
   const frequent = useMemo(() => {
@@ -82,11 +86,11 @@ export function QuickSort(props: {
     let live = true;
     (async () => {
       // Sorting goes by what you see: music and other files are left where they are (kinds.ts).
-      const list = onlyShown(await api.queryItems({ folder: sourceId, recursive: withSub }));
+      const list = onlyShown(await (only ? api.itemsByIds(only.ids) : api.queryItems({ folder: sourceId, recursive: withSub })));
       list.sort((a, b) => a.takenAt - b.takenAt || a.id - b.id);
       if (!live) return;
       setQueue(list);
-      const last = Number(await api.uiGet(memKey).catch(() => null));
+      const last = memKey ? Number(await api.uiGet(memKey).catch(() => null)) : 0;
       const at = last ? list.findIndex((i) => i.id === last) : -1;
       setIndex(at >= 0 ? at : 0);
     })().catch(() => setQueue([]));
@@ -97,7 +101,7 @@ export function QuickSort(props: {
 
   const cur = queue?.[index] ?? null;
   useEffect(() => {
-    if (cur) api.uiSet(memKey, String(cur.id)).catch(() => {});
+    if (cur && memKey) api.uiSet(memKey, String(cur.id)).catch(() => {});
     setSuggest([]);
     if (!cur) return;
     let live = true;
@@ -288,10 +292,12 @@ export function QuickSort(props: {
   return (
     <div className="qsort" role="dialog" aria-modal="false" aria-label="Quick sort" ref={rootRef}>
       <div className="qsort-head">
-        <b>Quick sort · “{props.source?.name ?? 'Top level'}”</b>
-        <label className="check">
-          <input type="checkbox" checked={withSub} onChange={(e) => setWithSub(e.target.checked)} /> Also sort what's in subfolders
-        </label>
+        <b>Quick sort · {only?.name ?? `“${props.source?.name ?? 'Top level'}”`}</b>
+        {!only && (
+          <label className="check">
+            <input type="checkbox" checked={withSub} onChange={(e) => setWithSub(e.target.checked)} /> Also sort what's in subfolders
+          </label>
+        )}
         <span className="faint">{queue ? (total ? `${Math.min(index + 1, total)} of ${count(total)}` : 'Nothing left') : 'Loading…'} · {plural(sorted, 'item')} sorted</span>
         <button type="button" className="btn btn-sm" style={{ marginLeft: 'auto' }} onClick={() => props.onClose(changed.current)}>Done</button>
       </div>
@@ -329,7 +335,7 @@ export function QuickSort(props: {
       </div>
       <div className="qsort-stage">
         {!queue ? <span className="spinner" />
-          : !cur ? <div className="dropzone"><b>All sorted</b><span className="muted">Nothing left in this folder.</span></div>
+          : !cur ? <div className="dropzone"><b>All sorted</b><span className="muted">{only ? 'That was the last one.' : 'Nothing left in this folder.'}</span></div>
           : cur.kind === 'video' ? <video key={cur.id} ref={emptyWhenGone} src={mediaUrl(cur.id)} autoPlay loop muted playsInline />
           : cur.kind === 'image' || cur.kind === 'gif' ? <img key={cur.id} src={mediaUrl(cur.id)} alt={cur.name} />
           : <img key={cur.id} src={thumbUrl(cur.id)} alt={cur.name} />}

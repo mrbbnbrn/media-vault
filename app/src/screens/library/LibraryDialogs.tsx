@@ -6,6 +6,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { api, mediaUrl, thumbUrl, type DropSummary, type FolderCard, type ImportReport, type Item, type Kind } from '../../api';
 import { Modal } from '../../components/Dialogs';
+import { showArrived, sortArrived, tagArrived } from '../../arrived';
 import { formatBytes } from '../../theme';
 import { emptyWhenGone } from '../../videopool';
 
@@ -56,7 +57,14 @@ export function ArchivePasswordDialog(props: { summary: DropSummary; onClose: ()
   );
 }
 
-export function ImportSummary({ r, onClose }: { r: ImportReport; onClose: () => void }) {
+/** What an import did, and what next: look at the new things, tag them, sort them into folders. */
+export function ImportSummary({ r, where, onClose }: {
+  r: ImportReport;
+  /** The folder they all went to (null: none, or several). */
+  where: string | null;
+  onClose: () => void;
+}) {
+  const ids = r.ids ?? [];
   const [more, setMore] = useState(false);
   const [which, setWhich] = useState(false);
   const had = r.duplicateNames ?? [];
@@ -67,7 +75,7 @@ export function ImportSummary({ r, onClose }: { r: ImportReport; onClose: () => 
         <button type="button" className="link" onClick={onClose}>Dismiss</button>
       </div>
       <div style={{ fontSize: 13, lineHeight: 1.6 }}>
-        {count(r.imported)} imported ({formatBytes(r.bytes)} in {Math.max(1, Math.round(r.seconds))} s)
+        {count(r.imported)} imported{where ? ` into “${where}”` : (r.folders ?? 0) > 1 ? ` into ${count(r.folders!)} folders` : ''} ({formatBytes(r.bytes)} in {Math.max(1, Math.round(r.seconds))} s)
         {r.duplicates > 0 && <> · {r.duplicates} already in that folder{had.length > 0 && <> (<button type="button" className="link" aria-expanded={which} onClick={() => setWhich((x) => !x)}>{which ? 'hide' : 'which?'}</button>)</>}</>}
         {r.skippedCount > 0 && <> · {r.skippedCount} system files (like Thumbs.db) skipped</>}
       </div>
@@ -80,6 +88,13 @@ export function ImportSummary({ r, onClose }: { r: ImportReport; onClose: () => 
         <div className="error" style={{ flexDirection: 'column', gap: 4 }}>
           {(more ? r.failed : r.failed.slice(0, 3)).map(([n, why], i) => <span key={i}>{n}: {why}</span>)}
           {r.failed.length > 3 && !more && <button type="button" className="link" onClick={() => setMore(true)}>Show all {r.failed.length}</button>}
+        </div>
+      )}
+      {ids.length > 0 && (
+        <div className="row" style={{ gap: 8, marginTop: 8 }}>
+          <button type="button" className="btn btn-sm btn-primary" onClick={() => { onClose(); showArrived(ids); }}>Show {ids.length === 1 ? 'it' : 'them'}</button>
+          <button type="button" className="btn btn-sm" onClick={() => tagArrived(ids)}>Tag {ids.length === 1 ? 'it' : 'them'}…</button>
+          <button type="button" className="btn btn-sm" title="Go through them one by one and send each to a folder" onClick={() => sortArrived(ids)}>Quick sort…</button>
         </div>
       )}
     </div>

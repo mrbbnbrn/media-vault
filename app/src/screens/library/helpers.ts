@@ -61,6 +61,7 @@ export function viewTitle(v: LibView, folder: FolderCard | null): string {
     case 'people': return 'People';
     case 'lookalikes': return 'Look-alikes';
     case 'similar': return `Similar to “${v.name}”`;
+    case 'arrived': return 'Just added';
     case 'continue': return 'Continue watching';
     case 'memories': return 'Memories';
   }

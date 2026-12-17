@@ -81,6 +81,7 @@ import { onVaultClosed } from '../vaultclosed';
 import { sorted, type Order } from '../playlist';
 import { saveAppConfig, setFaceBoxes, useFaceBoxes, useViewerPrefs } from '../prefs';
 import { formatBytes } from '../theme';
+import { arrivedIds, setArrivedHost } from '../arrived';
 import { dropFolderTag } from '../tagactions';
 import { toFolder } from '../words';
 import { clearRedo, clearUndo, isRedoKey, plural, pushUndo, redoLast, redoText, undoLast, useRedoTop, useUndoTop, type Did } from '../undo';
@@ -133,6 +134,8 @@ export type LibView =
   | { kind: 'lookalikes'; folder: number | null; only?: number[]; onlyLabel?: string }
   /** Items that look like one item, most alike first. */
   | { kind: 'similar'; id: number; name: string }
+  /** What an import or the phone just brought (arrived.ts). */
+  | { kind: 'arrived'; lot: number }
   /** Videos you stopped watching part-way. */
   | { kind: 'continue' }
   /** Slideshows the app puts together. */
@@ -175,7 +178,7 @@ type Dialog =
   | { t: 'note'; folder: boolean; id: number; name: string; note: string | null }
   | { t: 'copies'; item: Item; list: Item[] }
   | { t: 'tags' }
-  | { t: 'quickSort'; folder: FolderCard | null }
+  | { t: 'quickSort'; folder: FolderCard | null; only?: { ids: number[]; name: string } }
   | { t: 'duel'; items: Item[] }
   | { t: 'share'; ids: number[]; folders: number[]; what: string }
   | { t: 'convert'; items: Item[]; target?: 'mp4' | 'jpg' }
@@ -279,7 +282,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
   useEffect(() => setVisit((v) => (v && v.key !== vKey ? null : v)), [vKey]);
   const visitNow = visit?.key === vKey ? visit : null;
   const chosenSort = visitNow?.sort ?? vp.sort;
-  const sort: Order = chosenSort ?? (view.kind === 'recent' ? 'added' : view.kind === 'continue' ? 'listed' : 'newest');
+  const sort: Order = chosenSort ?? (view.kind === 'recent' || view.kind === 'arrived' ? 'added' : view.kind === 'continue' ? 'listed' : 'newest');
   const kind: Kind | 'any' = visitNow?.kind ?? vp.kind ?? 'any';
   const cols = vp.cols ?? (viewerPrefs.gridColumns || 5);
   const scrollMode = !!vp.scroll;
@@ -565,6 +568,15 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
     });
   }, [s.path]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // "Tag them" and "Quick sort" on what an import or the phone brought.
+  useEffect(() => {
+    setArrivedHost({
+      tag: (ids) => setDialog({ t: 'tagItems', ids }),
+      sort: (ids) => setDialog({ t: 'quickSort', folder: null, only: { ids, name: 'just added' } }),
+    });
+    return () => setArrivedHost(null);
+  }, []);
+
   useEffect(() => {
     api.storageInfo().then(setStorage).catch(() => {});
     const a = onEvent<StorageProgress>('storage-progress', () => setStorageJob(true));
@@ -682,6 +694,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
         else if (view.kind === 'lookalikes') setLookTick((t) => t + 1); // the page fetches its groups
         else if (view.kind === 'continue') setItems(await api.continueWatching());
         else if (view.kind === 'memories') setItems([]);
+        else if (view.kind === 'arrived') setItems(await api.itemsByIds(arrivedIds(view.lot)));
         else if (view.kind === 'similar') {
           const [me, hits] = await Promise.all([api.getItem(view.id).catch(() => null), api.similarTo(view.id)]);
           setItems([...(me && me.deletedAt == null ? [me] : []), ...hits.map((h) => h.item)]);
@@ -939,7 +952,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
   useEffect(() => setNoteSlot(document.getElementById(MESSAGE_SLOT)), []);
   // Results and problems close by themselves after a while (hovering keeps them open).
   useAutoDismiss(storageMsg, () => setStorageMsg(null), storageMsg && !storageMsg.ok ? PROBLEM_MS : RESULT_MS, noteHover || covered);
-  useAutoDismiss(reports.length ? reports[0].job : null, () => setReports((rs) => rs.slice(1)), reports[0]?.failed.length ? PROBLEM_MS : RESULT_MS, noteHover || covered);
+  useAutoDismiss(reports.length ? reports[0].job : null, () => setReports((rs) => rs.slice(1)), reports[0]?.failed.length || reports[0]?.ids?.length ? PROBLEM_MS : RESULT_MS, noteHover || covered);
   useEffect(() => {
     if (!note || noteHover || covered) return;
     const t = setTimeout(() => setNote(null), 8000);
@@ -1076,7 +1089,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
     for (const [f, g] of homes) await api.moveItems(g, f);
   };
   /** Pages where the items stay on the list when they move to another folder, just with another home. */
-  const staysWhenMoved = view.kind === 'all' || view.kind === 'favourites' || view.kind === 'recent' || view.kind === 'continue' || (view.kind === 'timeline' && view.person == null);
+  const staysWhenMoved = view.kind === 'all' || view.kind === 'favourites' || view.kind === 'recent' || view.kind === 'arrived' || view.kind === 'continue' || (view.kind === 'timeline' && view.person == null);
   const moveItems = async (ids: number[], target: number | null) => {
     const before = await homesOf(ids);
     // They leave the folder on screen right away (the next picture is selected), or just change home.
@@ -3483,7 +3496,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
             </div>
           )}
           {reports.map((r) => (
-            <ImportSummary key={r.job} r={r} onClose={() => setReports((rs) => rs.filter((x) => x.job !== r.job))} />
+            <ImportSummary key={r.job} r={r} where={r.folder != null ? folders.find((f) => f.id === r.folder)?.name ?? null : null} onClose={() => setReports((rs) => rs.filter((x) => x.job !== r.job))} />
           ))}
         </section>
       )}
@@ -3728,7 +3741,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
           onSearch={(t) => { setDialog(null); setView({ kind: 'search', tags: [t], names: [], people: [] }); }} />
       )}
       {dialog?.t === 'quickSort' && (
-        <QuickSort source={dialog.folder} folders={folders} moveStats={moveStats.current} onMoved={bumpMoveStat} did={did} undo={undo} redo={redo}
+        <QuickSort source={dialog.folder} only={dialog.only} folders={folders} moveStats={moveStats.current} onMoved={bumpMoveStat} did={did} undo={undo} redo={redo}
           onClose={(changed) => { setDialog(null); if (changed) { void reload({ quiet: true }); nav.refresh().catch(() => {}); } }} />
       )}
       {dialog?.t === 'duel' && <Duel items={dialog.items} onClose={() => { setDialog(null); void reload({ quiet: true }); }} />}

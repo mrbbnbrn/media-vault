@@ -204,6 +204,7 @@ export function serializeTabs(s: TabsState): string {
   return JSON.stringify(saved);
 }
 
+/** Pages that are saved ('arrived' isn't: what just came in is only known until the vault closes). */
 const KINDS = new Set([
   'folders', 'folder', 'all', 'favourites', 'recent', 'timeline', 'trash', 'stats', 'search', 'people', 'lookalikes', 'similar', 'continue', 'memories',
 ]);
@@ -316,6 +317,7 @@ export function tabLook(v: LibView, folders: Map<number, FolderName>): { title: 
       return { title: t, icon: 'twin', path: t };
     }
     case 'similar': return { title: `Similar to “${v.name}”`, icon: 'twin', path: `Similar to “${v.name}”` };
+    case 'arrived': return { title: 'Just added', icon: 'recent', path: 'Just added' };
     case 'continue': return { title: 'Continue watching', icon: 'play', path: 'Continue watching' };
     case 'memories': return { title: 'Memories', icon: 'sparkle', path: 'Memories' };
   }

@@ -42,7 +42,7 @@ import { startThumbnailer } from './media';
 import { resetGrid, whenGridShown } from './firstgrid';
 import { followFaceScanPause, startFaceScanner } from './ml/facescan';
 import { setSettingsOpener, type SettingsPage } from './settingslink';
-import { setFolderOpener } from './folderlink';
+import { setFolderOpener, setViewOpener } from './folderlink';
 import { startNativeAnalyser } from './ml/native';
 import { setPreviewStopper, startPreviewMaker } from './previews';
 import { startFingerprinter } from './fingerprint';
@@ -355,6 +355,13 @@ export function App() {
     setMini(null);
     goView({ kind: 'folder', id });
     showItem(item);
+    setScreen({ name: 'library' });
+  });
+  // "Show them" after an import: the same for any page of the library.
+  setViewOpener((v) => {
+    if (!app.session) return;
+    setMini(null);
+    if (v) goView(v);
     setScreen({ name: 'library' });
   });
   // Once it has shown, the library stays there under Settings, Multi-screen and the viewer: coming back finds it

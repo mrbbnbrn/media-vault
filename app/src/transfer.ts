@@ -7,6 +7,7 @@
 import { useEffect, useSyncExternalStore } from 'react';
 import { api, onEvent, type TransferDone, type TransferProgress, type TransferStatus } from './api';
 import type { TransferCopies, TransferCopiesDone } from './apitypes';
+import { sortArrived, tagArrived } from './arrived';
 import { openFolder } from './folderlink';
 import { endJob, updateJob } from './jobs';
 import { PHONE_HINT, phoneSkippedText } from './kinds';
@@ -80,7 +81,11 @@ function finished(d: TransferDone) {
   endJob(`transfer-${d.dir}`, { failed: m.kind === 'problem', summary: m.short });
   if (d.locked) return; // nothing about the vault shows any more
   const folder = d.folder;
-  say(m.text, m.kind, d.dir === 'receive' && d.done > 0 && folder != null ? { label: 'Open folder', run: () => openFolder(folder) } : undefined);
+  const ids = d.dir === 'receive' ? d.ids ?? [] : [];
+  say(m.text, m.kind, [
+    ...(d.dir === 'receive' && d.done > 0 && folder != null ? [{ label: 'Open folder', run: () => openFolder(folder) }] : []),
+    ...(ids.length ? [{ label: ids.length === 1 ? 'Tag it…' : 'Tag them…', run: () => tagArrived(ids) }, { label: 'Quick sort…', run: () => sortArrived(ids) }] : []),
+  ]);
   if (d.failed.length > 1) {
     const title = failedTitle(d.dir, d.failed.length);
     say(title, 'problem', { label: 'Show which', run: () => showFailures({ title, files: d.failed }) });
