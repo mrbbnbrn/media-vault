@@ -7,9 +7,10 @@ import { errText } from '../text';
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import { api, type DerivedStats, type ViewerSettings } from '../api';
 import { onSavedChange } from '../derived';
-import { onRebuild, prepareVault, rebuildState, stopRebuild } from '../prepare';
+import { onRebuild, prepareVault, rebuildState, stopRebuild, type PrepareRequest } from '../prepare';
 import { Delete3DData } from './Delete3DData';
 import { ConfirmDialog } from './Dialogs';
+import { PrepareAllDialog } from './PrepareAll';
 
 function mb(b: number): string {
   if (!b) return '0 MB';
@@ -20,6 +21,13 @@ export function SavedMapsSection(props: { viewer: ViewerSettings; setViewer: (pa
   const [stats, setStats] = useState<DerivedStats | null>(null);
   const [ask, setAsk] = useState<'clear' | 'again' | null>(null);
   const [del, setDel] = useState(false);
+  const [all, setAll] = useState<PrepareRequest | null>(null);
+  /** The missing ones: at once for the models in use; for every installed model it asks first. */
+  const missing = (onlyFaces: boolean) => {
+    setNote(null);
+    if (!inUse) setAll({ what: 'the whole vault', filters: [{ kinds: ['image'] }], again: false, onlyFaces });
+    else if (prepareVault(false, onlyFaces, true) === 'already') setNote('Already working on that.');
+  };
   // Only the models in use (remembered on this computer); untick for every installed model.
   const [inUse, setInUseRaw] = useState(() => { try { return localStorage.getItem('mv-prep-inuse') !== '0'; } catch { return true; } });
   const setInUse = (v: boolean) => { setInUseRaw(v); try { localStorage.setItem('mv-prep-inuse', v ? '1' : '0'); } catch { /* fine */ } };
@@ -59,7 +67,7 @@ export function SavedMapsSection(props: { viewer: ViewerSettings; setViewer: (pa
         Once a picture's depth or subject outline is worked out it's saved in the vault (encrypted), so it never has to
         be worked out again. Pictures only. Preparing works them out for the depth and outline models in use (the ones chosen in
         the 3D settings) or, if you untick that below, for every installed one; it also makes the
-        layers Lift-off and Layered 3D draw (the subject on its own and the filled-in background, for the models and fill chosen now),
+        layers and the border the effects switched on now draw (the subject on its own, the filled-in background, the painted edges),
         so those start at once. To prepare one folder or person, right-click it and
         choose 3D data ›. It all runs in the background (see the ring in the title bar).
       </p>
@@ -71,9 +79,9 @@ export function SavedMapsSection(props: { viewer: ViewerSettings; setViewer: (pa
         <span>{stats ? `${pictures.toLocaleString()} ${pictures === 1 ? 'picture' : 'pictures'}, ${mb(bytes)}` : '…'}</span>
         <button type="button" className="btn btn-sm" disabled={job.running || !stats || bytes === 0} onClick={() => setAsk('clear')}>Clear them</button>
         <button type="button" className="btn btn-sm" title="Only the pictures that don't have saved 3D data yet"
-          onClick={() => { setNote(null); if (prepareVault(false, false, inUse) === 'already') setNote('Already working on that.'); }}>Work out the missing ones</button>
+          onClick={() => missing(false)}>Work out the missing ones</button>
         <button type="button" className="btn btn-sm" title="Only the pictures the face scan found a face in (not only poor faces); pictures not scanned yet are left out"
-          onClick={() => { setNote(null); if (prepareVault(false, true, inUse) === 'already') setNote('Already working on that.'); }}>Work out the missing ones, pictures with faces only</button>
+          onClick={() => missing(true)}>Work out the missing ones, pictures with faces only</button>
         <button type="button" className="btn btn-sm" disabled={job.running} onClick={() => setAsk('again')}>Work them all out again</button>
         <button type="button" className="btn btn-sm" disabled={!stats || bytes === 0} title="Choose which models, and which pictures (for example only those without faces, like screenshots)" onClick={() => setDel(true)}>Delete 3D data…</button>
       </div>
@@ -91,7 +99,11 @@ export function SavedMapsSection(props: { viewer: ViewerSettings; setViewer: (pa
       <label className="check" style={{ marginTop: 10 }}>
         <input type="checkbox" checked={props.viewer.depthIdlePrepare !== false} onChange={(e) => props.setViewer({ depthIdlePrepare: e.target.checked })} />
         Prepare while idle: with a 3D or subject effect on, work out the pictures in the open folder after 20 seconds without using the mouse or keyboard
+        (the next ones with their layers and border too). It waits while something plays and while background work is paused
       </label>
+      {all && (
+        <PrepareAllDialog request={all} onClose={() => setAll(null)} onStarted={(r) => { if (r === 'already') setNote('Already working on that.'); }} />
+      )}
       {del && (
         <Delete3DData what="the whole vault" folders={[]} ids={[]} filters={[{ kinds: ['image'] }]} onClose={() => setDel(false)}
           onDone={(text) => { setNote(text); load(); }} />

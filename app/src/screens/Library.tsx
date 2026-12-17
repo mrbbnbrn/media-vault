@@ -42,9 +42,10 @@ import { ExportDialog, LoginBanner, TaskCards, hasTaskCards } from '../component
 import { CoverImg, leaveCard, setHoveredCard } from '../components/CoverImg';
 import { kickFaceScanner, noteFaceProgress } from '../ml/facescan';
 import { useTaskPart } from '../tasks';
-import { prepareFolder, prepareFolders, prepareItems } from '../prepare';
+import { folderFilters, prepareFolder, prepareFolders, prepareItems, type PrepareRequest } from '../prepare';
 import { Delete3DData, type Delete3DTarget } from '../components/Delete3DData';
 import { Prepare3DDialog } from '../components/Prepare3D';
+import { PrepareAllDialog } from '../components/PrepareAll';
 import type { Want3d } from '../video3d';
 import { SeparateFaces, type SeparateTarget } from '../components/SeparateFaces';
 import { MediaGrid } from '../components/MediaGrid';
@@ -144,6 +145,7 @@ type Dialog =
   | { t: 'forever'; ids: number[]; folder: number | null; what: string }
   | ({ t: 'del3d' } & Delete3DTarget)
   | { t: 'prep3d'; what: string; items: Want3d[] }
+  | { t: 'prepAll'; request: PrepareRequest }
   | { t: 'separate'; folder: { id: number; name: string }; items?: Item[]; what?: string }
   | { t: 'shortcuts' }
   | { t: 'sheet' }
@@ -1476,9 +1478,9 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
     group('3D data', [
       // "Models in use": only the depth and outline models chosen in the 3D settings (quicker, less space).
       { label: 'Prepare 3D data, models in use', hint: 'the ones chosen in 3D settings', onSelect: () => prepNote(prepareFolder({ id: f.id, name: f.name, person: f.person }, false, true), `“${f.name}”`, false, true) },
-      { label: 'Prepare 3D data, every installed model', hint: 'takes longer', onSelect: () => prepNote(prepareFolder({ id: f.id, name: f.name, person: f.person }), `“${f.name}”`) },
+      { label: 'Prepare 3D data, every installed model…', hint: 'takes longer, asks first', onSelect: () => setDialog({ t: 'prepAll', request: { what: `“${f.name}”`, filters: folderFilters([f], true) } }) },
       { label: 'Pictures with faces only, models in use', hint: 'scanned ones', sepBefore: true, onSelect: () => prepNote(prepareFolder({ id: f.id, name: f.name, person: f.person }, true, true), `“${f.name}”`, true, true) },
-      { label: 'Pictures with faces only, every installed model', hint: 'scanned ones', onSelect: () => prepNote(prepareFolder({ id: f.id, name: f.name, person: f.person }, true), `“${f.name}”`, true) },
+      { label: 'Pictures with faces only, every installed model…', hint: 'scanned ones, asks first', onSelect: () => setDialog({ t: 'prepAll', request: { what: `“${f.name}”`, filters: folderFilters([f], true), onlyFaces: true } }) },
       { label: 'Prepare 3D for videos and GIFs…', hint: 'once, then they play in 3D', sepBefore: true,
         onSelect: () => { mediaOf([f], []).then((list) => setDialog({ t: 'prep3d', what: `“${f.name}”`, items: moving3d(list) })).catch((err) => setError(errText(err))); } },
       { label: 'Delete 3D data…', hint: 'choose which', danger: true, sepBefore: true, onSelect: () => setDialog({ t: 'del3d', what: `“${f.name}”`, folders: [{ id: f.id, name: f.name, person: f.person }], ids: [] }) },
@@ -2216,9 +2218,9 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
       !keptOnly && { id: 'convert', label: `Convert to…${inside}`, barLabel: 'Convert…', bar: true, run: itemsOnly && shownSel.length === nI ? () => setDialog({ t: 'convert', items: shownSel }) : onAll((list) => setDialog({ t: 'convert', items: list })) },
       // "Models in use": only the depth and outline models chosen in the 3D settings.
       ...([[false, true], [false, false], [true, true], [true, false]] as const).map(([faces, inUse], k) => {
-        const label = `${faces ? 'Pictures with faces only' : 'Prepare 3D data'}, ${inUse ? 'models in use' : 'every installed model'}`;
-        const hint = faces ? 'scanned ones' : inUse ? 'the ones chosen in 3D settings' : 'takes longer';
-        const go = () => prepNote(itemsOnly ? prepareItems(pics, what, faces, inUse)
+        const label = `${faces ? 'Pictures with faces only' : 'Prepare 3D data'}, ${inUse ? 'models in use' : 'every installed model…'}`;
+        const hint = faces ? 'scanned ones' : inUse ? 'the ones chosen in 3D settings' : 'takes longer, asks first';
+        const go = () => !inUse ? setDialog({ t: 'prepAll', request: itemsOnly ? { what, filters: [], ids: pics, onlyFaces: faces } : { what: nF === 1 ? `“${fRefs[0].name}”` : plural(nF, 'folder'), filters: folderFilters(fRefs, true), onlyFaces: faces } }) : prepNote(itemsOnly ? prepareItems(pics, what, faces, inUse)
           : nF === 1 ? prepareFolder(fRefs[0], faces, inUse) : prepareFolders(fRefs, plural(nF, 'folder'), faces, inUse), what, faces, inUse);
         return (itemsOnly ? pics.length > 0 : true) && { id: `prep3d-${k}`, group: '3D data', label, hint, sepBefore: k === 2, run: go };
       }),
@@ -3248,6 +3250,9 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
       )}
       {dialog?.t === 'prep3d' && (
         <Prepare3DDialog what={dialog.what} items={dialog.items} onClose={() => setDialog(null)} onStarted={(text) => setNote({ text, at: 0 })} />
+      )}
+      {dialog?.t === 'prepAll' && (
+        <PrepareAllDialog request={dialog.request} onClose={() => setDialog(null)} onStarted={(r, inUse) => prepNote(r, dialog.request.what, !!dialog.request.onlyFaces, inUse)} />
       )}
       {dialog?.t === 'emptyTrash' && (
         <ConfirmDialog title="Empty the trash?" confirm="Empty trash" danger onClose={() => setDialog(null)}
