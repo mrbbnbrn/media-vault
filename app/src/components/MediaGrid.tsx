@@ -7,7 +7,7 @@
 
 import { isPhoneOriginal, typeBadge } from '../phoneoriginal';
 import { preloadPictures } from '../picturecache';
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { itemThumbUrl, mediaUrl, smallEnough, thumbUrl, type FaceBox, type Item } from '../api';
 import { formatBytes } from '../theme';
 import { count } from '../text';
@@ -26,7 +26,7 @@ import { AltEnlarge } from './AltEnlarge';
 import { Minimap, MINIMAP_RESERVE } from './Minimap';
 import { wantsMinimap, watchedShare } from '../tilemaths';
 import { resumeOf, useResumeChanges } from '../resumebus';
-import { clickPick, MemberStore, moveFrom, movePick } from '../selection';
+import { clickPick, MemberStore, moveFrom, movePick, useMember } from '../selection';
 import { useGridReveal } from '../viewerflip';
 import { lookAhead, ON_SCREEN, thumbQueue, tilePriority } from '../loadqueue';
 import * as thumbCache from '../thumbcache';
@@ -589,12 +589,6 @@ function placement(it: Item, w: number, h: number, mode: 'grid' | 'shape', fs: F
     py = dh > h ? oy / (h - dh) : 0.5;
   }
   return { px, py, dw, dh, ox: (w - dw) * px, oy: (h - dh) * py };
-}
-
-/** Is `id` in the store's set? Redraws the caller only when that answer changes. */
-function useMember(store: MemberStore, id: number): boolean {
-  const sub = useMemo(() => (f: () => void) => store.subscribe(id, f), [store, id]);
-  return useSyncExternalStore(sub, () => store.has(id));
 }
 
 /**

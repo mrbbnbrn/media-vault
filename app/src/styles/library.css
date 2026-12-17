@@ -32,6 +32,8 @@
 .fcard { display: flex; flex-direction: column; gap: 8px; padding: 8px; border-radius: 14px; background: #131519; border: 1px solid var(--line); }
 .fcard.drop-over { outline: 2px solid var(--accent); }
 .fcover { position: relative; aspect-ratio: 1 / 1; border-radius: 10px; overflow: hidden; border: none; padding: 0; background: #1d2026; color: var(--faint); cursor: pointer; display: flex; align-items: center; justify-content: center; }
+/* Cards far off screen aren't laid out or painted (their size never depends on the picture). Not the stacked ones that fan out on hover: those reach out of their box. */
+.fcover:not(:has(> .fstack)) { content-visibility: auto; }
 .fcover img { width: 100%; height: 100%; object-fit: cover; }
 .fcover .drop-label { display: none; }
 .fcard.drop-over .fcover .drop-label { display: flex; position: absolute; inset: 0; align-items: center; justify-content: center; background: var(--accent-ring); color: var(--on-accent); font-weight: 600; }

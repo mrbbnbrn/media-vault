@@ -83,5 +83,20 @@ export function useTransfer(): TransferState {
   );
 }
 
+/**
+ * One value worked out from the transfer state: draws again only when that value changes, not on every
+ * progress message, e.g. `useTransferPart((t) => t.status?.connected ?? null)`.
+ */
+export function useTransferPart<T>(pick: (t: TransferState) => T): T {
+  useEffect(() => listenForTransfer(), []);
+  return useSyncExternalStore(
+    (f) => {
+      subs.add(f);
+      return () => subs.delete(f);
+    },
+    () => pick(state),
+  );
+}
+
 /** For the menus (outside React's render of a hook): the state as it is now. */
 export const transferNow = () => state;

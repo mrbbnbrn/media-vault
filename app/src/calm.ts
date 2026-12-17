@@ -234,3 +234,10 @@ export function useStableList<T>(list: T[], key: (x: T) => string | number, bg: 
   prev.current = { reset, out };
   return out;
 }
+
+/** The list as it was, when it has the very same things in the same order again (then nothing that shows it draws again). */
+export function useSameList<T>(list: T[]): T[] {
+  const prev = useRef(list);
+  if (prev.current !== list && (prev.current.length !== list.length || list.some((x, i) => x !== prev.current[i]))) prev.current = list;
+  return prev.current;
+}

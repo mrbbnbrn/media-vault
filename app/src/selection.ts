@@ -4,6 +4,8 @@
 // nothing else; the keyboard cursor is always the last item picked, so it is
 // never drawn on its own.
 
+import { useMemo, useSyncExternalStore } from 'react';
+
 export interface Mods {
   ctrl?: boolean;
   shift?: boolean;
@@ -155,4 +157,10 @@ export class MemberStore {
       if (!s.size && this.subs.get(id) === s) this.subs.delete(id);
     };
   }
+}
+
+/** Is `id` in the store's set? Redraws the caller only when that answer changes. */
+export function useMember(store: MemberStore, id: number): boolean {
+  const sub = useMemo(() => (f: () => void) => store.subscribe(id, f), [store, id]);
+  return useSyncExternalStore(sub, () => store.has(id));
 }

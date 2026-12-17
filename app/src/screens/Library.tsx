@@ -6,13 +6,15 @@ import { isPhoneOriginal } from '../phoneoriginal';
 import { IMPORT_FILTERS, onlyShown, opensAsInfo, PHONE_HINT, phoneSkippedText, storedOnly, viewerList } from '../kinds';
 import { FileInfoDialog } from '../components/StoredItems';
 import { SORTS, minimapLabel, KINDS, PREVIEWS, viewTitle, NO_SEARCH, foldName, searchTitle, groupBy, saveColsLater, findAnchor } from './library/helpers';
-import { FolderCover } from './library/FolderCover';
+import { FolderCards } from './library/FolderCards';
+import { PinnedFolders, RailFolders, TreeFolders } from './library/FolderTree';
+import { useFolderActs, type FolderPlace } from './library/folderacts';
 import { TagItemsDialog, ArchivePasswordDialog, ImportSummary, CoverPicker } from './library/LibraryDialogs';
 import { SearchBar } from './library/SearchBars';
 import { count, errText } from '../text';
 import { MESSAGE_SLOT } from '../components/Messages';
 import { say } from '../messages';
-import { onTransferArrived, useTransfer } from '../transfer';
+import { onTransferArrived, transferNow, useTransferPart } from '../transfer';
 import { importAsked } from '../jobs';
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { StatsGo } from '../components/StatsView';
@@ -24,7 +26,7 @@ import type { Nav } from '../App';
 import { ActionBar, type BarAction } from '../components/ActionBar';
 import { ConfirmDialog, ContextMenu, Dropdown, FolderPicker, Modal, PromptDialog, type MenuItem } from '../components/Dialogs';
 import { FolderLookDialog, FolderMark } from '../components/FolderLook';
-import { ChartIcon, ChevronIcon, ClockIcon, CloseIcon, DiceIcon, FolderIcon, GearIcon, GridIcon, HeartIcon, HelpIcon, ImportIcon, LeaveIcon, LockIcon, MoveIcon, PinIcon, ArrowIcon, ExportIcon, FaceIcon, PhoneIcon, PlayIcon, TwinIcon, ImagesIcon, NoteIcon, RailIcon, SortIcon, PlusIcon, RestoreIcon, SheetIcon, SparkleIcon, TagIcon, TrashIcon, UndoIcon, WeightIcon } from '../components/Icons';
+import { ChartIcon, ClockIcon, CloseIcon, DiceIcon, FolderIcon, GearIcon, GridIcon, HeartIcon, HelpIcon, ImportIcon, LeaveIcon, LockIcon, MoveIcon, PinIcon, ArrowIcon, ExportIcon, FaceIcon, PhoneIcon, PlayIcon, TwinIcon, ImagesIcon, NoteIcon, RailIcon, SortIcon, PlusIcon, RestoreIcon, SheetIcon, SparkleIcon, TagIcon, TrashIcon, UndoIcon, WeightIcon } from '../components/Icons';
 import { FaceSortOffer } from '../components/FaceSort';
 import { openSortAll } from '../facesort';
 import type { RenameEntry } from '../components/RenameDialog';
@@ -38,9 +40,9 @@ import { openFolderRiver, openVaultRiver, RiverHost, RiverIcon, riverOpen } from
 import { copyOut, readPaste, savePastedPicture } from '../winclip';
 import { maybeDragOut, lastDragOutError } from '../dragout';
 import { openRect, revealInGrid, setLibraryReveal, sourceElement, visibleRect } from '../viewerflip';
-import { bandPick, folderPick, nextAfter, returnPick, sameIds } from '../selection';
+import { bandPick, folderPick, MemberStore, nextAfter, returnPick, sameIds } from '../selection';
 import { ExportDialog, LoginBanner, TaskCards, hasTaskCards } from '../components/Safety';
-import { CoverImg, leaveCard, setHoveredCard } from '../components/CoverImg';
+import { setHoveredCard } from '../components/CoverImg';
 import { kickFaceScanner, noteFaceProgress, onFaceProgress } from '../ml/facescan';
 import { EmptyPage } from './library/EmptyPage';
 import { useTaskPart } from '../tasks';
@@ -50,11 +52,9 @@ import { Prepare3DDialog } from '../components/Prepare3D';
 import type { Want3d } from '../video3d';
 import { SeparateFaces, type SeparateTarget } from '../components/SeparateFaces';
 import { MediaGrid } from '../components/MediaGrid';
-import { Framed } from '../components/FramedCover';
 import { CoverFrameEditor } from '../components/CoverFrameEditor';
 import { BannerPicker, FolderBannerView, useFolderBanner } from '../components/FolderBanner'; // folder banners
 import { setPreviewCover } from '../previewgate';
-import { RoundCover } from '../components/RoundCover';
 import { ShortcutsDialog, useHelpKey } from '../components/Shortcuts';
 import { TodaysPickCard, useTodaysPick } from '../components/TodaysPick';
 import { setDropHandler } from '../drop';
@@ -67,7 +67,7 @@ import {
 import { monthGroups } from '../gridlayout';
 import { fromItem, kickThumbnails, onItemsChanged, onThumb } from '../media';
 import { beginStep, dropStep, endStep, whenImagesShown } from '../perf';
-import { calmly, reuseSame, shallowSame, useStableList } from '../calm';
+import { calmly, reuseSame, shallowSame, useSameList, useStableList } from '../calm';
 import { useEvent } from '../useevent';
 import { setFolderList } from '../folderstore';
 import { resetMarks } from '../lookmarks';
@@ -375,7 +375,9 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
   const [login, setLogin] = useState<LoginInfo | null>(() => takeLogin());
   const [lookTick, setLookTick] = useState(0);
   // Wi-Fi transfer: "Send to phone" in the menus (transfer.ts).
-  const phone = useTransfer();
+  // (Drawn again when a phone is paired, comes or goes, not on every progress message.)
+  useTransferPart((t) => `${t.status?.peers.length ?? 0}:${t.status?.connected ?? ''}`);
+  const phone = transferNow();
   // Cut / copy inside the library (Ctrl+X / Ctrl+C, then Ctrl+V).
   // `from`: the folder each cut item was in (another folder is open by the time it is pasted).
   const [clipboard, setClipboard] = useState<{ mode: 'cut' | 'copy'; ids: number[]; folders: number[]; from: ReadonlyMap<number, number | null> } | null>(null);
@@ -1468,21 +1470,21 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
   const sideSnap = useRef<SortSnap | null>(null);
   const cardSnap = useRef<SortSnap | null>(null);
   const [resort, setResort] = useState(0);
-  const tree = useMemo(() => {
+  const tree = useSameList(useMemo(() => {
     sideSnap.current = updateSnap(sideSnap.current, `${sideSort}#${resort}`, folders, fprefs.opened);
     return sortSteady(folders, sideSnap.current, (l, o) => sortTree(l, sideSort, o));
-  }, [folders, sideSort, fprefs.opened, resort]);
-  const cards = useMemo(() => {
+  }, [folders, sideSort, fprefs.opened, resort]));
+  const cards = useSameList(useMemo(() => {
     const list = view.kind !== 'folders' ? subfolders : !everyFolder ? folders.filter((f) => f.parentId === null) : folders;
     if (view.kind === 'folders' && everyFolder && cardSort === 'own') return folders;
     cardSnap.current = updateSnap(cardSnap.current, `${cardSort}#${resort}#${viewK}`, list, fprefs.opened);
     return sortSteady(list, cardSnap.current, (l, o) => sortFolders(l, cardSort, o));
-  }, [view.kind, subfolders, folders, everyFolder, cardSort, fprefs.opened, resort, viewK]);
-  const pinned = useMemo(() => {
+  }, [view.kind, subfolders, folders, everyFolder, cardSort, fprefs.opened, resort, viewK]));
+  const pinned = useSameList(useMemo(() => {
     const list = folders.filter((f) => f.pinned);
     if (!sideSnap.current) return sortPinned(list, sideSort, fprefs.pins, fprefs.opened);
     return sortSteady(list, sideSnap.current, (l, o) => sortPinned(l, sideSort, fprefs.pins, o));
-  }, [folders, sideSort, fprefs.pins, fprefs.opened, tree]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [folders, sideSort, fprefs.pins, fprefs.opened, tree])); // eslint-disable-line react-hooks/exhaustive-deps
   const selIds = [...selected];
   const allSelected = shown.length > 0 && shown.every((i) => selected.has(i.id));
   /** Everything shown here: the folder cards and the items (not the folder you are in). */
@@ -1625,19 +1627,12 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
     if (list.length) nav.go({ name: 'viewer', items: list.map(fromItem), title: f.name, auto: true, back: view, person: f.person ? f.id : null, place: { key: `f${f.id}`, name: f.name } });
     else setNote({ text: `“${f.name}” is empty`, at: 0 });
   };
-  const middle = (f: FolderCard) => ({
-    onMouseDown: (e: React.MouseEvent) => {
-      if (e.button === 1) e.preventDefault(); // no auto-scroll
-    },
-    onAuxClick: (e: React.MouseEvent) => {
-      if (e.button === 1) {
-        e.preventDefault();
-        // Middle-click opens it in a new tab; Shift + middle-click plays it.
-        if (e.shiftKey || !tabs) playFolder(f);
-        else tabs.open({ kind: 'folder', id: f.id });
-      }
-    },
-  });
+  const folderMiddle = (e: React.MouseEvent, f: FolderCard) => {
+    e.preventDefault();
+    // Middle-click opens it in a new tab; Shift + middle-click plays it.
+    if (e.shiftKey || !tabs) void playFolder(f);
+    else tabs.open({ kind: 'folder', id: f.id });
+  };
   // Type to jump: the first folder card or item whose name starts with what you type.
   const jumpBuf = useRef({ text: '', at: 0 });
   // Typing a letter in the folder list (left side) jumps to the next folder whose name starts
@@ -2212,14 +2207,15 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
    * Click on a folder: select it (and, in the sidebar, open it). Ctrl adds or removes it,
    * Shift selects a range. A plain click starts a new selection, like a plain click on an item.
    */
-  const folderClick = (e: React.MouseEvent, f: FolderCard, list: FolderCard[], openIt: boolean) => {
+  const folderClick = (e: React.MouseEvent, f: FolderCard, where: FolderPlace) => {
     // The same rule as items (selection.ts); a plain click also clears the items and, in the sidebar, opens it.
+    const list = where === 'cards' ? cards : where === 'pinned' ? pinned : rail ? tree : visibleTree;
     const p = folderPick(list.map((x) => x.id), selFolders, folderAnchor, f.id, { ctrl: e.ctrlKey || e.metaKey, shift: e.shiftKey });
     setSelFolders(p.selected);
     setFolderAnchor(p.anchor);
     if (p.additive) return;
     setSelected(new Set());
-    if (openIt) openFolder(f.id);
+    if (where !== 'cards') openFolder(f.id);
   };
   /** Where to go when the folder on screen (or one above it) is deleted: the deleted folder's parent. */
   const leaveDeleted = (fs: FolderCard[]): boolean => {
@@ -2698,15 +2694,6 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
 
   // Living folder cards: hovering a card cycles through a few items inside
   // (the counter lives in the hovered card's FolderCover, not here).
-  const cardIndex = useMemo(() => new Map(cards.map((c, i) => [c.id, i])), [cards]);
-
-  const coverView = (f: FolderCard) => {
-    const per = Math.max(1, cols - 1);
-    const at = (cardIndex.get(f.id) ?? 0) % per;
-    const edge = `${at === 0 ? ' edge-l' : ''}${at === per - 1 ? ' edge-r' : ''}`;
-    return <FolderCover f={f} preview={preview} whole={!!cfg.wholeOnHover} edge={edge} />;
-  };
-
   // ---- the top bar: your buttons in your order (right-click → Customise top bar) ----------
   const [topEdit, setTopEdit] = useState(false);
   const topButtons: Record<string, { label: string; node: React.ReactNode }> = {
@@ -2794,7 +2781,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
 
   // ---- render ---------------------------------------------------------------------------
 
-  const visibleTree = tree.filter((f) => !f.path.some((c) => collapsed.has(c.id)));
+  const visibleTree = useSameList(useMemo(() => tree.filter((f) => !f.path.some((c) => collapsed.has(c.id))), [tree, collapsed]));
   /** The folder panel while its edge is dragged (saved when let go): compact or not, and its width. */
   const [sideLive, setSideLive] = useState<{ rail: boolean; width: number } | null>(null);
   const sideCol = useRef<HTMLDivElement>(null);
@@ -2895,14 +2882,18 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
       </button>
     );
   };
-  /** A folder's little picture (its cover), or the folder icon. */
-  const folderPic = (f: FolderCard, size: number) => f.cover && f.person
-    ? <RoundCover folder={f} size={size} className="side-round" />
-    : f.cover && f.coverPos
-    ? <Framed pos={f.coverPos} className="side-cover" style={{ width: size, height: size }}><CoverImg id={f.cover} small={size <= 80} /></Framed>
-    : f.cover
-    ? <CoverImg id={f.cover} small={size <= 80} className="side-cover" style={{ width: size, height: size }} />
-    : (!f.emoji ? <FolderIcon size={Math.round(size * 0.9)} /> : null);
+  // The folder rows and cards are memoised (folderacts.ts): one set of handlers, and a store that tells each row whether it is selected.
+  const folderActs = useFolderActs({
+    click: folderClick, open: (f) => openFolder(f.id), context: folderContext, drag: startFolderDrag, middle: folderMiddle, menu: folderMenu,
+    fold: (id) => setCollapsed((was) => {
+      const n = new Set(was);
+      if (!n.delete(id)) n.add(id);
+      return n;
+    }),
+  });
+  const folderSel = useMemo(() => new MemberStore(), []);
+  useLayoutEffect(() => void folderSel.set(selFolders), [folderSel, selFolders]);
+  const cutFolders = useMemo(() => (clipboard?.mode === 'cut' && clipboard.folders.length ? new Set(clipboard.folders) : undefined), [clipboard]);
 
   // The grid's handlers never change (useEvent), so the grid (memoised) draws again
   // only when what it shows changes, not on every redraw of the library around it.
@@ -3057,63 +3048,18 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
           {rail && (
             <div className="rail-folders">
               {sideSortButton(`rail-sort${sideSort !== 'own' ? ' on' : ''}`)}
-              {tree.map((f) => {
-                const parent = f.subfolders > 0;
-                return (
-                  <button key={f.id} type="button" data-drop={`folder:${f.id}`} data-order={f.id}
-                    className={`rail-folder${parent ? ' parent' : ''}${f.depth > 0 ? ' sub' : ''}${view.kind === 'folder' && view.id === f.id ? ' on' : ''}${selFolders.has(f.id) ? ' fsel' : ''}`}
-                    title={f.path.map((c) => c.name).concat(f.name).join(' › ')} aria-label={f.name}
-                    onClick={(e) => folderClick(e, f, tree, true)} onPointerDown={(e) => startFolderDrag(e, f)} onContextMenu={(e) => folderContext(e, f)} {...middle(f)}>
-                    {parent && <span className="rail-shape" aria-hidden="true" />}
-                    {f.cover && f.person ? <RoundCover folder={f} className="rail-round" />
-                      // (a framed cover borrows the blank tile's size and selection ring)
-                      : f.cover && f.coverPos ? <Framed pos={f.coverPos} className="rail-blank"><CoverImg id={f.cover} small /></Framed>
-                      : f.cover ? <CoverImg id={f.cover} small /> : <span className="rail-blank">{f.emoji ?? <FolderIcon size={14} />}</span>}
-                    {f.pinned && <span className="rail-pin" aria-hidden="true"><PinIcon size={9} /></span>}
-                  </button>
-                );
-              })}
+              <RailFolders folders={tree} openId={openedId} selected={folderSel} acts={folderActs} />
             </div>
           )}
           {!rail && <>
           {pinned.length > 0 && <div className="side-head"><PinIcon size={11} /> Pinned</div>}
-          {pinned.map((f) => (
-            <div key={`pin${f.id}`} className={`side-row tree${view.kind === 'folder' && view.id === f.id ? ' on' : ''}${selFolders.has(f.id) ? ' fsel' : ''}`} data-drop={`folder:${f.id}`}
-              data-order={`pin:${f.id}`} onContextMenu={(e) => folderContext(e, f)}>
-              <span className="twisty" />
-              <button type="button" className="tree-name" onClick={(e) => folderClick(e, f, pinned, true)} onPointerDown={(e) => startFolderDrag(e, f)} {...middle(f)}
-                title={`${f.path.map((c) => c.name).concat(f.name).join(' › ')} — drag onto another folder to move it, onto a pinned folder's top or bottom edge to arrange the pinned list`}>
-                {folderPic(f, 18)}<FolderMark f={f} /> <span className="ellipsis">{f.name}</span>
-                {f.person && <span className="person-mark" title="Person folder (face recognition)"><FaceIcon size={11} /></span>}
-              </button>
-              <span className="count">{count(f.items)}</span>
-            </div>
-          ))}
+          <PinnedFolders folders={pinned} openId={openedId} selected={folderSel} acts={folderActs} />
           <div className="side-head side-head-row">Folders {sideSortButton(`side-sort${sideSort !== 'own' ? ' on' : ''}`)}</div>
           <button type="button" data-drop="folder:top" className={`side-row${view.kind === 'folder' && view.id === null ? ' on' : ''}`}
             onClick={() => openFolder(null)} {...middleView({ kind: 'folder', id: null })}>
             <FolderIcon size={15} /> Top level
           </button>
-          {visibleTree.map((f) => (
-            <div key={f.id} className={`side-row tree${view.kind === 'folder' && view.id === f.id ? ' on' : ''}${selFolders.has(f.id) ? ' fsel' : ''}${clipboard?.mode === 'cut' && clipboard.folders.includes(f.id) ? ' cut' : ''}`}
-              data-drop={`folder:${f.id}`} data-order={f.id}
-              style={{ paddingLeft: 6 + f.depth * 16 }} onContextMenu={(e) => folderContext(e, f)}>
-              {f.subfolders > 0 ? (
-                <button type="button" className="twisty" aria-label={collapsed.has(f.id) ? 'Expand' : 'Collapse'} onClick={() => setCollapsed((c) => {
-                  const n = new Set(c);
-                  if (n.has(f.id)) n.delete(f.id);
-                  else n.add(f.id);
-                  return n;
-                })}><ChevronIcon open={!collapsed.has(f.id)} /></button>
-              ) : <span className="twisty" />}
-              <button type="button" className="tree-name" onClick={(e) => folderClick(e, f, visibleTree, true)} onPointerDown={(e) => startFolderDrag(e, f)} {...middle(f)}
-                title="Click to open · Ctrl/Shift + click to select several · middle-click: new tab · Shift + middle-click to play · drag onto a folder to move it, onto its top or bottom edge to put it before or after">
-                {folderPic(f, 18)}<FolderMark f={f} /> <span className="ellipsis">{f.name}</span>
-                {f.person && <span className="person-mark" title="Person folder (face recognition)"><FaceIcon size={11} /></span>}
-              </button>
-              <span className="count">{count(f.items)}</span>
-            </div>
-          ))}
+          <TreeFolders folders={visibleTree} openId={openedId} cut={cutFolders} folded={collapsed} selected={folderSel} acts={folderActs} />
           <button type="button" className="side-row faint" onClick={() => setDialog({ t: 'newFolder', parent: view.kind === 'folder' ? view.id : null })}>
             <PlusIcon size={14} /> New folder
           </button>
@@ -3348,33 +3294,8 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
           )}
 
           {!inTrash && cards.length > 0 && (
-            <div className="fgrid" style={{ gridTemplateColumns: `repeat(${Math.max(1, cols - 1)}, minmax(0, 1fr))` }}>
-              {cards.map((f) => (
-                <div key={f.id} className={`fcard${selFolders.has(f.id) ? ' fsel' : ''}`} data-card={f.id} data-drop={`folder:${f.id}`} onContextMenu={(e) => folderContext(e, f)}
-                  onClick={(e) => { if (!(e.target as HTMLElement).closest('.dropdown')) folderClick(e, f, cards, false); }}
-                  onDoubleClick={(e) => { if (!(e.target as HTMLElement).closest('.dropdown')) openFolder(f.id); }}
-                  style={f.color ? { ['--fcolor' as string]: f.color } : undefined}
-                  onPointerEnter={() => setHoveredCard(f.id)} onPointerLeave={() => leaveCard(f.id)}>
-                  <button type="button" className={`fcover${f.coverKind === 'pdf' || f.coverKind === 'text' ? ' doc' : ''}${f.color ? ' tinted' : ''}`}
-                    onPointerDown={(e) => startFolderDrag(e, f)} {...middle(f)} aria-label={f.name}
-                    title="Click to select · double-click (or Enter) to open · Ctrl/Shift + click to select several · middle-click: new tab · Shift + middle-click to play · drag onto a folder to move">
-                    {coverView(f)}
-                    {f.pinned && <span className="pin-badge" title="Pinned"><PinIcon size={12} /></span>}
-                    <span className="drop-label">Drop here</span>
-                  </button>
-                  <div className="fmeta">
-                    <div style={{ minWidth: 0 }}>
-                      <div className="fname ellipsis"><FolderMark f={f} />{f.name}</div>
-                      <div className="faint ellipsis" style={{ fontSize: 12 }}>
-                        {view.kind === 'folders' && everyFolder && f.path.length > 0 ? `${f.path.map((c) => c.name).join(' › ')} · ` : ''}
-                        {count(f.items)} items{f.subfolders ? ` · ${f.subfolders} subfolder${f.subfolders > 1 ? 's' : ''}` : ''}
-                      </div>
-                    </div>
-                    <Dropdown className="btn btn-icon btn-sm ghost" ariaLabel={`${f.name} options`} label="⋯" items={() => folderMenu(f)} />
-                  </div>
-                </div>
-              ))}
-            </div>
+            <FolderCards folders={cards} per={Math.max(1, cols - 1)} path={view.kind === 'folders' && everyFolder} preview={covered ? 'off' : preview}
+              whole={!!cfg.wholeOnHover} selected={folderSel} acts={folderActs} />
           )}
 
           {faceWall && facePerson != null ? (

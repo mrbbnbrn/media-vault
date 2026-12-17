@@ -1,18 +1,67 @@
 // Scroll preview: a strip right beside the grid's scrollbar in long grids, a
 // bigger target than the scrollbar itself. Click or drag on it to jump
 // there; pointing at it shows a small screen of real thumbnails from that
-// spot (and the month or name when sorted that way).
+// spot (and the month or name when sorted that way). Moving along it shows the
+// thumbnails already in memory and the others' colours; those are fetched once
+// you rest somewhere, in line behind the grid's own (loadqueue.ts).
 
-import { useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
 import { thumbUrl, type Item } from '../api';
 import { visibleRange, type Layout } from '../gridlayout';
 import { boxesBetween, scrollForStrip } from '../tilemaths';
+import { thumbQueue } from '../loadqueue';
+import { sketchUrl } from '../sketch';
+import * as thumbCache from '../thumbcache';
 
 /** Strip width (px), and the room the grid leaves for it on its right (it overlaps the scroller's padding). */
 export const MINIMAP_W = 30;
 export const MINIMAP_RESERVE = 12;
 const PREVIEW_W = 260;
 const PREVIEW_H = 170;
+/** The pointer stays this long (ms) before thumbnails are fetched for the preview. */
+const REST_MS = 150;
+/** Its place in the line: after what is on screen, before tiles far off it. */
+const PRIO = 300;
+
+/** One little picture of the preview. */
+function MiniThumb({ it, rest, style }: { it: Item; rest: boolean; style: CSSProperties }) {
+  const small = thumbUrl(it.id, it.thumbV ?? '', true);
+  const big = thumbUrl(it.id, it.thumbV ?? '', false);
+  const [src, setSrc] = useState<string | null>(null);
+  useLayoutEffect(() => {
+    let held: string | null = null;
+    let live = true;
+    const show = (url: string, blob: string) => {
+      held = url;
+      setSrc(blob);
+    };
+    for (const url of [small, big]) {
+      const kept = held ? null : thumbCache.take(url);
+      if (kept) show(url, kept);
+    }
+    const key = `mini ${small}`;
+    if (!held && rest) {
+      thumbQueue.want(key, PRIO, (signal) => {
+        thumbCache.load(small, signal, 'low').then(
+          (blob) => {
+            thumbQueue.done(key);
+            if (live) show(small, blob);
+            else thumbCache.release(small);
+          },
+          () => thumbQueue.done(key),
+        );
+      });
+    }
+    return () => {
+      live = false;
+      thumbQueue.drop(key);
+      if (held) thumbCache.release(held);
+    };
+  }, [small, big, rest]);
+  if (src) return <img src={src} alt="" draggable={false} style={style} />;
+  const sketch = sketchUrl(it.sketch);
+  return <span style={sketch ? { ...style, backgroundImage: `url("${sketch}")`, backgroundSize: 'cover', backgroundPosition: 'center' } : style} />;
+}
 
 export function Minimap(props: {
   items: Item[];
@@ -29,6 +78,13 @@ export function Minimap(props: {
   const [place, setPlace] = useState<{ left: number; top: number; h: number } | null>(null);
   const [hover, setHover] = useState<number | null>(null);
   const [dragging, setDragging] = useState(false);
+  const [rest, setRest] = useState(false);
+  useEffect(() => {
+    setRest(false);
+    if (hover == null) return;
+    const t = setTimeout(() => setRest(true), REST_MS);
+    return () => clearTimeout(t);
+  }, [hover]);
   const { layout } = props;
   const L = layout.height;
 
@@ -94,7 +150,7 @@ export function Minimap(props: {
             const b = layout.boxes[i];
             const it = props.items[i];
             return it.thumb === 'ok'
-              ? <img key={it.id} src={thumbUrl(it.id, it.thumbV, true)} alt="" draggable={false} style={{ left: b.x * k, top: (b.y - wTop) * k, width: b.w * k, height: b.h * k }} />
+              ? <MiniThumb key={it.id} it={it} rest={rest} style={{ left: b.x * k, top: (b.y - wTop) * k, width: b.w * k, height: b.h * k }} />
               : <span key={it.id} style={{ left: b.x * k, top: (b.y - wTop) * k, width: b.w * k, height: b.h * k }} />;
           })}
         </div>
