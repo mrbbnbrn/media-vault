@@ -744,12 +744,12 @@ fn walk(seeds: std::ops::Range<u64>, steps: usize, upgrades: bool) -> usize {
 
 #[test]
 fn whatever_happens_nothing_is_lost_1() {
-    walk(0..3, 250, false);
+    walk(0..15, 400, false);
 }
 
 #[test]
 fn whatever_happens_nothing_is_lost_2() {
-    walk(103..106, 250, false);
+    walk(100..115, 400, false);
 }
 
 #[test]
@@ -759,10 +759,10 @@ fn whatever_happens_nothing_is_lost_3() {
 
 #[test]
 fn whatever_happens_around_an_upgrade_nothing_is_lost_1() {
-    assert!(walk(300..303, 250, true) > 0);
+    assert!(walk(300..345, 400, true) >= 60);
 }
 
 #[test]
 fn whatever_happens_around_an_upgrade_nothing_is_lost_2() {
-    assert!(walk(400..403, 250, true) > 0);
+    assert!(walk(400..445, 400, true) >= 60);
 }

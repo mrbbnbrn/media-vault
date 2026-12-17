@@ -63,7 +63,7 @@ jobs:
           step "clippy" cargo clippy --workspace --all-targets --locked --message-format=short -- -D warnings
           if [ $bad = 1 ]; then step "compile errors in full" cargo clippy --workspace --all-targets --locked -- -D warnings; fi
           if [ "$RUNNER_OS" = Linux ]; then
-            step "rust tests" cargo test --workspace --locked --no-fail-fast
+            step "rust tests" timeout 1500 cargo test --workspace --locked --no-fail-fast
           fi
           echo "bad=$bad" >> "$GITHUB_OUTPUT"
       - name: Send the log back
