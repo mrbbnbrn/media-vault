@@ -20,16 +20,23 @@ vault.json                header: salts, settings, encrypted master key (secret 
                           in a vault without a password, see "No password" below)
 vault.json.bak            identical copy of vault.json
 meta.db.enc               the library database (encrypted object, kind 3)
-meta-backups/             up to 5 previous versions of meta.db.enc (same format)
+meta-backups/             earlier versions of meta.db.enc (same format), named after
+                          when each was put there (milliseconds since 1970): the newest
+                          few, one from each of the last days, one from each of the last
+                          weeks (fewer when the drive is short of space)
 packs/media-NNNNNN.pack   encrypted media files, many per pack (about 1 GiB each)
 packs/thumbs-NNNNNN.pack  encrypted thumbnails
 incoming/<id>.part        only while a big file arrives from the phone: the encrypted
                           object before it goes into a pack. Never needed afterwards
                           (ignore or delete leftovers)
-FORMAT.md                 this file
+FORMAT.md                 this file (written again when a newer version of the app opens
+                          the vault)
 vault.lock                empty; prevents two programs writing at once
                           (older builds used ".lock"; still honoured, removed when free)
 ```
+
+A file ending in `.damaged` (`meta.db.enc.damaged`, `vault.json.damaged`) is one that
+couldn't be read when a good copy took its place; it is never used again.
 
 Vaults made by the first version of the app (`"version": 1` in vault.json)
 store every object as its own file instead: `media/xx/<id>.bin` and
@@ -284,7 +291,10 @@ Decrypting `meta.db.enc` gives a normal SQLite 3 database file. Save it as
   `tags.color` — a tag's colour
 - `objects(object_id, kind, pack, offset, length)` — where each object is in the packs
 - `tags`, `media_tags`, `folder_tags` — tags; folder tags apply to everything inside
-- `presets`, `layouts`, `settings` — app settings
+- `presets`, `layouts`, `free_layouts`, `settings` — app settings. The setting `packs:known`
+  says how far the packs went when the library was saved (the highest pack of each kind and
+  where it ended): what is stored beyond that place came after it, so an object there that
+  isn't in `objects` is unknown to this library, not deleted by it
 
 Nothing in these tables is needed to get your files back; they can all be
 rebuilt by the app.
@@ -295,7 +305,13 @@ other information, and is not encrypted because it is written before the
 vault is open.
 
 If `meta.db.enc` is damaged, use the newest file in `meta-backups/`; it has the
-same format.
+same format. An older library may place objects in packs that are gone (space was
+reclaimed since): look for their ids in the other packs.
+
+`vault.json` and its copy hold the only keys to an encrypted vault. The app also
+keeps a copy of it outside the vault, in its own settings folder
+(`vault-headers/<vault_id>.json`): put that in the vault folder as `vault.json` if
+both are lost. The password (or the recovery words) is still needed.
 
 ## Recovering a file by hand
 

@@ -173,3 +173,17 @@ pub fn words_to_entropy(phrase: &str) -> Result<Key> {
         .map_err(|_| Error::BadRecoveryPhrase("not a 24-word phrase".into()))?;
     Ok(Zeroizing::new(arr))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The password step runs its lanes on several cores. The key has to be
+    /// the one every other Argon2id gives (worked out with two other programs).
+    #[test]
+    fn the_password_key_is_the_same_on_one_core_or_four() {
+        let p = KdfParams { alg: KdfAlg::Argon2id, memory_kib: 1024, iterations: 3, parallelism: 4 };
+        let key = derive_password_key("four lanes at once", b"0123456789abcdef", &p).unwrap();
+        assert_eq!(hex::encode(&key[..]), "83ddd069f15136375d1752118381eb44f134e53ac4198443f3958d5da53b347c");
+    }
+}

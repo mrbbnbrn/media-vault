@@ -14,7 +14,7 @@
 //! show every photo they are recognised in. Moving is only ever offered.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde::{Deserialize, Serialize};
@@ -49,13 +49,14 @@ use crate::util::now_secs as now;
 
 /// Something holding the open library (the session, or a bare database in tests).
 pub trait Lib: Sync {
-    fn conn(&self) -> MutexGuard<'_, Connection>;
+    #[track_caller]
+    fn conn(&self) -> crate::dbguard::DbGuard<'_>;
     /// Which vault (so remembered work is never mixed up between vaults).
     fn key(&self) -> String;
     /// Something was written that should be saved.
     fn changed(&self) {}
     /// The library, unless something else holds it right now.
-    fn try_conn(&self) -> Option<MutexGuard<'_, Connection>> {
+    fn try_conn(&self) -> Option<crate::dbguard::DbGuard<'_>> {
         Some(self.conn())
     }
     /// The vault is locked: long work on it ends.
@@ -68,7 +69,8 @@ pub trait Lib: Sync {
 const LOCKED: &str = "The vault was locked.";
 
 impl Lib for crate::session::Session {
-    fn conn(&self) -> MutexGuard<'_, Connection> {
+    #[track_caller]
+    fn conn(&self) -> crate::dbguard::DbGuard<'_> {
         self.db()
     }
     fn key(&self) -> String {
@@ -78,7 +80,7 @@ impl Lib for crate::session::Session {
         // Look-alike graphs and automatic names: made again at any time.
         self.mark_dirty_bg();
     }
-    fn try_conn(&self) -> Option<MutexGuard<'_, Connection>> {
+    fn try_conn(&self) -> Option<crate::dbguard::DbGuard<'_>> {
         self.try_db()
     }
     fn closed(&self) -> bool {
@@ -87,8 +89,8 @@ impl Lib for crate::session::Session {
 }
 
 impl Lib for Mutex<Connection> {
-    fn conn(&self) -> MutexGuard<'_, Connection> {
-        self.lock().unwrap_or_else(|x| x.into_inner())
+    fn conn(&self) -> crate::dbguard::DbGuard<'_> {
+        self.lock().unwrap_or_else(|x| x.into_inner()).into()
     }
     fn key(&self) -> String {
         format!("mem:{:p}", self as *const _)
@@ -2641,11 +2643,11 @@ mod tests {
         let _serial = serial();
         struct Held<'a>(&'a Mutex<Connection>);
         impl Lib for Held<'_> {
-            fn conn(&self) -> MutexGuard<'_, Connection> {
-                self.0.lock().unwrap_or_else(|x| x.into_inner())
+            fn conn(&self) -> crate::dbguard::DbGuard<'_> {
+                self.0.lock().unwrap_or_else(|x| x.into_inner()).into()
             }
-            fn try_conn(&self) -> Option<MutexGuard<'_, Connection>> {
-                self.0.try_lock().ok()
+            fn try_conn(&self) -> Option<crate::dbguard::DbGuard<'_>> {
+                self.0.try_lock().ok().map(Into::into)
             }
             fn key(&self) -> String {
                 format!("held:{:p}", self.0 as *const _)

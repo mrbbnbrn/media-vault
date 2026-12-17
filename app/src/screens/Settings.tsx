@@ -6,7 +6,8 @@ import type { Nav } from '../App';
 import { Busy, ErrorBox, PasswordPair, TopBar, passwordsOk } from '../components/Chrome';
 import { BackIcon, ExportIcon, ShieldIcon, WarnIcon } from '../components/Icons';
 import { autoLocks, NO_PASSWORD_WARNING } from '../vaultpick';
-import { DamageReportView, ExportDialog } from '../components/Safety';
+import { DamageReportView, ExportDialog, LastCheckLine } from '../components/Safety';
+import { StraysRow } from '../components/SaveGuard';
 import { UpscalerSection } from '../components/Upscale';
 import { DepthSection } from '../components/Depth3D';
 import { FaceSection } from '../components/FaceEngine';
@@ -671,6 +672,7 @@ function StorageSection({ cfg }: { cfg: AppConfig }) {
         </div>
         <button type="button" className="btn" disabled={!!job || !info?.reclaimableBytes} onClick={() => run('reclaim')}>Reclaim</button>
       </div>
+      <StraysRow disabled={!!job} />
       <h2 style={{ marginTop: 18 }}>Thumbnails and preview clips</h2>
       <p className="muted" style={{ margin: 0, lineHeight: 1.6 }}>
         Made by the app from your files and kept encrypted in the vault. Deleting them never touches your files.
@@ -703,7 +705,7 @@ function StorageSection({ cfg }: { cfg: AppConfig }) {
       {data && (
         <div className="stats" style={{ flexWrap: 'wrap' }}>
           <div className="stat"><span className="faint" style={{ fontSize: 12 }}>Face recognition</span><b>{data.faces.toLocaleString()} faces · {formatBytes(data.faceBytes)}</b></div>
-          <div className="stat"><span className="faint" style={{ fontSize: 12 }}>Library backups</span><b>{data.backups} of 5 · {formatBytes(data.backupBytes)}</b></div>
+          <div className="stat"><span className="faint" style={{ fontSize: 12 }}>Library backups</span><b>{data.backups} · {formatBytes(data.backupBytes)}</b></div>
           <div className="stat"><span className="faint" style={{ fontSize: 12 }}>Library</span><b>{formatBytes(data.libraryBytes)}</b></div>
         </div>
       )}
@@ -726,9 +728,11 @@ function StorageSection({ cfg }: { cfg: AppConfig }) {
       {dataMsg && <div className="info">{dataMsg}</div>}
       <h2 style={{ marginTop: 18 }}>Library backups</h2>
       <p className="muted" style={{ margin: 0, lineHeight: 1.6 }}>
-        The vault keeps up to 5 earlier copies of the library (your folders, tags, people… not your files), at most one
-        every 10 minutes, in case the main copy gets damaged. You can go back to one of them. They stay encrypted.
+        The vault keeps earlier copies of the library (your folders, tags, people… not your files) in case the main copy gets
+        damaged: the newest three, the first one of each of the last 7 days, and one for each of the last 4 weeks (fewer when the
+        drive is nearly full). You can go back to one of them. They stay encrypted.
       </p>
+      {data?.backupTrouble && <div className="notice">The last backup of the library couldn't be made: {data.backupTrouble} The library itself is saved.</div>}
       {backups.length > 0 ? (
         <div className="backup-list">
           {backups.map((b) => (
@@ -798,7 +802,7 @@ function StorageSection({ cfg }: { cfg: AppConfig }) {
       )}
       {job && (
         <div className="info">
-          {job.task === 'convert' ? 'Packing' : job.task === 'reclaim' ? 'Reclaiming space' : 'Deleting and freeing space'}… {job.total ? `${job.done.toLocaleString()} / ${job.total.toLocaleString()}` : ''}
+          {job.task === 'convert' ? 'Packing' : job.task === 'reclaim' ? 'Reclaiming space' : job.task === 'recover' ? 'Putting files in “Recovered”' : job.task === 'missingToTrash' ? 'Moving items to the trash' : 'Deleting and freeing space'}… {job.total ? `${job.done.toLocaleString()} / ${job.total.toLocaleString()}` : ''}
         </div>
       )}
       {done && <div className={done.ok ? 'info' : 'error'}>{done.message}</div>}
@@ -828,9 +832,10 @@ function CheckAndExportSection() {
       <section className="section">
         <h2>Check for damage</h2>
         <p className="muted" style={{ margin: 0, lineHeight: 1.6 }}>
-          Reads every item, thumbnail and library backup in full and checks it against its encryption seal, so even a single
-          changed byte on the disk is found. Takes a while for big vaults; you can keep using the app.
+          Reads every item, thumbnail, preview clip and library backup in full and checks it against its encryption seal, so even
+          a single changed byte on the disk is found. Takes a while for big vaults; you can keep using the app.
         </p>
+        <LastCheckLine />
         <div>
           <button type="button" className="btn btn-primary" disabled={!!t.check} onClick={() => startCheck()}>
             <ShieldIcon /> {t.check ? `Checking… ${t.check.total ? `${t.check.done.toLocaleString()} / ${t.check.total.toLocaleString()}` : ''}` : 'Check now'}

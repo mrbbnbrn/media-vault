@@ -485,7 +485,12 @@ fn serve_cached(s: &Session, oid: &ObjectId, mime: &str, range: &str) -> Respons
         None => match s.vault().open_object(ObjectKind::Media, oid) {
             Ok(r) => {
                 let (len, cs) = (r.len(), r.header().chunk_size());
-                chunks().add_file(*oid, len, cs);
+                // (Asked while holding the cache: locking closes the session, then empties it.)
+                let mut kept = chunks();
+                if !s.is_closed() {
+                    kept.add_file(*oid, len, cs);
+                }
+                drop(kept);
                 reader = Some(r);
                 (len, cs, u64::MAX)
             }
@@ -540,7 +545,11 @@ fn serve_cached(s: &Session, oid: &ObjectId, mime: &str, range: &str) -> Respons
                 let mut first = None;
                 for (k, d) in v.into_iter().enumerate() {
                     let d = Arc::new(d);
-                    chunks().put(oid, index + k as u64, d.clone());
+                    let mut kept = chunks();
+                    if !s.is_closed() {
+                        kept.put(oid, index + k as u64, d.clone());
+                    }
+                    drop(kept);
                     if k == 0 {
                         first = Some(d);
                     } else {
@@ -847,6 +856,20 @@ mod tests {
             .unwrap();
         let id = s.db().last_insert_rowid();
         (s, id, data)
+    }
+
+    #[test]
+    fn an_answer_finished_after_locking_is_not_kept() {
+        let t = tempfile::tempdir().unwrap();
+        let (s, id, data) = vault_with_video(t.path(), 100_000);
+        let oid = ObjectId::from_hex(&item_row(&s, id).unwrap().obj).unwrap();
+        let ask = || serve_cached(&s, &oid, "video/mp4", "bytes=0-99");
+        assert_eq!(ask().body()[..], data[..100]);
+        s.close();
+        forget_cache();
+        // A request that was already running when the vault locked.
+        assert_eq!(ask().body()[..], data[..100]);
+        assert!(chunks().file(&oid).is_none());
     }
 
     #[test]

@@ -20,9 +20,11 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
 use crate::error::{Error, Result};
+use crate::known::KnownPacks;
 use crate::stream::{ObjectId, ObjectKind};
 
 pub const PACK_DIR: &str = "packs";
@@ -33,6 +35,12 @@ pub const PACK_HEADER_LEN: u64 = 16;
 pub const ENTRY_HEADER_LEN: u64 = 28;
 /// A pack is closed once it reaches this size (a single larger object gets a pack of its own).
 pub const DEFAULT_PACK_LIMIT: u64 = 1 << 30;
+/// Objects are copied from pack to pack this many bytes at a time (and a copy
+/// can be stopped between two of these).
+const COPY_BYTES: u64 = 2 << 20;
+/// More thumbnail data than this written after the library was last saved
+/// isn't a crash any more: the library is an older one.
+const CRASH_THUMBS: u64 = 256 << 20;
 
 /// Where an object lives inside the packs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,19 +171,73 @@ pub enum IndexChange {
     Remove(ObjectId),
 }
 
+/// What [`PackStore::check_index`] found right after unlocking.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IndexCheck {
+    /// Entries pointing to a pack that isn't there, or past its end (also
+    /// those that were looked for before and are in none of the packs).
+    pub broken: usize,
+    /// Packs go further than the library had seen when it was saved.
+    pub grown: bool,
+    /// The library is an older one than the packs (not just an unfinished save).
+    pub older: bool,
+    /// [`PackStore::mend`] has to look through the packs before any space is reclaimed.
+    pub needs_mending: bool,
+}
+
+/// What [`PackStore::mend`] put right.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Mended {
+    /// Entries that pointed to the wrong place and now point to the right one.
+    pub moved: usize,
+    /// Entries whose object is in none of the packs.
+    pub lost: usize,
+    /// Original files in the packs this library had never heard of (kept, and listed from now on).
+    pub strangers: usize,
+    /// The same for thumbnails and other data the app made.
+    pub thumbs: usize,
+}
+
+/// Why an object wasn't copied (the pack it was going into is as it was).
+enum NotCopied {
+    Stopped,
+    /// The copy on disk can't be read.
+    Unreadable(io::Error),
+}
+
 pub struct PackStore {
     dir: PathBuf,
-    limit: u64,
-    writable: bool,
+    limit: AtomicU64,
+    /// Turned off for good when the vault is let go ([`PackStore::close`]).
+    writable: AtomicBool,
     index: Mutex<HashMap<ObjectId, Location>>,
     media_writer: Mutex<Option<Writer>>,
     thumb_writer: Mutex<Option<Writer>>,
     changes: Mutex<Vec<IndexChange>>,
+    /// Objects taken out of the index since the vault was opened (they may go for good).
+    removed: Mutex<HashSet<ObjectId>>,
+    /// How far the packs go now (None: never looked).
+    ends: Mutex<Option<KnownPacks>>,
+    /// How far the library had seen the packs: what is there and not in the
+    /// index was deleted. None: it can't be told, so nothing unknown is deleted.
+    seen: Mutex<Option<KnownPacks>>,
+    /// Objects of the index that are in none of the packs (looked for).
+    lost: Mutex<HashSet<ObjectId>>,
+    /// The index doesn't fit the packs (yet): see [`PackStore::mend`].
+    unchecked: AtomicBool,
+    /// The library is older than the packs (see [`IndexCheck::older`]).
+    older: AtomicBool,
+    /// Things worth a line in the app's log (sizes and numbers only).
+    notes: Mutex<Vec<String>>,
     /// Packs written since the last sync (must reach the disk before the
     /// database that points into them is saved).
     unsynced: Mutex<HashSet<PathBuf>>,
     /// Built on demand by scanning every pack, when the index misses.
     scanned: Mutex<Option<HashMap<ObjectId, Location>>>,
+}
+
+fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn read_entry_header(f: &mut File, at: u64) -> io::Result<Option<(ObjectId, u64)>> {
@@ -200,6 +262,11 @@ fn read_entry_header(f: &mut File, at: u64) -> io::Result<Option<(ObjectId, u64)
 pub type PackScan = (ObjectKind, u32, Vec<(ObjectId, Location)>, u64);
 
 pub fn scan_pack(path: &Path) -> Result<PackScan> {
+    scan_pack_from(path, PACK_HEADER_LEN)
+}
+
+/// Like [`scan_pack`], starting at `from` (the end of an entry, or the first one).
+fn scan_pack_from(path: &Path, from: u64) -> Result<PackScan> {
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -220,10 +287,10 @@ pub fn scan_pack(path: &Path) -> Result<PackScan> {
         return Err(Error::UnsupportedVersion(head[4] as u32));
     }
     let mut out = Vec::new();
-    let mut pos = PACK_HEADER_LEN;
+    let mut pos = from.max(PACK_HEADER_LEN);
     while let Some((id, len)) = read_entry_header(&mut f, pos)? {
         let start = pos + ENTRY_HEADER_LEN;
-        if len == 0 || start + len > size {
+        if len == 0 || start.checked_add(len).is_none_or(|end| end > size) {
             break; // interrupted write
         }
         out.push((
@@ -240,23 +307,72 @@ pub fn scan_pack(path: &Path) -> Result<PackScan> {
     Ok((kind, n, out, pos))
 }
 
+const KINDS: [ObjectKind; 2] = [ObjectKind::Media, ObjectKind::Thumbnail];
+
+/// A pack's entries, and where the last one ended if an unfinished write follows it.
+type Part = (Vec<(ObjectId, Location)>, Option<u64>);
+
+/// The size of every pack on disk, by kind and number.
+pub type PackSizes = HashMap<(u8, u32), u64>;
+
+/// The place lies inside a pack that exists.
+fn fits(sizes: &PackSizes, l: &Location) -> bool {
+    sizes
+        .get(&(l.kind as u8, l.pack))
+        .is_some_and(|size| l.offset.checked_add(l.len).is_some_and(|end| end <= *size))
+}
+
+/// What follows the last complete entry looks like a write that never ended
+/// (a power cut, a crash), not like damage in the middle of a pack.
+fn unfinished(file: &mut File, end: u64, size: u64) -> io::Result<bool> {
+    if size.saturating_sub(end) < ENTRY_HEADER_LEN {
+        return Ok(true);
+    }
+    let mut h = [0u8; ENTRY_HEADER_LEN as usize];
+    file.seek(SeekFrom::Start(end))?;
+    file.read_exact(&mut h)?;
+    if h.iter().all(|b| *b == 0) {
+        return Ok(true);
+    }
+    let len = u64::from_le_bytes(h[20..28].try_into().unwrap());
+    let whole = (end + ENTRY_HEADER_LEN).checked_add(len).is_some_and(|e| e <= size);
+    Ok(&h[..4] == ENTRY_MAGIC && (len == 0 || !whole))
+}
+
+fn write_pack_header(file: &mut File, kind: ObjectKind) -> io::Result<()> {
+    let mut head = [0u8; PACK_HEADER_LEN as usize];
+    head[..4].copy_from_slice(PACK_MAGIC);
+    head[4] = PACK_VERSION;
+    head[5] = kind as u8;
+    file.set_len(0)?;
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(&head)
+}
+
 impl PackStore {
     pub fn new(vault_root: &Path, writable: bool) -> Self {
         Self {
             dir: vault_root.join(PACK_DIR),
-            limit: DEFAULT_PACK_LIMIT,
-            writable,
+            limit: AtomicU64::new(DEFAULT_PACK_LIMIT),
+            writable: AtomicBool::new(writable),
             index: Mutex::new(HashMap::new()),
             media_writer: Mutex::new(None),
             thumb_writer: Mutex::new(None),
             changes: Mutex::new(Vec::new()),
+            removed: Mutex::new(HashSet::new()),
+            ends: Mutex::new(None),
+            seen: Mutex::new(None),
+            lost: Mutex::new(HashSet::new()),
+            unchecked: AtomicBool::new(false),
+            older: AtomicBool::new(false),
+            notes: Mutex::new(Vec::new()),
             unsynced: Mutex::new(HashSet::new()),
             scanned: Mutex::new(None),
         }
     }
 
-    pub fn set_limit(&mut self, bytes: u64) {
-        self.limit = bytes.max(PACK_HEADER_LEN + 1);
+    pub fn set_limit(&self, bytes: u64) {
+        self.limit.store(bytes.max(PACK_HEADER_LEN + 1), Ordering::SeqCst);
     }
 
     pub fn dir(&self) -> &Path {
@@ -267,50 +383,344 @@ impl PackStore {
         self.dir.join(pack_file_name(kind, n))
     }
 
-    /// Replace the index (loaded from the database after unlocking).
+    /// The vault is let go: nothing is written from now on. Waits for a write
+    /// under way to end (whoever is writing is told to stop separately).
+    pub fn close(&self) {
+        self.writable.store(false, Ordering::SeqCst);
+        *locked(&self.media_writer) = None;
+        *locked(&self.thumb_writer) = None;
+    }
+
+    fn note(&self, text: String) {
+        let mut n = locked(&self.notes);
+        if n.len() < 50 {
+            n.push(text);
+        }
+    }
+
+    /// Lines for the app's log since the last call (pack names, numbers and sizes only).
+    pub fn take_notes(&self) -> Vec<String> {
+        std::mem::take(&mut *locked(&self.notes))
+    }
+
+    /// Replace the index (loaded from the database after unlocking). How the
+    /// library and the packs fit together is told by [`PackStore::check_index`];
+    /// without it, a pack is only deleted after looking at what it really holds.
     pub fn load_index(&self, entries: impl IntoIterator<Item = (ObjectId, Location)>) {
-        let mut idx = self.index.lock().unwrap();
+        let mut idx = locked(&self.index);
         idx.clear();
         idx.extend(entries);
+        drop(idx);
+        *locked(&self.seen) = None;
     }
 
     pub fn index_len(&self) -> usize {
-        self.index.lock().unwrap().len()
+        locked(&self.index).len()
     }
 
     pub fn location(&self, id: &ObjectId) -> Option<Location> {
-        self.index.lock().unwrap().get(id).copied()
+        locked(&self.index).get(id).copied()
     }
 
     pub fn contains(&self, id: &ObjectId) -> bool {
-        self.index.lock().unwrap().contains_key(id)
+        locked(&self.index).contains_key(id)
+    }
+
+    fn was_removed(&self, id: &ObjectId) -> bool {
+        locked(&self.removed).contains(id)
     }
 
     /// Take the index changes so the caller can write them into the database.
     pub fn drain_changes(&self) -> Vec<IndexChange> {
-        std::mem::take(&mut *self.changes.lock().unwrap())
+        std::mem::take(&mut *locked(&self.changes))
+    }
+
+    /// Index changes that aren't in the database yet.
+    pub fn has_changes(&self) -> bool {
+        !locked(&self.changes).is_empty()
     }
 
     /// Put changes back if saving the database failed.
     pub fn restore_changes(&self, mut c: Vec<IndexChange>) {
-        let mut ch = self.changes.lock().unwrap();
+        let mut ch = locked(&self.changes);
         c.append(&mut ch);
         *ch = c;
     }
 
     fn record(&self, c: IndexChange) {
-        let mut idx = self.index.lock().unwrap();
+        let mut idx = locked(&self.index);
         match &c {
             IndexChange::Put(id, loc) => {
                 idx.insert(*id, *loc);
+                locked(&self.removed).remove(id);
+                locked(&self.lost).remove(id);
             }
             IndexChange::Remove(id) => {
                 idx.remove(id);
+                locked(&self.removed).insert(*id);
+                locked(&self.lost).remove(id);
             }
         }
-        drop(idx);
-        self.changes.lock().unwrap().push(c);
+        // Still holding the index: changes are listed in the order they were made.
+        locked(&self.changes).push(c);
     }
+
+    /// An object was copied to a new place. One deleted while it was being
+    /// copied stays deleted.
+    fn record_moved(&self, id: ObjectId, loc: Location) {
+        let mut idx = locked(&self.index);
+        if let Some(l) = idx.get_mut(&id) {
+            *l = loc;
+            locked(&self.changes).push(IndexChange::Put(id, loc));
+        }
+    }
+
+    // ---- how the library and the packs fit together -------------------------------
+
+    /// The size of every pack on disk.
+    pub fn sizes(&self) -> Result<PackSizes> {
+        let mut out = HashMap::new();
+        for kind in KINDS {
+            for n in self.packs_on_disk(kind)? {
+                match fs::metadata(self.path(kind, n)) {
+                    Ok(m) => {
+                        out.insert((kind as u8, n), m.len());
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Whether the index knows this object at a place that exists (cheap:
+    /// nothing is read; `sizes` from [`PackStore::sizes`]).
+    pub fn in_place(&self, id: &ObjectId, sizes: &PackSizes) -> bool {
+        self.location(id).is_some_and(|l| fits(sizes, &l))
+    }
+
+    /// Right after unlocking (and loading the index): does the library fit
+    /// the packs? `seen` is what the library noted when it was saved;
+    /// `doubtful`: it is known not to be the newest one (a backup was used).
+    /// Cheap: only the packs' sizes are looked at.
+    pub fn check_index(&self, seen: Option<KnownPacks>, doubtful: bool) -> Result<IndexCheck> {
+        let sizes = self.sizes()?;
+        let mut ends = KnownPacks::default();
+        for kind in KINDS {
+            let last = sizes.iter().filter(|(k, _)| k.0 == kind as u8).map(|(k, size)| (k.1, *size)).max();
+            if let Some(last) = last {
+                ends.set(kind, last);
+            }
+        }
+        let broken = self.out_of_place(&sizes);
+        let grown = seen.is_some_and(|s| KINDS.into_iter().any(|k| ends.beyond(&s, k)));
+        let older = doubtful || broken.len() > seen.map_or(0, |s| s.lost);
+        let needs_mending = older || grown;
+        *locked(&self.ends) = Some(ends);
+        // A library from a build that noted nothing is trusted when all it lists is there.
+        *locked(&self.seen) = if needs_mending { seen } else { Some(ends) };
+        self.older.store(older, Ordering::SeqCst);
+        self.unchecked.store(needs_mending, Ordering::SeqCst);
+        let check = IndexCheck { broken: broken.len(), grown, older, needs_mending };
+        *locked(&self.lost) = broken;
+        Ok(check)
+    }
+
+    /// Objects the index places in a pack that isn't there, or past its end.
+    fn out_of_place(&self, sizes: &PackSizes) -> HashSet<ObjectId> {
+        locked(&self.index).iter().filter(|(_, l)| !fits(sizes, l)).map(|(id, _)| *id).collect()
+    }
+
+    /// The library is older than the packs: reclaiming space is left to the user.
+    pub fn is_older(&self) -> bool {
+        self.older.load(Ordering::SeqCst)
+    }
+
+    /// [`PackStore::mend`] still has to run.
+    pub fn needs_mending(&self) -> bool {
+        self.unchecked.load(Ordering::SeqCst)
+    }
+
+    /// How far the packs go, to note in the library when it is saved. Taken
+    /// BEFORE the index changes are drained (an object written in between is
+    /// then in the changes, at worst beyond this place). None: not known yet
+    /// (what the library noted before has to stay).
+    pub fn known_packs(&self) -> Option<KnownPacks> {
+        if self.needs_mending() {
+            return None;
+        }
+        let ends = *locked(&self.ends);
+        let lost = locked(&self.lost).len();
+        ends.map(|e| KnownPacks { lost, ..e })
+    }
+
+    fn note_end(&self, kind: ObjectKind, n: u32, end: u64) {
+        if let Some(e) = locked(&self.ends).as_mut()
+            && n >= e.of(kind).0
+        {
+            e.set(kind, (n, end));
+        }
+    }
+
+    /// What is in a pack from `from` on. A pack that isn't one is noted and passed over.
+    fn scan_part(&self, kind: ObjectKind, n: u32, from: u64) -> Result<Part> {
+        let path = self.path(kind, n);
+        match scan_pack_from(&path, from) {
+            Ok((_, _, entries, end)) => {
+                let mut f = File::open(&path)?;
+                let size = f.metadata()?.len();
+                let cut = end < size && unfinished(&mut f, end, size)?;
+                Ok((entries, cut.then_some(end)))
+            }
+            Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok((Vec::new(), None)),
+            Err(Error::Io(e)) => Err(Error::Io(e)),
+            Err(_) => {
+                self.note(format!("{} can't be looked through (its first bytes are damaged)", pack_file_name(kind, n)));
+                Ok((Vec::new(), None))
+            }
+        }
+    }
+
+    /// Make the index fit the packs after [`PackStore::check_index`] found it
+    /// doesn't: entries pointing to the wrong place get the right one, and
+    /// files in the packs this library has never heard of are listed (so
+    /// nothing throws them away). Only entry headers are read. Until this has
+    /// run, no space can be reclaimed. None: there was nothing to do.
+    pub fn mend(&self, stop: &dyn Fn() -> bool) -> Result<Option<Mended>> {
+        if !self.needs_mending() {
+            return Ok(None);
+        }
+        let stopped = || Error::Invalid("stopped".into());
+        let seen = *locked(&self.seen);
+        let sizes = self.sizes()?;
+        let mut ends = KnownPacks::default();
+        let mut found: HashMap<ObjectId, Location> = HashMap::new();
+        // Packs (or their first part) this library had seen: only looked at for what is missing.
+        let mut rest: Vec<(ObjectKind, u32)> = Vec::new();
+        let mut thumb_bytes = 0u64;
+        for kind in KINDS {
+            let (last, end) = seen.map_or((0, 0), |s| s.of(kind));
+            for n in self.packs_on_disk(kind)? {
+                if stop() {
+                    return Err(stopped());
+                }
+                let size = sizes.get(&(kind as u8, n)).copied().unwrap_or(0);
+                ends.set(kind, (n, size));
+                if n <= last {
+                    rest.push((kind, n));
+                }
+                if n < last || (n == last && size <= end) {
+                    continue;
+                }
+                let from = if n == last { end } else { 0 };
+                if kind == ObjectKind::Thumbnail {
+                    thumb_bytes += size.saturating_sub(from);
+                }
+                let (entries, cut) = self.scan_part(kind, n, from)?;
+                found.extend(entries);
+                if let Some(end) = cut {
+                    // The next write goes over the unfinished one: its place isn't a known one.
+                    ends.set(kind, (n, end));
+                    if let Some(e) = locked(&self.ends).as_mut()
+                        && e.of(kind) == (n, size)
+                    {
+                        e.set(kind, (n, end));
+                    }
+                }
+            }
+        }
+        let broken = self.out_of_place(&sizes);
+        if broken.iter().any(|id| !found.contains_key(id)) {
+            for (kind, n) in rest {
+                if stop() {
+                    return Err(stopped());
+                }
+                for (id, loc) in self.scan_part(kind, n, 0)?.0 {
+                    if broken.contains(&id) {
+                        found.entry(id).or_insert(loc);
+                    }
+                }
+            }
+        }
+        if thumb_bytes > CRASH_THUMBS {
+            self.older.store(true, Ordering::SeqCst);
+        }
+        let keep_thumbs = self.is_older();
+        let mut out = Mended::default();
+        let mut lost = HashSet::new();
+        for id in broken {
+            if !self.contains(&id) {
+                continue; // taken out of the library meanwhile: it stays out
+            }
+            if let Some(loc) = found.get(&id) {
+                self.record(IndexChange::Put(id, *loc));
+                out.moved += 1;
+            } else {
+                lost.insert(id);
+                out.lost += 1;
+            }
+        }
+        *locked(&self.lost) = lost;
+        for (id, loc) in found {
+            if self.contains(&id) || self.was_removed(&id) {
+                continue;
+            }
+            if loc.kind == ObjectKind::Media {
+                out.strangers += 1;
+            } else if keep_thumbs {
+                out.thumbs += 1;
+            } else {
+                continue; // after a crash: thumbnails no item points to, made again
+            }
+            self.record(IndexChange::Put(id, loc));
+        }
+        *locked(&self.seen) = Some(ends);
+        *locked(&self.scanned) = None;
+        self.unchecked.store(false, Ordering::SeqCst);
+        Ok(Some(out))
+    }
+
+    /// The last look before a pack is deleted: does it hold anything the
+    /// library has never heard of (or lists at a place that isn't there)?
+    /// Those are put into the index, and the pack stays. A pack the library
+    /// had seen whole needs no look: what isn't listed was deleted.
+    fn still_needed(&self, kind: ObjectKind, n: u32) -> Result<bool> {
+        let seen = *locked(&self.seen);
+        let path = self.path(kind, n);
+        let size = match fs::metadata(&path) {
+            Ok(m) => m.len(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        if seen.is_some_and(|s| (n, size) <= s.of(kind)) {
+            return Ok(false);
+        }
+        let Ok((_, _, entries, end)) = scan_pack(&path) else { return Ok(true) };
+        if end < size && !unfinished(&mut File::open(&path)?, end, size)? {
+            return Ok(true); // damaged part way: what comes after can't be told
+        }
+        let mut unknown = 0;
+        for (id, loc) in entries {
+            if seen.is_some_and(|s| s.covers(&loc)) {
+                continue;
+            }
+            match self.location(&id) {
+                // It really is somewhere else (a copy made while reclaiming).
+                Some(l) if l != loc && self.open_at(&id, &l)?.is_some() => continue,
+                None if self.was_removed(&id) => continue,
+                _ => {}
+            }
+            self.record(IndexChange::Put(id, loc));
+            unknown += 1;
+        }
+        if unknown > 0 {
+            self.note(format!("kept {}: {unknown} files in it weren't in the library's list", pack_file_name(kind, n)));
+        }
+        Ok(unknown > 0)
+    }
+
+    // ---- writing ------------------------------------------------------------------
 
     /// Pack numbers that exist on disk for a kind, sorted.
     pub fn packs_on_disk(&self, kind: ObjectKind) -> Result<Vec<u32>> {
@@ -320,8 +730,8 @@ impl PackStore {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(v),
             Err(e) => return Err(e.into()),
         };
-        for e in rd.flatten() {
-            if let Some((k, n)) = e.file_name().to_str().and_then(parse_pack_name)
+        for e in rd {
+            if let Some((k, n)) = e?.file_name().to_str().and_then(parse_pack_name)
                 && k == kind
             {
                 v.push(n);
@@ -341,34 +751,79 @@ impl PackStore {
         }
     }
 
-    fn open_writer(&self, kind: ObjectKind, n: u32, fresh: bool) -> Result<Writer> {
-        fs::create_dir_all(&self.dir)?;
+    /// Open pack `n` to go on writing at its end. None: it had better be left
+    /// alone (a new pack is started instead), because it is damaged before its
+    /// end, or a library that isn't the newest one doesn't know all it holds.
+    fn continue_pack(&self, kind: ObjectKind, n: u32) -> Result<Option<Writer>> {
         let path = self.path(kind, n);
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)?;
-        let end = if fresh || file.metadata()?.len() < PACK_HEADER_LEN {
-            let mut head = [0u8; PACK_HEADER_LEN as usize];
-            head[..4].copy_from_slice(PACK_MAGIC);
-            head[4] = PACK_VERSION;
-            head[5] = kind as u8;
-            file.set_len(0)?;
-            file.seek(SeekFrom::Start(0))?;
-            file.write_all(&head)?;
-            PACK_HEADER_LEN
-        } else {
-            // Cut off anything left by a write that was interrupted (power cut).
-            let (_, _, _, end) = scan_pack(&path)?;
-            if end < file.metadata()?.len() {
-                file.set_len(end)?;
+        let mut file = OpenOptions::new().read(true).write(true).open(&path)?;
+        let size = file.metadata()?.len();
+        // The end of the last object the library knows in this pack.
+        let known = locked(&self.index)
+            .values()
+            .filter(|l| l.kind == kind && l.pack == n)
+            .map(|l| l.offset.saturating_add(l.len))
+            .max()
+            .unwrap_or(0);
+        if size < PACK_HEADER_LEN {
+            if known > 0 {
+                return Ok(None);
             }
-            end
+            // Never got further than being made.
+            write_pack_header(&mut file, kind)?;
+            return Ok(Some(Writer { n, file, end: PACK_HEADER_LEN }));
+        }
+        let end = match scan_pack(&path) {
+            Ok((_, _, _, end)) => end,
+            Err(Error::Io(e)) => return Err(Error::Io(e)),
+            Err(_) => return Ok(None),
         };
-        self.unsynced.lock().unwrap().insert(path);
-        Ok(Writer { n, file, end })
+        if end < size {
+            // Cut off what an interrupted write (a power cut) left, and only that.
+            // (An older library doesn't know all that is in here until it was compared.)
+            let unsure = self.needs_mending() && self.is_older();
+            if end < known || unsure || !unfinished(&mut file, end, size)? {
+                return Ok(None);
+            }
+            file.set_len(end)?;
+        }
+        Ok(Some(Writer { n, file, end }))
+    }
+
+    /// Start a new pack: number `n`, or the next one that isn't taken.
+    fn new_pack(&self, kind: ObjectKind, mut n: u32) -> Result<Writer> {
+        loop {
+            // Never an existing file: a pack can't be emptied by mistake.
+            match OpenOptions::new().read(true).write(true).create_new(true).open(self.path(kind, n)) {
+                Ok(mut file) => {
+                    write_pack_header(&mut file, kind)?;
+                    return Ok(Writer { n, file, end: PACK_HEADER_LEN });
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => n += 1,
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    fn open_writer(&self, kind: ObjectKind, n: u32, fresh: bool) -> Result<Writer> {
+        // Only the packs folder itself: the vault's own folder has to be there.
+        if let Err(e) = fs::create_dir(&self.dir)
+            && e.kind() != io::ErrorKind::AlreadyExists
+        {
+            return Err(e.into());
+        }
+        let existing = if fresh { None } else { self.continue_pack(kind, n)? };
+        let w = match existing {
+            Some(w) => w,
+            None if fresh => self.new_pack(kind, n)?,
+            None => {
+                self.note(format!("{} is left as it is (damaged, or not all of it known): a new pack is started", pack_file_name(kind, n)));
+                self.new_pack(kind, n + 1)?
+            }
+        };
+        self.note_end(kind, w.n, w.end);
+        locked(&self.unsynced).insert(self.path(kind, w.n));
+        Ok(w)
     }
 
     /// Append one object. `write` writes the object's bytes (it may seek back
@@ -379,12 +834,32 @@ impl PackStore {
         id: ObjectId,
         write: impl FnOnce(&mut EntryWriter) -> Result<T>,
     ) -> Result<(T, Location)> {
-        if !self.writable {
-            return Err(Error::Invalid("vault was opened read-only".into()));
+        self.append_as(kind, id, false, write)
+    }
+
+    /// `moving`: a copy of an object the index already has.
+    fn append_as<T>(
+        &self,
+        kind: ObjectKind,
+        id: ObjectId,
+        moving: bool,
+        write: impl FnOnce(&mut EntryWriter) -> Result<T>,
+    ) -> Result<(T, Location)> {
+        let read_only = || Error::Invalid("vault was opened read-only".into());
+        if !self.writable.load(Ordering::SeqCst) {
+            return Err(read_only());
         }
-        let slot = self.writer_slot(kind)?;
-        let mut guard = slot.lock().unwrap();
-        if guard.as_ref().is_none_or(|w| w.end >= self.limit) {
+        let mut guard = locked(self.writer_slot(kind)?);
+        // The vault may have been let go while this waited for its turn.
+        if !self.writable.load(Ordering::SeqCst) {
+            return Err(read_only());
+        }
+        // After a drive was unplugged and came back, the old handle is no use any more.
+        if guard.as_ref().is_some_and(|w| w.file.metadata().is_err()) {
+            *guard = None;
+        }
+        let limit = self.limit.load(Ordering::SeqCst);
+        if guard.as_ref().is_none_or(|w| w.end >= limit) {
             let next = match guard.as_ref() {
                 Some(w) => (w.n + 1, true),
                 None => match self.packs_on_disk(kind)?.last() {
@@ -393,8 +868,8 @@ impl PackStore {
                 },
             };
             let mut w = self.open_writer(kind, next.0, next.1)?;
-            if w.end >= self.limit {
-                w = self.open_writer(kind, next.0 + 1, true)?;
+            if w.end >= limit {
+                w = self.open_writer(kind, w.n + 1, true)?;
             }
             *guard = Some(w);
         }
@@ -428,14 +903,24 @@ impl PackStore {
                     len,
                 };
                 w.end = loc.offset + len;
-                self.unsynced.lock().unwrap().insert(self.path(kind, w.n));
+                locked(&self.unsynced).insert(self.path(kind, loc.pack));
+                // Listed before the place counts as known (see `known_packs`),
+                // and before anyone else can write.
+                if moving {
+                    self.record_moved(id, loc);
+                } else {
+                    self.record(IndexChange::Put(id, loc));
+                }
+                self.note_end(kind, loc.pack, loc.offset + len);
                 drop(guard);
-                self.record(IndexChange::Put(id, loc));
                 Ok((out, loc))
             }
             Err(e) => {
-                // Leave the pack exactly as it was.
-                let _ = w.file.set_len(start);
+                // Leave the pack exactly as it was. If even that fails (the
+                // drive is gone), the next write opens it again and puts it right.
+                if w.file.set_len(start).is_err() {
+                    *guard = None;
+                }
                 Err(e)
             }
         }
@@ -446,13 +931,51 @@ impl PackStore {
         &self,
         kind: ObjectKind,
         id: ObjectId,
-        mut src: impl Read,
+        src: impl Read,
     ) -> Result<Location> {
-        let ((), loc) = self.append(kind, id, |w| {
-            io::copy(&mut src, w)?;
-            Ok(())
-        })?;
-        Ok(loc)
+        match self.copy_in(kind, id, false, COPY_BYTES, src, &|| false)? {
+            Ok(loc) => Ok(loc),
+            Err(NotCopied::Unreadable(e)) => Err(e.into()),
+            Err(NotCopied::Stopped) => Err(Error::Invalid("stopped".into())),
+        }
+    }
+
+    /// Copy `src` (about `len` bytes) in as object `id`, a few megabytes at a
+    /// time, asking `stop` in between.
+    fn copy_in(
+        &self,
+        kind: ObjectKind,
+        id: ObjectId,
+        moving: bool,
+        len: u64,
+        mut src: impl Read,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<std::result::Result<Location, NotCopied>> {
+        let mut why: Option<NotCopied> = None;
+        let r = self.append_as(kind, id, moving, |w| {
+            let mut buf = vec![0u8; len.clamp(4096, COPY_BYTES) as usize];
+            loop {
+                if stop() {
+                    why = Some(NotCopied::Stopped);
+                    return Err(Error::Invalid("stopped".into()));
+                }
+                let n = match src.read(&mut buf) {
+                    Ok(0) => return Ok(()),
+                    Ok(n) => n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        why = Some(NotCopied::Unreadable(e));
+                        return Err(Error::Invalid("unreadable".into()));
+                    }
+                };
+                w.write_all(&buf[..n])?;
+            }
+        });
+        match (r, why) {
+            (Ok(((), loc)), _) => Ok(Ok(loc)),
+            (Err(_), Some(why)) => Ok(Err(why)),
+            (Err(e), None) => Err(e),
+        }
     }
 
     /// Flush every pack written to since the last call. Called before the
@@ -460,7 +983,7 @@ impl PackStore {
     /// flushed even when one fails; those that failed stay on the list (for
     /// the next try) and the first failure is returned.
     pub fn sync(&self) -> Result<()> {
-        let paths: Vec<PathBuf> = self.unsynced.lock().unwrap_or_else(|e| e.into_inner()).drain().collect();
+        let paths: Vec<PathBuf> = locked(&self.unsynced).drain().collect();
         let mut first: Option<io::Error> = None;
         let mut failed = Vec::new();
         for p in paths {
@@ -478,17 +1001,20 @@ impl PackStore {
         if failed.is_empty() {
             return Ok(());
         }
-        self.unsynced.lock().unwrap_or_else(|e| e.into_inner()).extend(failed);
+        locked(&self.unsynced).extend(failed);
         Err(first.expect("a failure was noted").into())
     }
 
+    // ---- reading ------------------------------------------------------------------
+
     fn open_at(&self, id: &ObjectId, loc: &Location) -> Result<Option<Slice>> {
+        let Some(entry) = loc.offset.checked_sub(ENTRY_HEADER_LEN) else { return Ok(None) };
         let mut f = match File::open(self.path(loc.kind, loc.pack)) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
         };
-        match read_entry_header(&mut f, loc.offset - ENTRY_HEADER_LEN)? {
+        match read_entry_header(&mut f, entry)? {
             Some((eid, len)) if eid == *id && len == loc.len => {
                 Ok(Some(Slice::new(f, loc.offset, loc.len)))
             }
@@ -496,40 +1022,70 @@ impl PackStore {
         }
     }
 
+    /// The entry header in front of an object is damaged, but the object may
+    /// be fine: what is at the place the index names, if it is an encrypted
+    /// object (its id is part of its seal, so another one never opens as this one).
+    fn open_past_header(&self, loc: &Location) -> Result<Option<Slice>> {
+        let mut f = match File::open(self.path(loc.kind, loc.pack)) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let size = f.metadata()?.len();
+        if loc.len < 5 || loc.offset.checked_add(loc.len).is_none_or(|end| end > size) {
+            return Ok(None);
+        }
+        let mut h = [0u8; 5];
+        f.seek(SeekFrom::Start(loc.offset))?;
+        f.read_exact(&mut h)?;
+        let sealed = &h[..4] == crate::stream::MAGIC && h[4] == crate::stream::OBJECT_VERSION;
+        Ok(sealed.then(|| Slice::new(f, loc.offset, loc.len)))
+    }
+
     /// Find an object: the index first, then (once) a full scan of the packs.
     pub fn open(&self, kind: ObjectKind, id: &ObjectId) -> Result<Option<Slice>> {
-        let loc = self.index.lock().unwrap().get(id).copied();
+        let loc = self.location(id).filter(|l| l.kind == kind);
         if let Some(loc) = loc
-            && loc.kind == kind
             && let Some(s) = self.open_at(id, &loc)?
         {
             return Ok(Some(s));
         }
+        // Deleted since the vault was opened: its bytes may still be there, it isn't.
+        if self.was_removed(id) {
+            return Ok(None);
+        }
+        // The whole folder is out of reach (a drive unplugged): nothing can be told about one object.
+        if self.index_len() > 0 && !self.dir.is_dir() {
+            return Err(Error::Io(io::Error::new(io::ErrorKind::NotConnected, "the vault's folder can't be reached")));
+        }
         // Index missing or stale (e.g. an older database backup): look in every pack.
-        let mut scanned = self.scanned.lock().unwrap();
+        let mut scanned = locked(&self.scanned);
         if scanned.is_none() {
             *scanned = Some(self.scan_all()?);
         }
-        let found = scanned.as_ref().unwrap().get(id).copied();
+        let found = scanned.as_ref().and_then(|m| m.get(id).copied());
         drop(scanned);
         if let Some(loc) = found
             && loc.kind == kind
             && let Some(s) = self.open_at(id, &loc)?
         {
-            if self.writable {
+            if self.writable.load(Ordering::SeqCst) {
                 self.record(IndexChange::Put(*id, loc));
             } else {
-                self.index.lock().unwrap().insert(*id, loc);
+                locked(&self.index).insert(*id, loc);
             }
             return Ok(Some(s));
         }
-        Ok(None)
+        match loc {
+            Some(loc) => self.open_past_header(&loc),
+            None => Ok(None),
+        }
     }
 
     /// Every object in every pack (later copies win).
     pub fn scan_all(&self) -> Result<HashMap<ObjectId, Location>> {
         let mut map = HashMap::new();
-        for kind in [ObjectKind::Media, ObjectKind::Thumbnail] {
+        for kind in KINDS {
             for n in self.packs_on_disk(kind)? {
                 if let Ok((_, _, entries, _)) = scan_pack(&self.path(kind, n)) {
                     map.extend(entries);
@@ -540,24 +1096,24 @@ impl PackStore {
     }
 
     pub fn remove(&self, id: &ObjectId) {
-        if self.index.lock().unwrap().contains_key(id) {
+        if self.contains(id) {
             self.record(IndexChange::Remove(*id));
         }
     }
 
     pub fn ids(&self, kind: ObjectKind) -> Vec<ObjectId> {
-        self.index
-            .lock()
-            .unwrap()
+        locked(&self.index)
             .iter()
             .filter(|(_, l)| l.kind == kind)
             .map(|(id, _)| *id)
             .collect()
     }
 
+    // ---- reclaiming space -----------------------------------------------------------
+
     /// Size on disk and live (still used) bytes per pack.
     pub fn usage(&self) -> Result<Vec<PackUsage>> {
-        let idx = self.index.lock().unwrap();
+        let idx = locked(&self.index);
         let mut live: HashMap<(u8, u32), (u64, usize)> = HashMap::new();
         for l in idx.values() {
             let e = live.entry((l.kind as u8, l.pack)).or_default();
@@ -566,7 +1122,7 @@ impl PackStore {
         }
         drop(idx);
         let mut out = Vec::new();
-        for kind in [ObjectKind::Media, ObjectKind::Thumbnail] {
+        for kind in KINDS {
             for n in self.packs_on_disk(kind)? {
                 let size = fs::metadata(self.path(kind, n))
                     .map(|m| m.len())
@@ -592,11 +1148,16 @@ impl PackStore {
         self.compact_until(min_waste, &|| false)
     }
 
-    /// Like [`PackStore::compact`], stopping early when `stop` says so
-    /// (between objects): only packs copied completely are in the plan, the
+    /// Like [`PackStore::compact`], stopping early when `stop` says so (asked
+    /// every few megabytes): only packs copied completely are in the plan, the
     /// rest keep their objects (copies already made are simply used instead).
     pub fn compact_until(&self, min_waste: f64, stop: &dyn Fn() -> bool) -> Result<CompactPlan> {
         self.compact_batch(min_waste, u64::MAX, stop)
+    }
+
+    /// See [`PackStore::compact_paced`].
+    pub fn compact_batch(&self, min_waste: f64, room: u64, stop: &dyn Fn() -> bool) -> Result<CompactPlan> {
+        self.compact_paced(min_waste, room, stop, &|| {})
     }
 
     /// Like [`PackStore::compact_until`], copying at most `room` bytes: the
@@ -605,11 +1166,20 @@ impl PackStore {
     /// fit in what is left of `room` is skipped (counted in `skipped`). The
     /// caller saves, deletes the retired packs, and calls again for the rest,
     /// so the extra disk space needed at any time stays about `room`.
-    pub fn compact_batch(&self, min_waste: f64, room: u64, stop: &dyn Fn() -> bool) -> Result<CompactPlan> {
+    ///
+    /// `between` is called every few megabytes while nothing is held, so the
+    /// caller can wait there for someone more important.
+    ///
+    /// A pack with an object that can't be read is left as it is (the other
+    /// packs are still done).
+    pub fn compact_paced(&self, min_waste: f64, room: u64, stop: &dyn Fn() -> bool, between: &dyn Fn()) -> Result<CompactPlan> {
+        if self.needs_mending() {
+            return Err(Error::Invalid("the pack files haven't been compared with the library yet".into()));
+        }
         let mut plan = CompactPlan::default();
         // Packs copied completely, with the space each one wastes.
         let mut retired: Vec<(PathBuf, u64)> = Vec::new();
-        for kind in [ObjectKind::Media, ObjectKind::Thumbnail] {
+        for kind in KINDS {
             if stop() {
                 break;
             }
@@ -619,7 +1189,7 @@ impl PackStore {
             // disk, so that one counts as the pack being written to.
             {
                 let usage = self.usage()?;
-                let mut guard = self.writer_slot(kind)?.lock().unwrap();
+                let mut guard = locked(self.writer_slot(kind)?);
                 let target = match guard.as_ref() {
                     Some(w) => Some(w.n),
                     None => self.packs_on_disk(kind)?.last().copied(),
@@ -628,17 +1198,13 @@ impl PackStore {
                     && let Some(u) = usage.iter().find(|u| u.kind == kind && u.pack == n)
                     && u.size > 0
                     && (u.size.saturating_sub(u.live_bytes)) as f64 / u.size as f64 >= min_waste
+                    && self.writable.load(Ordering::SeqCst)
                 {
                     *guard = Some(self.open_writer(kind, n + 1, true)?);
                 }
             }
             // Packs being compacted must not be appended to meanwhile.
-            let current = self
-                .writer_slot(kind)?
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map(|w| w.n);
+            let current = locked(self.writer_slot(kind)?).as_ref().map(|w| w.n);
             let ratio_of = |u: &PackUsage| {
                 if u.size > 0 {
                     u.size.saturating_sub(u.live_bytes) as f64 / u.size as f64
@@ -659,7 +1225,7 @@ impl PackStore {
             // Most waste first: a pack nothing uses is just deleted.
             todo.sort_by(|a, b| ratio_of(b).total_cmp(&ratio_of(a)).then(a.pack.cmp(&b.pack)));
             let mut stopped = false;
-            for u in todo {
+            'packs: for u in todo {
                 let waste = u.size.saturating_sub(u.live_bytes);
                 let copy = if u.objects == 0 { 0 } else { u.live_bytes };
                 if copy > room.saturating_sub(plan.moved_bytes) {
@@ -667,7 +1233,7 @@ impl PackStore {
                     continue;
                 }
                 let entries: Vec<(ObjectId, Location)> = {
-                    let idx = self.index.lock().unwrap();
+                    let idx = locked(&self.index);
                     let mut v: Vec<_> = idx
                         .iter()
                         .filter(|(_, l)| l.kind == kind && l.pack == u.pack)
@@ -676,22 +1242,43 @@ impl PackStore {
                     v.sort_by_key(|(_, l)| l.offset);
                     v
                 };
-                let mut whole = true;
+                let (mut since_bytes, mut since_objects) = (0u64, 0u32);
                 for (id, loc) in entries {
-                    if stop() {
-                        whole = false;
-                        break;
+                    if since_bytes >= 4 * COPY_BYTES || since_objects >= 64 {
+                        (since_bytes, since_objects) = (0, 0);
+                        between();
                     }
-                    let src = self.open_at(&id, &loc)?.ok_or_else(|| {
-                        Error::Corrupt(format!("object {id} missing from its pack"))
-                    })?;
-                    self.append_raw(kind, id, src)?;
+                    if stop() {
+                        stopped = true;
+                        break 'packs;
+                    }
+                    if self.location(&id) != Some(loc) {
+                        continue; // deleted (or moved) meanwhile
+                    }
+                    let src = match self.open_at(&id, &loc)? {
+                        Some(s) => Some(s),
+                        None => self.open_past_header(&loc)?,
+                    };
+                    let copied = match src {
+                        Some(src) => self.copy_in(kind, id, true, loc.len, src, stop)?,
+                        None => Err(NotCopied::Unreadable(io::Error::other("it isn't where it should be"))),
+                    };
+                    match copied {
+                        Ok(_) => {}
+                        Err(NotCopied::Stopped) => {
+                            stopped = true;
+                            break 'packs;
+                        }
+                        Err(NotCopied::Unreadable(e)) => {
+                            self.note(format!("{} is left as it is: a file in it can't be read ({e})", pack_file_name(kind, u.pack)));
+                            plan.unreadable += 1;
+                            continue 'packs;
+                        }
+                    }
                     plan.moved += 1;
                     plan.moved_bytes += loc.len;
-                }
-                if !whole {
-                    stopped = true;
-                    break;
+                    since_bytes += loc.len;
+                    since_objects += 1;
                 }
                 retired.push((self.path(kind, u.pack), waste));
             }
@@ -703,7 +1290,7 @@ impl PackStore {
         // retired, and its space is not freed.
         retired.retain(|(p, _)| {
             let n = p.file_name().and_then(|n| n.to_str()).and_then(parse_pack_name);
-            !matches!(n, Some((k, num)) if self.writer_slot(k).ok().and_then(|s| s.lock().unwrap().as_ref().map(|w| w.n)) == Some(num))
+            !matches!(n, Some((k, num)) if self.writer_slot(k).ok().and_then(|s| locked(s).as_ref().map(|w| w.n)) == Some(num))
         });
         plan.reclaimed_bytes = retired.iter().map(|(_, w)| *w).sum();
         plan.retired = retired.into_iter().map(|(p, _)| p).collect();
@@ -714,18 +1301,23 @@ impl PackStore {
     /// database with the current index has been saved. A pack that can't be
     /// deleted (another program, e.g. a sync app, holding it open) is tried a
     /// few times, then left: it is returned, and since nothing uses it any
-    /// more the next reclaim deletes it without copying anything.
+    /// more the next reclaim deletes it without copying anything. A pack that
+    /// turns out to hold files the library had never heard of is kept (and
+    /// returned) too: they are in the index from now on.
     pub fn delete_retired(&self, plan: &CompactPlan) -> Result<Vec<PathBuf>> {
-        let used: HashSet<PathBuf> = self
-            .index
-            .lock()
-            .unwrap()
+        let used: HashSet<PathBuf> = locked(&self.index)
             .values()
             .map(|l| self.path(l.kind, l.pack))
             .collect();
         let mut left = Vec::new();
         for p in &plan.retired {
             if used.contains(p) {
+                continue;
+            }
+            let Some((kind, n)) = p.file_name().and_then(|n| n.to_str()).and_then(parse_pack_name) else { continue };
+            // Not sure (it can't be read right now): kept.
+            if self.still_needed(kind, n).unwrap_or(true) {
+                left.push(p.clone());
                 continue;
             }
             let mut tries = 0;
@@ -744,7 +1336,7 @@ impl PackStore {
                 }
             }
         }
-        *self.scanned.lock().unwrap() = None;
+        *locked(&self.scanned) = None;
         Ok(left)
     }
 }
@@ -766,6 +1358,8 @@ pub struct CompactPlan {
     pub retired: Vec<PathBuf>,
     /// Packs worth rewriting that were left because they didn't fit in `room`.
     pub skipped: usize,
+    /// Packs left as they are because a file in them can't be read.
+    pub unreadable: usize,
 }
 
 #[cfg(test)]

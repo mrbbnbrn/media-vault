@@ -14,7 +14,7 @@ import { lockListeners, mockListeners, mockUpscaleListeners } from './mockbus';
 let mockLoad: Promise<typeof import('./apimock')> | null = null;
 const demo = () => (mockLoad ??= import('./apimock'));
 import type {
-  AppConfig, VaultEntry, SessionInfo, LoginInfo, ExportRequest, ShareRequest, EngineInfo, ScanRequest, ScanStatus, FaceIn, FaceBox, PersonFace, FaceMeasure, FaceEngineStatus, FaceEngineCheck, FaceReview, FaceWas, PeopleMerge, ReviewRequest, OwnerProposal, SortOffers, AnalyseStatus, AnalyseReport, AppState, Kind, Item, FolderCard, FolderBanner, FolderView, ItemFilter, Extracted, TrashView, Stats, Bookmark, TagCount, Named, DropSummary, LocalSet, StorageInfo, CacheInfo, DataInfo, LibraryBackup, StorageTask, LockReason, TransferStatus, TransferQueued,
+  AppConfig, VaultEntry, SessionInfo, LoginInfo, ExportRequest, ShareRequest, EngineInfo, ScanRequest, ScanStatus, FaceIn, FaceBox, PersonFace, FaceMeasure, FaceEngineStatus, FaceEngineCheck, FaceReview, FaceWas, PeopleMerge, ReviewRequest, OwnerProposal, SortOffers, AnalyseStatus, AnalyseReport, AppState, Kind, Item, FolderCard, FolderBanner, FolderView, ItemFilter, Extracted, TrashView, Stats, Bookmark, TagCount, Named, DropSummary, LocalSet, StorageInfo, CacheInfo, DataInfo, LibraryBackup, StorageTask, LockReason, TransferStatus, TransferQueued, Strays, LastCheck,
 } from './apitypes';
 
 let lastLogin: LoginInfo | null = null;
@@ -95,7 +95,11 @@ export const api = {
   setNewPassword: (password: string) => call<SessionInfo>('set_new_password', { password }),
   changePassword: (current: string, password: string) => call<void>('change_password', { current, password }),
   resetRecovery: (current: string) => call<string[]>('reset_recovery', { current }),
-  lock: () => call<void>('lock_vault'),
+  /** Locks. A reason comes back (and nothing is locked) when the last changes can't be saved, unless `force`. Use lockVault (locking.ts). */
+  lock: (force = false) => call<string | null | undefined>('lock_vault', { force }),
+  unsavedSeen: () => call<void>('unsaved_seen'),
+  closeQuestionShown: () => call<void>('close_question_shown'),
+  closeAnswer: (anyway: boolean) => call<void>('close_answer', { anyway }),
   reportActivity: (kind: 'input' | 'playing') => call<void>('report_activity', { kind }),
 
   // library
@@ -245,6 +249,9 @@ export const api = {
   libraryBackups: () => call<LibraryBackup[]>('library_backups'),
   /** Put a library backup back (the library now is kept as a backup first). */
   restoreLibraryBackup: (name: string) => call<void>('restore_library_backup', { name }),
+  /** Files in the vault no item points to, and items whose file is gone. */
+  straysInfo: () => call<Strays>('strays_info'),
+  straysLeave: () => call<void>('strays_leave'),
   /** Ctrl+S: write everything to disk now. */
   saveNow: () => call<void>('save_now'),
   /** Small remembered UI state for this vault (JSON text). */
@@ -267,6 +274,7 @@ export const api = {
 
   // safety
   checkDamage: () => call<void>('check_damage'),
+  lastCheck: () => call<LastCheck | null>('last_check'),
   cancelTask: (task: 'check' | 'export' | 'share' | 'convert' | 'animation' | 'viewable') => call<void>('cancel_task', { task }),
   /** Wi-Fi transfer with the phone (transfer.ts keeps the shared state; events: transfer-status / -progress / -done). */
   transferStatus: () => call<TransferStatus>('transfer_status'),

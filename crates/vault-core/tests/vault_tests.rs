@@ -474,7 +474,10 @@ fn database_round_trip_and_rotating_backups() {
             .unwrap();
         v.save_db(&db::serialize(&conn).unwrap()).unwrap();
     }
-    assert_eq!(v.db_backups().unwrap().len(), vault_core::vault::DB_BACKUPS_KEPT);
+    // The newest three, and the first one of today (and of this week): five
+    // when midnight passed just now.
+    let n = v.db_backups().unwrap().len();
+    assert!(n == 4 || n == 5, "{n} backups");
 
     // Saving often with a minimum gap keeps just one fresh backup.
     let before = v.db_backups().unwrap().len();

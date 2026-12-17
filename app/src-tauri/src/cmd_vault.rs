@@ -10,11 +10,11 @@ use std::time::Instant;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 
-use crate::activity::{Activity, LockReason};
+use crate::activity::Activity;
 use crate::config::AppConfig;
 use crate::session::{SessionInfo, VaultEntry};
-use crate::{Shared, begin_task, blocking, install_session, lock_now, read_db, sess, with_session};
-use crate::{access, config, growth, integrity, library, nocapture, poorfaces, session, storage, throttle};
+use crate::{Shared, begin_task, blocking, install_session, read_db, sess, with_session};
+use crate::{access, closing, config, growth, headercopy, integrity, library, nocapture, poorfaces, session, storage, strays, throttle};
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -23,6 +23,10 @@ pub(crate) struct AppStateDto {
     vaults: Vec<VaultEntry>,
     session: Option<SessionInfo>,
     min_password_chars: usize,
+    /// Saving the open library doesn't work at the moment.
+    save_trouble: Option<session::SaveTrouble>,
+    /// The last changes of a vault that couldn't be saved (until read).
+    unsaved: Option<closing::Unsaved>,
 }
 
 #[tauri::command]
@@ -33,7 +37,7 @@ pub(crate) async fn get_state(state: State<'_, Shared>) -> Result<AppStateDto, S
         // that, so they are never older than what was saved meanwhile.)
         // (Two steps: the session's own lock isn't held meanwhile, so locking never waits here.)
         let open = inner.session.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let session = open.map(|s| s.info());
+        let session = open.as_ref().map(|s| s.info());
         let config = inner.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
         // Sizes take a while to add up: the window asks for them afterwards (vault_sizes).
         let vaults = config
@@ -44,8 +48,10 @@ pub(crate) async fn get_state(state: State<'_, Shared>) -> Result<AppStateDto, S
         Ok(AppStateDto {
             config,
             vaults,
+            save_trouble: open.as_ref().and_then(|s| s.save_trouble()),
             session,
             min_password_chars: session::MIN_PASSWORD_CHARS,
+            unsaved: closing::unsaved(&inner.config_dir),
         })
     })
     .await
@@ -133,6 +139,7 @@ pub(crate) async fn create_vault(
 ) -> Result<Created, String> {
     let inner = state.inner().clone();
     blocking(move || {
+        closing::wait_for_locked();
         let (s, words) = match password {
             _ if encrypt == Some(false) => (session::create_plain(&parent, &name, inner.kdf)?, Vec::new()),
             Some(pw) => session::create(&parent, &name, &pw, inner.kdf)?,
@@ -159,6 +166,7 @@ pub(crate) async fn unlock(
 ) -> Result<SessionInfo, String> {
     let inner = state.inner().clone();
     blocking(move || {
+        closing::wait_for_locked();
         let s = session::unlock(&path, &password).inspect_err(|_| note_failure(&path))?;
         Ok(install_session(&inner, s))
     })
@@ -170,6 +178,7 @@ pub(crate) async fn unlock(
 pub(crate) async fn open_vault(state: State<'_, Shared>, path: String) -> Result<SessionInfo, String> {
     let inner = state.inner().clone();
     blocking(move || {
+        closing::wait_for_locked();
         let s = session::open_without_password(&path)?;
         Ok(install_session(&inner, s))
     })
@@ -184,6 +193,7 @@ pub(crate) async fn unlock_with_recovery(
 ) -> Result<SessionInfo, String> {
     let inner = state.inner().clone();
     blocking(move || {
+        closing::wait_for_locked();
         let s = session::unlock_with_recovery(&path, &words).inspect_err(|_| note_failure(&path))?;
         Ok(install_session(&inner, s))
     })
@@ -207,6 +217,7 @@ pub(crate) async fn set_new_password(
                 .change_password(&password)
                 .map_err(session::friendly)?;
             s.set_needs_new_password(false);
+            headercopy::keep(&inner.config_dir, s);
             Ok(s.info())
         })
     })
@@ -225,9 +236,9 @@ pub(crate) async fn change_password(
         let root = with_session(&inner, |s| Ok(s.vault().root().to_path_buf()))?;
         session::verify_password(&root, &current)?;
         with_session(&inner, |s| {
-            s.vault_mut()
-                .change_password(&password)
-                .map_err(session::friendly)
+            s.vault_mut().change_password(&password).map_err(session::friendly)?;
+            headercopy::keep(&inner.config_dir, s);
+            Ok(())
         })
     })
     .await
@@ -249,6 +260,7 @@ pub(crate) async fn turn_password_off(state: State<'_, Shared>, current: String)
         with_session(&inner, |s| {
             s.vault_mut().turn_password_off().map_err(session::friendly)?;
             s.set_needs_new_password(false);
+            headercopy::keep(&inner.config_dir, s);
             Ok(s.info())
         })
     })
@@ -266,6 +278,7 @@ pub(crate) async fn set_password(state: State<'_, Shared>, password: String) -> 
                 return Err("This vault already has a password. Use “Change password” instead.".into());
             }
             s.vault_mut().change_password(&password).map_err(session::friendly)?;
+            headercopy::keep(&inner.config_dir, s);
             // Idle time counts from now, not from when the vault was opened.
             *inner.activity.lock().unwrap_or_else(|e| e.into_inner()) = Activity::new(Instant::now());
             Ok(s.info())
@@ -286,15 +299,11 @@ pub(crate) async fn reset_recovery(state: State<'_, Shared>, current: String) ->
         }
         with_session(&inner, |s| {
             let phrase = s.vault_mut().reset_recovery().map_err(session::friendly)?;
+            headercopy::keep(&inner.config_dir, s);
             Ok(phrase.words().iter().map(|w| w.to_string()).collect())
         })
     })
     .await
-}
-
-#[tauri::command]
-pub(crate) fn lock_vault(app: AppHandle, state: State<'_, Shared>) {
-    lock_now(&app, &state, LockReason::Manual);
 }
 
 /// The UI calls this on mouse/keyboard use ("input") and every 10 s while
@@ -378,17 +387,37 @@ pub(crate) fn storage_task(app: AppHandle, state: State<'_, Shared>, task: Strin
         "reclaim" => "reclaim",
         "deleteThumbs" => "deleteThumbs",
         "deletePreviews" => "deletePreviews",
+        // Originals no item points to: into the folder "Recovered" (strays.rs).
+        "recover" => "recover",
+        "missingToTrash" => "missingToTrash",
         _ => return Err("Unknown task.".into()),
     };
     // One at a time; cancel_task("storage") stops moving files into packs or
     // reclaiming space (safely, between files), as does locking the vault.
     let cancel = begin_task(&inner, "storage")?;
     std::thread::spawn(move || {
-        let _turn = inner.import_gate.lock().unwrap_or_else(|e| e.into_inner());
+        // (Reclaiming takes the gate a round at a time, so an import can go first.)
+        let _turn = (task != "reclaim").then(|| inner.import_gate.lock().unwrap_or_else(|e| e.into_inner()));
         let result = if s.is_closed() || cancel.load(Ordering::SeqCst) {
             Err("Stopped.".to_string())
         } else if task == "deleteThumbs" || task == "deletePreviews" {
             storage::delete_cache(&s, task == "deleteThumbs")
+        } else if task == "recover" {
+            let mut t = throttle::Throttle::new();
+            strays::recover(&s, &cancel, &mut |done, total| {
+                if t.ready(done >= total) {
+                    let _ = app.emit("storage-progress", StorageProgress { task, done, total });
+                }
+            })
+            .map(|(back, damaged)| {
+                let mut m = format!("{back} {} in the folder “Recovered” now.", if back == 1 { "file is" } else { "files are" });
+                if damaged > 0 {
+                    m.push_str(&format!(" {damaged} can't be read and stayed where they are."));
+                }
+                m
+            })
+        } else if task == "missingToTrash" {
+            strays::missing_to_trash(&s).map(|n| format!("{n} {} in the trash now.", if n == 1 { "item is" } else { "items are" }))
         } else if task == "convert" {
             let mut t = throttle::Throttle::new();
             storage::convert(&s, &mut |done, total| {
@@ -398,7 +427,8 @@ pub(crate) fn storage_task(app: AppHandle, state: State<'_, Shared>, task: Strin
             }, &cancel)
             .map(|n| format!("{n} items moved into pack files."))
         } else {
-            storage::reclaim_until(&s, &cancel).map(|r| {
+            let waiting = || !inner.imports.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+            storage::reclaim_button(&s, &cancel, &inner.import_gate, &waiting).map(|r| {
                 let mut m = format!(
                     "Freed {:.1} MB ({} items moved, {} pack files removed).",
                     r.reclaimed_bytes as f64 / 1e6,
@@ -407,6 +437,9 @@ pub(crate) fn storage_task(app: AppHandle, state: State<'_, Shared>, task: Strin
                 );
                 if r.skipped_for_space > 0 {
                     m.push_str(&format!(" {} pack files were left: the drive is too full to copy them. Free some space and press Reclaim again.", r.skipped_for_space));
+                }
+                if r.unreadable > 0 {
+                    m.push_str(&format!(" {} pack files were left as they are: a file in them can't be read. Run “Check for damage”.", r.unreadable));
                 }
                 if r.packs_left > 0 {
                     m.push_str(&format!(" {} unused pack files couldn't be deleted yet (another program has them open, e.g. OneDrive syncing); they go next time.", r.packs_left));

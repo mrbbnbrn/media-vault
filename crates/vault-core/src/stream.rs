@@ -205,6 +205,8 @@ pub struct ObjectWriter<W: Write + Seek> {
     batch: usize,
     /// Written without encryption (format version 2).
     plain: bool,
+    /// Whether the SHA-256 of the plaintext is wanted.
+    hashed: bool,
 }
 
 impl<W: Write + Seek> ObjectWriter<W> {
@@ -236,6 +238,7 @@ impl<W: Write + Seek> ObjectWriter<W> {
             threads: 1,
             batch: 1,
             plain: false,
+            hashed: true,
         };
         w.set_threads(default_threads());
         Ok(w)
@@ -245,6 +248,15 @@ impl<W: Write + Seek> ObjectWriter<W> {
     pub fn set_plain(&mut self, plain: bool) {
         if self.total == 0 {
             self.plain = plain;
+        }
+    }
+
+    /// Don't work out the SHA-256 of the plaintext (`finish` then gives an
+    /// empty one): for the library, where nothing asks for it and it took
+    /// longer than the encryption. Only before writing anything.
+    pub fn skip_hash(&mut self) {
+        if self.total == 0 {
+            self.hashed = false;
         }
     }
 
@@ -281,7 +293,9 @@ impl<W: Write + Seek> ObjectWriter<W> {
         let n = full + last as usize;
         let take = if last { self.buf.len() } else { full * cs };
         if self.plain {
-            self.hasher.update(&self.buf[..take]);
+            if self.hashed {
+                self.hasher.update(&self.buf[..take]);
+            }
             self.inner.write_all(&self.buf[..take])?;
             self.buf.drain(..take);
             self.next_index += n as u64;
@@ -291,7 +305,7 @@ impl<W: Write + Seek> ObjectWriter<W> {
         let nonces = (0..n)
             .map(|k| chunk_nonce(&self.prefix, first + k as u64, last && k == full))
             .collect::<io::Result<Vec<_>>>()?;
-        let (data, key, aad, hasher) = (&self.buf[..take], &self.data_key, &self.aad, &mut self.hasher);
+        let (data, key, aad, hasher, hashed) = (&self.buf[..take], &self.data_key, &self.aad, &mut self.hasher, self.hashed);
         let sealed = par_map(
             n,
             self.threads,
@@ -299,7 +313,11 @@ impl<W: Write + Seek> ObjectWriter<W> {
                 let end = if k == full { take } else { (k + 1) * cs };
                 crypto::seal(key, &nonces[k], aad, &data[k * cs..end])
             },
-            || hasher.update(data),
+            || {
+                if hashed {
+                    hasher.update(data);
+                }
+            },
         );
         for ct in &sealed {
             self.inner.write_all(ct)?;
@@ -332,7 +350,7 @@ impl<W: Write + Seek> ObjectWriter<W> {
         let digest = std::mem::take(&mut self.hasher).finalize();
         let out = WrittenObject {
             plaintext_len: self.total,
-            sha256_hex: hex::encode(digest),
+            sha256_hex: if self.hashed { hex::encode(digest) } else { String::new() },
         };
         Ok((self.inner, out))
     }
@@ -667,6 +685,13 @@ impl<R: Read + Seek> ObjectReader<R> {
     /// Decrypt and authenticate every chunk, and check there are no extra
     /// bytes at the end. Used by the integrity check.
     pub fn verify_all(&mut self) -> Result<()> {
+        self.verify_until(&|| false).map(|_| ())
+    }
+
+    /// Like [`ObjectReader::verify_all`], asking `stop` every few megabytes
+    /// (false: stopped before the end). A damaged object is
+    /// [`Error::Corrupt`]; [`Error::Io`] means the drive couldn't read it.
+    pub fn verify_until(&mut self, stop: &dyn Fn() -> bool) -> Result<bool> {
         let actual = self.inner.seek(SeekFrom::End(0))?;
         let expected = self.header.expected_file_len();
         if actual != expected {
@@ -678,14 +703,26 @@ impl<R: Read + Seek> ObjectReader<R> {
         let (n, max) = (self.header.chunk_count(), self.max_run());
         let mut i = 0;
         while i < n {
-            let done = self.decrypt_run(i, max).map_err(|e| Error::Corrupt(e.to_string()))?;
+            if stop() {
+                return Ok(false);
+            }
+            let done = self.decrypt_run(i, max).map_err(damaged_or_unreadable)?;
             i += done.len() as u64;
         }
-        Ok(())
+        Ok(true)
     }
 
     pub fn into_inner(self) -> R {
         self.inner
+    }
+}
+
+/// A read that failed: damage (what was read isn't what was written), or the
+/// drive itself not answering.
+pub(crate) fn damaged_or_unreadable(e: io::Error) -> Error {
+    match e.kind() {
+        io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => Error::Corrupt(e.to_string()),
+        _ => Error::Io(e),
     }
 }
 

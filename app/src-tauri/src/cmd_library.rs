@@ -6,7 +6,6 @@
 //! good is reclaimed here too (reclaim_soon).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
@@ -14,8 +13,8 @@ use tauri::{AppHandle, Emitter, State};
 use vault_core::{ObjectId, ObjectKind};
 
 use crate::util::whole;
-use crate::{Shared, blocking, edit_db, edit_db_bg, read_db, sess, timed_db};
-use crate::{analyse, banner, extras, import, library, organize, session, storage, throttle, thumbpages};
+use crate::{Shared, blocking, edit_db, note_db, read_db, sess, timed_db};
+use crate::{analyse, banner, extras, import, library, organize, session, storage, strays, throttle, thumbpages};
 
 #[tauri::command]
 pub(crate) async fn library_folders(state: State<'_, Shared>) -> Result<Vec<library::FolderCard>, String> {
@@ -171,6 +170,10 @@ pub(crate) fn purge_old_trash(s: &session::Session) -> Result<bool, String> {
     let cutoff = library::purge_cutoff();
     let mut any = false;
     while !s.is_closed() {
+        // (After an older library was used, its trash isn't emptied for a while: strays.rs.)
+        if strays::trash_is_held(&s.db()) {
+            break;
+        }
         let Some(gone) = timed_db(s, |c| library::purge_some(c, cutoff, PART))? else { break };
         any = true;
         let ids = |v: &[String]| v.iter().filter_map(|x| ObjectId::from_hex(x).ok()).collect::<Vec<_>>();
@@ -192,32 +195,10 @@ pub(crate) fn purge_old_trash(s: &session::Session) -> Result<bool, String> {
     Ok(any)
 }
 
-/// A reclaim is waiting to run (several deletions in a row share one).
-static RECLAIM_PENDING: AtomicBool = AtomicBool::new(false);
-
-/// With "Reclaim space automatically" on: a few seconds after deleting for
-/// good (and after unlocking), packs that are mostly unused space are
-/// rewritten in the background (never during an import); every pack holding
-/// anything deleted with "Remove deleted files' bytes right away" on.
+/// A few seconds after deleting for good, the space is reclaimed in the
+/// background (see `storage::reclaim_soon`).
 pub(crate) fn reclaim_soon(inner: Shared, s: Arc<session::Session>) {
-    let (auto, all) = {
-        let c = inner.config.lock().unwrap_or_else(|e| e.into_inner());
-        (c.auto_reclaim, c.reclaim_all)
-    };
-    if !auto || RECLAIM_PENDING.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_secs(4));
-        let _turn = inner.import_gate.lock().unwrap_or_else(|e| e.into_inner());
-        RECLAIM_PENDING.store(false, Ordering::SeqCst);
-        if !s.is_closed()
-            && let Err(err) = storage::reclaim_auto(&s, all)
-        {
-            // Also written to diagnostics.log by reclaim_auto.
-            eprintln!("Reclaiming space didn't finish: {err}");
-        }
-    });
+    storage::reclaim_soon(inner, s, std::time::Duration::from_secs(4));
 }
 
 /// "Delete" puts things in the trash; they can be restored for 30 days.
@@ -289,7 +270,7 @@ pub(crate) async fn library_stats(state: State<'_, Shared>) -> Result<extras::St
 
 #[tauri::command]
 pub(crate) async fn mark_viewed(state: State<'_, Shared>, id: i64) -> Result<(), String> {
-    edit_db_bg(state.inner(), move |c| extras::mark_viewed(c, id)).await
+    note_db(state.inner(), move |c| extras::mark_viewed(c, id)).await
 }
 
 #[tauri::command]
@@ -471,7 +452,7 @@ pub(crate) async fn unextract_folder(state: State<'_, Shared>, id: i64, extracte
 /// Where a video was left off (None = from the start). Background save.
 #[tauri::command]
 pub(crate) async fn set_resume(state: State<'_, Shared>, id: i64, ms: Option<i64>) -> Result<(), String> {
-    edit_db_bg(state.inner(), move |c| library::set_resume(c, id, ms)).await
+    note_db(state.inner(), move |c| library::set_resume(c, id, ms)).await
 }
 
 // ---- organising: free copies, real copies, merging, order, tags, notes ---------------------

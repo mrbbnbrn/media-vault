@@ -8,17 +8,23 @@ It shares no code with the app. It exists for two reasons:
 
 Requirements:  pip install cryptography argon2-cffi mnemonic
 Usage:         python reference_decrypt.py <vault folder> <output folder> [--recovery]
-               (a vault without a password opens without asking)
+               (a vault without a password, or without encryption, opens without asking)
+Damaged files are skipped and listed at the end. Nothing in the vault is changed.
 """
+import atexit
 import getpass
+import io
 import json
 import os
+import shutil
 import sqlite3
 import struct
 import sys
 import tempfile
+import unicodedata
 
 from argon2.low_level import Type, hash_secret_raw
+from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.hashes import SHA256
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
@@ -26,6 +32,18 @@ from mnemonic import Mnemonic
 
 HEADER_LEN = 83
 DB_OBJECT_ID = b"media-vault-db\x00\x00"
+
+
+class Damaged(Exception):
+    pass
+
+
+# What a damaged or missing file can raise: noted, and the next one is tried.
+PROBLEMS = (Damaged, InvalidTag, OSError, ValueError, KeyError, struct.error, sqlite3.Error)
+
+
+def reason(e):
+    return "damaged (its seal doesn't match)" if isinstance(e, InvalidTag) else str(e) or type(e).__name__
 
 
 def master_from_password(h, password):
@@ -66,7 +84,9 @@ def walk_packs(vault):
         path = os.path.join(packs, name)
         size = os.path.getsize(path)
         with open(path, "rb") as f:
-            assert f.read(4) == b"MVPK", "not a pack"
+            if f.read(4) != b"MVPK":
+                print(f"{name}: its first bytes are damaged; only files the library places in it are tried", file=sys.stderr)
+                continue
             pos = 16
             while pos + 28 <= size:
                 f.seek(pos)
@@ -82,28 +102,54 @@ def walk_packs(vault):
 
 
 def decrypt_object(master, path, object_id, out, offset=0, entry_len=None):
+    """`master` None: a vault without encryption (only version 2 objects are read then)."""
     with open(path, "rb") as f:
         f.seek(offset)
         head = f.read(HEADER_LEN)
-        assert head[:4] == b"MVOB" and head[4] == 1, "not an object file"
+        if len(head) < HEADER_LEN or head[:4] != b"MVOB" or head[4] not in (1, 2):
+            raise Damaged("not an object")
         c = head[6]
         length = struct.unpack("<Q", head[8:16])[0]
-        prefix = head[16:23]
-        data_key = AESGCM(master).decrypt(head[23:35], head[35:83], head[:23] + object_id)
-        aead = AESGCM(data_key)
-        size = 1 << c
-        n = max(1, -(-length // size))
-        aad = head[:8] + prefix + object_id
-        for i in range(n):
-            last = i == n - 1
-            plain = length - i * size if last else size
-            ct = f.read(plain + 16)
-            nonce = prefix + struct.pack(">I", i) + bytes([1 if last else 0])
-            out.write(aead.decrypt(nonce, ct, aad))
-        if entry_len is None:
-            assert f.read(1) == b"", "unexpected extra data"
+        if head[4] == 2:  # not encrypted: the plain bytes follow
+            left = length
+            while left:
+                b = f.read(min(left, 1 << 20))
+                if not b:
+                    raise Damaged("it ends too early")
+                out.write(b)
+                left -= len(b)
         else:
-            assert f.tell() == offset + entry_len, "object length mismatch"
+            if master is None:
+                raise Damaged("it is encrypted, in a vault without a key")
+            prefix = head[16:23]
+            data_key = AESGCM(master).decrypt(head[23:35], head[35:83], head[:23] + object_id)
+            aead = AESGCM(data_key)
+            size = 1 << c
+            n = max(1, -(-length // size))
+            aad = head[:8] + prefix + object_id
+            for i in range(n):
+                last = i == n - 1
+                plain = length - i * size if last else size
+                ct = f.read(plain + 16)
+                nonce = prefix + struct.pack(">I", i) + bytes([1 if last else 0])
+                out.write(aead.decrypt(nonce, ct, aad))
+        if entry_len is None:
+            if f.read(1) != b"":
+                raise Damaged("unexpected extra data")
+        elif f.tell() != offset + entry_len:
+            raise Damaged("object length mismatch")
+
+
+RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
+
+
+def safe_name(name):
+    """A name Windows accepts (the same rule as vault-export)."""
+    s = "".join("_" if c in '<>:"/\\|?*' or unicodedata.category(c) == "Cc" else c for c in name)
+    s = s.rstrip(". ").lstrip() or "_"
+    if s.split(".")[0].upper() in RESERVED:
+        s = "_" + s
+    return s[:200]
 
 
 def free_path(d, name, taken):
@@ -120,50 +166,144 @@ def free_path(d, name, taken):
         n += 1
 
 
+def read_header(vault):
+    """vault.json, or its copy when it is lost or damaged."""
+    why = None
+    for name in ("vault.json", "vault.json.bak"):
+        try:
+            with open(os.path.join(vault, name), encoding="utf-8") as f:
+                h = json.load(f)
+            if h["format"] != "media-vault":
+                raise ValueError("not a media vault")
+            break
+        except (OSError, ValueError, KeyError) as e:
+            why = why or f"{name}: {e}"
+    else:
+        sys.exit(f"No readable vault.json ({why}). The app may have kept a copy in its settings folder (vault-headers).")
+    if h["version"] not in (1, 2, 3, 4):
+        sys.exit(f"Vault format {h['version']} is newer than this program.")
+    return h
+
+
+def open_library(data):
+    """The library from memory, so it is never written anywhere decrypted."""
+    db = sqlite3.connect(":memory:")
+    if hasattr(db, "deserialize"):  # Python 3.11 and later
+        db.deserialize(data)
+    else:
+        db.close()
+        # Older Python can only open a file. It is deleted at the end.
+        tmp = tempfile.TemporaryDirectory()
+        atexit.register(tmp.cleanup)
+        path = os.path.join(tmp.name, "library.db")
+        with open(path, "wb") as f:
+            f.write(data)
+        db = sqlite3.connect(path)
+        atexit.register(db.close)
+    if db.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+        raise Damaged("the library is damaged inside")
+    db.execute("SELECT COUNT(*) FROM media").fetchone()
+    return db
+
+
+def load_library(vault, master):
+    """The library, or the newest earlier copy of it that is fine."""
+    copies = [os.path.join(vault, "meta.db.enc")]
+    backups = os.path.join(vault, "meta-backups")
+    if os.path.isdir(backups):
+        names = [n for n in os.listdir(backups) if n.startswith("meta-") and n.endswith(".db.enc")]
+        copies += [os.path.join(backups, n) for n in sorted(names, reverse=True)]
+    for path in copies:
+        try:
+            out = io.BytesIO()
+            decrypt_object(master, path, DB_OBJECT_ID, out)
+            db = open_library(out.getvalue())
+            if path != copies[0]:
+                print(f"Note: the library is damaged; using an earlier copy ({os.path.basename(path)})", file=sys.stderr)
+            return db
+        except PROBLEMS as e:
+            print(f"{os.path.basename(path)} can't be used: {reason(e)}", file=sys.stderr)
+    sys.exit("No copy of the library can be read.")
+
+
+def rows(db, sql):
+    """Rows of a table that older vaults may not have."""
+    try:
+        return db.execute(sql).fetchall()
+    except sqlite3.Error:
+        return []
+
+
 def main():
-    vault, dest = sys.argv[1], sys.argv[2]
-    h = json.load(open(os.path.join(vault, "vault.json")))
-    assert h["format"] == "media-vault" and h["version"] in (1, 2, 3), "unknown vault format"
-    if "--recovery" in sys.argv:
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    unknown = [a for a in sys.argv[1:] if a.startswith("--") and a != "--recovery"]
+    if len(args) != 2 or unknown:
+        sys.exit(__doc__.strip())
+    vault, dest = args
+    h = read_header(vault)
+    if h.get("plain") and not h.get("converting"):
+        master = None
+    elif "--recovery" in sys.argv:
         master = master_from_recovery(h, sys.stdin.read() if not sys.stdin.isatty() else input("Recovery words: "))
     elif h.get("open_slot"):
         master = master_from_open_slot(h)
     else:
         master = master_from_password(h, sys.stdin.readline().rstrip("\n") if not sys.stdin.isatty() else getpass.getpass())
 
-    with tempfile.TemporaryDirectory() as tmp:
-        dbpath = os.path.join(tmp, "library.db")
-        with open(dbpath, "wb") as out:
-            decrypt_object(master, os.path.join(vault, "meta.db.enc"), DB_OBJECT_ID, out)
-        db = sqlite3.connect(dbpath)
-        packed = walk_packs(vault)
-        folders = {i: (p, n) for i, p, n in db.execute("SELECT id, parent_id, name FROM folders")}
+    db = load_library(vault, master)
+    packed = walk_packs(vault)
+    # Where the library says each object is: used when walking a pack stopped at a damaged place.
+    listed = {bytes.fromhex(o): (os.path.join(vault, "packs", f"media-{p:06}.pack"), off, n)
+              for o, p, off, n in rows(db, "SELECT object_id, pack, offset, length FROM objects WHERE kind = 1")}
+    ordinary = {o: [x for x in (p, prev) if x] for o, p, prev in rows(db, "SELECT object_id, path, prev FROM plain_files")}
+    folders = {i: (p, n) for i, p, n in db.execute("SELECT id, parent_id, name FROM folders")}
 
-        def folder_path(fid):
-            parts = []
-            while fid is not None:
-                parent, name = folders[fid]
-                parts.append(name)
-                fid = parent
-            return os.path.join(dest, *reversed(parts))
+    def folder_path(fid):
+        parts = []
+        while fid is not None:
+            parent, name = folders[fid]
+            parts.append(safe_name(name))
+            fid = parent
+        return os.path.join(dest, *reversed(parts))
 
-        count = 0
-        taken = set()
-        # Same order as vault-export, so two items with one name get the same "(2)".
-        for obj, name, fid in db.execute(
-                "SELECT object_id, original_name, folder_id FROM media ORDER BY folder_id, original_name"):
+    def write_item(obj, out):
+        for p in [*ordinary.get(obj, []), f".new/{obj}"]:  # a vault without encryption
+            path = os.path.join(vault, "Files", *p.split("/"))
+            if os.path.isfile(path):
+                with open(path, "rb") as f:
+                    shutil.copyfileobj(f, out, 1 << 20)
+                return
+        oid = bytes.fromhex(obj)
+        place = packed.get(oid) or listed.get(oid)
+        if place:
+            path, off, n = place
+            decrypt_object(master, path, oid, out, off, n)
+        else:  # vaults from the first app version: one file per object
+            decrypt_object(master, os.path.join(vault, "media", obj[:2], obj + ".bin"), oid, out)
+
+    count, failed, taken = 0, [], set()
+    # Same order as vault-export, so two items with one name get the same "(2)".
+    for obj, name, fid in db.execute(
+            "SELECT object_id, original_name, folder_id FROM media ORDER BY folder_id, original_name").fetchall():
+        path = None
+        try:
             d = folder_path(fid)
             os.makedirs(d, exist_ok=True)
-            with open(free_path(d, name, taken), "xb") as out:
-                oid = bytes.fromhex(obj)
-                if oid in packed:
-                    path, off, n = packed[oid]
-                    decrypt_object(master, path, oid, out, off, n)
-                else:  # vaults from the first app version: one file per object
-                    decrypt_object(master, os.path.join(vault, "media", obj[:2], obj + ".bin"), oid, out)
+            path = free_path(d, safe_name(name), taken)
+            with open(path, "xb") as out:
+                write_item(obj, out)
             count += 1
-        db.close()
+        except PROBLEMS as e:
+            # One damaged file doesn't stop the rest; half of it isn't left behind.
+            failed.append((name, reason(e)))
+            if path and os.path.exists(path):
+                os.remove(path)
     print(f"exported {count} files")
+    if failed:
+        print(f"{len(failed)} could not be exported:")
+        for name, why in failed:
+            print(f"  {name}: {why}")
+        sys.exit(1)
 
 
 if __name__ == "__main__":

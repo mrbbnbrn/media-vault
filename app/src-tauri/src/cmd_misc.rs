@@ -3,7 +3,7 @@
 
 use tauri::State;
 
-use crate::{Shared, edit_db, edit_db_bg, read_db};
+use crate::{Shared, edit_db, note_db, read_db};
 use crate::{duel, engine, extras, selftest};
 
 // ---- small remembered UI state (per vault, encrypted) -------------------------------------
@@ -23,7 +23,7 @@ pub(crate) async fn ui_set(state: State<'_, Shared>, key: String, value: String)
     if key.len() > 64 || value.len() > 512 * 1024 {
         return Err("Too large.".into());
     }
-    edit_db_bg(state.inner(), move |c| extras::ui_set(c, &key, &value)).await
+    note_db(state.inner(), move |c| extras::ui_set(c, &key, &value)).await
 }
 
 // ---- web engine --------------------------------------------------------------------

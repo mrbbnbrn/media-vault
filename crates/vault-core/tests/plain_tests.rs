@@ -89,7 +89,7 @@ fn a_vault_without_encryption_keeps_media_as_ordinary_files() {
     let mut v = Vault::open_without_password(&root, Access::ReadWrite).unwrap();
     let (bytes, _) = v.load_db().unwrap();
     let conn = db::deserialize(&bytes).unwrap();
-    v.load_index(db::load_index(&conn).unwrap());
+    v.adopt_library(&conn, false).unwrap();
     v.set_media_files([(id, PlainFile { path: "Trip/beach.jpg".into(), prev: None })]);
     assert_eq!(v.read_object(ObjectKind::Media, &id).unwrap()[..], pic[..]);
     assert!(v.change_password("a new password").is_err());
@@ -127,7 +127,7 @@ fn encrypted_to_plain_and_back_again() {
     let mut v = Vault::unlock(&root, PW, Access::ReadWrite).unwrap();
     let (bytes, _) = v.load_db().unwrap();
     let conn = db::deserialize(&bytes).unwrap();
-    v.load_index(db::load_index(&conn).unwrap());
+    v.adopt_library(&conn, false).unwrap();
     for (i, id) in ids.iter().enumerate() {
         assert_eq!(v.read_object(ObjectKind::Media, id).unwrap()[..], pics[i][..], "midway, item {i}");
     }
@@ -147,7 +147,7 @@ fn encrypted_to_plain_and_back_again() {
     let mut v = Vault::open_without_password(&root, Access::ReadWrite).unwrap();
     let (bytes, _) = v.load_db().unwrap();
     let conn = db::deserialize(&bytes).unwrap();
-    v.load_index(db::load_index(&conn).unwrap());
+    v.adopt_library(&conn, false).unwrap();
     assert_eq!(v.read_object(ObjectKind::Thumbnail, &tid).unwrap()[..], marker[..]);
     // A file put in a folder by the app.
     v.set_media_file(ids[0], Some(PlainFile { path: "A/one.jpg".into(), prev: None }));
@@ -167,7 +167,7 @@ fn encrypted_to_plain_and_back_again() {
     let v = Vault::unlock(&root, "another long password", Access::ReadOnly).unwrap();
     let (bytes, _) = v.load_db().unwrap();
     let conn = db::deserialize(&bytes).unwrap();
-    v.load_index(db::load_index(&conn).unwrap());
+    v.adopt_library(&conn, false).unwrap();
     for (i, id) in ids.iter().enumerate() {
         assert_eq!(v.read_object(ObjectKind::Media, id).unwrap()[..], pics[i][..], "item {i}");
         v.verify_object(ObjectKind::Media, id).unwrap();
@@ -192,6 +192,6 @@ fn encrypting_without_a_password_opens_without_asking() {
     let v = Vault::open_without_password(&root, Access::ReadOnly).unwrap();
     let (bytes, _) = v.load_db().unwrap();
     let conn = db::deserialize(&bytes).unwrap();
-    v.load_index(db::load_index(&conn).unwrap());
+    v.adopt_library(&conn, false).unwrap();
     assert_eq!(&v.read_object(ObjectKind::Media, &id).unwrap()[..], b"hello");
 }

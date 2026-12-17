@@ -5,10 +5,12 @@ import { watchWindowErrors } from './diagwatch';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { continueIfNeeded, listenForEncryption } from './encryptionjob';
-import { api, DEFAULT_LOOK, inTauri, onEvent, onLocked, type AppState, type LockReason } from './api';
+import { api, DEFAULT_LOOK, inTauri, onLocked, type AppState, type LockReason } from './api';
 const inTauriNow = () => inTauri;
 import { applyAccent } from './theme';
 import { requestLock, setLockAsker, startKeepOpen } from './keepopen';
+import { lockVault } from './locking';
+import { SaveGuard } from './components/SaveGuard';
 import { ConfirmDialog } from './components/Dialogs';
 import { configIsNewest, configMark, currentConfig, saveAppConfig, setPrefsConfig, useAppConfig } from './prefs';
 import { applyLook, setZoom, zoomKey } from './look';
@@ -255,8 +257,6 @@ export function App() {
     };
     window.addEventListener('keydown', onAltKey);
     window.addEventListener('keyup', onAltKey);
-    // If the library can't be saved, say so (changes are kept and retried).
-    const offSave = onEvent<string>('save-failed', (m) => setToast(`${m} Your changes are kept and saving is retried; don't close the app yet.`));
     startExternalDrops();
     const unlisten = onLocked((reason) => {
       stopAllPlaying();
@@ -279,7 +279,6 @@ export function App() {
     });
     return () => {
       stopTracking();
-      offSave.then((u) => u());
       window.removeEventListener('keydown', onSaveKey);
       window.removeEventListener('keydown', onPerfKey, true);
       window.removeEventListener('keydown', onAltKey);
@@ -387,6 +386,7 @@ export function App() {
           <feConvolveMatrix order="3" preserveAlpha="true" kernelMatrix="0 -0.35 0 -0.35 2.4 -0.35 0 -0.35 0" />
         </filter>
       </svg>
+      <SaveGuard app={app} refresh={refresh} />
       {screen.name === 'start' && <Start nav={nav} select={screen.select} />}
       {screen.name === 'create' && <CreateVault nav={nav} />}
       {screen.name === 'recover' && <Recover nav={nav} path={screen.path} />}
@@ -459,7 +459,7 @@ export function App() {
       {perfOpen && <PerfPanel onClose={() => setPerfOpen(false)} />}
       {lockAsk && (
         <ConfirmDialog title="Lock while this is running?" confirm="Lock anyway" danger onClose={() => setLockAsk(null)}
-          onConfirm={() => api.lock().catch(() => {})}>
+          onConfirm={() => lockVault().catch(() => {})}>
           {lockAsk.join(', ')} {lockAsk.length === 1 ? 'is' : 'are'} still running and will stop when the vault locks.
         </ConfirmDialog>
       )}

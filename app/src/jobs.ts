@@ -274,8 +274,8 @@ export function listenForJobs() {
   onEvent<{ Ok?: DamageReport; Err?: string }>('check-done', (r) => {
     const n = r.Ok?.damaged.length ?? 0;
     endJob('check', {
-      failed: !r.Ok || n > 0,
-      summary: !r.Ok ? 'The damage check stopped' : n ? `Damage check finished: ${many(n, 'damaged item')} found` : 'Damage check finished: no damage found',
+      failed: !r.Ok || n > 0 || !!r.Ok.drive,
+      summary: !r.Ok ? 'The damage check stopped' : r.Ok.drive ? 'The damage check ended early: the drive stopped answering' : n ? `Damage check finished: ${many(n, 'damaged item')} found` : 'Damage check finished: no damage found',
     });
   });
 
@@ -331,7 +331,7 @@ export function listenForJobs() {
     endJob('animation', { failed: !!d.error, summary: d.error ? 'The animation was not made' : d.cancelled ? 'Animation cancelled' : 'Your animation is ready' }),
   );
 
-  const storageLabel = (t: string) => (t === 'convert' ? 'Packing files' : t === 'reclaim' ? 'Reclaiming space' : 'Freeing space');
+  const storageLabel = (t: string) => (t === 'convert' ? 'Packing files' : t === 'reclaim' ? 'Reclaiming space' : t === 'recover' ? 'Putting files in “Recovered”' : t === 'missingToTrash' ? 'Moving items to the trash' : 'Freeing space');
   onEvent<StorageProgress>('storage-progress', (p) => updateJob('storage', { done: p.done, total: p.total }, { label: storageLabel(p.task), long: true }));
   onEvent<StorageDone>('storage-done', (d) => endJob('storage', { failed: !d.ok, summary: d.ok ? `${storageLabel(d.task)}: done` : `${storageLabel(d.task)} stopped` }));
 

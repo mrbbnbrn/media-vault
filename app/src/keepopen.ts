@@ -7,6 +7,7 @@
 
 import { api } from './api';
 import { jobList } from './jobs';
+import { lockVault } from './locking';
 
 /** The jobs that keep the vault open (by their id in jobs.ts). Background analysis doesn't. */
 const KEEPS_OPEN = /^(import-|export|share|transfer-|check|storage|prepare-3d|encryption|copy)/;
@@ -39,5 +40,5 @@ export function setLockAsker(f: ((work: string[]) => void) | null) {
 export function requestLock() {
   const work = longWork();
   if (work.length && ask) ask(work);
-  else api.lock().catch(() => {});
+  else lockVault().catch(() => {});
 }

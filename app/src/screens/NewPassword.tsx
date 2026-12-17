@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { api } from '../api';
+import { lockVault } from '../locking';
 import type { Nav } from '../App';
 import { Busy, ErrorBox, PasswordPair, TopBar, passwordsOk } from '../components/Chrome';
 
@@ -30,7 +31,7 @@ export function NewPassword({ nav }: { nav: Nav }) {
   return (
     <>
       <TopBar title={nav.app.session?.name}>
-        <button type="button" className="btn btn-sm" onClick={() => api.lock()}>Lock</button>
+        <button type="button" className="btn btn-sm" onClick={() => void lockVault().catch(() => {})}>Lock</button>
       </TopBar>
       <div className="page">
         <form className="page-inner" style={{ maxWidth: 520 }} onSubmit={submit}>

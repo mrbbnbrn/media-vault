@@ -94,11 +94,15 @@ static QUIET: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 /// folder card, made in here, would leave the old card on screen.
 pub fn quietly<T>(conn: &rusqlite::Connection, f: impl FnOnce(&rusqlite::Connection) -> T) -> T {
     let token = conn_token(conn);
+    let counted = |q: &Vec<(u64, u64)>| q.iter().find(|(t, _)| *t == token).map_or(0, |(_, n)| *n);
     let before = conn.total_changes();
+    let inside = counted(&QUIET.lock().unwrap_or_else(|e| e.into_inner()));
     let out = f(conn);
     let made = conn.total_changes().saturating_sub(before);
+    let mut q = QUIET.lock().unwrap_or_else(|e| e.into_inner());
+    // (One quiet write inside another has counted its own rows already.)
+    let made = made.saturating_sub(counted(&q).saturating_sub(inside));
     if made > 0 {
-        let mut q = QUIET.lock().unwrap_or_else(|e| e.into_inner());
         match q.iter_mut().find(|(t, _)| *t == token) {
             Some((_, n)) => *n += made,
             None => {
@@ -173,6 +177,12 @@ mod tests {
         assert_ne!(conn_token(&a), conn_token(&b));
         a.execute("INSERT INTO t VALUES (1)", []).unwrap();
         assert_ne!(conn_state(&a), s1);
+        // A quiet write leaves it as it is; the next ordinary one doesn't.
+        let s2 = conn_state(&a);
+        quietly(&a, |c| c.execute("UPDATE t SET x = 2", []).unwrap());
+        assert_eq!(conn_state(&a), s2);
+        a.execute("UPDATE t SET x = 3", []).unwrap();
+        assert_ne!(conn_state(&a), s2);
         // A temporary table never reaches the saved library.
         let names: i64 = a.query_row("SELECT COUNT(*) FROM main.sqlite_master WHERE name = 'mv_conn_token'", [], |r| r.get(0)).unwrap();
         assert_eq!(names, 0);
@@ -194,6 +204,16 @@ mod tests {
         let sb = conn_state(&b);
         quietly(&a, |c| c.execute("DELETE FROM t", []).unwrap());
         assert_eq!((conn_state(&a), conn_state(&b)), (later, sb));
+        // One inside another counts once: the next ordinary change still shows.
+        a.execute("INSERT INTO t VALUES (5)", []).unwrap();
+        let now = conn_state(&a);
+        quietly(&a, |c| {
+            quietly(c, |c| c.execute("UPDATE t SET x = 6", []).unwrap());
+            c.execute("UPDATE t SET x = 7", []).unwrap()
+        });
+        assert_eq!(conn_state(&a), now);
+        a.execute("INSERT INTO t VALUES (8)", []).unwrap();
+        assert_ne!(conn_state(&a), now);
         b.execute("DELETE FROM t", []).unwrap();
         assert_ne!(conn_state(&b), sb);
     }

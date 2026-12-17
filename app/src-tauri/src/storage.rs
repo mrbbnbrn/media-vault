@@ -8,7 +8,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::Serialize;
-use vault_core::{ObjectId, ObjectKind};
+use vault_core::pack::{Mended, PackSizes};
+use vault_core::{Error, ObjectId, ObjectKind, Vault};
 
 use crate::session::Session;
 
@@ -215,6 +216,8 @@ pub struct DataInfo {
     pub backup_bytes: u64,
     /// The library itself (unencrypted size).
     pub library_bytes: u64,
+    /// Why the last library backup couldn't be made (None: it was).
+    pub backup_trouble: Option<String>,
 }
 
 pub fn data_info(s: &Session) -> Result<DataInfo, String> {
@@ -238,6 +241,7 @@ pub fn data_info(s: &Session) -> Result<DataInfo, String> {
     }
     let backups = s.vault().db_backups().map_err(|x| x.to_string())?;
     d.backups = backups.len();
+    d.backup_trouble = s.backup_trouble();
     d.backup_bytes = backups.iter().filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len()).sum();
     Ok(d)
 }
@@ -326,49 +330,119 @@ pub fn convert(s: &Session, progress: &mut dyn FnMut(usize, usize), cancel: &Ato
     Ok(n)
 }
 
-/// Every encrypted file the library refers to must be findable before any
-/// pack is rewritten; otherwise reclaiming space is refused.
-fn check_all_present(s: &Session) -> Result<(), String> {
-    let ids: Vec<(ObjectKind, String)> = {
+/// Compare the pack files with the library when they don't fit together
+/// (an older library, a crash before the last save): see
+/// `vault_core::pack::PackStore::mend`. One at a time; None: nothing to do.
+pub fn mend(s: &Session) -> Result<Option<Mended>, String> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let packs = s.vault().packs();
+    let t0 = std::time::Instant::now();
+    let out = packs.mend(&|| s.is_closed()).map_err(|e| e.to_string())?;
+    if let Some(m) = out {
+        crate::diaglog::note(&format!(
+            "pack files compared with the library in {} ms: {} files found at a new place, {} not found, {} originals and {} thumbnails it didn't know",
+            t0.elapsed().as_millis(),
+            m.moved,
+            m.lost,
+            m.strangers,
+            m.thumbs
+        ));
+        s.mark_dirty();
+    }
+    Ok(out)
+}
+
+/// Is this file really there? Cheap when the index knows its place; else it
+/// is looked for (and the index put right). An error: the drive can't be
+/// read right now, so nothing can be told.
+fn is_there(v: &Vault, sizes: &PackSizes, kind: ObjectKind, hex: &str) -> Result<bool, String> {
+    let Ok(id) = ObjectId::from_hex(hex) else { return Ok(true) };
+    if v.packs().in_place(&id, sizes) {
+        return Ok(true);
+    }
+    match v.open_object(kind, &id) {
+        Ok(_) => Ok(true),
+        Err(Error::NotFound(_)) => Ok(false),
+        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(Error::Io(e)) => Err(format!("The vault's drive can't be read right now ({e}). Nothing was changed.")),
+        // It is there, but damaged: "Check for damage" tells about it.
+        Err(_) => Ok(true),
+    }
+}
+
+/// Items (not in the trash) whose original isn't in the vault any more: id and name.
+pub fn missing_originals(s: &Session, stop: &dyn Fn() -> bool) -> Result<Vec<(i64, String)>, String> {
+    let e = |x: rusqlite::Error| x.to_string();
+    let rows: Vec<(i64, String, String)> = {
         let db = s.db();
-        let mut st = db
-            .prepare(
-                "SELECT 1, object_id FROM media UNION ALL \
-                 SELECT 2, thumb_object_id FROM media WHERE thumb_object_id IS NOT NULL AND thumb_object_id <> '' UNION ALL \
-                 SELECT 2, preview_object_id FROM media WHERE preview_object_id IS NOT NULL AND preview_object_id <> '' UNION ALL \
-                 SELECT 2, tiny_object_id FROM media WHERE tiny_object_id IS NOT NULL AND tiny_object_id <> '' UNION ALL \
-                 SELECT 2, object_id FROM derived",
-            )
-            .map_err(|e| e.to_string())?;
-        st.query_map([], |r| {
-            Ok((
-                if r.get::<_, i64>(0)? == 1 {
-                    ObjectKind::Media
-                } else {
-                    ObjectKind::Thumbnail
-                },
-                r.get::<_, String>(1)?,
-            ))
-        })
-        .map_err(|e| e.to_string())?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(|e| e.to_string())?
+        let mut st = db.prepare("SELECT id, object_id, original_name FROM media WHERE deleted_at IS NULL").map_err(e)?;
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(e)?.collect::<rusqlite::Result<_>>().map_err(e)?
     };
-    let v = s.vault();
-    let mut missing = 0;
-    for (kind, hex) in ids {
-        let Ok(id) = ObjectId::from_hex(&hex) else {
-            continue;
-        };
-        if !v.is_packed(&id) && v.open_object(kind, &id).is_err() {
-            missing += 1;
+    let sizes = s.vault().packs().sizes().map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for (id, object, name) in rows {
+        if stop() {
+            return Err("Stopped.".into());
+        }
+        if !is_there(&s.vault(), &sizes, ObjectKind::Media, &object)? {
+            out.push((id, name));
         }
     }
-    if missing > 0 {
+    Ok(out)
+}
+
+/// Thumbnails, preview clips and 3D data that aren't in the vault any more:
+/// the library forgets them, so they are made again (a reference to nothing
+/// used to stop every reclaim, for ever). Returns how many.
+fn forget_missing_made(s: &Session, stop: &dyn Fn() -> bool) -> Result<usize, String> {
+    let e = |x: rusqlite::Error| x.to_string();
+    let sizes = s.vault().packs().sizes().map_err(|e| e.to_string())?;
+    let mut gone = 0;
+    for (from, column) in [("media", "thumb_object_id"), ("media", "preview_object_id"), ("media", "tiny_object_id"), ("derived", "object_id")] {
+        let objects: Vec<String> = {
+            let db = s.db();
+            let mut st = db.prepare(&format!("SELECT DISTINCT {column} FROM {from} WHERE IFNULL({column}, '') <> ''")).map_err(e)?;
+            st.query_map([], |r| r.get(0)).map_err(e)?.collect::<rusqlite::Result<_>>().map_err(e)?
+        };
+        let mut missing = Vec::new();
+        for o in objects {
+            if stop() {
+                return Err("Stopped.".into());
+            }
+            if !is_there(&s.vault(), &sizes, ObjectKind::Thumbnail, &o)? {
+                missing.push(o);
+            }
+        }
+        let db = s.db();
+        for o in &missing {
+            // By the object: a new one made meanwhile stays.
+            let sql = if from == "derived" { "DELETE FROM derived WHERE object_id = ?".to_string() } else { format!("UPDATE media SET {column} = NULL WHERE {column} = ?") };
+            gone += db.execute(&sql, [o]).map_err(e)?;
+        }
+    }
+    if gone > 0 {
+        s.mark_dirty_bg();
+        crate::diaglog::note(&format!("{gone} thumbnails, previews or 3D files weren't in the vault any more: they are made again"));
+    }
+    Ok(gone)
+}
+
+/// Before any pack is rewritten: every original the library lists has to be
+/// there. One that isn't means library and pack files don't belong together.
+fn check_all_present(s: &Session) -> Result<(), String> {
+    let stop = || s.is_closed();
+    let missing = missing_originals(s, &stop)?;
+    if !missing.is_empty() {
+        let names: Vec<&str> = missing.iter().take(3).map(|m| m.1.as_str()).collect();
         return Err(format!(
-            "{missing} item(s) can't be found, so nothing was rewritten. Run “Check for damage” or keep a backup before trying again."
+            "The files of {} item(s) aren't in the vault any more ({}{}), so nothing was rewritten. Run “Check for damage” to see them all; move them to the trash to go on.",
+            missing.len(),
+            names.join(", "),
+            if missing.len() > names.len() { "…" } else { "" }
         ));
     }
+    forget_missing_made(s, &stop)?;
     Ok(())
 }
 
@@ -383,6 +457,20 @@ pub struct ReclaimReport {
     pub packs_left: usize,
     /// Packs worth rewriting that were left because the drive is too full.
     pub skipped_for_space: usize,
+    /// Packs left as they are because a file in them can't be read.
+    pub unreadable: usize,
+}
+
+/// Who a reclaim steps aside for.
+#[derive(Clone, Copy, Default)]
+pub struct Manners<'a> {
+    /// Held during a round only (imports wait for it), let go between rounds.
+    /// None: the caller holds it already.
+    gate: Option<&'a std::sync::Mutex<()>>,
+    /// An import is waiting: end this round as soon as possible.
+    waiting: Option<&'a dyn Fn() -> bool>,
+    /// Wait while the window is used (the automatic reclaim).
+    polite: bool,
 }
 
 /// Packs at least this much unused space are rewritten by the automatic
@@ -401,31 +489,95 @@ const SPARE_BYTES: u64 = 1 << 30;
 
 /// Rewrite packs that are at least 20% unused space.
 pub fn reclaim(s: &Session) -> Result<ReclaimReport, String> {
-    reclaim_over(s, 0.2, &AtomicBool::new(false), "reclaim")
+    reclaim_over(s, 0.2, &AtomicBool::new(false), Manners::default(), "reclaim")
 }
 
 /// The Reclaim button: every pack holding anything deleted, stopping early
 /// when cancelled or the vault locks (what was finished so far counts).
+#[cfg(test)]
 pub fn reclaim_until(s: &Session, cancel: &AtomicBool) -> Result<ReclaimReport, String> {
-    reclaim_over(s, 1e-9, cancel, "reclaim (button)")
+    reclaim_over(s, 1e-9, cancel, Manners::default(), "reclaim (button)")
+}
+
+/// Like [`reclaim_until`], letting imports go first: `gate` is only held a
+/// round at a time, and a round ends early when one is `waiting`.
+pub fn reclaim_button(s: &Session, cancel: &AtomicBool, gate: &std::sync::Mutex<()>, waiting: &dyn Fn() -> bool) -> Result<ReclaimReport, String> {
+    reclaim_over(s, 1e-9, cancel, Manners { gate: Some(gate), waiting: Some(waiting), polite: false }, "reclaim (button)")
 }
 
 /// The automatic reclaim: packs at least `AUTO_MIN_WASTE` unused (every pack
 /// holding anything deleted when `all`, the setting "Remove deleted files'
 /// bytes right away"). Cheap when there is nothing to do.
+#[cfg(test)]
 pub fn reclaim_auto(s: &Session, all: bool) -> Result<ReclaimReport, String> {
-    reclaim_over(s, if all { 1e-9 } else { AUTO_MIN_WASTE }, &AtomicBool::new(false), "reclaim (automatic)")
+    reclaim_auto_with(s, all, Manners::default())
+}
+
+fn reclaim_auto_with(s: &Session, all: bool, how: Manners) -> Result<ReclaimReport, String> {
+    if s.vault().packs().is_older() {
+        // An older library was used: only when the user asks for it (the button).
+        crate::diaglog::note("reclaim (automatic): not this time, an older library was opened");
+        return Ok(ReclaimReport::default());
+    }
+    reclaim_over(s, if all { 1e-9 } else { AUTO_MIN_WASTE }, &AtomicBool::new(false), how, "reclaim (automatic)")
+}
+
+/// How long after unlocking the automatic reclaim looks whether there is
+/// anything to do: by then the first pages are shown.
+pub const AFTER_UNLOCK: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// With "Reclaim space automatically" on: `after` from now, packs that are
+/// mostly unused space are rewritten in the background; every pack holding
+/// anything deleted with "Remove deleted files' bytes right away" on. Steps
+/// aside for imports and while the window is used. Asked for several times
+/// (several deletions in a row): one reclaim, at the earliest time asked for.
+pub(crate) fn reclaim_soon(inner: crate::Shared, s: std::sync::Arc<Session>, after: std::time::Duration) {
+    let (auto, all) = {
+        let c = inner.config.lock().unwrap_or_else(|e| e.into_inner());
+        (c.auto_reclaim, c.reclaim_all)
+    };
+    if !auto {
+        return;
+    }
+    {
+        let at = std::time::Instant::now() + after;
+        let mut due = s.reclaim_due.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(d) = due.as_mut() {
+            *d = (*d).min(at);
+            return;
+        }
+        *due = Some(at);
+    }
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            if s.is_closed() {
+                return;
+            }
+            let mut due = s.reclaim_due.lock().unwrap_or_else(|e| e.into_inner());
+            if due.is_none_or(|d| std::time::Instant::now() >= d) {
+                *due = None;
+                break;
+            }
+        }
+        let waiting = || !inner.imports.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        let how = Manners { gate: Some(&inner.import_gate), waiting: Some(&waiting), polite: true };
+        if let Err(err) = reclaim_auto_with(&s, all, how) {
+            // Also written to diagnostics.log by reclaim_over.
+            eprintln!("Reclaiming space didn't finish: {err}");
+        }
+    });
 }
 
 /// After deleting for good: every pack holding anything deleted is rewritten,
 /// so no deleted file's bytes stay in the vault folder.
 pub fn reclaim_all_deleted(s: &Session) -> Result<ReclaimReport, String> {
-    reclaim_over(s, 1e-9, &AtomicBool::new(false), "reclaim (all deleted)")
+    reclaim_over(s, 1e-9, &AtomicBool::new(false), Manners::default(), "reclaim (all deleted)")
 }
 
 /// Only packs that are (almost) all unused: cheap, nearly nothing to copy (while a vault is being converted).
 pub fn reclaim_emptied(s: &Session) -> Result<ReclaimReport, String> {
-    reclaim_over(s, 0.98, &AtomicBool::new(false), "reclaim (emptied packs)")
+    reclaim_over(s, 0.98, &AtomicBool::new(false), Manners::default(), "reclaim (emptied packs)")
 }
 
 /// Whether any pack is at least `min_waste` unused space (cheap: no reading).
@@ -445,17 +597,19 @@ fn gb(b: u64) -> String {
 /// round saves the database, then deletes the packs it emptied, so the space
 /// comes back as it goes and an interrupted reclaim leaves at most one round's
 /// copies, which the next reclaim deletes (nothing uses them).
-fn reclaim_over(s: &Session, min_waste: f64, cancel: &AtomicBool, what: &str) -> Result<ReclaimReport, String> {
+fn reclaim_over(s: &Session, min_waste: f64, cancel: &AtomicBool, how: Manners, what: &str) -> Result<ReclaimReport, String> {
     let mut rep = ReclaimReport::default();
     if !worth_it(s, min_waste)? {
         return Ok(rep);
     }
-    let result = reclaim_rounds(s, min_waste, cancel, &mut rep);
+    let t0 = std::time::Instant::now();
+    let result = reclaim_rounds(s, min_waste, cancel, how, &mut rep);
     let mut line = format!(
-        "{what}: {} packs removed, {} freed, {} objects copied",
+        "{what}: {} packs removed, {} freed, {} objects copied in {:.1} s",
         rep.packs_removed,
         gb(rep.reclaimed_bytes),
-        rep.moved
+        rep.moved,
+        t0.elapsed().as_secs_f64()
     );
     if rep.packs_left > 0 {
         line.push_str(&format!("; {} unused packs couldn't be deleted yet (held open by another program?), next time", rep.packs_left));
@@ -463,35 +617,70 @@ fn reclaim_over(s: &Session, min_waste: f64, cancel: &AtomicBool, what: &str) ->
     if rep.skipped_for_space > 0 {
         line.push_str(&format!("; {} packs left: not enough free space on the drive", rep.skipped_for_space));
     }
-    if let Err(e) = &result {
-        line.push_str(&format!("; stopped: {e}"));
+    if rep.unreadable > 0 {
+        line.push_str(&format!("; {} packs left as they are: a file in them can't be read", rep.unreadable));
+    }
+    if result.is_err() {
+        // (The reason may name an item: it is only shown in the window.)
+        line.push_str("; stopped by an error");
     }
     crate::diaglog::note(&line);
+    for n in s.vault().packs().take_notes() {
+        crate::diaglog::note(&n);
+    }
     result.map(|()| rep)
 }
 
-fn reclaim_rounds(s: &Session, min_waste: f64, cancel: &AtomicBool, rep: &mut ReclaimReport) -> Result<(), String> {
-    s.save()?;
-    check_all_present(s)?;
+fn reclaim_rounds(s: &Session, min_waste: f64, cancel: &AtomicBool, how: Manners, rep: &mut ReclaimReport) -> Result<(), String> {
     let stop = || cancel.load(Ordering::SeqCst) || s.is_closed();
+    let waiting = || how.waiting.is_some_and(|w| w());
+    // The packs themselves, not the vault: nothing else waits for a long copy.
+    let packs = s.vault().packs();
+    let mut checked = false;
     loop {
+        // An import goes first (it may have ended the round before).
+        while waiting() && !stop() {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
         if stop() {
             break;
+        }
+        let _turn = how.gate.map(|g| g.lock().unwrap_or_else(|e| e.into_inner()));
+        if !checked {
+            s.save()?;
+            mend(s)?;
+            check_all_present(s)?;
+            checked = true;
         }
         let root = s.vault().root().to_path_buf();
         let room = match crate::diskspace::free_bytes(&root) {
             Some(free) => free.saturating_sub(SPARE_BYTES).min(BATCH_BYTES),
             None => BATCH_BYTES,
         };
-        let plan = s.vault().compact_batch(min_waste, room, &stop).map_err(|e| e.to_string())?;
+        let between = || {
+            if how.polite {
+                crate::userbusy::give_way(&|| stop() || waiting());
+            }
+        };
+        let plan = packs.compact_paced(min_waste, room, &|| stop() || waiting(), &between).map_err(|e| e.to_string())?;
         rep.skipped_for_space = plan.skipped;
+        rep.unreadable = plan.unreadable;
         if plan.moved == 0 && plan.retired.is_empty() {
+            if waiting() && !stop() {
+                continue; // nothing done yet: an import came first
+            }
             break;
+        }
+        if s.is_closed() {
+            break; // locked meanwhile: the copies are used if they were saved, the old packs stay
         }
         s.mark_dirty();
         // The new locations must be saved before the old packs are deleted.
         s.save()?;
-        let left = s.vault().finish_compact(&plan).map_err(|e| e.to_string())?;
+        let left = packs.delete_retired(&plan).map_err(|e| e.to_string())?;
+        if packs.has_changes() {
+            s.mark_dirty(); // files nobody knew were found in a pack: it stays, and they are listed
+        }
         rep.moved += plan.moved;
         rep.reclaimed_bytes += plan.reclaimed_bytes;
         let removed = plan.retired.len().saturating_sub(left.len());
@@ -499,7 +688,7 @@ fn reclaim_rounds(s: &Session, min_waste: f64, cancel: &AtomicBool, rep: &mut Re
         rep.packs_left = left.len();
         // No pack deleted this round (stopped part way, or the old packs are
         // held open by another program): stop, the next reclaim goes on.
-        if removed == 0 {
+        if removed == 0 && !waiting() {
             break;
         }
     }
@@ -724,6 +913,93 @@ mod tests {
         assert!(rep.reclaimed_bytes > 1_000_000 && rep.skipped_for_space == 0, "{rep:?}");
         assert_eq!(info(&s).unwrap().reclaimable_bytes, 0);
         assert_eq!(library::query_items(&s.db(), &library::ItemFilter::default()).unwrap().len(), 9);
+        check_all_present(&s).unwrap();
+    }
+
+    /// A vault with `n` items of 60 kB ("0.bin", "1.bin"…).
+    fn filled(t: &Path, n: usize) -> Session {
+        let (s, _) = session::create(t.to_str().unwrap(), "V", "long enough pw", vault_core::KdfParams::TEST_ONLY).unwrap();
+        for i in 0..n {
+            import::add_bytes(&s, None, &format!("{i}.bin"), &vec![i as u8 + 1; 60_000]).unwrap();
+        }
+        s.save().unwrap();
+        s
+    }
+
+    fn delete_for_good(s: &Session, name: &str) {
+        let id: i64 = s.db().query_row("SELECT id FROM media WHERE original_name = ?", [name], |r| r.get(0)).unwrap();
+        library::trash_items(&s.db(), &[id]).unwrap();
+        let o = library::delete_forever(&s.db(), &[id]).unwrap();
+        s.save().unwrap();
+        import::remove_objects(s, &o);
+    }
+
+    #[test]
+    fn a_missing_thumbnail_is_made_again_and_a_missing_original_is_named() {
+        let t = tempfile::tempdir().unwrap();
+        let s = filled(t.path(), 4);
+        let nothing = "12121212121212121212121212121212";
+        s.db().execute("UPDATE media SET thumb_object_id = ?1, preview_object_id = ?1 WHERE original_name = '1.bin'", [nothing]).unwrap();
+        delete_for_good(&s, "0.bin");
+        let r = reclaim_all_deleted(&s).unwrap();
+        assert!(r.reclaimed_bytes >= 60_000, "{r:?}");
+        let left: i64 = s.db().query_row("SELECT COUNT(*) FROM media WHERE thumb_object_id = ?1 OR preview_object_id = ?1", [nothing], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0, "the library forgot them, so they are made again");
+
+        // An original that isn't there: nothing is rewritten, and it says which one.
+        s.db().execute("UPDATE media SET object_id = ? WHERE original_name = '2.bin'", [nothing]).unwrap();
+        delete_for_good(&s, "3.bin");
+        let why = reclaim_all_deleted(&s).unwrap_err();
+        assert!(why.contains("2.bin"), "{why}");
+        assert_eq!(crate::strays::missing_to_trash(&s).unwrap(), 1);
+        assert!(reclaim_all_deleted(&s).unwrap().reclaimed_bytes >= 60_000);
+    }
+
+    #[test]
+    fn reclaiming_lets_an_import_go_first() {
+        let t = tempfile::tempdir().unwrap();
+        let s = filled(t.path(), 6);
+        delete_for_good(&s, "0.bin");
+        let gate = std::sync::Mutex::new(());
+        let import = AtomicBool::new(true);
+        std::thread::scope(|x| {
+            let waiting = || import.load(Ordering::SeqCst);
+            let job = x.spawn(|| reclaim_button(&s, &AtomicBool::new(false), &gate, &|| import.load(Ordering::SeqCst)));
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert!(gate.try_lock().is_ok(), "the gate is free while an import waits");
+            assert!(!job.is_finished() && waiting());
+            import.store(false, Ordering::SeqCst);
+            assert!(job.join().unwrap().unwrap().reclaimed_bytes >= 60_000);
+        });
+        assert!(gate.try_lock().is_ok());
+    }
+
+    #[test]
+    fn newer_files_survive_an_old_library_that_was_put_back() {
+        let t = tempfile::tempdir().unwrap();
+        let s = filled(t.path(), 4);
+        let root = s.vault().root().to_path_buf();
+        let old = std::fs::read(root.join("meta.db.enc")).unwrap();
+        delete_for_good(&s, "0.bin");
+        reclaim_all_deleted(&s).unwrap();
+        import::add_bytes(&s, None, "new.bin", &[99; 60_000]).unwrap();
+        s.save().unwrap();
+        s.close();
+        s.release();
+        drop(s);
+        std::fs::write(root.join("meta.db.enc"), old).unwrap();
+
+        let s = std::sync::Arc::new(session::unlock(root.to_str().unwrap(), "long enough pw").unwrap());
+        // As right after unlocking, with "Remove deleted files' bytes right away" on.
+        crate::strays::after_unlock(&s);
+        assert_eq!(reclaim_auto(&s, true).unwrap(), ReclaimReport::default(), "not by itself");
+        let found = crate::strays::look(&s).unwrap();
+        assert_eq!((found.count, found.missing), (1, 1), "new.bin has no item, 0.bin has no file");
+        crate::strays::missing_to_trash(&s).unwrap();
+        reclaim_until(&s, &AtomicBool::new(false)).unwrap();
+        assert_eq!(crate::strays::recover(&s, &AtomicBool::new(false), &mut |_, _| {}).unwrap(), (1, 0));
+        let sizes: i64 = s.db().query_row("SELECT SUM(size) FROM media WHERE deleted_at IS NULL", [], |r| r.get(0)).unwrap();
+        assert_eq!(sizes, 4 * 60_000);
         check_all_present(&s).unwrap();
     }
 

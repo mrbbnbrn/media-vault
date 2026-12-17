@@ -3,6 +3,7 @@
 // the tests). Nothing here runs inside the real app.
 
 import { noteEvent } from './perf';
+import type { Strays } from './apitypes';
 import type {
   AnalyseStatus, AppConfig, AppState, BeatStatus, DepthBenchmark, DepthDetail, DepthInfo, DepthMap, DepthModel, DerivedGroup, DerivedKind, DerivedStats, FaceSplit, Growth, GrowthMonth, InpaintBenchmark, InpaintInfo, InpaintModel, InpaintRequest, Item, LibraryBackup, Rgba, SessionInfo, SubjectBenchmark, SubjectInfo, SubjectMask, SubjectModel, UpscaleRequest, UpscaleSaved, UpscalerInfo,
 } from './api';
@@ -194,6 +195,17 @@ export const mock = {
         return { stamp: Date.now(), items: 0, folders: 0, kept: 0, gone: [] };
       case 'restore_trashed':
         return;
+      case 'unsaved_seen':
+        s.unsaved = null;
+        return;
+      case 'close_question_shown':
+      case 'close_answer':
+      case 'strays_leave':
+        return;
+      case 'strays_info':
+        return { count: 0, bytes: 0, missing: 0, tell: false } satisfies Strays;
+      case 'last_check':
+        return null;
       case 'lock_vault':
         s.session = null;
         lockListeners.forEach((l) => l('manual'));
