@@ -9,6 +9,7 @@ import { Modal } from '../../components/Dialogs';
 import { CloseIcon } from '../../components/Icons';
 import { formatBytes } from '../../theme';
 import { plural } from '../../undo';
+import { emptyWhenGone } from '../../videopool';
 
 const COVER_PAGE = 600;
 
@@ -257,7 +258,7 @@ export function CoverPicker(props: { folder: FolderCard; onClose: () => void; on
       {cur ? (
         <div className="cover-big">
           <div className="cover-big-media">
-            {cur.kind === 'video' ? <video key={cur.id} src={mediaUrl(cur.id)} autoPlay muted loop playsInline controls />
+            {cur.kind === 'video' ? <video key={cur.id} ref={emptyWhenGone} src={mediaUrl(cur.id)} autoPlay muted loop playsInline controls />
               : cur.kind === 'image' || cur.kind === 'gif' ? <img key={cur.id} src={mediaUrl(cur.id)} alt={cur.name} />
               : <img key={cur.id} src={thumbUrl(cur.id)} alt={cur.name} />}
           </div>
@@ -322,7 +323,7 @@ export function WholeCover(props: { id: number; kind: 'video' | 'gif' }) {
     setBox({ left, top, w, h });
   }, [nat]);
   const media = props.kind === 'video'
-    ? <video src={mediaUrl(props.id)} autoPlay muted loop playsInline crossOrigin="anonymous" onLoadedMetadata={(e) => setNat({ w: e.currentTarget.videoWidth, h: e.currentTarget.videoHeight })} />
+    ? <video ref={emptyWhenGone} src={mediaUrl(props.id)} autoPlay muted loop playsInline crossOrigin="anonymous" onLoadedMetadata={(e) => setNat({ w: e.currentTarget.videoWidth, h: e.currentTarget.videoHeight })} />
     : <img src={mediaUrl(props.id)} alt="" draggable={false} onLoad={(e) => setNat({ w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight })} />;
   return (
     <span ref={anchor} className="whole-anchor" aria-hidden="true">

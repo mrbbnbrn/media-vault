@@ -13,6 +13,7 @@ import { cachedPicture, holdPicture, loadPicture, preloadPictures, viewerOpened,
 import { peekUndo } from '../undo';
 import { ArrowIcon, CloseIcon, FolderIcon, HeartIcon, PlayIcon } from './Icons';
 import { globalKey, useLayer } from '../keylayers';
+import { videoInto } from '../videopool';
 import { FileView, MusicIcon } from './StoredItems';
 
 /** How many neighbours on each side are made ready ahead. */
@@ -35,7 +36,8 @@ export function QuickLook(props: {
   const i = Math.max(0, props.items.findIndex((x) => x.id === props.id));
   const it = props.items[i];
   const prefs = useViewerPrefs();
-  const video = useRef<HTMLVideoElement>(null);
+  const video = useRef<HTMLVideoElement | null>(null);
+  const [videoHere] = useState(() => videoInto(video));
   const [note, setNote] = useState<string | null>(null);
   const state = useRef({ props, i, setNote });
   state.current = { props, i, setNote };
@@ -128,7 +130,7 @@ export function QuickLook(props: {
         ) : it.kind === 'file' ? (
           <FileView name={it.name} ext={it.ext} size={it.size} />
         ) : it.kind === 'video' ? (
-          <video key={it.id} ref={video} src={mediaUrl(it.id)} autoPlay loop controls playsInline />
+          <video key={it.id} ref={videoHere} src={mediaUrl(it.id)} autoPlay loop controls playsInline />
         ) : it.kind === 'image' ? (
           <QuickPicture key={it.id} item={it} />
         ) : it.kind === 'gif' ? (

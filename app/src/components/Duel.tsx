@@ -11,6 +11,7 @@ import { pairKey, pickPair } from '../viewerlogic';
 import { CloseIcon, UndoIcon } from './Icons';
 import { useLayer } from '../keylayers';
 import { Modal } from './Dialogs';
+import { emptyWhenGone } from '../videopool';
 
 interface Done {
   winner: number;
@@ -152,7 +153,7 @@ export function Duel({ items, onClose }: { items: Item[]; onClose: () => void })
         aria-label={`Pick ${it.name} (${which === 0 ? '←' : '→'})`}>
         <span className="duel-media">
           {it.kind === 'video' ? (
-            <video key={id} src={mediaUrl(id)} poster={it.thumb === 'ok' ? thumbUrl(id) : undefined} muted loop autoPlay playsInline crossOrigin="anonymous" />
+            <video key={id} ref={emptyWhenGone} src={mediaUrl(id)} poster={it.thumb === 'ok' ? thumbUrl(id) : undefined} muted loop autoPlay playsInline crossOrigin="anonymous" />
           ) : (
             <img key={id} src={mediaUrl(id)} alt={it.name} draggable={false} />
           )}

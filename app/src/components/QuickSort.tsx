@@ -10,6 +10,7 @@ import { api, mediaUrl, thumbUrl, type FolderCard, type Item } from '../api';
 import { plural } from '../undo';
 import { FaceIcon, FolderIcon, TagIcon, TrashIcon } from './Icons';
 import { useLayer } from '../keylayers';
+import { emptyWhenGone } from '../videopool';
 
 
 type Done = { kind: 'move' | 'trash' | 'tag'; item: Item; index: number; label: string };
@@ -300,7 +301,7 @@ export function QuickSort(props: {
       <div className="qsort-stage">
         {!queue ? <span className="spinner" />
           : !cur ? <div className="dropzone"><b>All sorted</b><span className="muted">Nothing left in this folder.</span></div>
-          : cur.kind === 'video' ? <video key={cur.id} src={mediaUrl(cur.id)} autoPlay loop muted playsInline />
+          : cur.kind === 'video' ? <video key={cur.id} ref={emptyWhenGone} src={mediaUrl(cur.id)} autoPlay loop muted playsInline />
           : cur.kind === 'image' || cur.kind === 'gif' ? <img key={cur.id} src={mediaUrl(cur.id)} alt={cur.name} />
           : <img key={cur.id} src={thumbUrl(cur.id)} alt={cur.name} />}
         {cur && <div className="qsort-name ellipsis">{cur.name}</div>}
