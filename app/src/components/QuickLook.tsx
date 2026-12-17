@@ -32,7 +32,11 @@ export function QuickLook(props: {
   /** Ctrl+Z: the library's undo. */
   onUndo?: () => void;
 }) {
-  const i = Math.max(0, props.items.findIndex((x) => x.id === props.id));
+  // Left the page (a favourite taken off on the Favourites page, an undo)? Then the one that took its place, never the first of the page.
+  const at = props.items.findIndex((x) => x.id === props.id);
+  const last = useRef(0);
+  const i = at >= 0 ? at : Math.max(0, Math.min(last.current, props.items.length - 1));
+  last.current = i;
   const it = props.items[i];
   const prefs = useViewerPrefs();
   const video = useRef<HTMLVideoElement>(null);
