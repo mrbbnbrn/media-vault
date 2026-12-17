@@ -217,7 +217,7 @@ export function Prepare3DDialog(props: { what: string; items: Want3d[]; initial?
           <>
             <div>{plural(todo.length, 'video or GIF', 'videos and GIFs')} to prepare · {aboutTime(e!.seconds)} · up to {formatBytes(e!.bytes)}.</div>
             {there.has > 0 && <div>{n === 1 ? 'Its 3D from before keeps playing until this is ready, then it goes.' : `${there.has} of them have 3D from before: it keeps playing until the new one is ready, then it goes.`}</div>}
-            <div className="faint" style={{ fontSize: 12 }}>Made with: {setupWords(setup)}. Runs in the background; Stop keeps what's done, and it carries on from there next time. {e!.measured
+            <div className="faint" style={{ fontSize: 12 }}>Made with: {setupWords(setup)}. Runs in the background, and goes on after the app was closed or the vault locked. Stop keeps what's done. {e!.measured
               ? 'The time is from how long it really takes on this computer.' : "The time is a rough guess until a video has been prepared with these models here; it's put right while it runs."}</div>
           </>
         )}

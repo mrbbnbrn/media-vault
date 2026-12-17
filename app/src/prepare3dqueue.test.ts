@@ -6,7 +6,10 @@ import { api } from './api';
 import { lockListeners } from './mockbus';
 import { resetSpeeds } from './speeds3d';
 import { cleanChoices, packIndex, parseIndex, type TrackIndex } from './trackformat';
-import { prep3dState, prepare3d, setPrepSource, stopPrepare3d, type Want3d } from './video3d';
+import { prep3dState, prepare3d, setPrepSource, stopPrepare3d, stopPrepare3dOf, type Want3d } from './video3d';
+import { prepareInBackground, rebuildState, stopRebuild } from './prepare';
+import { resumeLeft } from './resume3d';
+import { act, dismiss, messagesNow } from './messages';
 
 const W = 4;
 const H = 2;
@@ -257,5 +260,154 @@ describe('preparing 3D for a video', { timeout: 60_000 }, () => {
     expect(events.filter((e) => e.startsWith('save')).length).toBeLessThanOrEqual(saves + 2);
     expect(prep3dState().lastError).toBe(before);
     expect(prep3dState().queue).toEqual([]);
+  });
+});
+
+describe('3D preparing goes on after the vault was closed', { timeout: 60_000 }, () => {
+  /** The vault's own setting with the list, and the items that are still in it. */
+  let kept: string | null;
+  let gone: Set<number>;
+  let starts: Map<string, string>;
+  const lock = () => { for (const f of lockListeners) f('manual' as never); };
+  const list = () => (kept ? JSON.parse(kept) as { videos: { c: { lift: boolean }; ids: number[] }[]; pictures: { what: string; again?: boolean }[] } : null);
+  const ids = () => (list()?.videos ?? []).flatMap((g) => g.ids).sort();
+  const written = () => new Promise((r) => setTimeout(r, 700));
+  const said = () => messagesNow().find((m) => /3D preparing/.test(m.text));
+
+  beforeEach(() => {
+    lock(); // (a new vault: nothing left from the test before)
+    kept = null;
+    gone = new Set();
+    starts = new Map();
+    for (const m of messagesNow()) dismiss(m.id);
+    vi.stubGlobal('localStorage', { getItem: (k: string) => starts.get(k) ?? null, setItem: (k: string, v: string) => void starts.set(k, v), removeItem: (k: string) => void starts.delete(k) });
+    vi.spyOn(api, 'uiGet').mockImplementation(async () => kept);
+    vi.spyOn(api, 'uiSet').mockImplementation(async (k, v) => void (k === 'prepare3d' && (kept = v || null)));
+    vi.spyOn(api, 'getItem').mockImplementation(async (id) => {
+      if (gone.has(id)) throw new Error('not there');
+      return { id, kind: 'video', name: `clip ${id}`, width: 100, height: 50, durationMs: 5000, deletedAt: null } as never;
+    });
+  });
+  afterEach(async () => {
+    stopRebuild();
+    await until(() => !rebuildState().running);
+  });
+
+  it('what was asked for is kept, item by item, until it is done', async () => {
+    source(30);
+    prepare3d([video(1), video(2)], choices);
+    expect(prep3dState().running).toBe(true);
+    await until(() => !prep3dState().running && !!indexOf(2)?.complete);
+    await written();
+    expect(list()).toBeNull();
+    // Locked part way: the one done is out, the one begun and the one waiting stay.
+    source(300);
+    finishMs = 5;
+    prepare3d([video(3), video(4), video(5)], choices);
+    await until(() => prep3dState().current?.id === 4);
+    await written();
+    lock();
+    await until(() => !prep3dState().running);
+    expect(indexOf(3)!.complete).toBe(true);
+    expect(ids()).toEqual([4, 5]);
+  });
+
+  it('goes on after the unlock with the choices of each, and says so', async () => {
+    const lifted = { ...choices, every: 2 as const };
+    kept = JSON.stringify({ videos: [{ c: choices, ids: [1, 2] }, { c: lifted, ids: [3] }], pictures: [] });
+    gone.add(2);
+    source(30);
+    await resumeLeft();
+    expect(said()!.text).toContain('2 videos and GIFs');
+    await until(() => !prep3dState().running);
+    expect(indexOf(1)!.complete).toBe(true);
+    expect(indexOf(3)!.every).toBe(2);
+    expect(indexOf(2)).toBeNull();
+    await written();
+    expect(list()).toBeNull();
+    expect(starts.size).toBe(0);
+  });
+
+  it("Stop and “Don't” forget it, a lock doesn't", async () => {
+    source(400);
+    finishMs = 3;
+    prepare3d([video(1), video(2), video(3)], choices);
+    await written();
+    expect(ids()).toEqual([1, 2, 3]);
+    stopPrepare3dOf(2);
+    await written();
+    expect(ids()).toEqual([1, 3]);
+    lock();
+    await until(() => !prep3dState().running);
+    expect(ids()).toEqual([1, 3]);
+    await resumeLeft();
+    expect(prep3dState().running).toBe(true);
+    act(said()!);
+    await until(() => !prep3dState().running);
+    await written();
+    expect(list()).toBeNull();
+  });
+
+  it("asked for something new before it goes on: what was left isn't lost", async () => {
+    kept = JSON.stringify({ videos: [{ c: choices, ids: [7, 8] }], pictures: [] });
+    source(400);
+    finishMs = 3;
+    prepare3d([video(1)], choices);
+    await written();
+    expect(ids()).toEqual([1, 7, 8]);
+    await resumeLeft();
+    expect(prep3dState().queue.map((q) => q.id)).toEqual([7, 8]);
+  });
+
+  it('nothing of one vault gets into the next', async () => {
+    source(400);
+    finishMs = 3;
+    prepare3d([video(1)], choices);
+    lock();
+    kept = null; // another vault
+    await until(() => !prep3dState().running);
+    await written();
+    expect(kept).toBeNull();
+  });
+
+  it('after three starts that got nowhere it only offers to go on', async () => {
+    kept = JSON.stringify({ videos: [{ c: choices, ids: [1] }], pictures: [] });
+    source(400);
+    finishMs = 3;
+    await resumeLeft();
+    // (Counted at once: the app may go down before anything is saved.)
+    expect([...starts.values()]).toEqual(['1']);
+    lock();
+    await until(() => !prep3dState().running);
+    dismiss(said()!.id);
+    kept = JSON.stringify({ videos: [{ c: choices, ids: [1] }], pictures: [] });
+    for (const k of starts.keys()) starts.set(k, '3');
+    await resumeLeft();
+    expect(said()!.actions!.map((a) => a.label)).toEqual(['Try again', 'Forget it']);
+    expect(prep3dState().running).toBe(false);
+    expect(ids()).toEqual([1]);
+    act(said()!, said()!.actions![1]);
+    await written();
+    expect(list()).toBeNull();
+  });
+
+  it('pictures: the request goes on, and never clears again what was made since', async () => {
+    vi.spyOn(api, 'derivedClear').mockResolvedValue(0);
+    let found: (i: never[]) => void = () => {};
+    vi.spyOn(api, 'queryItems').mockImplementation(() => new Promise((ok) => (found = ok)));
+    prepareInBackground({ what: 'the whole vault', filters: [{ kinds: ['image'] }], again: true, inUse: true });
+    await written();
+    expect(list()!.pictures).toEqual([{ what: 'the whole vault', filters: [{ kinds: ['image'] }], again: false, inUse: true }]);
+    lock();
+    found([]);
+    await until(() => !rebuildState().running);
+    const clear = vi.spyOn(api, 'derivedClear').mockClear();
+    vi.spyOn(api, 'queryItems').mockResolvedValue([]);
+    await resumeLeft();
+    expect(said()!.text).toContain('the pictures of the whole vault');
+    await until(() => !rebuildState().running);
+    await written();
+    expect(clear).not.toHaveBeenCalled();
+    expect(list()).toBeNull();
   });
 });

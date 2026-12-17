@@ -15,7 +15,8 @@
 //   maps (one model after another, so models aren't swapped back and forth),
 //   or ("models in use") only the depth and outline models chosen in the 3D settings,
 //   at the detail and edge settings in use. One job at a time, the rest wait their turn; progress
-//   shows in Settings and in the background-jobs ring, with Stop.
+//   shows in Settings and in the background-jobs ring, with Stop. What was asked for is kept in the
+//   vault until it is done or stopped (asked3d.ts), so it goes on after the next unlock.
 //
 // The maps go through the same one-at-a-time queues as the viewer (depth.ts,
 // subject.ts), behind whatever the viewer needs right now. Layers and borders
@@ -36,6 +37,7 @@ import { edgesStrength } from './layers';
 import { inpaintChoice, inpaintPack } from './inpaint';
 import { pictureSize } from './layerpixels';
 import { knownMs, stillSpeed } from './speeds3d';
+import { askedPictures, forgetPictures, gotOn, picturesCleared, picturesOver } from './asked3d';
 
 /** No keyboard or mouse for this long counts as idle (ms). */
 export const IDLE_MS = 20000;
@@ -275,8 +277,13 @@ export function onRebuild(cb: () => void): () => void {
   return () => subs.delete(cb);
 }
 
-/** Stops the job running now (after the picture being worked on) and drops the ones waiting. */
+/** Stops the job running now (after the picture being worked on), drops the ones waiting, and doesn't go on with them later. */
 export function stopRebuild() {
+  forgetPictures();
+  halt();
+}
+
+function halt() {
   queue.length = 0;
   if (state.running) {
     stopAsked = true;
@@ -317,6 +324,7 @@ export function prepareInBackground(r: PrepareRequest): 'started' | 'queued' | '
   if (state.what === r.what && state.running && !stopAsked && !r.again && !!running?.onlyFaces === !!r.onlyFaces && !!running?.inUse === !!r.inUse) return 'already';
   if (queue.some((q) => q.what === r.what && !!q.again === !!r.again && !!q.onlyFaces === !!r.onlyFaces && !!q.inUse === !!r.inUse)) return 'already';
   queue.push(r);
+  askedPictures(r);
   if (state.running) {
     set({ waiting: queue.length });
     return 'queued';
@@ -329,6 +337,7 @@ async function drain() {
   while (queue.length) {
     const r = queue.shift()!;
     await runOne(r);
+    picturesOver(r);
   }
 }
 
@@ -562,6 +571,7 @@ async function runOne(r: PrepareRequest): Promise<void> {
   try {
     if (r.again) {
       await api.derivedClear('pictures');
+      picturesCleared(r);
       // The copies in memory would otherwise be used without being saved again.
       forgetDepth();
       forgetSubjects();
@@ -614,6 +624,7 @@ async function runOne(r: PrepareRequest): Promise<void> {
         const m = p.kind === 'depth' ? await depthOf(x.src, false, p.setup) : await subjectOf(x.src, false, p.setup);
         if (!m && !stopAsked) missed += 1;
         done += 1;
+        gotOn();
         set({ done });
         updateJob(JOB, { done });
       }
@@ -625,6 +636,7 @@ async function runOne(r: PrepareRequest): Promise<void> {
         if (stopAsked) break;
         if ((await makeLayers(x, plan, true).catch(() => 'failed')) === 'failed' && !stopAsked) missed += 1;
         done += 1;
+        gotOn();
         set({ done });
         updateJob(JOB, { done });
       }
@@ -643,6 +655,7 @@ async function runOne(r: PrepareRequest): Promise<void> {
         if (stopAsked) break;
         if (!(await makeBorder(x, looks, true).catch(() => false)) && !stopAsked) missed += 1;
         done += 1;
+        gotOn();
         set({ done });
         updateJob(JOB, { done });
       }
@@ -671,6 +684,6 @@ async function runOne(r: PrepareRequest): Promise<void> {
 
 // Locking the vault stops it (nothing can be read or saved any more).
 void onLocked(() => {
-  stopRebuild();
+  halt();
   prepared.clear();
 }).catch(() => {});

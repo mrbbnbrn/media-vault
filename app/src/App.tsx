@@ -45,6 +45,7 @@ import { setFolderOpener, setViewOpener } from './folderlink';
 import { startNativeAnalyser } from './ml/native';
 import { setPreviewStopper, startPreviewMaker } from './previews';
 import { startFingerprinter } from './fingerprint';
+import { startResume3d } from './resume3d';
 import type { PlayItem } from './media';
 import type { Order } from './playlist';
 import { backTopLayer, noLayerOpen, screenStep } from './keylayers';
@@ -329,6 +330,8 @@ export function App() {
   useEffect(() => (makePreviews ? whenGridShown(startPreviewMaker) : undefined), [makePreviews]);
   // Picture fingerprints for finding look-alikes (tiny, made from the thumbnails).
   useEffect(() => (open ? whenGridShown(startFingerprinter) : undefined), [open]);
+  // 3D preparing that wasn't finished last time goes on.
+  useEffect(() => (open ? whenGridShown(startResume3d) : undefined), [open]);
 
 
   if (fatal) return <div className="empty"><h1>Media Vault couldn't start</h1><p className="muted">{fatal}</p></div>;
