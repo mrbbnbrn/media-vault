@@ -35,7 +35,7 @@ export interface Delete3DTarget {
 type Which = 'all' | 'noFaces' | 'noGood';
 
 const KIND_TITLE: Record<DerivedKind, string> = {
-  depth: 'Depth maps (3D photos)',
+  depth: 'Depth maps',
   outline: 'Subject outlines (Lift-off and the subject effects)',
   plate: 'Background fills (Layered 3D, Lift-off, Border fill)',
   fore: 'Subject layers (Lift-off, Layered 3D)',

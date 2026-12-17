@@ -3,19 +3,22 @@ name: depth models
 # Builds the optional "Best" 3D-photo depth model (Depth Anything 3 Mono
 # Large, Apache-2.0; "Balanced" = DA3 Base was retired: no sky detection) as its own download,
 # MediaVault-depth-<id>-windows.zip, each unzipping to MediaVault\tools\depth-<id>\
-# with model.onnx, depth.json (what the app reads), ONNX Runtime + DirectML,
+# with model.onnx, depth.json (what the app reads)
 # and the licences. The "Fast" model stays the depth pack (depthpack.yml);
 # "Fast (half precision)" is built by depthhalf.yml (same tag).
 #
 # da3-mono-large-fp16 = Best in half precision (about half the memory,
-# quicker), for the graphics card only ("gpuOnly": true): made from the fp32
-# model and checked against it (.github/scripts/fp16_convert.py, correlation
+# quicker), for the graphics card only ("gpuOnly": true): made from the published
+# full model (the very file people have) and checked against it (.github/scripts/fp16_convert.py, correlation
 # >= 0.995). Its maps are saved under the full model's name ("savedAs").
 #
 # The model is converted here from the original PyTorch weights (Hugging Face)
 # and checked against PyTorch before it is packed (.github/scripts/da3_export.py).
-# Run by hand (Actions → depth models → Run workflow); never on a push.
+# Run by hand (Actions → depth models → Run workflow), or with git alone by pushing a
+# branch packs/depth/<model> (half precision ones come without the shared DLLs).
 on:
+  push:
+    branches: ['packs/depth/**']
   workflow_dispatch:
     inputs:
       model:
@@ -27,9 +30,9 @@ on:
         description: Release tag (default depth-models-<today>)
         required: false
       runtime:
-        description: Put ONNX Runtime + DirectML in the zip (off = they come from MediaVault-runtime-windows.zip or another pack)
+        description: Put ONNX Runtime + DirectML in the zip too (normally off, they come once for all models in MediaVault-runtime-windows.zip, see runtimepack.yml)
         type: boolean
-        default: true
+        default: false
 
 permissions:
   contents: write
@@ -40,6 +43,9 @@ env:
   DIRECTML_VERSION: 1.15.4
   # The Depth Anything 3 source, at a fixed commit.
   DA3_REPO: https://github.com/ByteDance-Seed/Depth-Anything-3
+  # The published full model, which half precision is made from.
+  FULL_TAG: depth-models-2026-10-15
+  FULL_ZIP: MediaVault-depth-da3-mono-large-windows.zip
 
 jobs:
   pack:
@@ -51,18 +57,36 @@ jobs:
       - name: Which model
         run: |
           set -euo pipefail
-          case "${{ github.event.inputs.model }}" in
+          MODEL="${{ github.event.inputs.model || github.ref_name }}"; MODEL="${MODEL##*/}"
+          case "$MODEL" in
             da3-mono-large) echo "CFG=da3mono-large" >> "$GITHUB_ENV"; echo "HF=depth-anything/DA3MONO-LARGE" >> "$GITHUB_ENV"
                             echo "NAME=Best" >> "$GITHUB_ENV"; echo "TITLE=Depth Anything 3 Mono Large" >> "$GITHUB_ENV" ;;
             # (Half precision is made from a model of one fixed size, the one the app sends.)
             da3-mono-large-fp16) echo "CFG=da3mono-large" >> "$GITHUB_ENV"; echo "HF=depth-anything/DA3MONO-LARGE" >> "$GITHUB_ENV"
                             echo "NAME=Best (half precision)" >> "$GITHUB_ENV"; echo "TITLE=Depth Anything 3 Mono Large (half precision)" >> "$GITHUB_ENV"
-                            echo "HALF=1" >> "$GITHUB_ENV"; echo "DA3_FIXED=1" >> "$GITHUB_ENV" ;;
+                            echo "HALF=1" >> "$GITHUB_ENV" ;;
             *) echo "unknown model"; exit 1 ;;
           esac
-          echo "ID=${{ github.event.inputs.model }}" >> "$GITHUB_ENV"
+          echo "ID=$MODEL" >> "$GITHUB_ENV"
+
+      - name: The published full model (half precision is made from it)
+        if: env.HALF == '1'
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 4 -o full.zip "https://github.com/$GITHUB_REPOSITORY/releases/download/$FULL_TAG/$FULL_ZIP"
+          mkdir -p full pack Depth-Anything-3 && unzip -q -j full.zip -d full && rm full.zip
+          ls -la full
+          (cd full && sha256sum -c --ignore-missing SHA256SUMS.txt)
+          grep -q "Apache License" full/LICENSES.txt
+          cp full/LICENSES.txt Depth-Anything-3/LICENSE
+          cp full/CONVERSION.json pack/export.json
+          mv full/model.onnx pack/model.onnx
+          commit=$(grep -oE "source [0-9a-f]{40}" full/VERSION.txt | head -1 | cut -d' ' -f2)
+          [ -n "$commit" ] || { echo "no source commit in VERSION.txt"; cat full/VERSION.txt; exit 1; }
+          echo "DA3_COMMIT=$commit" >> "$GITHUB_ENV"
 
       - name: Depth Anything 3 source and the tools to convert it
+        if: env.HALF != '1'
         run: |
           set -euo pipefail
           git clone --depth 1 "$DA3_REPO" Depth-Anything-3
@@ -77,6 +101,7 @@ jobs:
           pip install --no-deps -e Depth-Anything-3
 
       - name: Convert and check against PyTorch
+        if: env.HALF != '1'
         run: |
           set -euo pipefail
           python .github/scripts/da3_export.py "$CFG" "$HF" pack
@@ -107,6 +132,7 @@ jobs:
           ls -la pack
 
       - name: ONNX Runtime with DirectML (official NuGet packages, checked against nuget.org)
+        if: inputs.runtime
         run: |
           set -euo pipefail
           mkdir -p nuget && cd nuget
@@ -135,7 +161,8 @@ jobs:
           import json, os, pathlib
           p = pathlib.Path("pack")
           made = json.loads((p / "export.json").read_text())
-          dyn = made["dynamic"]
+          # (Half precision is made for one fixed size, the one the app sends.)
+          dyn = made["dynamic"] and os.environ.get("HALF") != "1"
           manifest = {
               "id": os.environ["ID"], "name": os.environ["NAME"], "model": os.environ["TITLE"], "file": "model.onnx",
               "output": "depth", "patch": 14, "standardSide": 518, "highSide": 756 if dyn else 518,
@@ -146,7 +173,7 @@ jobs:
               manifest["gpuOnly"] = True
               manifest["savedAs"] = os.environ["ID"].removesuffix("-fp16")
               made["half"] = json.loads((p / "model.json").read_text())
-              made["sizeBytes"], made["fp16"] = made["half"]["sizeBytes"], True
+              made["sizeBytes"], made["fp16"], made["dynamic"] = made["half"]["sizeBytes"], True, False
               (p / "model.json").unlink()
               (p / "export.json").write_text(json.dumps(made, indent=2))
           (p / "depth.json").write_text(json.dumps(manifest, indent=2))
@@ -154,7 +181,7 @@ jobs:
           PY
           O=nuget/microsoft.ml.onnxruntime.directml
           D=nuget/microsoft.ai.directml
-          lic() { find "$1" -maxdepth 1 -iname "$2" | head -1; }
+          lic() { [ ! -d "$1" ] || find "$1" -maxdepth 1 -iname "$2" | head -1; }
           {
             echo "MEDIA VAULT — 3D PHOTOS DEPTH MODEL \"$NAME\": LICENCES"
             echo "======================================================"
@@ -163,8 +190,10 @@ jobs:
             echo "    weights from https://huggingface.co/$HF under the Apache-2.0 licence, converted to ONNX"
             echo "    (one picture in, its depth out; camera and multi-view parts left out) from source commit $DA3_COMMIT."
             [ "${HALF:-}" != 1 ] || echo "    Then converted to float16 (input and output kept float32) and checked against the fp32 model (CONVERSION.json)."
-            echo "onnxruntime.dll   ONNX Runtime $ORT_DML_VERSION with DirectML (Microsoft, MIT licence)."
-            echo "DirectML.dll      DirectML $DIRECTML_VERSION (Microsoft); redistributed under its licence below."
+            if [ -f pack/onnxruntime.dll ]; then
+              echo "onnxruntime.dll   ONNX Runtime $ORT_DML_VERSION with DirectML (Microsoft, MIT licence)."
+              echo "DirectML.dll      DirectML $DIRECTML_VERSION (Microsoft); redistributed under its licence below."
+            fi
             echo
             for f in Depth-Anything-3/LICENSE pack/weights-LICENSE* "$(lic $O 'LICENSE*')" "$(lic $O 'ThirdPartyNotices*')" "$(lic $D 'LICENSE*')" "$(lic $D 'ThirdPartyNotices*')"; do
               [ -n "$f" ] && [ -f "$f" ] || continue
@@ -181,12 +210,13 @@ jobs:
             "" \
             "Everything runs offline, on the graphics card (DirectML) when it can, otherwise on the processor." \
             "Nothing decrypted is ever written to disk." > pack/README.txt
+          [ -f pack/onnxruntime.dll ] || printf '%s\r\n' "" \
+            "It also needs MediaVault-runtime-windows.zip, the part all models share (once; unzip it the same way)." >> pack/README.txt
           tag="${{ github.event.inputs.tag }}"
           [ -n "$tag" ] || tag="depth-models-$(date -u +%Y-%m-%d)"
           echo "TAG=$tag" >> "$GITHUB_ENV"
           printf '%s\n' "$tag" "$TITLE ($HF, source $DA3_COMMIT)" "onnxruntime-directml $ORT_DML_VERSION" "directml $DIRECTML_VERSION" > pack/VERSION.txt
           cp pack/export.json pack/CONVERSION.json && rm pack/export.json
-          [ "${{ github.event.inputs.runtime }}" != "false" ] || rm -f pack/*.dll
           (cd pack && sha256sum $(ls model.onnx *.dll 2>/dev/null) > SHA256SUMS.txt && cat SHA256SUMS.txt)
 
       - name: Zip and publish
@@ -200,6 +230,7 @@ jobs:
           (cd z && zip -qr -6 "../$zip_name" MediaVault)
           ls -la "$zip_name"
           notes="Optional 3D-photo depth models (Depth Anything 3, Apache-2.0). Unzip into the same place as the app, then choose the model in Settings → 3D photos → Depth model. Fast = the depth pack (depth-2026-10-15); Best = depth-da3-mono-large; Best (half precision) = depth-da3-mono-large-fp16 (graphics card only, about half the memory)."
+          [ -f pack/onnxruntime.dll ] || notes="$notes Also needed, once for all models: MediaVault-runtime-windows.zip (the newest runtime-... release)."
           if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" "$zip_name" --clobber -R "$GITHUB_REPOSITORY"
           else

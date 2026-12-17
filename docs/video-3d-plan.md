@@ -213,3 +213,29 @@ tests, tsc. Rust compiled by CI only. Not tried in the real app yet. If it still
   the plain colour. Tag and way stay `_v2`, so nothing has to be prepared again. Player: the inside of the subject comes from
   the video's own frame (it was the 1024 px tile).
 - The Prepare window offers "Play it in 3D when it's ready" while 3D for GIFs and videos or the gentle motion is off.
+
+## 14. Prepared 3D that ended too early (2026-12-17)
+
+Long videos could still lose the 3D of their last part and be saved as complete.
+Cause: the app sends the video to ffmpeg over its small local server, which gave up after 60 s of ffmpeg not reading.
+ffmpeg doesn't read while the models work on a block of frames; a closed connection looks to it like the end of the
+video, so it ended normally.
+- `videotool.rs` `spawn_frames`: no such time limit for this one.
+- `video3d.ts` `frameReader`: an end more than 1.5 s (`END_SLACK`) before the video's length is checked once by opening
+  it again after the last frame. Nothing more = the stated length is wrong.
+- Saved 3D whose last piece ends that early counts as unfinished (`allPrepared` in `trackformat.ts`): the menu says
+  "Finish preparing 3D…" and Prepare carries on after the last piece. When there really is nothing more, the index gets
+  `short: true` and is accepted. The format is otherwise the same; older builds ignore the field.
+
+## 15. Going on after the vault was closed (2026-12, as built)
+
+- **Kept in the vault** (`asked3d.ts`, the encrypted setting `ui:prepare3d`): the videos and GIFs asked for with their
+  choices, one by one, and for pictures the request itself. Written when something is asked for, done, failed or
+  stopped; a lock or closing the app leaves it. Stop forgets it.
+- **After the next unlock** (`resume3d.ts`): once the library has shown, 20 s later, everything is put in the queue again
+  with its own choices, and a message says so, with "Don't". Items that are gone are left out. "Delete and prepare
+  again" for pictures deletes only once, also when it goes on later.
+- **Three starts without one finished piece** (counted in localStorage `mv-3d-starts`, a number only): it isn't started
+  by itself any more; the message offers "Try again" and "Forget it".
+- **The auto-lock** isn't held back by preparing that went on by itself (it is by what you asked for this time), and
+  locking or closing doesn't ask about it: it goes on the next time again.

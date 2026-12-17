@@ -14,7 +14,7 @@ import { lockListeners, mockListeners, mockUpscaleListeners } from './mockbus';
 let mockLoad: Promise<typeof import('./apimock')> | null = null;
 const demo = () => (mockLoad ??= import('./apimock'));
 import type {
-  AppConfig, VaultEntry, SessionInfo, LoginInfo, ExportRequest, ShareRequest, EngineInfo, ScanRequest, ScanStatus, FaceIn, FaceBox, PersonFace, FaceMeasure, FaceEngineStatus, FaceEngineCheck, FaceReview, FaceWas, PeopleMerge, ReviewRequest, OwnerProposal, SortOffers, AnalyseStatus, AnalyseReport, AppState, Kind, Item, FolderCard, FolderBanner, FolderView, ItemFilter, Extracted, TrashView, Stats, Bookmark, TagCount, Named, DropSummary, LocalSet, StorageInfo, CacheInfo, DataInfo, LibraryBackup, StorageTask, LockReason, TransferStatus, TransferQueued, Strays, LastCheck,
+  AppConfig, VaultEntry, SessionInfo, LoginInfo, ExportRequest, ShareRequest, EngineInfo, ScanRequest, ScanStatus, FaceIn, FaceBox, PersonFace, FaceMeasure, FaceEngineStatus, FaceEngineCheck, FaceReview, FaceWas, PeopleMerge, ReviewRequest, OwnerProposal, SortOffers, AnalyseStatus, AnalyseReport, AppState, Kind, Item, FolderCard, FolderBanner, FolderView, ItemFilter, Extracted, TrashView, Stats, Bookmark, TagCount, Named, DropSummary, LocalSet, StorageInfo, CacheInfo, DataInfo, LibraryBackup, StorageTask, LockReason, TransferStatus, TransferQueued, Strays, LastCheck, UpdateInfo, UpdateStatus,
 } from './apitypes';
 
 let lastLogin: LoginInfo | null = null;
@@ -100,6 +100,9 @@ export const api = {
   unsavedSeen: () => call<void>('unsaved_seen'),
   closeQuestionShown: () => call<void>('close_question_shown'),
   closeAnswer: (anyway: boolean) => call<void>('close_answer', { anyway }),
+  /** Whether something you started is running: closing the window then asks first (keepopen.ts). */
+  closeWork: (running: boolean) => call<void>('close_work', { running }),
+  closeWorkAnswer: (answer: 'shown' | 'stop' | 'stay') => call<void>('close_work_answer', { answer }),
   reportActivity: (kind: 'input' | 'playing') => call<void>('report_activity', { kind }),
 
   // library
@@ -227,8 +230,12 @@ export const api = {
   /** Older JPEG thumbnails to make again as WebP; `next` = looked at everything up to this id. */
   thumbsToWebp: (after: number, upto: number, limit: number) => call<{ tasks: { id: number; kind: Kind }[]; next: number }>('thumbs_to_webp', { after, upto, limit }),
   countToSharpen: (after: number, upto: number) => call<number>('count_to_sharpen', { after, upto }),
-  /** No thumbnail (couldn't be made, or music: `durationMs` = its length when found). */
-  thumbFailed: (id: number, durationMs: number | null = null) => call<void>('thumb_failed', { id, durationMs }),
+  /** No thumbnail (couldn't be made: `reason`, for the log; or music: `durationMs` = its length when found). */
+  thumbFailed: (id: number, durationMs: number | null = null, reason: string | null = null) => call<void>('thumb_failed', { id, durationMs, reason }),
+  /** Make the thumbnail with the video tool (for files the window can't read); false = no video tool installed. */
+  makeThumbWithTool: (id: number) => call<boolean>('make_thumb_with_tool', { id }),
+  /** "Make the thumbnail again": these go and the background work makes them new. Returns how many that is. */
+  thumbsAgain: (ids: number[]) => call<number>('thumbs_again', { ids }),
   /** The playable copy (JPEG / MP4) of an original received from the phone; null: none (any more). */
   playableCopy: (id: number) => call<number | null>('playable_copy', { id }),
   /** "Make a viewable copy": of MOV, HEIC… items (a job: "viewable-progress", "viewable-done"; stop it with task "viewable"). */
@@ -268,12 +275,12 @@ export const api = {
   previewsNeeded: (limit: number, prefer: number[]) =>
     call<{ id: number; durationMs: number | null; needStrip: boolean; needTiny: boolean }[]>('previews_needed', { limit, prefer }),
   savePreview: (id: number, data: Bytes) => callRaw<void>('save_preview', { id }, data),
-  previewFailed: (id: number) => call<void>('preview_failed', { id }),
+  previewFailed: (id: number, reason: string | null = null) => call<void>('preview_failed', { id, reason }),
   /** A tiny preview video made by the window (WebM or MP4 bytes). */
   saveTiny: (id: number, data: Bytes) => callRaw<void>('save_tiny', { id }, data),
   tinyFailed: (id: number) => call<void>('tiny_failed', { id }),
-  /** Make the tiny clip with the video tool; false = no video tool installed. */
-  makeTinyWithTool: (id: number, starts: number[], piece: number) => call<boolean>('make_tiny_with_tool', { id, starts, piece }),
+  /** Make the strip and / or the tiny clip with the video tool, in one go; null = no video tool installed. */
+  makePreviewsWithTool: (id: number, plan: PreviewPlan) => call<{ strip: boolean; tiny: boolean } | null>('make_previews_with_tool', { id, plan }),
 
   // outside-vault player
   scanLocal: (paths: string[]) => call<LocalSet>('scan_local', { paths }),
@@ -281,7 +288,7 @@ export const api = {
   // safety
   checkDamage: () => call<void>('check_damage'),
   lastCheck: () => call<LastCheck | null>('last_check'),
-  cancelTask: (task: 'check' | 'export' | 'share' | 'convert' | 'animation' | 'viewable') => call<void>('cancel_task', { task }),
+  cancelTask: (task: 'storage' | 'check' | 'export' | 'share' | 'convert' | 'animation' | 'viewable' | 'update') => call<void>('cancel_task', { task }),
   /** Wi-Fi transfer with the phone (transfer.ts keeps the shared state; events: transfer-status / -progress / -done). */
   transferStatus: () => call<TransferStatus>('transfer_status'),
   /** Pairing mode on for 2 minutes (starts listening if needed). */
@@ -301,8 +308,17 @@ export const api = {
   // share as encrypted .7z: "share-progress" (ShareProgress), then "share-done" (ShareDone)
   share7zStart: (request: ShareRequest) => call<void>('share_7z_start', { request }),
   engineInfo: () => call<EngineInfo>('engine_info'),
-  engineStarted: () => call<void>('engine_started'),
+  /** The page is up; returns a message to show first, if there is one (the window had failed). */
+  engineStarted: () => call<string | null>('engine_started'),
   engineRetry: () => call<void>('engine_retry'),
+  // updates from a downloaded zip (update.ts)
+  updateStatus: () => call<UpdateStatus>('update_status'),
+  /** What became of an update, once after the start. */
+  updateNews: () => call<{ ok: boolean; text: string } | null>('update_news'),
+  /** What a zip holds; throws with the reason when it can't be used. Writes nothing. */
+  updateLook: (path: string) => call<UpdateInfo>('update_look', { path }),
+  /** Unpack ("update-progress"), save, lock, close and start again. `path` null: the version before. */
+  updateInstall: (path: string | null) => call<void>('update_install', { path }),
 
   // faces
   setPersonFolder: (folder: number, on: boolean) => call<void>('set_person_folder', { folder, on }),
@@ -498,11 +514,24 @@ export const api = {
   rotatePicture: (item: number, quarter: number) => call<Turned>('rotate_picture', { item, quarter }),
   /** PNG, WebP or GIF turned by the window: replaces the stored file. */
   rotateReplace: (request: { itemId: number; quarter: number; lossless: boolean }, file: Uint8Array) => rotateReplace(request, file),
-  /** A video: only its rotation changes (needs the video tool). */
+  /** A video: only its rotation changes (an unusual file needs the video tool). */
   rotateVideo: (item: number, quarter: number) => call<Turned>('rotate_video', { item, quarter }),
   /** Ctrl+Z: the file from before comes back. */
   rotateUndo: (turned: Turned) => call<void>('rotate_undo', { turned }),
 };
+
+/** What the video tool makes of a video for the grid (previews.ts previewPlan). */
+export interface PreviewPlan {
+  /** Where each piece starts (seconds). */
+  starts: number[];
+  /** The tiny clip: this much of each piece (seconds). */
+  piece: number;
+  /** The frame strip: `per` frames from each piece, one every `step` seconds. */
+  step: number;
+  per: number;
+  strip: boolean;
+  tiny: boolean;
+}
 
 /** What "Save rotation" changed (handed back to undo it). */
 export interface Turned {
@@ -512,6 +541,8 @@ export interface Turned {
   copies: number;
   /** Nothing was re-encoded. */
   lossless: boolean;
+  /** The old file, as an item in the trash (when encoding it again lost something). */
+  kept?: number | null;
   oldObject: string;
   newObject: string;
   oldThumb: string | null;
@@ -753,6 +784,13 @@ export async function pickFolder(title: string): Promise<string | null> {
   return typeof r === 'string' ? r : null;
 }
 
+/** The zip of an update. */
+export async function pickUpdateZip(): Promise<string | null> {
+  if (!inTauri) return 'D:\\Downloads\\MediaVault-app-windows.zip';
+  const r = await open({ multiple: false, title: 'Choose the zip you downloaded', filters: [{ name: 'Zip file', extensions: ['zip'] }] });
+  return typeof r === 'string' ? r : null;
+}
+
 /** Save dialog for the shared archive. */
 export async function pickSave7z(title: string, defaultPath: string): Promise<string | null> {
   if (!inTauri) return `D:\\Shared\\${defaultPath}`;
@@ -827,7 +865,7 @@ export interface ClipboardContent {
 
 export const winshell = {
   /** Start a real Windows drag of these items/folders (the mouse button must still be held). */
-  dragOut: (ids: number[], folders: number[]) => call<'copied' | 'cancelled'>('drag_out', { ids, folders }),
+  dragOut: (ids: number[], folders: number[]) => call<'copied' | 'copying' | 'cancelled'>('drag_out', { ids, folders }),
   /** Ctrl+C: offer these items/folders to Explorer. Explorer asks before copying. Returns the file count. */
   clipboardPutFiles: (ids: number[], folders: number[]) => call<number>('clipboard_put_files', { ids, folders }),
   /** Take our items off the clipboard, if they are still on it. */

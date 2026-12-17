@@ -92,6 +92,12 @@ class FakeNode extends Target {
   get lastChild() { return this.childNodes.at(-1) ?? null; }
   sibling(step: number) { return this.parentNode?.childNodes[this.parentNode.childNodes.indexOf(this) + step] ?? null; }
   get nextSibling() { return this.sibling(1); }
+  get previousSibling() { return this.sibling(-1); }
+  get previousElementSibling() {
+    let p = this.previousSibling;
+    while (p && p.nodeType !== 1) p = p.previousSibling;
+    return p;
+  }
   get parentElement() { return this.parentNode?.nodeType === 1 ? this.parentNode : null; }
   get isConnected() { return page.doc.contains(this); }
   insertBefore(c: any, before: any) {
@@ -319,6 +325,10 @@ class FakeVideo extends FakeElement {
   constructor() { super('video'); }
 }
 class FakeIframe extends FakeElement {}
+class FakeSelect extends FakeElement {
+  selectedIndex = -1;
+  get options() { return this.all((e) => e.tagName === 'OPTION', false); }
+}
 
 class FakeDocument extends FakeNode {
   hidden = false;
@@ -336,7 +346,7 @@ class FakeDocument extends FakeNode {
   }
   createElement(tag: string): any {
     const t = tag.toLowerCase();
-    return t === 'img' ? new FakeImage() : t === 'video' || t === 'audio' ? new FakeVideo() : new FakeElement(t);
+    return t === 'img' ? new FakeImage() : t === 'video' || t === 'audio' ? new FakeVideo() : t === 'select' ? new FakeSelect('select') : new FakeElement(t);
   }
   createElementNS(ns: string, tag: string) { return Object.assign(this.createElement(tag), { namespaceURI: ns }); }
   createTextNode(d: string) { return new FakeText(String(d)); }

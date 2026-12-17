@@ -1,4 +1,4 @@
-// Layered 3D's "Background fill" chooser (the viewer's View ▾ → "3D photo
+// Layered 3D's "Background fill" chooser (the viewer's 3D ▾ → "3D
 // settings…", and Settings → AI & 3D): Simple (no download),
 // MI-GAN or LaMa (optional downloads; the ones not installed are greyed with
 // the download they come in), and in Settings a speed test per model.
@@ -74,7 +74,7 @@ export function InpaintModelChoice(props: { value?: ViewerSettings; onChange?: (
                 <b>{m.name}</b>
                 <span className="faint">{m.model}{ABOUT[m.id] ? ` · ${ABOUT[m.id]}` : ''}{ok && m.sizeBytes ? ` · ${sizeText(m.sizeBytes)}` : ''}</span>
                 {!m.installed ? (
-                  <span className="faint">Not installed{zip ? `: get ${zip} from the Releases page and unzip it next to the app.` : '.'}</span>
+                  <span className="faint">Not installed{zip ? `: get ${zip} from the Releases page and pick it in Settings → About → Install an update (or unzip it next to the app).` : '.'}</span>
                 ) : m.problem ? (
                   <span className="depth-model-problem">{m.problem}</span>
                 ) : null}

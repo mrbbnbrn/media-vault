@@ -1,5 +1,5 @@
 // The subject outline model chooser for Lift-off and the other subject effects (Settings
-// → AI & 3D → 3D photos, and the viewer's View ▾ → "3D photo
+// → AI & 3D → 3D photos, and the viewer's 3D ▾ → "3D
 // settings…"): Automatic, Fast or Best; the ones not installed are greyed
 // with the download they come in, and in Settings a speed test per model.
 
@@ -93,7 +93,7 @@ export function SubjectModelChoice(props: { value?: ViewerSettings; onChange?: (
                   {m.model}{ABOUT[m.id] ? ` · ${ABOUT[m.id]}` : ''}{ok && m.sizeBytes ? ` · ${sizeText(m.sizeBytes)}` : ''}
                 </span>
                 {!m.installed ? (
-                  <span className="faint">Not installed{zip ? `: get ${zip} from the Releases page and unzip it next to the app.` : '.'}</span>
+                  <span className="faint">Not installed{zip ? `: get ${zip} from the Releases page and pick it in Settings → About → Install an update (or unzip it next to the app).` : '.'}</span>
                 ) : m.problem ? (
                   <span className="depth-model-problem">{m.problem}</span>
                 ) : null}

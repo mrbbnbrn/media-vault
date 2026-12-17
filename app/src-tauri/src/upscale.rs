@@ -90,9 +90,17 @@ fn complete_runtime(dir: &Path) -> bool {
 }
 
 /// Where a pack's ONNX Runtime comes from: the shared folder, else the pack
-/// itself, else the first of `others` (the other packs) that has it.
+/// itself, else the first of `others` (the other packs) that has it, else any
+/// other download next to the app that brought one (older packs all did).
 pub(crate) fn runtime_for<'a>(pack: &Path, others: impl IntoIterator<Item = &'a PathBuf>) -> Option<PathBuf> {
-    pick_runtime(shared_runtime(), pack, others)
+    pick_runtime(shared_runtime(), pack, others).or_else(|| any_runtime(&std::env::current_exe().ok()?.parent()?.join("tools")))
+}
+
+/// The first folder in `tools` (by name) with a whole runtime in it.
+fn any_runtime(tools: &Path) -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(tools).ok()?.flatten().map(|e| e.path()).filter(|d| complete_runtime(d)).collect();
+    dirs.sort();
+    dirs.into_iter().next()
 }
 
 fn pick_runtime<'a>(shared: Option<PathBuf>, pack: &Path, others: impl IntoIterator<Item = &'a PathBuf>) -> Option<PathBuf> {
@@ -101,8 +109,10 @@ fn pick_runtime<'a>(shared: Option<PathBuf>, pack: &Path, others: impl IntoItera
         .or_else(|| others.into_iter().find(|d| runtime_in(d).is_some()).cloned())
 }
 
-/// What is missing when no ONNX Runtime is found, for the packs' messages.
-pub(crate) const NO_RUNTIME: &str = "onnxruntime is missing; MediaVault-runtime-windows.zip has it";
+/// What to do when a model is there but no ONNX Runtime anywhere (the packs
+/// are made without their own copy). The window shows it as it is (packs.ts).
+pub(crate) const NO_RUNTIME: &str =
+    "One small download is missing, the part all AI models share: get MediaVault-runtime-windows.zip from the Releases page and unzip it next to the app.";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -135,7 +145,7 @@ pub fn info() -> UpscalerInfo {
         return missing("The upscaler pack isn't installed.");
     };
     let Some(rt) = runtime_dir(&dir) else {
-        return missing(&format!("The upscaler pack is incomplete ({NO_RUNTIME})."));
+        return missing(NO_RUNTIME);
     };
     if !dir.join(ESRGAN_FILE).is_file() || !dir.join(GFPGAN_FILE).is_file() {
         return missing("The upscaler pack is incomplete (a model is missing).");
@@ -198,7 +208,7 @@ pub(crate) fn start_runtime(dir: &Path) -> Result<&'static ort::environment::Env
         return Err(e.clone());
     }
     let start = || -> Result<ort::environment::Environment, String> {
-        let lib = runtime_in(dir).ok_or_else(|| format!("The upscaler pack is incomplete ({NO_RUNTIME})."))?;
+        let lib = runtime_in(dir).ok_or(NO_RUNTIME)?;
         // The DirectML that came with the pack, not the older one in Windows.
         let dml = dir.join("DirectML.dll");
         if cfg!(windows) && dml.is_file() {
@@ -301,16 +311,20 @@ const CARD_KEY: &str = "upscaler";
 /// Room its models need on the card (bytes): the 3D models make way when it isn't there.
 const CARD_NEED: u64 = 2 << 30;
 
+/// Called between two parts of the work (`with_model`).
+type Between<'a> = &'a dyn Fn();
+
 /// Run `f` with the model loaded (on the graphics card if possible, waiting
 /// for its turn there like every other model). A model that fails on the
 /// graphics card is tried once more on the processor; the card is tried again
-/// for a later picture.
+/// for a later picture. `f` gets a second function to call between two parts
+/// of the work: the face scan may use the card for a moment there.
 fn with_model<T>(
     dir: &Path,
     model: Model,
-    f: &mut dyn FnMut(&mut ort::session::Session) -> Result<T, String>,
+    f: &mut dyn FnMut(&mut ort::session::Session, Between<'_>) -> Result<T, String>,
 ) -> Result<T, String> {
-    let rt = runtime_dir(dir).ok_or_else(|| format!("The upscaler pack is incomplete ({NO_RUNTIME})."))?;
+    let rt = runtime_dir(dir).ok_or(NO_RUNTIME)?;
     let env = start_runtime(&rt)?;
     let card = cfg!(windows) && rt.join("DirectML.dll").is_file();
     let empty = |gpu: bool| Loaded { esrgan: None, gfpgan: None, gpu };
@@ -347,7 +361,11 @@ fn with_model<T>(
             }
         }
         let done = match (result, slot.as_mut()) {
-            (Ok(()), Some(session)) => f(session),
+            (Ok(()), Some(session)) => f(session, &|| {
+                if let Some(t) = &turn {
+                    t.lend();
+                }
+            }),
             (Err(e), _) => Err(e),
             (Ok(()), None) => Err("The upscaler couldn't load its model.".into()),
         };
@@ -568,12 +586,15 @@ pub fn run(
             None => {
                 let small = Zeroizing::new(img::resize(&rgb, 3, w, h, plan.in_w, plan.in_h));
                 let side = img::TILE;
-                Zeroizing::new(with_model(&dir, Model::Realesrgan, &mut |session| {
+                Zeroizing::new(with_model(&dir, Model::Realesrgan, &mut |session, between| {
                     img::upscale_tiled(
                         &small,
                         plan.in_w,
                         plan.in_h,
-                        &mut |tile| run_planar(session, tile.to_vec(), side),
+                        &mut |tile| {
+                            between();
+                            run_planar(session, tile.to_vec(), side)
+                        },
                         &mut |d, t| {
                             progress(&Progress { job, fraction: (1.0 - face_share) * d as f64 / t as f64, stage: "picture" });
                             !stop()
@@ -591,12 +612,13 @@ pub fn run(
         let n = faces.len();
         if n > 0 {
             progress(&Progress { job, fraction: 1.0 - face_share, stage: "faces" });
-            with_model(&dir, Model::Gfpgan, &mut |session| {
+            with_model(&dir, Model::Gfpgan, &mut |session, between| {
                 for (i, pts) in faces.iter().enumerate() {
                     if stop() {
                         return Err(STOPPED.into());
                     }
                     let Some(m) = img::face_transform(pts) else { continue };
+                    between();
                     let crop = img::warp_face(&rgb, w, h, &m);
                     let fixed = Zeroizing::new(run_planar(session, crop, img::FACE)?);
                     if fixed.len() != 3 * img::FACE * img::FACE {
@@ -960,6 +982,11 @@ mod tests {
         assert_eq!(pick_runtime(None, &own, [&other]).as_ref(), Some(&own));
         assert_eq!(pick_runtime(None, &bare, [&bare, &other]).as_ref(), Some(&other), "a pack without its own copy");
         assert_eq!(pick_runtime(None, &bare, [&bare]), None);
+        // Any older download next to the app that brought one will do.
+        assert_eq!(any_runtime(t.path()).as_ref(), Some(&other));
+        assert_eq!(any_runtime(&bare), None);
+        assert_eq!(any_runtime(&t.path().join("not there")), None);
+        assert!(NO_RUNTIME.contains("MediaVault-runtime-windows.zip") && !NO_RUNTIME.contains("incomplete"), "packs.ts shows it alone");
     }
 
     #[test]

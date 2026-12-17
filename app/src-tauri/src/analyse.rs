@@ -289,21 +289,36 @@ fn not_here(id: i64) {
     }
 }
 
+/// These are tried here again (their thumbnails are wanted new).
+pub(crate) fn try_again(ids: &[i64]) {
+    let mut g = NOT_HERE.lock().unwrap_or_else(|x| x.into_inner());
+    let before = g.len();
+    g.retain(|id| !ids.contains(id));
+    if g.len() != before {
+        drop(g);
+        *HERE_SQL.lock().unwrap_or_else(|x| x.into_inner()) = None;
+    }
+}
+
 /// The faces of one item (none is an answer too), stored and counted.
 fn store_faces(s: &Session, id: i64, found: &[faces::FaceIn]) -> usize {
-    let n = faces::save(&s.db(), id, found, faces::ARCFACE).unwrap_or(0);
+    let db = s.db();
+    let n = faces::save(&db, id, found, faces::ARCFACE).unwrap_or(0);
+    facescan::note(Some(n));
+    drop(db);
     s.mark_dirty_bg();
     DONE.faces.fetch_add(1, Ordering::Relaxed);
-    facescan::note(Some(n));
     n
 }
 
 /// Its faces couldn't be looked for: marked, counted, not tried again by itself.
 fn faces_unreadable(s: &Session, id: i64) {
-    let _ = faces::failed(&s.db(), id, faces::ARCFACE);
+    let db = s.db();
+    let _ = faces::failed(&db, id, faces::ARCFACE);
+    facescan::note(None);
+    drop(db);
     s.mark_dirty_bg();
     DONE.faces.fetch_add(1, Ordering::Relaxed);
-    facescan::note(None);
 }
 
 /// A quick look at the stored thumbnail: the face finder never sees more than
@@ -341,7 +356,8 @@ fn guarded(s: &Session, t: &Task, caps: Caps, f: impl FnOnce() -> ItemReport) ->
         ));
         if t.make_thumb {
             not_here(t.id); // the window tries, and marks it when it can't either
-        } else if t.faces && caps.faces {
+        } else if t.faces && caps.faces && faces::waiting(&s.db(), &[t.id]).is_ok_and(|w| !w.is_empty()) {
+            // (Its faces may be stored already, and something after that crashed.)
             faces_unreadable(s, t.id);
         }
         if t.print {
@@ -459,6 +475,32 @@ pub(crate) fn polite_thread() {
     }
 }
 
+/// Back to the ordinary priority until this is dropped: a polite thread that
+/// has the graphics card would let everybody else wait for it.
+pub(crate) struct FullSpeed {
+    was_polite: bool,
+}
+
+pub(crate) fn full_speed() -> FullSpeed {
+    #[cfg(windows)]
+    // SAFETY: only changes the calling thread's own scheduling priority (it fails when the thread wasn't polite).
+    let was_polite = unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_END};
+        SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END) != 0
+    };
+    #[cfg(not(windows))]
+    let was_polite = false;
+    FullSpeed { was_polite }
+}
+
+impl Drop for FullSpeed {
+    fn drop(&mut self) {
+        if self.was_polite {
+            polite_thread();
+        }
+    }
+}
+
 fn workers() -> usize {
     std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).saturating_sub(1).clamp(1, 6)
 }
@@ -554,8 +596,8 @@ static TOLD: Mutex<Option<facescan::State>> = Mutex::new(None);
 /// The window's part of the scan reports through here too, about once a second.
 static OFTEN: Mutex<Option<Instant>> = Mutex::new(None);
 
-/// The window stored an item's faces: say how far it is now.
-pub fn tell_soon(app: &AppHandle, s: &Session) {
+/// An item is done: say how far it is now.
+fn tell_soon(app: &AppHandle, s: &Session) {
     {
         let mut last = OFTEN.lock().unwrap_or_else(|x| x.into_inner());
         if last.is_some_and(|t| t.elapsed() < Duration::from_millis(900)) {
@@ -563,9 +605,20 @@ pub fn tell_soon(app: &AppHandle, s: &Session) {
         }
         *last = Some(Instant::now());
     }
-    if running() {
-        tell(app, s, false);
+    tell(app, s, false);
+}
+
+/// The window stored an item's faces. This pass says when the scan is done;
+/// if it isn't there any more (it kept crashing), the window does all of the
+/// work, and it is said here.
+pub fn window_did_one(app: &AppHandle, s: &Session) {
+    if s.is_closed() {
+        return;
     }
+    if !running() {
+        finish_scan(app, s, &mut Naming::new());
+    }
+    tell_soon(app, s);
 }
 
 /// The scan (or the part you asked for) is done: name who is sure, write one
@@ -603,6 +656,8 @@ fn run_loop(app: &AppHandle, s: &Session, stop: &AtomicBool) {
         // at a time when there's nothing else to do (names are kept).
         if tasks.is_empty() && c.faces && !c.asked_only && crate::poorfaces::measure_round(s, &here_sql()) > 0 {
             naming.wanted = true; // auto-names of faces now known to be poor are taken back
+            // (The window may have scanned the last one meanwhile: that is said now, not after all this.)
+            finish_scan(app, s, &mut naming);
             continue;
         }
         if tasks.is_empty() {
@@ -629,7 +684,11 @@ fn run_loop(app: &AppHandle, s: &Session, stop: &AtomicBool) {
             facescan::recount();
             tell(app, s, true);
         }
-        process(s, &tasks, c, stop, &emit, &|| tell_soon(app, s));
+        process(s, &tasks, c, stop, &emit, &|| {
+            if running() {
+                tell_soon(app, s);
+            }
+        });
         send(true);
         tell(app, s, false);
         finish_scan(app, s, &mut naming);
@@ -657,6 +716,13 @@ fn run(app: AppHandle, s: Arc<Session>, stop: Arc<AtomicBool>) {
     }
     stop.store(true, Ordering::SeqCst);
     BUSY.store(false, Ordering::SeqCst);
+    // The window hears that it is alone now, and that the scan is done if it just was.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if !s.is_closed() {
+            finish_scan(&app, &s, &mut Naming::new());
+            tell(&app, &s, true);
+        }
+    }));
 }
 
 /// Stop the pass (the vault locked): it ends after the item it is on.
@@ -1096,6 +1162,25 @@ mod tests {
         let states: Vec<i64> = ids.iter().map(|id| s.db().query_row("SELECT faces_state FROM media WHERE id = ?", [id], |r| r.get(0)).unwrap()).collect();
         assert_eq!(states, vec![1, -1, 1], "only that one is unreadable, and it isn't picked again");
         assert!(select(&s.db(), caps, 10, None).unwrap().is_empty());
+        facescan::forget();
+    }
+
+    #[test]
+    fn a_crash_after_the_faces_were_stored_doesnt_lose_them() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        facescan::forget();
+        let (_t, s, ids) = vault_with(1);
+        s.db().execute("UPDATE media SET faces_state = 2", []).unwrap();
+        let caps = Caps { faces: true, ..Default::default() };
+        let t = select(&s.db(), caps, 10, None).unwrap().remove(0);
+        guarded(&s, &t, caps, || {
+            store_faces(&s, t.id, &[]);
+            panic!("the fingerprint step crashes (expected in this test)");
+        });
+        let state: i64 = s.db().query_row("SELECT faces_state FROM media WHERE id = ?", [ids[0]], |r| r.get(0)).unwrap();
+        assert_eq!(state, 1, "scanned, not unreadable");
+        let done = facescan::ended(&s).unwrap().expect("done");
+        assert_eq!((done.items, done.failed), (1, 0), "counted once");
         facescan::forget();
     }
 

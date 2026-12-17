@@ -12,6 +12,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use vault_core::prints::{self, SavedFace, SavedGraph};
+
 use crate::faceid_math::dot;
 
 /// How alike is alike enough, per face model. Higher similarity = more alike.
@@ -269,26 +271,15 @@ impl Graph {
         for (k, &i) in live.iter().enumerate() {
             new_index[i] = k as u32;
         }
-        let edges: usize = live.iter().map(|&i| self.nbrs[i].len()).sum();
-        let mut b = Vec::with_capacity(32 + live.len() * 20 + edges * 8);
-        b.extend_from_slice(SAVED_MAGIC);
-        b.push(SAVED_VERSION);
-        b.extend_from_slice(&self.model.to_le_bytes());
-        b.extend_from_slice(&(KEEP as u32).to_le_bytes());
-        b.extend_from_slice(&metric(self.model).link.to_le_bytes());
-        b.extend_from_slice(&(dim(self.model) as u32).to_le_bytes());
-        b.extend_from_slice(&(live.len() as u32).to_le_bytes());
-        for &i in &live {
-            b.extend_from_slice(&self.ids[i].to_le_bytes());
-            b.extend_from_slice(&fingerprint_check(&self.emb[i]).to_le_bytes());
-            let kept: Vec<(u32, f32)> = self.nbrs[i].iter().filter(|(j, _)| self.alive[*j as usize]).map(|&(j, s)| (new_index[j as usize], s)).collect();
-            b.extend_from_slice(&(kept.len() as u32).to_le_bytes());
-            for (j, s) in kept {
-                b.extend_from_slice(&j.to_le_bytes());
-                b.extend_from_slice(&s.to_le_bytes());
-            }
-        }
-        b
+        let faces = live
+            .iter()
+            .map(|&i| {
+                let mut near: Vec<u32> = self.neighbours(i).map(|(j, _)| new_index[j]).collect();
+                near.sort_unstable();
+                SavedFace { id: self.ids[i], check: prints::check(&self.emb[i]), near }
+            })
+            .collect();
+        SavedGraph { model: self.model, keep: KEEP as u32, link: metric(self.model).link, dim: dim(self.model) as u32, faces }.to_bytes()
     }
 
     /// Read back a graph saved by [`Graph::to_bytes`]. `current` holds the
@@ -298,101 +289,53 @@ impl Graph {
     /// links. None if the bytes are not a graph saved for this model with
     /// the same settings (then everything is worked out again).
     pub fn from_bytes(model: i64, b: &[u8], current: &mut HashMap<i64, Vec<f32>>) -> Option<Graph> {
-        let mut r = Reader { b, at: 0 };
-        if r.take(4)? != SAVED_MAGIC || r.take(1)?[0] != SAVED_VERSION || r.i64()? != model {
-            return None;
-        }
-        if r.u32()? as usize != KEEP || r.f32()?.to_bits() != metric(model).link.to_bits() || r.u32()? as usize != dim(model) {
-            return None;
-        }
-        let n = r.u32()? as usize;
-        if n > b.len() / 16 {
-            return None;
-        }
-        let mut saved: Vec<SavedFace> = Vec::with_capacity(n);
-        for _ in 0..n {
-            let (id, check, deg) = (r.i64()?, r.u64()?, r.u32()? as usize);
-            if deg > KEEP * 8 {
-                return None;
-            }
-            let mut v = Vec::with_capacity(deg);
-            for _ in 0..deg {
-                let (j, s) = (r.u32()?, r.f32()?);
-                if j as usize >= n || !s.is_finite() {
-                    return None;
-                }
-                v.push((j, s));
-            }
-            saved.push((id, check, v));
-        }
-        if r.at != b.len() {
+        let saved = SavedGraph::from_bytes(b)?;
+        let link = metric(model).link;
+        if saved.model != model || saved.keep as usize != KEEP || saved.link.to_bits() != link.to_bits() || saved.dim as usize != dim(model) {
             return None;
         }
         // Which saved faces are still the same.
-        let keep: Vec<bool> = saved.iter().map(|(id, check, _)| current.get(id).is_some_and(|e| fingerprint_check(e) == *check)).collect();
-        let mut new_index = vec![u32::MAX; n];
+        let mut new_index = vec![u32::MAX; saved.faces.len()];
         let mut g = Graph::new(model);
-        for (k, (id, _, _)) in saved.iter().enumerate() {
-            if keep[k] {
+        for (k, f) in saved.faces.iter().enumerate() {
+            if current.get(&f.id).is_some_and(|e| prints::check(e) == f.check) {
                 new_index[k] = g.ids.len() as u32;
-                let e = current.remove(id).expect("checked above");
-                g.index.insert(*id, g.ids.len());
-                g.ids.push(*id);
+                let e = current.remove(&f.id).expect("checked above");
+                g.index.insert(f.id, g.ids.len());
+                g.ids.push(f.id);
                 g.alive.push(true);
                 g.emb.push(e);
             }
         }
-        for (k, (_, _, v)) in saved.into_iter().enumerate() {
-            if keep[k] {
-                g.nbrs.push(v.into_iter().filter(|(j, _)| keep[*j as usize]).map(|(j, s)| (new_index[j as usize], s)).collect());
+        for (k, f) in saved.faces.iter().enumerate() {
+            if new_index[k] != u32::MAX {
+                g.nbrs.push(f.near.iter().map(|&j| new_index[j as usize]).filter(|j| *j != u32::MAX).map(|j| (j, 0.0)).collect());
             }
         }
+        g.likeness(link);
         // Faces left out are changes (so the graph is saved again).
-        g.version = keep.iter().filter(|k| !**k).count() as u64;
+        g.version = (saved.faces.len() - g.ids.len()) as u64;
         Some(g)
     }
-}
 
-/// A saved face: id, fingerprint checksum, look-alikes.
-type SavedFace = (i64, u64, Vec<(u32, f32)>);
-
-const SAVED_MAGIC: &[u8; 4] = b"MVFG";
-const SAVED_VERSION: u8 = 1;
-
-/// A checksum of a fingerprint's exact bits (FNV-1a; the same in every build).
-fn fingerprint_check(e: &[f32]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for x in e {
-        for byte in x.to_bits().to_le_bytes() {
-            h ^= byte as u64;
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    }
-    h
-}
-
-struct Reader<'a> {
-    b: &'a [u8],
-    at: usize,
-}
-
-impl<'a> Reader<'a> {
-    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
-        let s = self.b.get(self.at..self.at.checked_add(n)?)?;
-        self.at += n;
-        Some(s)
-    }
-    fn u32(&mut self) -> Option<u32> {
-        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
-    }
-    fn f32(&mut self) -> Option<f32> {
-        Some(f32::from_le_bytes(self.take(4)?.try_into().ok()?))
-    }
-    fn i64(&mut self) -> Option<i64> {
-        Some(i64::from_le_bytes(self.take(8)?.try_into().ok()?))
-    }
-    fn u64(&mut self) -> Option<u64> {
-        Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
+    /// Work out how alike each face and its look-alikes are (that isn't
+    /// saved), on half the cores. Pairs not alike enough any more go.
+    fn likeness(&mut self, link: f32) {
+        let (model, emb) = (self.model, &self.emb);
+        let threads = std::thread::available_parallelism().map(|n| n.get() / 2).unwrap_or(1).clamp(1, 6);
+        let part = self.nbrs.len().div_ceil(threads).max(1);
+        std::thread::scope(|sc| {
+            for (t, some) in self.nbrs.chunks_mut(part).enumerate() {
+                sc.spawn(move || {
+                    crate::analyse::polite_thread();
+                    for (k, near) in some.iter_mut().enumerate() {
+                        let mine = &emb[t * part + k];
+                        near.iter_mut().for_each(|(j, s)| *s = similarity(model, &emb[*j as usize], mine));
+                        near.retain(|(_, s)| *s >= link);
+                    }
+                });
+            }
+        });
     }
 }
 

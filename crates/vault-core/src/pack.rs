@@ -837,6 +837,17 @@ impl PackStore {
         self.append_as(kind, id, false, write)
     }
 
+    /// Like [`PackStore::append`], for new bytes of an object the index
+    /// already has. One deleted meanwhile stays deleted.
+    pub fn append_again<T>(
+        &self,
+        kind: ObjectKind,
+        id: ObjectId,
+        write: impl FnOnce(&mut EntryWriter) -> Result<T>,
+    ) -> Result<(T, Location)> {
+        self.append_as(kind, id, true, write)
+    }
+
     /// `moving`: a copy of an object the index already has.
     fn append_as<T>(
         &self,

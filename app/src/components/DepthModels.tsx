@@ -1,5 +1,5 @@
 // The depth model chooser for 3D photos (Settings → 3D photos, and the
-// viewer's View ▾ → "3D photo settings…"): which model works out the depth
+// viewer's 3D ▾ → "3D settings…"): which model works out the depth
 // (Fast, Best; the ones not installed are greyed with the download
 // they come in), how much detail, and in Settings a speed test per model so
 // you can see what your PC manages.
@@ -103,7 +103,7 @@ export function DepthModelChoice(props: { value?: ViewerSettings; onChange?: (pa
                   {m.model}{ABOUT[m.id] ? ` · ${ABOUT[m.id]}` : ''}{ok && m.sizeBytes ? ` · ${sizeText(m.sizeBytes)}` : ''}
                 </span>
                 {!m.installed ? (
-                  <span className="faint">Not installed{zip ? `: get ${zip} from the Releases page and unzip it next to the app.` : '.'}</span>
+                  <span className="faint">Not installed{zip ? `: get ${zip} from the Releases page and pick it in Settings → About → Install an update (or unzip it next to the app).` : '.'}</span>
                 ) : m.problem ? (
                   <span className="depth-model-problem">{m.problem}</span>
                 ) : null}
@@ -143,6 +143,7 @@ export function DepthModelChoice(props: { value?: ViewerSettings; onChange?: (pa
             </label>
           ))}
         </div>
+        <span className="faint" style={{ fontSize: 12 }}>How big a picture the model gets to see. High finds finer edges.</span>
         {inUse && !inUse.available && <span className="faint" style={{ fontSize: 12 }}>Needs a depth model installed first.</span>}
         {inUse?.available && !inUse.dynamic && (
           <span className="faint" style={{ fontSize: 12 }}>{inUse.modelName ?? 'This model'} always works at one size ({inUse.inputSide ?? 518} px), so there's no detail choice.</span>

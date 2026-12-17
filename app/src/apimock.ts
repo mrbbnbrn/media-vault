@@ -5,7 +5,7 @@
 import { noteEvent } from './perf';
 import type { Strays } from './apitypes';
 import type {
-  AnalyseStatus, AppConfig, AppState, BeatStatus, DepthBenchmark, DepthDetail, DepthInfo, DepthMap, DepthModel, DerivedGroup, DerivedKind, DerivedStats, FaceSplit, Growth, GrowthMonth, InpaintBenchmark, InpaintInfo, InpaintModel, InpaintRequest, Item, LibraryBackup, Rgba, SessionInfo, SubjectBenchmark, SubjectInfo, SubjectMask, SubjectModel, UpscaleRequest, UpscaleSaved, UpscalerInfo,
+  AnalyseStatus, AppConfig, AppState, BeatStatus, DepthBenchmark, DepthDetail, DepthInfo, DepthMap, DepthModel, DerivedGroup, DerivedKind, DerivedStats, FaceSplit, Growth, GrowthMonth, InpaintBenchmark, InpaintInfo, InpaintModel, InpaintRequest, Item, LibraryBackup, Rgba, SessionInfo, SubjectBenchmark, SubjectInfo, SubjectMask, SubjectModel, UpdateInfo, UpdateStatus, UpscaleRequest, UpscaleSaved, UpscalerInfo,
 } from './api';
 
 import { lockListeners, mockListeners, mockUpscaleListeners } from './mockbus';
@@ -35,7 +35,7 @@ export const mockBackups: LibraryBackup[] = [5, 3, 2, 1, 0.2].map((days, i) => {
   return { name: `meta-${String(at).padStart(15, '0')}.db.enc`, atMs: at, bytes: 380_000 + i * 8000 };
 });
 
-/** What smart search (no longer in the app) left in the preview's library, until deleted in Settings → Storage. */
+/** What smart search (no longer in the app) left in the preview's library, until deleted in Settings → Free up space. */
 const mockSmartData = { items: 1284, bytes: 1284 * 1024 };
 
 export const mock = {
@@ -200,6 +200,8 @@ export const mock = {
         return;
       case 'close_question_shown':
       case 'close_answer':
+      case 'close_work':
+      case 'close_work_answer':
       case 'strays_leave':
         return;
       case 'strays_info':
@@ -397,13 +399,30 @@ export const mock = {
       case 'river_faces':
         return [];
       case 'engine_info':
-        return { mode: 'system', available: false, version: null };
+        return { mode: 'system', available: false, version: null, build: 'demo' };
+      case 'update_status':
+        return { build: 117, previous: { build: 116, oldLibrary: false }, runsPrevious: false } satisfies UpdateStatus;
+      case 'update_news':
+        return null;
+      case 'update_look':
+        await new Promise((r) => setTimeout(r, 300));
+        return { file: 'MediaVault-app-windows.zip', what: ['Media Vault'], app: true, build: 118, current: 117, step: 'newer', oldLibrary: false, bytes: 41e6 } satisfies UpdateInfo;
+      case 'update_install':
+        for (let i = 1; i <= 8; i++) {
+          await new Promise((r) => setTimeout(r, 250));
+          mockEmit('update-progress', { done: i * 5e6, total: 40e6 });
+        }
+        throw new Error('Preview: updating works in the real app.');
       case 'faces_status':
         return { queued: 0, scanned: 0, faces: 0, failed: 0 };
       case 'faces_review':
         return { people: [], unknown: [], status: { queued: 0, scanned: 0, faces: 0, failed: 0 } };
-      case 'make_tiny_with_tool':
+      case 'make_previews_with_tool':
+        return null;
+      case 'make_thumb_with_tool':
         return false;
+      case 'thumbs_again':
+        return (a.ids as number[]).length;
       case 'previews_needed':
       case 'thumbs_to_sharpen':
         return [];

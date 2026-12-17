@@ -319,7 +319,7 @@ pub fn scan(base: Option<&Path>, any_name: bool, single: Option<&Path>, others: 
     for p in &mut packs {
         p.runtime = upscale::runtime_for(&p.dir, own.iter().chain(others.iter()));
         if p.problem.is_none() && p.runtime.is_none() {
-            p.problem = Some(format!("The depth pack is incomplete ({}).", upscale::NO_RUNTIME));
+            p.problem = Some(upscale::NO_RUNTIME.into());
         }
         p.gpu = onnxmodel::can_use_gpu(p.runtime.as_deref());
     }
@@ -596,7 +596,7 @@ static LAST_DEVICE: onnxmodel::Devices = onnxmodel::Devices::new();
 static BROKEN: onnxmodel::Broken = onnxmodel::Broken::new();
 
 fn load(pack: &Pack, side: usize, gpu: bool) -> Result<Loaded, String> {
-    let rt = pack.runtime.as_ref().ok_or_else(|| format!("The depth pack is incomplete ({}).", upscale::NO_RUNTIME))?;
+    let rt = pack.runtime.as_ref().ok_or(upscale::NO_RUNTIME)?;
     let env = upscale::start_runtime(rt).map_err(|e| friendly(&e))?;
     let m = &pack.manifest;
     let file = pack.dir.join(&m.file);
@@ -1424,7 +1424,7 @@ mod tests {
         make_pack(&base, "depth-da3-test", Some(DA3), &["model.onnx"]);
         // No runtime anywhere: reported.
         let p = scan(Some(&base), false, None, &[]);
-        assert!(p[0].problem.as_deref().unwrap().contains("onnxruntime"));
+        assert_eq!(p[0].problem.as_deref(), Some(upscale::NO_RUNTIME));
         // The upscaler's (outside the depth packs) will do.
         let up = make_pack(t.path(), "upscaler", None, &[runtime_file()]);
         let p = scan(Some(&base), false, None, std::slice::from_ref(&up));

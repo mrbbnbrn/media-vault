@@ -2560,6 +2560,7 @@ dependencies = [
 name = "media-vault-app"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "getrandom 0.4.3",
  "hex",
  "hkdf",
@@ -2568,6 +2569,7 @@ dependencies = [
  "jpeg-encoder",
  "libwebp-sys",
  "mimalloc",
+ "moxcms",
  "ort",
  "p256",
  "png 0.18.1",

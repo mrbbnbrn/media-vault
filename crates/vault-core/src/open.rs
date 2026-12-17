@@ -40,16 +40,25 @@ pub fn is_sound(bytes: &[u8]) -> bool {
         && c.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0)).is_ok_and(|r| r == "ok")
 }
 
-fn open_copy(bytes: Zeroizing<Vec<u8>>) -> std::result::Result<(Connection, usize, Option<i64>), Refused> {
+fn open_copy(bytes: Zeroizing<Vec<u8>>, upgrading: &dyn Fn(usize)) -> std::result::Result<(Connection, usize, Option<i64>), Refused> {
     let from = saved_version(&bytes).filter(|v| *v < SCHEMA_VERSION);
-    match db::deserialize(&bytes) {
-        Ok(conn) => Ok((conn, bytes.len(), from)),
-        // Made by a newer version, or the upgrade failed: an older copy would
-        // only hide that (and lose what is newer).
-        Err(e @ Error::UnsupportedVersion(_)) => Err(Refused::Stop(e)),
-        Err(e) if is_sound(&bytes) => Err(Refused::Stop(e)),
-        Err(e) => Err(Refused::Damaged(e)),
+    let size = bytes.len();
+    let conn = match db::load(&bytes) {
+        Ok(conn) => conn,
+        // Made by a newer version, or there is too little memory: an older
+        // copy would only hide that (and lose what is newer).
+        Err(e @ Error::UnsupportedVersion(_)) => return Err(Refused::Stop(e)),
+        Err(e) if is_sound(&bytes) => return Err(Refused::Stop(e)),
+        Err(e) => return Err(Refused::Damaged(e)),
+    };
+    // Loaded: what was read from the file isn't needed next to it any more (an upgrade needs the room).
+    drop(bytes);
+    if from.is_some() {
+        upgrading(size);
     }
+    // It is sound, so an upgrade that fails is no reason to go back to an older copy either.
+    let conn = db::upgrade(conn).map_err(Refused::Stop)?;
+    Ok((conn, size, from))
 }
 
 /// Open the library. A copy that is damaged, by its seal or inside, is passed
@@ -57,7 +66,14 @@ fn open_copy(bytes: Zeroizing<Vec<u8>>) -> std::result::Result<(Connection, usiz
 /// copy that passed is also kept as a backup, before anything (an upgrade!)
 /// is saved over it.
 pub fn open_library(v: &Vault) -> Result<OpenLibrary> {
-    let found = v.load_db_with(open_copy)?;
+    open_library_with(v, &|_| {})
+}
+
+/// Like [`open_library`]; `upgrading` is told (with the size in bytes) when
+/// the library is one of an older build and is upgraded now. With many faces
+/// in it that can take some seconds.
+pub fn open_library_with(v: &Vault, upgrading: &dyn Fn(usize)) -> Result<OpenLibrary> {
+    let found = v.load_db_with(|b| open_copy(b, upgrading))?;
     let (conn, bytes, upgraded_from) = found.value;
     let kept = v.back_up_checked(upgraded_from.is_some());
     let index = v.adopt_library(&conn, false)?;

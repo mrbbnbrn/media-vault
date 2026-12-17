@@ -138,7 +138,7 @@ export function PromptDialog(props: {
       >
         <div className="field">
           <label htmlFor="prompt-input">{props.label}</label>
-          <input id="prompt-input" className="input" type={props.type ?? 'text'} value={v} autoFocus
+          <input autoComplete="off" id="prompt-input" className="input" type={props.type ?? 'text'} value={v} autoFocus
             step={props.type === 'number' ? 'any' : undefined} onChange={(e) => setV(e.target.value)} />
           {props.hint && <span className="faint" style={{ fontSize: 12 }}>{props.hint}</span>}
         </div>
@@ -266,7 +266,7 @@ export function FolderPicker(props: {
   };
   return (
     <Modal title={props.title} onClose={props.onClose}>
-      <input type="search" className="input" placeholder={`Search ${count(props.folders.length)} folders…`} value={q} autoFocus
+      <input autoComplete="off" type="search" className="input" placeholder={`Search ${count(props.folders.length)} folders…`} value={q} autoFocus
         aria-label="Search folders"
         onChange={(e) => {
           setQ(e.target.value);
@@ -317,6 +317,8 @@ const rowKey = (it: MenuItem, i: number) => `${i}:${it.label}`;
 export interface MenuItem {
   label: string;
   hint?: string;
+  /** A longer explanation, when you point at it. */
+  title?: string;
   checked?: boolean;
   danger?: boolean;
   disabled?: boolean;
@@ -377,7 +379,7 @@ export function Dropdown(props: {
           {items.map((it, i) => [
             it.sepBefore && <div key={`${rowKey(it, i)}-sep`} className="menu-sep" role="separator" />,
             <button key={rowKey(it, i)} type="button" role={it.checked === undefined ? 'menuitem' : 'menuitemradio'}
-              aria-checked={it.checked} disabled={it.disabled}
+              aria-checked={it.checked} disabled={it.disabled} title={it.title}
               className={`menu-item${it.checked ? ' on' : ''}${it.danger ? ' danger' : ''}`}
               onClick={() => {
                 if (subOf && it === items[0]) {
@@ -488,7 +490,7 @@ export function ContextMenu(props: { x: number; y: number; title?: string; items
       {props.title && <div className="menu-title ellipsis">{props.title}</div>}
       {props.items.map((it, i) => [
         it.sepBefore && <div key={`${rowKey(it, i)}-sep`} className="menu-sep" role="separator" />,
-        <button key={rowKey(it, i)} type="button" role="menuitem" disabled={it.disabled} aria-haspopup={it.sub ? 'menu' : undefined} data-row={rowKey(it, i)}
+        <button key={rowKey(it, i)} type="button" role="menuitem" disabled={it.disabled} title={it.title} aria-haspopup={it.sub ? 'menu' : undefined} data-row={rowKey(it, i)}
           className={`menu-item${it.danger ? ' danger' : ''}${sub?.key === rowKey(it, i) ? ' on' : ''}`}
           onPointerEnter={(e) => {
             if (it.sub?.length) {

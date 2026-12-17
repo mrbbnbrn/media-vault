@@ -11,6 +11,29 @@ passwords and no media.
 Shortcuts
   Ctrl + Shift + L   Panic key: lock immediately and minimise
 
+How to update
+  The app never goes online and never looks for updates. Download the new
+  MediaVault-app-windows.zip yourself from the same place as this one. The
+  big extra parts (web engine, video tool, models) are separate downloads;
+  you keep the ones you have. Then one of these:
+
+  In the app: Settings > About > Install an update..., and pick the zip.
+    It shows which build is in it, saves and locks your vault, changes the
+    files and starts again. The same button takes the extra parts. If
+    something goes wrong on the way, everything stays as it was.
+
+  By hand: close Media Vault, then unzip the download over this folder, so
+    that the new MediaVault.exe replaces the old one ("Replace the files").
+
+  Your settings (the "data" folder) and your vaults are not touched either
+  way. "build.txt" says which build this is.
+
+  After an update in the app, the version before is kept here as
+  "MediaVault (previous).exe". Settings > About > Go back changes the two.
+  If a new version ever doesn't open, start that file instead. An older
+  version can't always open a vault that a newer one has opened; it stays
+  whole and opens again with the newer version.
+
 If the main app ever stops working
   vault-export.exe can decrypt any vault back into normal files:
     vault-export export "D:\Vaults\Photos" "D:\Restored"
@@ -41,11 +64,16 @@ What's in the full package
               recognises the people in your pictures, offline, on the graphics
               card when it can (personal use only, see LICENSES.txt there).
               Without it the People page just explains where to get it.
+  tools\runtime\
+              The part all AI models share (a separate download,
+              MediaVault-runtime-windows.zip, needed once): ONNX Runtime and
+              DirectML. Older model downloads brought their own copy in each
+              folder; those keep working.
   tools\depth\
               3D photos (a separate download, MediaVault-depth-windows.zip):
-              still pictures in slideshows move gently in depth (Timing >
-              3D photos). Depth Anything V2 Small, Apache-2.0, offline. Uses
-              its own ONNX Runtime, or the upscaler's or faces pack's.
+              still pictures move gently in depth (in the viewer: the
+              "3D" menu at the bottom, "Gentle 3D motion"). Depth Anything
+              V2 Small, Apache-2.0, offline.
               Without it pictures show as usual.
 
 Requirements

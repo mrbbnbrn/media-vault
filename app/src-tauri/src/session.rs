@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use vault_core::db;
-use vault_core::open::open_library;
+use vault_core::open::open_library_with;
 use vault_core::pack::IndexCheck;
 use vault_core::vault::{BackupKeep, BackupMade, HeaderKey, VaultHeader};
 use vault_core::{Access, Error, KdfParams, Vault, known};
@@ -267,28 +267,41 @@ fn backups_to_keep(free: Option<u64>) -> BackupKeep {
     }
 }
 
-/// When more than a quarter of the library is empty pages (a lot was
-/// deleted), it is made smaller: every save writes all of it.
-fn shrink(db: &rusqlite::Connection) -> Option<(u64, u64)> {
+fn library_size(db: &rusqlite::Connection) -> u64 {
     let n = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0).max(0) as u64;
-    let (pages, free, size) = (n("PRAGMA page_count"), n("PRAGMA freelist_count"), n("PRAGMA page_size"));
-    if free * 4 <= pages || free * size < 8 << 20 {
-        return None;
+    n("PRAGMA page_count") * n("PRAGMA page_size")
+}
+
+/// When more than a quarter of the library is empty pages (a lot was
+/// deleted), it is made smaller: every save writes all of it. (Its size before and now.)
+fn shrink(db: rusqlite::Connection) -> vault_core::Result<(rusqlite::Connection, Option<(u64, u64)>)> {
+    let n = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0).max(0) as u64;
+    let (free, before) = (n("PRAGMA freelist_count") * n("PRAGMA page_size"), library_size(&db));
+    if free * 4 <= before || free < 8 << 20 {
+        return Ok((db, None));
     }
-    db.execute_batch("VACUUM").ok()?;
-    Some((pages * size, n("PRAGMA page_count") * size))
+    let db = db::compacted(db)?;
+    let now = library_size(&db);
+    Ok((db, Some((before, now))))
+}
+
+/// The start screen says that the library of an older build is being made
+/// smaller (it can take some seconds, once).
+fn say_upgrading(bytes: usize) {
+    crate::closing::tell("library-upgrade", bytes);
 }
 
 fn open_session(vault: Vault, needs_new_password: bool) -> Result<Session, String> {
     let t0 = Instant::now();
     vault.set_backup_keep(backups_to_keep(crate::diskspace::free_bytes(vault.root())));
-    let lib = open_library(&vault).map_err(|e| {
+    let failed = |e: Error| {
         diaglog::note(&format!("unlock: the library can't be opened: {}", log_error(&e)));
         friendly(e)
-    })?;
+    };
+    let lib = open_library_with(&vault, &say_upgrading).map_err(failed)?;
     let mut line = format!("unlock: library {} read and checked in {} ms, {} files in the index", mb(lib.bytes as u64), t0.elapsed().as_millis(), vault.packs().index_len());
     if let Some(v) = lib.upgraded_from {
-        line.push_str(&format!("; upgraded from schema {v}"));
+        line.push_str(&format!("; upgraded from schema {v}, now {}", mb(library_size(&lib.conn))));
     }
     if let (Some(_), Some(why)) = (&lib.backup, &lib.why) {
         line.push_str(&format!("; the library file is damaged ({why}), a backup was used"));
@@ -309,13 +322,16 @@ fn open_session(vault: Vault, needs_new_password: bool) -> Result<Session, Strin
         }
         _ => None,
     };
-    let shrunk = shrink(&lib.conn);
+    let (conn, shrunk) = shrink(lib.conn).map_err(failed)?;
     if let Some((from, to)) = shrunk {
         diaglog::note(&format!("unlock: the library had many empty pages: {} -> {}", mb(from), mb(to)));
     }
-    Ok(Session {
+    // An upgraded library is saved at once, so it is only upgraded once. Not
+    // unasked, though, when the one before it couldn't be kept as a backup.
+    let save_it = lib.upgraded_from.is_some() && lib.backup.is_none() && lib.kept == BackupMade::Made;
+    let s = Session {
         vault: RwLock::new(vault),
-        db: Library::new(lib.conn),
+        db: Library::new(conn),
         needs_new_password: AtomicBool::new(needs_new_password),
         restored_from_backup: lib.backup,
         soft: Mutex::new(None),
@@ -339,7 +355,11 @@ fn open_session(vault: Vault, needs_new_password: bool) -> Result<Session, Strin
         changes: std::sync::atomic::AtomicU64::new(
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1) | 1,
         ),
-    })
+    };
+    if save_it {
+        s.mark_dirty();
+    }
+    Ok(s)
 }
 
 impl Session {
@@ -998,6 +1018,50 @@ mod tests {
         let dir = s.vault().root().join("meta-backups");
         let parts = std::fs::read_dir(&dir).map(|d| d.flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".part")).count()).unwrap_or(0);
         assert_eq!(parts, 0, "no half-made copy is left");
+    }
+
+    /// The library of a build from before schema v23, with a few faces, saved in the vault.
+    fn as_before_v23(s: &Session) {
+        {
+            let db = s.db();
+            db.execute_batch(
+                "INSERT INTO media(id, object_id, kind, original_name, ext, size, sha256, imported_at) VALUES (1, 'x', 'image', 'a', 'jpg', 1, 'h', 0);",
+            )
+            .unwrap();
+            for i in 0..20u32 {
+                let print: Vec<u8> = (0..512u32).flat_map(|k| (((k * 37 + i * 11) % 101) as f32 / 1000.0 - 0.05).to_le_bytes()).collect();
+                db.execute("INSERT INTO faces(media_id, x, y, w, h, score, descriptor, model) VALUES (1, 0, 0, 1, 1, 1, ?, 1)", [print]).unwrap();
+            }
+            db.pragma_update(None, "user_version", 22).unwrap();
+        }
+        s.save().unwrap();
+    }
+
+    #[test]
+    fn an_upgraded_library_is_saved_by_itself_once() {
+        let t = tempfile::tempdir().unwrap();
+        let (s, _) = create(t.path().to_str().unwrap(), "V", "long enough pw", KDF).unwrap();
+        let path = s.info().path;
+        as_before_v23(&s);
+        let print = |s: &Session| -> i64 { s.db().query_row("SELECT MAX(length(descriptor)) FROM faces", [], |r| r.get(0)).unwrap() };
+        assert_eq!(print(&s), 2048);
+        drop(s);
+        let s = unlock(&path, "long enough pw").unwrap();
+        assert_eq!(print(&s), 517);
+        assert!(s.has_user_changes(), "the watcher saves it within seconds");
+        s.save().unwrap();
+        drop(s);
+        let s = unlock(&path, "long enough pw").unwrap();
+        assert_eq!((print(&s), s.is_dirty()), (517, false), "upgraded once");
+        // No copy of the old library could be made: it isn't saved over unasked.
+        s.db().pragma_update(None, "user_version", 22).unwrap();
+        s.save().unwrap();
+        let backups = s.vault().root().join("meta-backups");
+        drop(s);
+        std::fs::remove_dir_all(&backups).unwrap();
+        std::fs::write(&backups, b"in the way").unwrap();
+        let s = unlock(&path, "long enough pw").unwrap();
+        assert!(!s.is_dirty() && s.backup_trouble().is_some());
     }
 
     #[test]

@@ -16,7 +16,9 @@
 //
 // Videos are decoded by the backend's ffmpeg (video3d.rs), GIFs here.
 // One video at a time; the others wait in the queue. It steps aside while you
-// use the window, waits with "Pause background work", and stops on lock.
+// use the window, waits with "Pause background work", and stops on lock. What
+// was asked for is kept in the vault until it is done or stopped (asked3d.ts),
+// so it goes on after the next unlock.
 
 import { useSyncExternalStore } from 'react';
 import { api, mediaUrl, onLocked, type DepthMap, type DerivedKind, type SubjectMask } from './api';
@@ -29,7 +31,8 @@ import { lastSubjectSpeed, maskStats, subjectChoice, subjectDepth, subjectSetupO
 import { bgDepthNear, edgesStrength } from './layers';
 import { inpaintChoice, inpaintPack } from './inpaint';
 import { savedChanged } from './derived';
-import { cleanChoices, findTrack, needsOutline, packIndex, parseIndex, trackChanged, trackTag, type TrackIndex, type Video3dChoices } from './track3d';
+import { allPrepared, cleanChoices, END_SLACK, findTrack, needsOutline, packIndex, parseIndex, trackChanged, trackTag, type TrackIndex, type Video3dChoices } from './track3d';
+import { askedVideo, forgetVideos, gotOn, videoOver } from './asked3d';
 import { alignTo, COLS, fillStillGood, ROWS, roundInfo, smoothInfo, tileSize, type FrameInfo } from './video3dmath';
 import { knownMs, noteMs } from './speeds3d';
 import { errText } from './text';
@@ -245,6 +248,7 @@ const queued = () => queue.map((q) => ({ id: q.it.id, name: q.it.name }));
  */
 export function prepare3d(items: Want3d[], c: Video3dChoices) {
   for (const it of items) {
+    askedVideo(it.id, c);
     const known = queue.find((q) => q.it.id === it.id);
     if (known) known.c = c;
     // The one being prepared now: again only when it's being stopped, or when it was asked for differently.
@@ -254,8 +258,13 @@ export function prepare3d(items: Want3d[], c: Video3dChoices) {
   if (!state.running) void run();
 }
 
-/** Stop everything (the one being prepared keeps what it made so far). */
+/** Stop everything (the one being prepared keeps what it made so far), and don't go on with it later. */
 export function stopPrepare3d() {
+  forgetVideos();
+  halt();
+}
+
+function halt() {
   stopAll = true;
   queue = [];
   set({ queue: [], stopping: state.running });
@@ -264,6 +273,7 @@ export function stopPrepare3d() {
 
 /** Stop one item (taken out of the queue, or stopped if it's being prepared). */
 export function stopPrepare3dOf(id: number) {
+  videoOver(id);
   queue = queue.filter((q) => q.it.id !== id);
   if (state.current?.id === id) stopOne = id;
   set({ queue: queued(), stopping: stopAll || stopOne != null });
@@ -271,8 +281,14 @@ export function stopPrepare3dOf(id: number) {
 
 void onLocked(() => {
   locked = true;
-  stopPrepare3d();
+  halt();
 }).catch(() => {});
+
+/** It needn't be gone on with later, unless it was asked for again meanwhile. */
+function over(id: number) {
+  gotOn();
+  if (!queue.some((q) => q.it.id === id)) videoOver(id);
+}
 
 async function run() {
   stopAll = false;
@@ -307,13 +323,17 @@ async function run() {
         // Replaces what it had: its 3D made with other choices goes now that the new one is whole
         // (stopped or failed before that, the old one keeps playing).
         if (whole) await forgetOthers(it.id, setup.tag).catch((e) => console.warn("The video's older 3D couldn't be deleted:", e));
-        if (whole) done++;
+        if (whole) {
+          done++;
+          over(it.id);
+        }
       } catch (e) {
         // (Stopped, or the vault locked under it: that isn't a failure.)
         if (!stopped()) {
           failed++;
           lastError = `${it.name}: ${errText(e)}`;
           set({ lastError });
+          over(it.id); // (tried again only when asked for)
           console.warn('Preparing 3D failed:', lastError);
         }
       }
@@ -326,7 +346,7 @@ async function run() {
     set({ running: false, stopping: false, current: null });
     endJob(JOB, {
       failed: failed > 0 && done === 0,
-      summary: stopped ? `3D preparing stopped (${done} done; it carries on where it stopped next time)` : failed ? `3D prepared for ${done}, failed for ${failed} (${lastError})` : `3D prepared for ${done} ${done === 1 ? 'video' : 'videos'}`,
+      summary: stopped ? `3D preparing stopped (${done} done; what was made is kept)` : failed ? `3D prepared for ${done}, failed for ${failed} (${lastError})` : `3D prepared for ${done} ${done === 1 ? 'video' : 'videos'}`,
     });
     // Asked for while the last job was stopping (Stop and lock empty the queue themselves).
     if (queue.length) void run();
@@ -408,6 +428,8 @@ export async function frameReader(io: FrameIo, w: number, h: number, start: numb
   let retries = 0;
   /** After opening again: frames up to the last one already handed out are skipped. */
   let after = -Infinity;
+  /** The last frame when the video seemed to end too early (looked once more after it). */
+  let endedAt = -Infinity;
   return {
     w,
     h,
@@ -445,6 +467,14 @@ export async function frameReader(io: FrameIo, w: number, h: number, start: numb
           lastT = t;
           const o = 8 + n * 8 + i * px;
           buf.push({ t, rgba: new Uint8ClampedArray(b.buffer.slice(b.byteOffset + o, b.byteOffset + o + px)) });
+        }
+        // An end well before the video's length: ffmpeg may have been cut off. Opened again after the last
+        // frame; it really is the end when nothing more comes.
+        if (ended && lastT > endedAt && lastT < duration - END_SLACK) {
+          void io.close(open.id).catch(() => {});
+          open = await io.open(lastT + 0.0005);
+          after = endedAt = lastT;
+          ended = false;
         }
       }
       return buf.shift() ?? null;
@@ -610,7 +640,7 @@ async function prepareOne(it: Want3d, s: Setup, c: Video3dChoices, progress: (f:
     index.choices = c;
     await api.derivedPut(it.id, 'track', name('i'), packIndex(index));
     trackChanged(it.id);
-    if (index.complete) {
+    if (allPrepared(index)) {
       progress(1, 0);
       return true;
     }
@@ -644,6 +674,7 @@ async function prepareOne(it: Want3d, s: Setup, c: Video3dChoices, progress: (f:
       await api.derivedPut(it.id, 'track', name('i'), packIndex(idx));
       trackChanged(it.id);
       savedChanged();
+      gotOn();
     };
     /** The video's frames (its real frame rate is known once a few have come). */
     const total = () => (src.duration > 0 ? (it.kind === 'gif' ? src.duration : src.duration * src.fps) : 0);
@@ -800,6 +831,7 @@ async function prepareOne(it: Want3d, s: Setup, c: Video3dChoices, progress: (f:
     if (ended && !stopped()) {
       if (!idx.segs.length) throw new Error('no frames came out of it');
       idx.complete = true;
+      if (!allPrepared(idx)) idx.short = true;
       await api.derivedPut(it.id, 'track', name('i'), packIndex(idx));
       trackChanged(it.id);
       progress(1, 0);
@@ -835,7 +867,7 @@ export async function existing3d(items: Want3d[], tag: string, max = 60): Promis
     const i = await findTrack(it.id, tag);
     if (!i) return;
     has++;
-    if (i.tag === tag && i.complete) same.add(it.id);
+    if (i.tag === tag && allPrepared(i)) same.add(it.id);
   }));
   return { looked: some.length, has, same };
 }

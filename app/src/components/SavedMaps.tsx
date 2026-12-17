@@ -11,6 +11,7 @@ import { onRebuild, prepareVault, rebuildState, stopRebuild, type PrepareRequest
 import { Delete3DData } from './Delete3DData';
 import { ConfirmDialog } from './Dialogs';
 import { PrepareAllDialog } from './PrepareAll';
+import { Toggle } from './Toggle';
 
 function mb(b: number): string {
   if (!b) return '0 MB';
@@ -66,15 +67,15 @@ export function SavedMapsSection(props: { viewer: ViewerSettings; setViewer: (pa
       <p className="muted" style={{ margin: '0 0 8px', lineHeight: 1.6 }}>
         Once a picture's depth or subject outline is worked out it's saved in the vault (encrypted), so it never has to
         be worked out again. Pictures only. Preparing works them out for the depth and outline models in use (the ones chosen in
-        the 3D settings) or, if you untick that below, for every installed one; it also makes the
+        the 3D settings) or, if you switch that off below, for every installed one; it also makes the
         layers and the border the effects switched on now draw (the subject on its own, the filled-in background, the painted edges),
         so those start at once. To prepare one folder or person, right-click it and
         choose 3D data ›. It all runs in the background (see the ring in the title bar).
       </p>
-      <label className="check" style={{ marginBottom: 8 }} title="Unticked: every installed depth and outline model gets its own data (takes longer and more space)">
-        <input type="checkbox" checked={inUse} onChange={(e) => setInUse(e.target.checked)} />
-        Only the models in use (the ones chosen in the 3D settings)
-      </label>
+      <div style={{ marginBottom: 10 }}>
+        <Toggle title="Only the models in use" desc="Prepares with the depth and outline models chosen in the 3D settings. Off: every installed model gets its own data, which takes longer and more space."
+          on={inUse} set={setInUse} />
+      </div>
       <div className="row" style={{ gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
         <span>{stats ? `${pictures.toLocaleString()} ${pictures === 1 ? 'picture' : 'pictures'}, ${mb(bytes)}` : '…'}</span>
         <button type="button" className="btn btn-sm" disabled={job.running || !stats || bytes === 0} onClick={() => setAsk('clear')}>Clear them</button>
@@ -96,11 +97,10 @@ export function SavedMapsSection(props: { viewer: ViewerSettings; setViewer: (pa
         </div>
       )}
       {note && !job.running && <div className="faint" style={{ marginTop: 6 }}>{note}</div>}
-      <label className="check" style={{ marginTop: 10 }}>
-        <input type="checkbox" checked={props.viewer.depthIdlePrepare !== false} onChange={(e) => props.setViewer({ depthIdlePrepare: e.target.checked })} />
-        Prepare while idle: with a 3D or subject effect on, work out the pictures in the open folder after 20 seconds without using the mouse or keyboard
-        (the next ones with their layers and border too). It waits while something plays and while background work is paused
-      </label>
+      <div style={{ marginTop: 12 }}>
+        <Toggle title="Prepare while idle" desc="With a 3D or subject effect on: after 20 seconds without mouse or keyboard, the pictures in the open folder are worked out ahead (the next ones with their layers and border too). It waits while something plays and while background work is paused."
+          on={props.viewer.depthIdlePrepare !== false} set={(v) => props.setViewer({ depthIdlePrepare: v })} />
+      </div>
       {all && (
         <PrepareAllDialog request={all} onClose={() => setAll(null)} onStarted={(r) => { if (r === 'already') setNote('Already working on that.'); }} />
       )}

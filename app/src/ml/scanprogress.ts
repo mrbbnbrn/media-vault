@@ -47,7 +47,8 @@ export function scanRow(s: FaceScan, nameOf: (folder: number) => string | undefi
         : s.hold === 'pausedAll' ? `waits: background work is paused · ${n(s.waiting)} left`
           : s.hold === 'away' ? `starts when you're away · ${n(s.waiting)} waiting`
             : null;
-  const slow = s.hold === 'video' ? 'slower while a video plays'
+  const slow = s.hold === 'card' ? 'slower while 3D or an upscale uses the graphics card'
+    : s.hold === 'video' ? 'slower while a video plays'
     : s.hold === 'showing' ? 'slower while this is showing'
       : s.hold === 'hands' ? 'rests while you use the app' : null;
   const device = s.device === 'gpu' ? 'graphics card' : s.device === 'cpu' ? 'processor' : '';

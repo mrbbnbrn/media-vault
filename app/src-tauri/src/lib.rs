@@ -64,6 +64,8 @@ mod integrity;
 mod library;
 mod narrow; // the library's Filter button
 mod leftout; // folders left out of the river, picks and memories
+mod mappack;
+mod mp4box; // exact changes to MP4 files: a rotation in place, the index of one written to a pipe
 mod foldertrash; // deleting folders but keeping their favourites and free copies
 mod meta;
 mod protocol;
@@ -82,8 +84,10 @@ mod throttle;
 mod diskspace; // free space on the vault's drive (one clear message when it is full)
 mod util; // small helpers shared by many modules
 mod userbusy; // background work waits while you use the window
+mod update; // Settings → About: installing a downloaded zip
 mod diaglog; // diagnostics.log: steps and sizes only, written straight to disk
 mod crashguard; // the window's processes ending (a black window): load the page again
+mod cardturn; // whose turn it is on the graphics card: 3D, the upscaler, and a fair share for the face scan
 mod gpuroom; // the 3D models share the graphics card: one at a time, make room, back to the card
 // Thumbnail pages: a folder's thumbnails in a few encrypted objects (derived, a cache).
 mod thumbpages;
@@ -201,7 +205,7 @@ fn install_session(inner: &Shared, s: Session) -> SessionInfo {
 
 /// Work that runs while a vault is open: empty old trash, find dates taken.
 fn start_background(inner: Shared, s: Arc<Session>) {
-    let s2 = s.clone();
+    let (s2, inner2) = (s.clone(), inner.clone());
     std::thread::spawn(move || {
         // Does the library fit the pack files? (An older one, or a crash:
         // what it doesn't know is kept and told.) Before anything is deleted.
@@ -210,9 +214,15 @@ fn start_background(inner: Shared, s: Arc<Session>) {
             return;
         }
         match cmd_library::purge_old_trash(&s2) {
-            Ok(true) => cmd_library::reclaim_soon(inner.clone(), s2.clone()),
+            Ok(true) => cmd_library::reclaim_soon(inner2.clone(), s2.clone()),
             Ok(false) => {}
             Err(x) => diaglog::note(&format!("the 30-day trash clean-up stopped: {x}")),
+        }
+        // Thumbnails and preview clips that failed in older builds: one more try, once per library.
+        match cmd_media::retry_failed_once(&s2) {
+            Ok(Some(n)) if n > 0 => diaglog::note(&format!("{n} items whose thumbnail or preview clip had failed are tried again")),
+            Err(x) => diaglog::note(&format!("failed thumbnails couldn't be queued again: {x}")),
+            _ => {}
         }
         // Files kept for undoing rotations last time (the undo list is new now).
         let _ = rotate::clean_retired(&s2);
@@ -227,13 +237,13 @@ fn start_background(inner: Shared, s: Arc<Session>) {
         // Space left in the packs by anything (deleted items, replaced thumbnails,
         // previews and 3D data, an interrupted reclaim): reclaimed after each
         // unlock when worth it (cheap when not; logged in diagnostics.log).
-        storage::reclaim_soon(inner.clone(), s2.clone(), storage::AFTER_UNLOCK);
+        storage::reclaim_soon(inner2.clone(), s2.clone(), storage::AFTER_UNLOCK);
         // The kept folder counts are checked once per unlock (put right if ever wrong).
         if let Ok(false) = vault_core::db::check_folder_stats(&s2.db()) {
             s2.mark_dirty();
         }
         // Viewable copies the last lock cut short.
-        viewable::resume(&inner, &s2);
+        viewable::resume(&inner2, &s2);
     });
     // The grid comes first: the heavy part (the face look-alike graphs) is
     // read just after, in the background, a batch at a time so the library
@@ -247,6 +257,7 @@ fn start_background(inner: Shared, s: Arc<Session>) {
     });
     sketch::backfill(s.clone());
     thumbpages::start(s.clone());
+    mappack::start(inner, s.clone());
     meta::backfill(s);
 }
 
@@ -466,13 +477,25 @@ pub(crate) fn save_open(app: &AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // An update being swapped in, or one that was interrupted: before anything else.
+    if update::at_start() {
+        return;
+    }
     let config_dir = config::config_dir();
     let cfg = config::load(&config_dir);
     diaglog::init(&config_dir);
+    diaglog::watch_panics();
+    update::started(&config_dir);
     headercopy::init(&config_dir);
     gpuroom::load_store(&config_dir);
     poorfaces::set_rule(&cfg.poor_faces);
     let engine = engine::prepare(&config_dir, cfg.builtin_engine);
+    diaglog::note(&format!("web engine: {} · built-in {}", engine.mode, engine.version.as_deref().unwrap_or("none")));
+    // Before the window (and with it the web engine) starts: what the engine had kept of typed text and crashes.
+    let profiles = engine::profiles(&config_dir);
+    engine::forget_typed_text(&config_dir, &profiles);
+    engine::delete_crash_dumps(&profiles);
+    std::thread::spawn(|| diaglog::note(&format!("graphics card: {}", engine::graphics_cards())));
     let inner: Shared = Arc::new(Inner {
         config_dir,
         config: Mutex::new(cfg),
@@ -532,6 +555,7 @@ pub fn run() {
             transfer::set_app(app.handle().clone());
             viewable::set_app(app.handle().clone());
             closing::set_app(app.handle().clone());
+            engine::open_window(app.handle())?;
             // The window starts hidden: put it back where it was, then show it.
             windowstate::restore(app.handle(), &inner.config_dir);
             // The panic key is a convenience; if another program owns the
@@ -558,6 +582,7 @@ pub fn run() {
             start_watcher(app.handle().clone(), inner.clone());
             for (_, w) in app.webview_windows() {
                 crashguard::watch(app.handle(), &w);
+                engine::keep_nothing(&w);
             }
             let block = inner.config.lock().unwrap_or_else(|e| e.into_inner()).block_capture;
             nocapture::apply_all(app.handle(), block);
@@ -616,6 +641,8 @@ pub fn run() {
             closing::unsaved_seen,
             closing::close_question_shown,
             closing::close_answer,
+            closing::close_work,
+            closing::close_work_answer,
             cmd_vault::report_activity,
             userbusy::set_user_busy,
             gpuroom::models_log,
@@ -685,12 +712,14 @@ pub fn run() {
             cmd_media::newest_item_id,
             cmd_media::save_thumb,
             cmd_media::thumb_failed,
+            cmd_media::make_thumb_with_tool,
+            cmd_media::thumbs_again,
             cmd_media::previews_needed,
             cmd_media::save_preview,
             cmd_media::preview_failed,
             cmd_media::save_tiny,
             cmd_media::tiny_failed,
-            cmd_media::make_tiny_with_tool,
+            cmd_media::make_previews_with_tool,
             cmd_vault::cache_info,
             cmd_misc::ui_get,
             transfer::playable::playable_copy,
@@ -723,6 +752,10 @@ pub fn run() {
             cmd_misc::engine_info,
             cmd_misc::engine_started,
             cmd_misc::engine_retry,
+            update::update_status,
+            update::update_news,
+            update::update_look,
+            update::update_install,
             cmd_faces::set_person_folder,
             cmd_faces::faces_queue,
             cmd_faces::faces_unreadable,

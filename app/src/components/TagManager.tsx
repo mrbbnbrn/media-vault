@@ -80,7 +80,7 @@ export function TagManager(props: {
       <div className="row" style={{ gap: 8 }}>
         <div className="search" style={{ flex: 1 }}>
           <SearchIcon />
-          <input type="search" value={filter} placeholder="Find a tag…" aria-label="Find a tag" onChange={(e) => setFilter(e.target.value)} autoFocus />
+          <input autoComplete="off" type="search" value={filter} placeholder="Find a tag…" aria-label="Find a tag" onChange={(e) => setFilter(e.target.value)} autoFocus />
         </div>
         <span className="faint" style={{ fontSize: 13 }}>{tags ? plural(tags.length, 'tag') : 'Loading…'}</span>
       </div>
@@ -99,7 +99,7 @@ export function TagManager(props: {
               )}
             </span>
             {editing === t.name ? (
-              <input className="input tagman-input" value={draft} autoFocus aria-label="New name"
+              <input autoComplete="off" className="input tagman-input" value={draft} autoFocus aria-label="New name"
                 onChange={(e) => setDraft(e.target.value)} onBlur={() => rename(t, draft)}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') rename(t, draft);

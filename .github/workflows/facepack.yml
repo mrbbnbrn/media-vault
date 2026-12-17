@@ -9,8 +9,8 @@ name: faces pack
 # The zip unzips next to the app and adds MediaVault\tools\faces\:
 #   det_10g.onnx, w600k_r50.onnx   InsightFace buffalo_l (SCRFD-10G face finder, ArcFace R50),
 #                                  from the official InsightFace release, checked
-#   onnxruntime.dll, DirectML.dll  official NuGet packages, checked against nuget.org
-#                                  (the same versions as the upscaler pack, so either can serve both)
+#   onnxruntime.dll, DirectML.dll  only with "runtime" ticked: normally they come once for all
+#                                  packs in MediaVault-runtime-windows.zip (runtimepack.yml)
 #   LICENSES.txt, README.txt, SHA256SUMS.txt, VERSION.txt
 on:
   workflow_dispatch:
@@ -18,6 +18,10 @@ on:
       tag:
         description: Release tag (default faces-<today>)
         required: false
+      runtime:
+        description: Put ONNX Runtime + DirectML in the zip too (normally off, they come once for all models in MediaVault-runtime-windows.zip, see runtimepack.yml)
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -51,6 +55,7 @@ jobs:
           ls -la pack
 
       - name: ONNX Runtime with DirectML (official NuGet packages, checked against nuget.org)
+        if: inputs.runtime
         run: |
           set -euo pipefail
           mkdir -p nuget && cd nuget
@@ -78,7 +83,7 @@ jobs:
           set -euo pipefail
           O=nuget/microsoft.ml.onnxruntime.directml
           D=nuget/microsoft.ai.directml
-          lic() { find "$1" -maxdepth 1 -iname "$2" | head -1; }
+          lic() { [ ! -d "$1" ] || find "$1" -maxdepth 1 -iname "$2" | head -1; }
           {
             echo "MEDIA VAULT — FACE RECOGNITION PACK: LICENCES"
             echo "============================================="
@@ -89,10 +94,12 @@ jobs:
             echo "    (SHA-256 $BUFFALO_SHA256)."
             echo "    The InsightFace code is MIT licensed, but its pretrained models, including these, are available"
             echo "    for NON-COMMERCIAL RESEARCH PURPOSES ONLY. Use this pack for PERSONAL, NON-COMMERCIAL purposes only."
-            echo "onnxruntime.dll          ONNX Runtime $ORT_DML_VERSION with DirectML (Microsoft, MIT licence),"
-            echo "    from the NuGet package Microsoft.ML.OnnxRuntime.DirectML $ORT_DML_VERSION."
-            echo "DirectML.dll             DirectML $DIRECTML_VERSION (Microsoft), from the NuGet package"
-            echo "    Microsoft.AI.DirectML $DIRECTML_VERSION; redistributed under its licence below."
+            if [ -f pack/onnxruntime.dll ]; then
+              echo "onnxruntime.dll          ONNX Runtime $ORT_DML_VERSION with DirectML (Microsoft, MIT licence),"
+              echo "    from the NuGet package Microsoft.ML.OnnxRuntime.DirectML $ORT_DML_VERSION."
+              echo "DirectML.dll             DirectML $DIRECTML_VERSION (Microsoft), from the NuGet package"
+              echo "    Microsoft.AI.DirectML $DIRECTML_VERSION; redistributed under its licence below."
+            fi
             echo
             for f in w/insightface-LICENSE.txt "$(lic $O 'LICENSE*')" "$(lic $O 'ThirdPartyNotices*')" "$(lic $D 'LICENSE*')" "$(lic $D 'ThirdPartyNotices*')"; do
               [ -n "$f" ] && [ -f "$f" ] || continue
@@ -112,12 +119,14 @@ jobs:
             "" \
             "Everything runs offline, on the graphics card (DirectML) when it can, otherwise on the processor." \
             "Nothing decrypted is ever written to disk." > pack/README.txt
+          [ -f pack/onnxruntime.dll ] || printf '%s\r\n' "" \
+            "It also needs MediaVault-runtime-windows.zip, the part all models share (once; unzip it the same way)." >> pack/README.txt
           tag="${{ github.event.inputs.tag }}"
           [ -n "$tag" ] || tag="faces-$(date -u +%Y-%m-%d)"
           echo "TAG=$tag" >> "$GITHUB_ENV"
           printf '%s\n' "$tag" "onnxruntime-directml $ORT_DML_VERSION" "directml $DIRECTML_VERSION" \
             "insightface buffalo_l (det_10g, w600k_r50)" > pack/VERSION.txt
-          (cd pack && sha256sum *.onnx *.dll > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          (cd pack && sha256sum $(ls *.onnx *.dll 2>/dev/null) > SHA256SUMS.txt && cat SHA256SUMS.txt)
 
       - name: Zip and publish
         env:
@@ -129,6 +138,7 @@ jobs:
           (cd z && zip -qr -6 ../MediaVault-faces-windows.zip MediaVault)
           ls -la MediaVault-faces-windows.zip
           notes="Better face recognition (InsightFace buffalo_l, ONNX Runtime $ORT_DML_VERSION with DirectML). Unzip into the same place as the app; it adds MediaVault\\tools\\faces. For personal, non-commercial use only (see LICENSES.txt)."
+          [ -f pack/onnxruntime.dll ] || notes="$notes Also needed, once for all models: MediaVault-runtime-windows.zip (the newest runtime-... release)."
           if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" MediaVault-faces-windows.zip --clobber -R "$GITHUB_REPOSITORY"
           else

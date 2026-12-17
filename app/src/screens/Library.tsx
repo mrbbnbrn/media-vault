@@ -348,7 +348,9 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
   const sideSort = fprefs.side;
   const cardSort: FolderSort = vp.folderSort ?? sideSort;
   const setCardSort = (o: FolderSort) => { setViewPrefs(vKey, { folderSort: o }); setPrefsTick((t) => t + 1); };
-  const [dialog, setDialog] = useState<Dialog | null>(null);
+  const [dialogNow, setDialog] = useState<Dialog | null>(null);
+  // Under another screen no window shows (one that an action opens meanwhile waits until the library is back).
+  const dialog = covered ? null : dialogNow;
   // Problems go to the one message stack (messages.ts), above any dialog.
   const [error, setErrorRaw] = useState<string | null>(null);
   const setError = setErrorRaw;
@@ -605,6 +607,8 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
    */
   /** Each load gets a number: an answer that arrives after a newer load started is dropped. */
   const loadGen = useRef(0);
+  const itemLoads = useRef(0);
+  const patchedMidway = useRef(false);
   /** The folder list as last loaded, and which request it came from (an older answer never replaces a newer one). */
   const foldersNow = useRef<FolderCard[]>([]);
   const foldersAsked = useRef(0);
@@ -634,7 +638,7 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
     const keep = bg || !!opts?.quiet;
     const asked = ++foldersAsked.current;
     // (Recently viewed: background work doesn't change it, and what you open now moves up the next time, not under the mouse.)
-    if (keep && (opts?.around || view.kind === 'similar' || view.kind === 'lookalikes' || (bg && view.kind === 'viewed'))) {
+    if (keep && ((opts?.around && !patchedMidway.current) || view.kind === 'similar' || view.kind === 'lookalikes' || (bg && view.kind === 'viewed'))) {
       // Only the folders and tags then. (Not a load of the items: it doesn't push one aside that is still going on.)
       const page = await api.libraryPage(null, false).catch(() => null);
       if (!page) return;
@@ -647,6 +651,8 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
       return;
     }
     const gen = ++loadGen.current;
+    itemLoads.current++;
+    patchedMidway.current = false;
     // Dropped when a newer load started, and when another folder is open by now: an action that finishes
     // after you clicked on (the library can be busy for seconds) must never fill the new folder with the old one's pictures.
     const stale = () => gen !== loadGen.current || viewKRef.current !== key;
@@ -721,6 +727,7 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
     } catch (e) {
       setError(errText(e));
     } finally {
+      itemLoads.current--;
       if (!stale()) {
         loadedFor.current = key;
         loadedPage.current = viewKey(bare(view));
@@ -847,7 +854,7 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
   useEffect(() => {
     if (frozen || !itemsStale.current || wasCovered.current) return;
     itemsStale.current = false;
-    reload();
+    void reload({ quiet: true });
   }, [frozen]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Under another screen: windows and menus are closed (they would hold the keyboard there). Showing again:
@@ -856,8 +863,8 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
   useEffect(() => {
     if (covered) {
       wasCovered.current = true;
-      if (dialog?.t === 'dragOut') dialog.resolve(false);
-      if (dialog?.t === 'deleteOriginal') dialog.done?.(false);
+      if (dialogNow?.t === 'dragOut') dialogNow.resolve(false);
+      if (dialogNow?.t === 'deleteOriginal') dialogNow.done?.(false);
       setDialog(null);
       setCtx(null);
       setQuick(null);
@@ -910,7 +917,7 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
         return;
       } else if (e.key === 'Delete' && keyActions.current.anySelected()) {
         e.preventDefault();
-        keyActions.current.del();
+        if (!e.repeat) keyActions.current.del();
       } else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && ['x', 'c', 'v'].includes(e.key.toLowerCase())) {
         e.preventDefault();
         const k = e.key.toLowerCase();
@@ -1025,6 +1032,7 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
    */
   const patchItems = (ids: number[], patch: (i: Item) => Item | null) => {
     const set = new Set(ids);
+    if (itemLoads.current) patchedMidway.current = true;
     setItemsRaw((prev) => {
       let changed = false;
       const out: Item[] = [];
@@ -2280,6 +2288,7 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
     maybeDragOut(e.nativeEvent, ids, fs, askDragOut).then((r) => {
       if (r === 'confirmed') setNote({ text: 'Now drag them out of the window again to copy them.', at: 0 });
       else if (r === 'copied') setNote({ text: 'Copied out of the vault.', at: 0 });
+      else if (r === 'copying') setNote({ text: 'Windows is copying them out of the vault. Leave it unlocked until that is done.', at: 0 });
       else if (r === 'error') setError(lastDragOutError());
     }).catch(() => {});
   };
@@ -2638,6 +2647,12 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
           if (!r.shown) return;
           kickThumbnails();
           return reload({ quiet: true });
+        })) },
+      itemsOnly && !keptOnly && { id: 'thumbAgain', label: nI > 1 ? 'Make the thumbnails again' : 'Make the thumbnail again', hint: one?.thumb === 'failed' ? 'it failed before' : undefined,
+        title: "For a thumbnail that is missing or came out wrong; preview clips that failed are tried again too", run: () => failed(api.thumbsAgain(ids).then((n) => {
+          if (!n) return say('There is no thumbnail to make for this.', 'note');
+          kickThumbnails();
+          reloadCalmly();
         })) },
       !keptOnly && { id: 'convert', label: `Convert to…${inside}`, barLabel: 'Convert…', bar: true, run: itemsOnly && shownSel.length === nI ? () => setDialog({ t: 'convert', items: shownSel }) : onAll((list) => setDialog({ t: 'convert', items: list })) },
       // "Models in use": only the depth and outline models chosen in the 3D settings.

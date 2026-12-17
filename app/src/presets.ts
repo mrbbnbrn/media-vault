@@ -55,7 +55,7 @@ export interface PlaybackSettings {
   kenBurns: boolean;
   /**
    * Old: 3D photos used to be a slideshow setting. It is now a viewer setting
-   * (View ▾ → 3D photos, ViewerSettings.depthAuto); this is still read so old
+   * (3D ▾, ViewerSettings.depthAuto); this is still read so old
    * presets load, and carried over once (depthToCarryOver).
    */
   depth3d: boolean;

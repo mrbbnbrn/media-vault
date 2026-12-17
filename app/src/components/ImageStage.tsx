@@ -312,6 +312,9 @@ export function ImageStage(props: Props) {
       const info = (p: Picture) => props.onInfo?.({ width: p.natural.w, height: p.natural.h, frames: 0, loopMs: 0 });
       if (have && !('gif' in have)) {
         use(have);
+        // (After this round of effects: the player forgets the last picture's size in one of them.)
+        await null;
+        if (cancelled) return;
         info(have);
       }
       const got = await loadPicture(props.src, props.kind, props.kind === 'image' ? props.size : null, shownBox());

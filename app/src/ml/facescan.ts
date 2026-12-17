@@ -13,18 +13,17 @@ import { backgroundPaused, giveWay, onBackgroundPause, setBackgroundPaused } fro
 import { onFoldersChanged } from '../folderbus';
 import { saveAppConfig } from '../prefs';
 import { say } from '../messages';
+import { packText } from '../packs';
 import { askedFor, askedText, doneText, scanRow, stoppedText } from './scanprogress';
 
 /** Where to get the faces pack (shown when it isn't installed). */
 export const NO_FACE_PACK =
-  'Face recognition needs the faces download: on the Releases page, open the newest “faces-…” release, get MediaVault-faces-windows.zip and unzip it next to the app (it adds MediaVault\\tools\\faces).';
+  'Face recognition needs the faces download: on the Releases page, open the newest “faces-…” release, get MediaVault-faces-windows.zip and pick it in Settings → About → Install an update (or unzip it next to the app).';
 
 /** Why faces can't be looked for, in one or two sentences (null = they can): get the download, or what went wrong. */
 export function engineProblem(native: { available: boolean; problem: string | null } | null | undefined): string | null {
   if (!native || native.available) return null;
-  const p = native.problem;
-  if (!p || /isn't installed/.test(p)) return NO_FACE_PACK;
-  return /incomplete/.test(p) ? `${p} ${NO_FACE_PACK}` : p;
+  return packText(native.problem, NO_FACE_PACK);
 }
 
 /** Pictures are sent to the native model at most this big (it finds faces at 640, and lines them up from these pixels). */
@@ -158,6 +157,31 @@ export function scanItem(id: number, kind: Kind): Promise<FaceIn[]> {
 
 let stopFn: (() => void) | null = null;
 let wake: (() => void) | null = null;
+/** Sleeps that can be ended. A wake that comes while the loop isn't asleep (it is just asking what to do) ends its next sleep at once. */
+function naps() {
+  let woken = false;
+  let end: (() => void) | null = null;
+  return {
+    wake: () => {
+      if (end) end();
+      else woken = true;
+    },
+    sleep: (ms: number) =>
+      new Promise<void>((r) => {
+        const t = setTimeout(() => end?.(), woken ? 0 : ms);
+        woken = false;
+        end = () => {
+          clearTimeout(t);
+          end = null;
+          r();
+        };
+      }),
+  };
+}
+/** With nothing for this loop to do: how soon it looks again while the app's own pass goes on (that may
+ *  leave a picture it can't read to this loop at any moment), and when nothing waits at all. */
+const LOOK_AGAIN = 5000;
+const LOOK_AGAIN_IDLE = 60_000;
 let paused = false;
 /** New pictures only while nobody is at the computer (Settings → Background). */
 let awayOnly = false;
@@ -377,14 +401,8 @@ void onLocked(() => {
 export function startFaceScanner(): () => void {
   if (stopFn) return stopFn;
   let stopped = false;
-  const sleep = (ms: number) =>
-    new Promise<void>((r) => {
-      const t = setTimeout(r, ms);
-      wake = () => {
-        clearTimeout(t);
-        r();
-      };
-    });
+  const { sleep, wake: wakeThis } = naps();
+  wake = wakeThis;
   let upgraded = false;
   let worked = false;
   (async () => {
@@ -427,7 +445,7 @@ export function startFaceScanner(): () => void {
           tell(true);
           api.analyseKick().catch(() => {});
         }
-        await sleep(60_000);
+        await sleep((scan?.waiting ?? 0) > 0 ? LOOK_AGAIN : LOOK_AGAIN_IDLE);
         continue;
       }
       for (const t of tasks) {
@@ -451,7 +469,7 @@ export function startFaceScanner(): () => void {
   })();
   const stop = () => {
     stopped = true;
-    wake?.();
+    wakeThis();
     if (stopFn === stop) stopFn = null;
   };
   stopFn = stop;

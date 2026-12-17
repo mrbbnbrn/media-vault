@@ -42,7 +42,7 @@ export interface ViewerSettings {
   depthAmount?: number;
   /** 3D photos with the mouse: how strongly it reacts (1 = the picture's edge leans all the way). */
   depthReact?: number;
-  /** 3D photos (View ▾): still pictures move gently in depth, in slideshows and while just open. */
+  /** 3D photos (3D ▾ → Gentle 3D motion): still pictures move gently in depth, in slideshows and while just open. */
   depthAuto?: boolean;
   /** …how far they move (1 = as designed; 0.3–4), how fast (1 = as designed; 0.25–4) and along which shape. */
   depthMotion?: number;
@@ -405,6 +405,32 @@ export interface EngineInfo {
   mode: 'builtin' | 'system' | 'fallback';
   available: boolean;
   version: string | null;
+  /** The app's own build number ("dev" when it isn't a release). */
+  build?: string;
+}
+
+/** A downloaded zip that was looked into (update.rs). */
+export interface UpdateInfo {
+  file: string;
+  /** "Media Vault", "Face recognition"…: what it brings. */
+  what: string[];
+  /** It holds a version of the app (else only parts beside it). */
+  app: boolean;
+  /** Its build number and this version's; null = not known. */
+  build: number | null;
+  current: number | null;
+  step: 'newer' | 'same' | 'older' | 'unknown' | 'parts';
+  /** It may not open vaults this version has opened. */
+  oldLibrary: boolean;
+  bytes: number;
+}
+
+export interface UpdateStatus {
+  build: number | null;
+  /** "MediaVault (previous).exe", when it is there. */
+  previous: { build: number | null; oldLibrary: boolean } | null;
+  /** That file is the one running now (the newer one didn't open?). */
+  runsPrevious: boolean;
 }
 
 export interface ScanRequest {
@@ -613,7 +639,7 @@ export interface SortOffers {
 }
 
 /** Why the face scan waits or goes slowly now (facescan.rs). */
-export type FaceScanHold = 'paused' | 'pausedAll' | 'away' | 'video' | 'showing' | 'hands';
+export type FaceScanHold = 'paused' | 'pausedAll' | 'away' | 'card' | 'video' | 'showing' | 'hands';
 
 /** The whole face scan: the app's own pass and the window's part together (facescan.rs `State`). */
 export interface FaceScan {

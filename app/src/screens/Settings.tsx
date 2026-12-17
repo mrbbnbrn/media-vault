@@ -1,36 +1,70 @@
 import { useEffect, useRef, useState } from 'react';
 import { EncryptionSection } from '../components/EncryptionSection';
 import { PhoneTransferSection } from '../components/PhoneTransfer';
-import { api, DEFAULT_LOOK, DEFAULT_VIEWER, onEvent, type AppConfig, type LookSettings, type ViewerSettings, type StorageDone, type StorageInfo, type StorageProgress } from '../api';
+import { api, DEFAULT_LOOK, DEFAULT_VIEWER, onEvent, type AppConfig, type LookSettings, type ViewerSettings, type StorageDone, type StorageInfo } from '../api';
 import type { Nav } from '../App';
 import { Busy, ErrorBox, PasswordPair, TopBar, passwordsOk } from '../components/Chrome';
 import { BackIcon, ExportIcon, ShieldIcon, WarnIcon } from '../components/Icons';
 import { autoLocks, NO_PASSWORD_WARNING } from '../vaultpick';
 import { DamageReportView, ExportDialog, LastCheckLine } from '../components/Safety';
-import { StraysRow } from '../components/SaveGuard';
+import { FreeSpaceSection, startStorage } from '../components/FreeSpace';
 import { UpscalerSection } from '../components/Upscale';
 import { DepthSection } from '../components/Depth3D';
 import { FaceSection } from '../components/FaceEngine';
 import { PoorFaceSettingsView } from '../components/PoorFaceSettings';
 import { startCheck, useTasks } from '../tasks';
-import { inTauri, type DataInfo, type CacheInfo, type EngineInfo, type LibraryBackup, type StorageTask } from '../api';
+import { inTauri, type DataInfo, type EngineInfo, type LibraryBackup } from '../api';
 import { ConfirmDialog } from '../components/Dialogs';
-import { say } from '../messages';
+import { errText } from '../text';
 import { ACCENTS, applyAccent, formatBytes } from '../theme';
 import { STYLES } from '../look';
 import { GrowthSpark } from '../components/VaultGrowth';
 import { LeftOutFolders } from '../components/LeftOutFolders';
-import { setNotifyWhenDone } from '../jobs';
+import { UpdateSection } from '../components/UpdateSection';
+import { setNotifyWhenDone, useJobs } from '../jobs';
 import { setFaceBoxes, useFaceBoxes, useAppConfig, saveAppConfig } from '../prefs';
 import { useLayer } from '../keylayers';
 import type { SettingsPage } from '../settingslink';
 import { cleanSideWidth, SIDE_DEFAULT } from '../sidebarwidth';
 import { setFaceScanWhen, useFaceScanWhen, type ScanWhen } from '../ml/facescan';
+import { Toggle } from '../components/Toggle';
+import { SettingsSearchBox, useSettingsSearch } from '../components/SettingsSearch';
+import { lastPage, rememberPage, showSetting, type SettingEntry } from '../settingssearch';
+import { DepthSettingsDialog } from '../components/DepthSettings';
 
 type Section = SettingsPage;
 
+/** The pages, in order. */
+export const SETTINGS_PAGES: [Section, string][] = [
+  ['appearance', 'Appearance'],
+  ['viewer', 'Viewer'],
+  ['security', 'Security'],
+  ['storage', 'Storage'],
+  ['space', 'Free up space'],
+  ['phone', 'Phone transfer'],
+  ['background', 'Background work'],
+  ['ai', 'AI & 3D'],
+  ['about', 'About'],
+];
+
 export function Settings({ nav, page, at }: { nav: Nav; page?: SettingsPage; at?: string }) {
-  const [section, setSection] = useState<Section>(page ?? 'appearance');
+  const [section, setSection] = useState<Section>(() => page ?? lastPage(SETTINGS_PAGES.map(([id]) => id)) ?? 'appearance');
+  const goTo = (id: Section) => {
+    setSection(id);
+    rememberPage(id);
+  };
+  // Searching: what is found shows instead of the page; picking one goes there and marks it.
+  const [q, setQ] = useState('');
+  const [window3d, setWindow3d] = useState(false);
+  const marking = useRef(() => {});
+  useEffect(() => () => marking.current(), []);
+  const search = useSettingsSearch(q, setQ, (p) => SETTINGS_PAGES.find(([id]) => id === p)?.[1] ?? '', (e: SettingEntry) => {
+    setQ('');
+    goTo(e.page);
+    if (e.in3d) setWindow3d(true);
+    marking.current();
+    marking.current = showSetting(e);
+  });
   // Opened on a page from somewhere else ("More 3D settings…" in the viewer): that page, scrolled to the part asked for.
   useEffect(() => {
     if (page) setSection(page);
@@ -82,16 +116,6 @@ export function Settings({ nav, page, at }: { nav: Nav; page?: SettingsPage; at?
   const viewer = { ...DEFAULT_VIEWER, ...(cfg.viewer ?? {}) };
   const setViewer = (patch: Partial<ViewerSettings>) => update({ ...cfg, viewer: { ...viewer, ...patch } });
 
-  const sections: [Section, string][] = [
-    ['appearance', 'Appearance'],
-    ['viewer', 'Viewer'],
-    ['security', 'Security'],
-    ['storage', 'Storage'],
-    ['phone', 'Phone transfer'],
-    ['background', 'Background work'],
-    ['ai', 'AI & 3D'],
-    ['about', 'About'],
-  ];
   const custom = !ACCENTS.some((a) => a.hex === cfg.accent);
   // Esc, Backspace, Alt+← or the mouse's back button go back to the library (not while typing in a
   // box, or with a window open on top: keylayers.ts).
@@ -125,13 +149,14 @@ export function Settings({ nav, page, at }: { nav: Nav; page?: SettingsPage; at?
       </TopBar>
       <div className="settings">
         <nav aria-label="Settings sections">
-          {sections.map(([id, label]) => (
-            <button key={id} type="button" className={section === id ? 'active' : ''} onClick={() => setSection(id)}>
+          <SettingsSearchBox q={q} setQ={setQ} onKey={search.onKey} />
+          {SETTINGS_PAGES.map(([id, label]) => (
+            <button key={id} type="button" className={section === id && !q.trim() ? 'active' : ''} onClick={() => { setQ(''); goTo(id); }}>
               {label}
             </button>
           ))}
         </nav>
-        <main>
+        {q.trim() ? <main>{search.list}</main> : <main key={section}>
           <ErrorBox error={error} />
           {section === 'appearance' && (
             <>
@@ -178,12 +203,14 @@ export function Settings({ nav, page, at }: { nav: Nav; page?: SettingsPage; at?
                 <div className="setting">
                   <div className="text">
                     <label className="title" htmlFor="tgap">Space between tiles · {look.tileGap}px</label>
+                    <span className="desc">The gap between pictures in the library. 0 puts them edge to edge.</span>
                   </div>
                   <input id="tgap" type="range" min={0} max={30} step={1} value={look.tileGap} onChange={(e) => setLook({ tileGap: Number(e.target.value) })} />
                 </div>
                 <div className="setting">
                   <div className="text">
                     <label className="title" htmlFor="trad">Tile corners · {look.tileRadius === 0 ? 'square' : `${look.tileRadius}px round`}</label>
+                    <span className="desc">How round the corners of pictures and folders in the library are.</span>
                   </div>
                   <input id="trad" type="range" min={0} max={20} step={1} value={look.tileRadius} onChange={(e) => setLook({ tileRadius: Number(e.target.value) })} />
                 </div>
@@ -333,20 +360,21 @@ export function Settings({ nav, page, at }: { nav: Nav; page?: SettingsPage; at?
           )}
           {section === 'storage' && (
             <>
-              <StorageSection cfg={cfg} />
+              <StorageSection />
 
               <div className="divider" />
 
               <CheckAndExportSection />
             </>
           )}
+          {section === 'space' && <FreeSpaceSection cfg={cfg} />}
           {section === 'phone' && <PhoneTransferSection />}
           {section === 'background' && <BackgroundSection cfg={cfg} update={update} />}
           {section === 'ai' && <AiSection viewer={viewer} setViewer={setViewer} poor={<PoorFaceSettingsView value={cfg.poorFaces} onChange={(poorFaces) => update({ ...cfg, poorFaces })} />} />}
           {section === 'about' && (
             <>
               <section className="section">
-                <h2>Media Vault 0.1.0</h2>
+                <AboutTitle />
                 <p className="muted" style={{ margin: 0, lineHeight: 1.6 }}>
                   Works fully offline. Vaults use AES-256-GCM encryption with an Argon2id-protected password. Each vault folder
                   contains FORMAT.md, a plain description of how it’s stored, and the app folder includes vault-export.exe,
@@ -356,24 +384,17 @@ export function Settings({ nav, page, at }: { nav: Nav; page?: SettingsPage; at?
 
               <div className="divider" />
 
+              <UpdateSection />
+
+              <div className="divider" />
+
               <EngineSection cfg={cfg} update={update} />
             </>
           )}
-        </main>
+        </main>}
       </div>
+      {window3d && <DepthSettingsDialog prefs={viewer} onClose={() => setWindow3d(false)} />}
     </>
-  );
-}
-
-function Toggle({ title, desc, on, set }: { title: string; desc: string; on: boolean; set: (v: boolean) => void }) {
-  return (
-    <div className="setting">
-      <div className="text">
-        <span className="title">{title}</span>
-        <span className="desc">{desc}</span>
-      </div>
-      <button type="button" role="switch" aria-checked={on} aria-label={title} className="toggle" onClick={() => set(!on)} />
-    </div>
   );
 }
 
@@ -597,48 +618,35 @@ function timeAgo(ms: number, now = Date.now()): string {
   return `${d} ${d === 1 ? 'day' : 'days'} ago`;
 }
 
-function StorageSection({ cfg }: { cfg: AppConfig }) {
+function StorageSection() {
   const [info, setInfo] = useState<StorageInfo | null>(null);
-  const [cache, setCache] = useState<CacheInfo | null>(null);
-  const [confirm, setConfirm] = useState<'deleteThumbs' | 'deletePreviews' | null>(null);
   const [data, setData] = useState<DataInfo | null>(null);
-  const [dataConfirm, setDataConfirm] = useState<'faces' | 'backups' | null>(null);
-  const [smartConfirm, setSmartConfirm] = useState(false);
-  const [dataMsg, setDataMsg] = useState<string | null>(null);
+  const [restored, setRestored] = useState<string | null>(null);
   const [backups, setBackups] = useState<LibraryBackup[]>([]);
   const [restoring, setRestoring] = useState<LibraryBackup | null>(null);
   const loadData = () => {
     api.libraryBackups().then(setBackups).catch(() => {});
     return api.dataInfo().then(setData).catch(() => {});
   };
-  const [job, setJob] = useState<StorageProgress | null>(null);
+  const busy = useJobs().find((j) => j.id === 'storage' && !j.endedAt);
   const [done, setDone] = useState<StorageDone | null>(null);
   const [err, setErr] = useState<string | null>(null);
   useEffect(() => {
     api.storageInfo().then(setInfo).catch((e) => setErr(String(e)));
-    api.cacheInfo().then(setCache).catch(() => {});
-    loadData();
-    const a = onEvent<StorageProgress>('storage-progress', setJob);
-    const b = onEvent<StorageDone>('storage-done', (d) => {
-      setJob(null);
+    void loadData();
+    const off = onEvent<StorageDone>('storage-done', (d) => {
       setDone(d);
       api.storageInfo().then(setInfo).catch(() => {});
-      api.cacheInfo().then(setCache).catch(() => {});
     });
-    return () => {
-      a.then((u) => u());
-      b.then((u) => u());
-    };
+    return () => void off.then((u) => u());
   }, []);
-  const run = async (task: StorageTask) => {
+  const pack = async () => {
     setDone(null);
     setErr(null);
-    setJob({ task, done: 0, total: 0 });
     try {
-      await api.storageTask(task);
+      await startStorage('convert');
     } catch (e) {
-      setJob(null);
-      setErr(String(e));
+      setErr(errText(e));
     }
   };
   return (
@@ -654,80 +662,21 @@ function StorageSection({ cfg }: { cfg: AppConfig }) {
           <div className="stat"><span className="faint" style={{ fontSize: 12 }}>Files in the vault folder</span><b>{info.files.toLocaleString()}</b></div>
           <div className="stat"><span className="faint" style={{ fontSize: 12 }}>Size</span><b>{formatBytes(info.totalBytes)}</b></div>
           <div className="stat"><span className="faint" style={{ fontSize: 12 }}>Pack files</span><b>{info.packFiles}</b></div>
-          <div className="stat"><span className="faint" style={{ fontSize: 12 }}>Space from deleted items</span><b>{info.reclaimableBytes ? formatBytes(info.reclaimableBytes) : 'none'}</b></div>
+          {data && <div className="stat"><span className="faint" style={{ fontSize: 12 }}>Library</span><b>{formatBytes(data.libraryBytes)}</b></div>}
         </div>
       )}
       <GrowthSpark />
       {info && info.looseObjects > 0 && (
         <div className="setting">
           <div className="text">
-            <span className="title">Pack {info.looseObjects.toLocaleString()} separate files</span>
+            <span className="title">Pack the separate files · {info.looseObjects.toLocaleString()}</span>
             <span className="desc">This vault was made by the first version, which kept every item in its own file. Packing copies them into pack files, checks every copy, and only then removes the separate files. Safe to interrupt.</span>
           </div>
-          <button type="button" className="btn btn-primary" disabled={!!job} onClick={() => run('convert')}>Pack now</button>
+          <button type="button" className="btn btn-primary" disabled={!!busy} onClick={() => void pack()}>Pack now</button>
         </div>
       )}
-      <div className="setting">
-        <div className="text">
-          <span className="title">Reclaim space</span>
-          <span className="desc">Deleted items leave unused space inside packs. This copies what's still used into fresh packs, a few GB at a time, and removes the old ones. Nothing is removed until the new copies are saved. Needs a little free space on the drive (it stops and says so when the drive is too full).</span>
-        </div>
-        <button type="button" className="btn" disabled={!!job || !info?.reclaimableBytes} onClick={() => run('reclaim')}>Reclaim</button>
-      </div>
-      <StraysRow disabled={!!job} />
-      <h2 style={{ marginTop: 18 }}>Thumbnails and preview clips</h2>
-      <p className="muted" style={{ margin: 0, lineHeight: 1.6 }}>
-        Made by the app from your files and kept encrypted in the vault. Deleting them never touches your files.
-      </p>
-      {cache && (
-        <div className="stats" style={{ flexWrap: 'wrap' }}>
-          <div className="stat"><span className="faint" style={{ fontSize: 12 }}>Thumbnails</span><b>{cache.thumbs.toLocaleString()} · {formatBytes(cache.thumbBytes)}</b>
-            {!!cache.pages && <span className="faint" style={{ fontSize: 11 }} title="Each folder's thumbnails packed into a few pages, so grids open faster. Made again by themselves.">+ {cache.pages.toLocaleString()} pages · {formatBytes(cache.pageBytes ?? 0)}</span>}</div>
-          <div className="stat"><span className="faint" style={{ fontSize: 12 }}>Preview clips</span><b>{cache.previews.toLocaleString()} · {formatBytes(cache.previewBytes)}</b></div>
-        </div>
-      )}
-      <div className="setting">
-        <div className="text">
-          <span className="title">Delete preview clips</span>
-          <span className="desc">{cfg.makePreviews !== false ? 'They are made again in the background. Turn off “Make preview clips” in Background work first to keep the space free.' : 'Frees the space they use.'}</span>
-        </div>
-        <button type="button" className="btn" disabled={!!job || !cache?.previews} onClick={() => setConfirm('deletePreviews')}>Delete</button>
-      </div>
-      <div className="setting">
-        <div className="text">
-          <span className="title">Delete thumbnails</span>
-          <span className="desc">The library needs them to show your items, so they are made again in the background while the vault is open.</span>
-        </div>
-        <button type="button" className="btn" disabled={!!job || !cache?.thumbs} onClick={() => setConfirm('deleteThumbs')}>Delete</button>
-      </div>
-      <h2 style={{ marginTop: 18 }}>Other data the app made</h2>
-      <p className="muted" style={{ margin: 0, lineHeight: 1.6 }}>
-        Kept encrypted inside the vault. Deleting any of it never touches your files, folders or person folders.
-      </p>
-      {data && (
-        <div className="stats" style={{ flexWrap: 'wrap' }}>
-          <div className="stat"><span className="faint" style={{ fontSize: 12 }}>Face recognition</span><b>{data.faces.toLocaleString()} faces · {formatBytes(data.faceBytes)}</b></div>
-          <div className="stat"><span className="faint" style={{ fontSize: 12 }}>Library backups</span><b>{data.backups} · {formatBytes(data.backupBytes)}</b></div>
-          <div className="stat"><span className="faint" style={{ fontSize: 12 }}>Library</span><b>{formatBytes(data.libraryBytes)}</b></div>
-        </div>
-      )}
-      <div className="setting">
-        <div className="text">
-          <span className="title">Delete face recognition data</span>
-          <span className="desc">Removes every face found and every “yes, that's them / not them” answer. Person folders and the pictures in them stay. Scan again to find faces.</span>
-        </div>
-        <button type="button" className="btn" disabled={!data?.faces} onClick={() => setDataConfirm('faces')}>Delete</button>
-      </div>
-      <div className="setting">
-        <div className="text">
-          <span className="title">Delete all past smart search data</span>
-          <span className="desc">{!data ? 'Looking…' : data.clipItems > 0
-            ? `Smart search is no longer part of the app, but what it saved about your pictures is still in the library (${data.clipItems.toLocaleString()} ${data.clipItems === 1 ? 'item' : 'items'}, ${formatBytes(data.clipBytes)}). Deleting it makes the library smaller. Your pictures are not touched. Library backups made before keep their copy until they are replaced or deleted.`
-            : 'There is no smart search data in this library.'}</span>
-        </div>
-        <button type="button" className="btn" disabled={!data?.clipItems} onClick={() => setSmartConfirm(true)}>Delete</button>
-      </div>
-      {dataMsg && <div className="info">{dataMsg}</div>}
+      {busy && <div className="info">{busy.label}… {busy.total ? `${busy.done.toLocaleString()} / ${busy.total.toLocaleString()}` : ''}</div>}
+      {done && !busy && <div className={done.ok ? 'info' : 'error'}>{done.message}</div>}
       <h2 style={{ marginTop: 18 }}>Library backups</h2>
       <p className="muted" style={{ margin: 0, lineHeight: 1.6 }}>
         The vault keeps earlier copies of the library (your folders, tags, people… not your files) in case the main copy gets
@@ -735,6 +684,7 @@ function StorageSection({ cfg }: { cfg: AppConfig }) {
         drive is nearly full). You can go back to one of them. They stay encrypted.
       </p>
       {data?.backupTrouble && <div className="notice">The last backup of the library couldn't be made: {data.backupTrouble} The library itself is saved.</div>}
+      {restored && <div className="info">{restored}</div>}
       {backups.length > 0 ? (
         <div className="backup-list">
           {backups.map((b) => (
@@ -750,13 +700,6 @@ function StorageSection({ cfg }: { cfg: AppConfig }) {
       ) : (
         <p className="faint" style={{ margin: 0 }}>No backups yet. One is made with the next change.</p>
       )}
-      <div className="setting">
-        <div className="text">
-          <span className="title">Delete library backups</span>
-          <span className="desc">Your current library is not affected. A new backup is made with the next change.</span>
-        </div>
-        <button type="button" className="btn" disabled={!data?.backups} onClick={() => setDataConfirm('backups')}>Delete</button>
-      </div>
       {restoring && (
         <ConfirmDialog title="Go back to this backup?" confirm="Restore" onClose={() => setRestoring(null)}
           onConfirm={async () => {
@@ -764,7 +707,7 @@ function StorageSection({ cfg }: { cfg: AppConfig }) {
             // The whole window loads the library again (nothing from before stays on screen).
             if (inTauri) location.reload();
             else {
-              setDataMsg(`The library is back to how it was on ${backupDate(restoring.atMs)}.`);
+              setRestored(`The library is back to how it was on ${backupDate(restoring.atMs)}.`);
               await loadData();
             }
           }}>
@@ -772,42 +715,6 @@ function StorageSection({ cfg }: { cfg: AppConfig }) {
           The current library is kept as a backup first. Your files in the vault are not touched.
         </ConfirmDialog>
       )}
-      {dataConfirm && (
-        <ConfirmDialog danger confirm="Delete" onClose={() => setDataConfirm(null)}
-          title={dataConfirm === 'faces' ? 'Delete face recognition data?' : 'Delete the library backups?'}
-          onConfirm={async () => {
-            setDataMsg(await api.deleteData(dataConfirm));
-            await loadData();
-          }}>
-          {dataConfirm === 'faces' && `${data?.faces.toLocaleString()} faces (${formatBytes(data?.faceBytes ?? 0)}) and your answers about them are deleted. This can't be undone, but scanning again finds the faces again.`}
-          {dataConfirm === 'backups' && `${data?.backups} earlier copies of the library (${formatBytes(data?.backupBytes ?? 0)}) are deleted. Your current library is not affected.`}
-        </ConfirmDialog>
-      )}
-      {smartConfirm && (
-        <ConfirmDialog danger confirm="Delete" title="Delete all smart search data?" onClose={() => setSmartConfirm(false)}
-          onConfirm={async () => {
-            const mb = (await api.smartDataDelete()) / 1e6;
-            say(`Deleted smart search data (${mb >= 0.1 ? mb.toFixed(1) : 'less than 0.1'} MB freed).`, 'done');
-            await loadData();
-          }}>
-          The saved analysis of every picture is removed from the library. This can't be undone, and smart search no
-          longer exists in the app, so it won't come back.
-        </ConfirmDialog>
-      )}
-      {confirm && (
-        <ConfirmDialog title={confirm === 'deleteThumbs' ? 'Delete all thumbnails?' : 'Delete all preview clips?'} confirm="Delete" danger
-          onClose={() => setConfirm(null)} onConfirm={() => run(confirm)}>
-          {confirm === 'deleteThumbs'
-            ? `${cache?.thumbs.toLocaleString()} thumbnails (${formatBytes(cache?.thumbBytes ?? 0)}) are deleted and the space is given back. Your files are not touched.`
-            : `${cache?.previews.toLocaleString()} preview clips (${formatBytes(cache?.previewBytes ?? 0)}) are deleted and the space is given back. Your files are not touched.`}
-        </ConfirmDialog>
-      )}
-      {job && (
-        <div className="info">
-          {job.task === 'convert' ? 'Packing' : job.task === 'reclaim' ? 'Reclaiming space' : job.task === 'recover' ? 'Putting files in “Recovered”' : job.task === 'missingToTrash' ? 'Moving items to the trash' : 'Deleting and freeing space'}… {job.total ? `${job.done.toLocaleString()} / ${job.total.toLocaleString()}` : ''}
-        </div>
-      )}
-      {done && <div className={done.ok ? 'info' : 'error'}>{done.message}</div>}
     </section>
   );
 }
@@ -871,6 +778,16 @@ function CheckAndExportSection() {
       </section>
     </>
   );
+}
+
+/** "Media Vault · build 117": the number of the release this is. */
+function AboutTitle() {
+  const [build, setBuild] = useState<string | null>(null);
+  useEffect(() => {
+    api.engineInfo().then((e) => setBuild(e.build ?? null)).catch(() => {});
+  }, []);
+  const n = !build ? '' : /^\d+$/.test(build) ? ` · build ${build}` : ' · test build';
+  return <h2>Media Vault{n}</h2>;
 }
 
 function EngineSection({ cfg, update }: { cfg: AppConfig; update: (c: AppConfig) => Promise<void> }) {

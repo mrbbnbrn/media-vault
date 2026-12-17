@@ -21,6 +21,7 @@ onVaultClosed(() => {
   pending = [];
   offers = [];
   openSortAll(false);
+  openUnreadable(null);
   emit();
 });
 const emit = () => {

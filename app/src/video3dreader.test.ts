@@ -16,8 +16,11 @@ function batch(ts: number[], done: boolean): Uint8Array {
   });
   return b;
 }
-/** The app's reader, stopped after `dieAfter` reads of each decoder (as the idle timeout did). */
-function fakeIo(dieAfter: number, failOpens = 0) {
+/**
+ * The app's reader, stopped after `dieAfter` reads of each decoder (as the idle timeout did).
+ * `endsAt`: the first decoder says the video is over after this frame.
+ */
+function fakeIo(dieAfter: number, failOpens = 0, endsAt = 30) {
   const opened: number[] = [];
   let reads = 0;
   let pos = 0;
@@ -35,15 +38,16 @@ function fakeIo(dieAfter: number, failOpens = 0) {
     async read() {
       if (reads++ >= dieAfter) throw new Error("That video isn't being prepared any more.");
       const ts: number[] = [];
-      while (ts.length < 4 && pos < 30) ts.push(pos++ / 10);
-      return batch(ts, pos >= 30);
+      const end = id === 1 ? endsAt : 30;
+      while (ts.length < 4 && pos < end) ts.push(pos++ / 10);
+      return batch(ts, pos >= end);
     },
     async close() {},
   };
   return { io, opened };
 }
-async function all(io: FrameIo) {
-  const src = await frameReader(io, W, H, 0, 3);
+async function all(io: FrameIo, length = 3) {
+  const src = await frameReader(io, W, H, 0, length);
   const got: number[] = [];
   for (;;) {
     const f = await src.next();
@@ -64,6 +68,16 @@ describe('prepared 3D: the video reader', () => {
     expect(await all(io)).toEqual([...Array(30).keys()]);
     expect(opened.length).toBeGreaterThan(2);
     expect(opened[1]).toBeCloseTo(0.7 + 0.0005);
+  });
+  it('a video that seems to end long before its length is opened once more after the last frame', async () => {
+    const { io, opened } = fakeIo(99, 0, 10);
+    expect(await all(io)).toEqual([...Array(30).keys()]);
+    expect(opened).toHaveLength(2);
+    expect(opened[1]).toBeCloseTo(0.9 + 0.0005);
+    // The stated length is wrong: looked once more, then that is the end.
+    const wrong = fakeIo(99);
+    expect(await all(wrong.io, 60)).toEqual([...Array(30).keys()]);
+    expect(wrong.opened).toHaveLength(2);
   });
   it('gives up on a reader that keeps failing', async () => {
     const { io } = fakeIo(0);

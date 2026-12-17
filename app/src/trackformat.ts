@@ -91,8 +91,23 @@ export interface TrackIndex {
   /** The video's length (seconds; GIFs: frames), when known. */
   duration: number;
   made: number;
+  /** The video ends well before its stated length (looked twice): all there is, is prepared. */
+  short?: boolean;
   /** The choices it was prepared with (absent: prepared before 2026-11-23's Prepare 3D window). */
   choices?: Video3dChoices;
+}
+
+/** Frames may end this much before a video's stated length (seconds; its sound is often a little longer). */
+export const END_SLACK = 1.5;
+
+/**
+ * All of it is prepared. Until December 2026 a long video's 3D could stop part way and still be saved as
+ * complete: when its last piece ends well before the video does, Prepare 3D carries on from there.
+ */
+export function allPrepared(i: TrackIndex): boolean {
+  if (!i.complete || i.short || i.kind !== 'video') return i.complete;
+  const last = i.segs[i.segs.length - 1];
+  return !!last && !(i.duration > 0 && last.t1 < i.duration - END_SLACK);
 }
 
 /** How a prepared video plays: only what was ticked for it (and what its saved 3D holds). lift 0 = off. */

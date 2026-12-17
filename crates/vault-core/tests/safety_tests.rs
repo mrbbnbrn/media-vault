@@ -442,6 +442,13 @@ fn the_library_is_kept_as_it_was_before_an_upgrade_reaches_the_disk() {
     tag(&lib.conn, "y");
     save(&v, &lib.conn);
     assert_eq!(fs::read(&newest).unwrap(), on_disk, "saving doesn't touch the copy");
+    // It stays when many more are made the same day (the others make room), and it has a time like any other.
+    for _ in 0..8 {
+        save(&v, &lib.conn);
+    }
+    assert_eq!(fs::read(&newest).unwrap(), on_disk);
+    assert!(vault_core::vault::backup_ms(&newest).is_some());
+    assert!(v.db_backups().unwrap().len() <= 3 + 2 + 1, "{:?}", v.db_backups());
     assert_ne!(fs::read(root.join("meta.db.enc")).unwrap(), on_disk);
 }
 

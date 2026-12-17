@@ -505,7 +505,8 @@ async fn plan_for(state: &Shared, ids: Vec<i64>, folders: Vec<i64>) -> Result<(s
 
 /// Drag items/folders out of the window to Explorer or the desktop. Runs a
 /// real Windows drag (the mouse button must still be held). Resolves with
-/// "copied" or "cancelled" when the drag ends.
+/// "copied" or "cancelled" when the drag ends, or "copying" when Explorer goes
+/// on copying in the background (it shows its own progress).
 #[tauri::command]
 pub async fn drag_out(app: AppHandle, state: State<'_, Shared>, ids: Vec<i64>, folders: Vec<i64>) -> Result<String, String> {
     let (weak, plan) = plan_for(state.inner(), ids, folders).await?;
@@ -782,6 +783,9 @@ mod tests {
         file.strip = true;
         assert_eq!(file.file_time(), None);
         assert!(load_plan(&s, &[], &[]).is_err());
+        // Items on their own (the rest of the library isn't read for them).
+        let b: i64 = s.db().query_row("SELECT id FROM media WHERE original_name = 'b.jpg'", [], |r| r.get(0)).unwrap();
+        assert_eq!(paths(&load_plan(&s, &[c, b, 999], &[]).unwrap()), vec!["c.jpg", "b.jpg"]);
         assert_eq!(paste_question(1), "Copy 1 file out of the vault?\n\nIt will be a normal, unencrypted file.");
     }
 

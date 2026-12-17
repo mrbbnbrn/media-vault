@@ -232,6 +232,9 @@ fn ensure_members(s: &Session, vault: &str) {
     // Read without holding the lock (the library has its own).
     let m = load_members(&s.db());
     let mut g = lock();
+    if s.is_closed() {
+        return; // locked meanwhile: nothing is kept
+    }
     state(&mut g, vault).members.get_or_insert(m);
 }
 

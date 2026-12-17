@@ -120,7 +120,8 @@ export function MuseumHost({ nav, onShowFolder, onShowPerson, onOpenPerson }: {
   const s = now.session;
   const items = s?.items;
   const changes = s?.changes;
-  const play = useMemo(() => (items ? items.filter((i) => !changes?.gone.has(i.id)).map(fromItem) : []), [items, changes]);
+  // (Made again when the viewer opens: hearts may have changed since.)
+  const play = useMemo(() => (items ? items.filter((i) => !changes?.gone.has(i.id)).map(fromItem) : []), [items, changes, s?.viewing != null]); // eslint-disable-line react-hooks/exhaustive-deps
   const viewing = s?.viewing != null;
   useShowing(!!s && !viewing);
   const seen = useSeen(viewing);

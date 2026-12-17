@@ -4,7 +4,7 @@
 
 import { errText } from './text';
 import { invoke } from '@tauri-apps/api/core';
-import { makePreviewStrip, tinyPieces } from './previews';
+import { makePreviewStrip, previewPlan } from './previews';
 import { makeVideoPreviews } from './tinyclip';
 import { api, inTauri, localUrl, mediaUrl, onEvent, previewUrl, thumbUrl, tinyUrl, type DamageReport, type ExportDone, type Kind, type LocalItem } from './api';
 import { animationMs, makeThumb } from './media';
@@ -17,6 +17,8 @@ interface Info {
   local: LocalItem[];
   exportDir: string;
   expectBuiltinEngine: boolean;
+  /** Only that the window and its engine work (the update's own test, update.rs). */
+  quick: boolean;
 }
 
 function waitEvent<T>(name: string, ms: number): Promise<T> {
@@ -131,6 +133,19 @@ export async function runSelfTestIfRequested(): Promise<boolean> {
       lines.push(`FAIL  ${name}: ${errText(e)}`);
     }
   };
+  const webEngine = async () => {
+    const e = await api.engineInfo();
+    const v = navigator.userAgent.match(/Edg\/([\d.]+)/)?.[1] ?? '?';
+    if (info.expectBuiltinEngine && e.mode !== 'builtin') throw new Error(`expected the built-in engine, got ${e.mode}`);
+    await api.engineStarted();
+    return `${e.mode}${e.version ? ` ${e.version}` : ''}, running ${v}`;
+  };
+  if (info.quick) {
+    await step('web engine', webEngine);
+    for (const it of info.items.slice(0, 2)) await step(`vault ${it.name}`, () => check(it.kind, mediaUrl(it.id)));
+    await invoke('selftest_done', { ok, report: lines.join('\n') });
+    return true;
+  }
   for (const it of info.items) {
     const src = mediaUrl(it.id);
     await step(`vault ${it.name}`, () => check(it.kind, src));
@@ -218,9 +233,10 @@ export async function runSelfTestIfRequested(): Promise<boolean> {
     await step('tiny preview clip (grid previews)', async () => {
       const t = performance.now();
       const item = await api.getItem(vid.id);
-      const plan = tinyPieces((item.durationMs ?? 0) / 1000);
-      let how = 'video tool';
-      if (!(await api.makeTinyWithTool(vid.id, plan.starts, plan.piece).catch(() => false))) {
+      let how = 'video tool, strip and clip in one go';
+      const tool = await api.makePreviewsWithTool(vid.id, previewPlan((item.durationMs ?? 0) / 1000, true, true)).catch(() => null);
+      if (tool?.strip) await checkImage(previewUrl(vid.id));
+      if (!tool?.tiny) {
         how = 'window';
         const m = await makeVideoPreviews(mediaUrl(vid.id), { strip: false, tiny: true });
         if (!m.tiny) throw new Error('this window has no video encoder (VP9/VP8)');
@@ -258,13 +274,7 @@ export async function runSelfTestIfRequested(): Promise<boolean> {
     });
   }
   // Batch 3: safety, faces, built-in engine.
-  await step('web engine', async () => {
-    const e = await api.engineInfo();
-    const v = navigator.userAgent.match(/Edg\/([\d.]+)/)?.[1] ?? '?';
-    if (info.expectBuiltinEngine && e.mode !== 'builtin') throw new Error(`expected the built-in engine, got ${e.mode}`);
-    await api.engineStarted();
-    return `${e.mode}${e.version ? ` ${e.version}` : ''}, running ${v}`;
-  });
+  await step('web engine', webEngine);
   await step('check for damage', async () => {
     const done = waitEvent<{ Ok?: DamageReport; Err?: string }>('check-done', 120_000);
     await api.checkDamage();

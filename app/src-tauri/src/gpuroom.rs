@@ -3,7 +3,7 @@
 //!
 //! - **One at a time.** Only one of them runs at once (`turn`): two big models
 //!   running together need twice the graphics memory at their peak, and fight
-//!   the window for the card.
+//!   the window for the card. The face scan gets its share in between (cardturn.rs).
 //! - **Make room before giving up on the card.** A model that fails on the
 //!   graphics card (usually: not enough graphics memory with the others loaded)
 //!   first frees the other kinds' models and tries the card again; only then
@@ -25,11 +25,13 @@
 //!   failure, fall-back and slow run (model names and sizes only).
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+
+use crate::cardturn::{Desk, FaceRun, Turn};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -48,26 +50,21 @@ impl Kind {
     }
 }
 
-static TURN: Mutex<()> = Mutex::new(());
-/// How many are waiting in `turn` (background work lets them go first).
-static WAITING: AtomicUsize = AtomicUsize::new(0);
+static DESK: Desk = Desk::new();
 
 /// Wait for this model's turn on the graphics card (held while it loads and runs).
-pub fn turn() -> MutexGuard<'static, ()> {
-    WAITING.fetch_add(1, Ordering::SeqCst);
-    let g = TURN.lock().unwrap_or_else(|e| e.into_inner());
-    WAITING.fetch_sub(1, Ordering::SeqCst);
-    g
+pub fn turn() -> Turn<'static> {
+    DESK.turn()
 }
 
-/// The same for background work that asks again and again (the face scan):
-/// whoever waits in `turn` (the picture on screen) goes first.
-pub fn turn_after_others() -> MutexGuard<'static, ()> {
-    let start = Instant::now();
-    while WAITING.load(Ordering::SeqCst) > 0 && start.elapsed() < Duration::from_secs(20) {
-        std::thread::sleep(Duration::from_millis(4));
-    }
-    TURN.lock().unwrap_or_else(|e| e.into_inner())
+/// The same for one run of the face scan's small models (cardturn.rs).
+pub fn face_run() -> FaceRun<'static> {
+    DESK.face_run()
+}
+
+/// The face scan waits for 3D or the upscaler, now or a moment ago (for its progress line).
+pub fn faces_held_up() -> bool {
+    DESK.faces_held_up()
 }
 
 /// Free the other kinds' models (and the upscaler's), unless they are running right now.
@@ -960,40 +957,5 @@ mod tests {
         assert!(loaded_too_big(Kind::Subject) && keeps_much(Kind::Subject));
         ran(Kind::Subject, "t-small");
         assert!(!loaded_too_big(Kind::Subject) && !keeps_much(Kind::Subject));
-    }
-
-    #[test]
-    fn background_work_lets_the_picture_on_screen_go_first() {
-        let order = Arc::new(Mutex::new(Vec::new()));
-        let held = turn();
-        let spawn = |name: &'static str, background: bool| {
-            let order = order.clone();
-            std::thread::spawn(move || {
-                let _t = if background { turn_after_others() } else { turn() };
-                order.lock().unwrap().push(name);
-            })
-        };
-        // Another test may be waiting for its turn too; only the order of these two matters.
-        let screen = spawn("screen", false);
-        std::thread::sleep(Duration::from_millis(60));
-        let scan = spawn("scan", true);
-        std::thread::sleep(Duration::from_millis(60));
-        drop(held);
-        screen.join().unwrap();
-        scan.join().unwrap();
-        assert_eq!(*order.lock().unwrap(), vec!["screen", "scan"]);
-    }
-
-    #[test]
-    fn one_at_a_time() {
-        let a = turn();
-        let started = Instant::now();
-        let t = std::thread::spawn(move || {
-            let _b = turn();
-            started.elapsed()
-        });
-        std::thread::sleep(Duration::from_millis(80));
-        drop(a);
-        assert!(t.join().unwrap() >= Duration::from_millis(70));
     }
 }

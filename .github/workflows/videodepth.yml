@@ -4,22 +4,20 @@ name: video depth model
 # Video Depth Anything Small (Apache-2.0; the Base/Large ones are CC-BY-NC and
 # never used), as MediaVault-depth-vda-small-windows.zip, unzipping to
 # MediaVault\tools\depth-vda-small\ with model.onnx (32 frames at once),
-# depth.json ("frames": 32), ONNX Runtime + DirectML and the licences.
+# depth.json ("frames": 32) and the licences.
 # Converted here from the original PyTorch weights (Hugging Face) and checked
 # against PyTorch before it is packed (.github/scripts/vda_export.py).
-# Runs by hand (Actions → video depth model → Run workflow), and when this file
-# or the script changes (so a fix to them is tried at once).
+# Run by hand (Actions → video depth model → Run workflow); never on a push.
 on:
   workflow_dispatch:
     inputs:
       tag:
         description: Release tag (default depth-models-<today>)
         required: false
-  push:
-    branches: [main]
-    paths:
-      - .github/workflows/videodepth.yml
-      - .github/scripts/vda_export.py
+      runtime:
+        description: Put ONNX Runtime + DirectML in the zip too (normally off, they come once for all models in MediaVault-runtime-windows.zip, see runtimepack.yml)
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -82,6 +80,7 @@ jobs:
           PY
 
       - name: ONNX Runtime with DirectML (official NuGet packages, checked against nuget.org)
+        if: inputs.runtime
         run: |
           set -euo pipefail
           mkdir -p nuget && cd nuget
@@ -120,7 +119,7 @@ jobs:
           PY
           O=nuget/microsoft.ml.onnxruntime.directml
           D=nuget/microsoft.ai.directml
-          lic() { find "$1" -maxdepth 1 -iname "$2" | head -1; }
+          lic() { [ ! -d "$1" ] || find "$1" -maxdepth 1 -iname "$2" | head -1; }
           {
             echo "MEDIA VAULT — VIDEO DEPTH MODEL \"$NAME\": LICENCES"
             echo "=================================================="
@@ -128,8 +127,10 @@ jobs:
             echo "model.onnx   $TITLE (https://github.com/DepthAnything/Video-Depth-Anything),"
             echo "    weights from https://huggingface.co/depth-anything/Video-Depth-Anything-Small under the Apache-2.0"
             echo "    licence, converted to ONNX (32 frames in, their depth out) from source commit $VDA_COMMIT."
-            echo "onnxruntime.dll   ONNX Runtime $ORT_DML_VERSION with DirectML (Microsoft, MIT licence)."
-            echo "DirectML.dll      DirectML $DIRECTML_VERSION (Microsoft); redistributed under its licence below."
+            if [ -f pack/onnxruntime.dll ]; then
+              echo "onnxruntime.dll   ONNX Runtime $ORT_DML_VERSION with DirectML (Microsoft, MIT licence)."
+              echo "DirectML.dll      DirectML $DIRECTML_VERSION (Microsoft); redistributed under its licence below."
+            fi
             echo
             for f in Video-Depth-Anything/LICENSE pack/weights-LICENSE* "$(lic $O 'LICENSE*')" "$(lic $O 'ThirdPartyNotices*')" "$(lic $D 'LICENSE*')" "$(lic $D 'ThirdPartyNotices*')"; do
               [ -n "$f" ] && [ -f "$f" ] || continue
@@ -147,12 +148,14 @@ jobs:
             "" \
             "Everything runs offline, on the graphics card (DirectML) when it can, otherwise on the processor." \
             "Nothing decrypted is ever written to disk." > pack/README.txt
+          [ -f pack/onnxruntime.dll ] || printf '%s\r\n' "" \
+            "It also needs MediaVault-runtime-windows.zip, the part all models share (once; unzip it the same way)." >> pack/README.txt
           tag="${{ github.event.inputs.tag }}"
           [ -n "$tag" ] || tag="depth-models-$(date -u +%Y-%m-%d)"
           echo "TAG=$tag" >> "$GITHUB_ENV"
           printf '%s\n' "$tag" "$TITLE (source $VDA_COMMIT)" "onnxruntime-directml $ORT_DML_VERSION" "directml $DIRECTML_VERSION" > pack/VERSION.txt
           cp pack/export.json pack/CONVERSION.json && rm pack/export.json
-          (cd pack && sha256sum model.onnx *.dll > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          (cd pack && sha256sum $(ls model.onnx *.dll 2>/dev/null) > SHA256SUMS.txt && cat SHA256SUMS.txt)
 
       - name: Zip and publish
         env:
@@ -165,6 +168,7 @@ jobs:
           (cd z && zip -qr -6 "../$zip_name" MediaVault)
           ls -la "$zip_name"
           notes="Optional 3D depth models. Unzip into the same place as the app. Fast = the depth pack; Best = depth-da3-mono-large; Video (steady) = depth-vda-small, for prepared 3D of videos (Settings → AI & 3D → Videos and GIFs)."
+          [ -f pack/onnxruntime.dll ] || notes="$notes Also needed, once for all models: MediaVault-runtime-windows.zip (the newest runtime-... release)."
           if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" "$zip_name" --clobber -R "$GITHUB_REPOSITORY"
           else
