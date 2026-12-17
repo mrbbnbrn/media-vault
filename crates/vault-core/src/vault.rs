@@ -722,7 +722,8 @@ impl Vault {
             HeaderKey::Words(words) => {
                 let slot = &header.recovery_slot;
                 let salt = hex::decode(&slot.salt).map_err(|_| Error::Corrupt("vault.json: salt".into()))?;
-                (slot, crypto::derive_recovery_key(&crypto::words_to_entropy(words)?, &salt), slot_aad("recovery", &header.vault_id))
+                let entropy = crypto::words_to_entropy(words)?;
+                (slot, crypto::derive_recovery_key(&entropy, &salt), slot_aad("recovery", &header.vault_id))
             }
         };
         let Some(master) = open_slot(&kek, slot, &aad)? else { return Ok(false) };
