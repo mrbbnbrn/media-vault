@@ -1246,29 +1246,23 @@ pub fn add_bytes_as(
     Ok(new_id)
 }
 
-/// Remove encrypted files that the library no longer references.
-pub fn remove_objects(s: &Session, o: &library::Orphans) {
+/// The library was changed and doesn't list these stored files any more: it
+/// is saved, and they go with that save (those that something still uses
+/// stay). A save that fails, or a crash before it, leaves both as they were;
+/// after it, neither the library nor the pack index knows them.
+pub fn remove_objects(s: &Session, o: &library::Orphans) -> Result<(), String> {
+    let ids = |list: &[String]| -> Vec<ObjectId> { list.iter().filter_map(|x| ObjectId::from_hex(x).ok()).collect() };
+    let thumbs = ids(&o.thumbs);
     // Thumbnail pages holding a copy of one of these thumbnails go too.
-    let thumbs: Vec<ObjectId> = o.thumbs.iter().filter_map(|t| ObjectId::from_hex(t).ok()).collect();
     crate::thumbpages::drop_pages_holding(s, &thumbs);
-    let v = s.vault();
-    for m in &o.media {
-        if let Ok(id) = ObjectId::from_hex(m) {
-            let _ = v.delete_object(ObjectKind::Media, &id);
-        }
+    for id in ids(&o.media) {
+        s.delete_after_save(ObjectKind::Media, id);
     }
-    for t in &o.thumbs {
-        if let Ok(id) = ObjectId::from_hex(t) {
-            let _ = v.delete_object(ObjectKind::Thumbnail, &id);
-        }
+    for id in thumbs {
+        s.delete_after_save(ObjectKind::Thumbnail, id);
     }
-    drop(v);
-    // Taking them out of the pack index is a change of its own: callers saved
-    // before removing, so without this it could be lost on lock or exit and
-    // the space would never be freed.
-    if !o.media.is_empty() || !o.thumbs.is_empty() {
-        s.mark_dirty_bg();
-    }
+    s.mark_dirty();
+    s.save()
 }
 
 #[cfg(test)]

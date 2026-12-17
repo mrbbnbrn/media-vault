@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::Serialize;
-use vault_core::pack::{Mended, PackSizes};
+use vault_core::pack::{CompactPlan, Mended, PackSizes};
 use vault_core::{Error, ObjectId, ObjectKind, Vault};
 
 use crate::session::Session;
@@ -135,13 +135,11 @@ pub fn delete_cache(s: &Session, thumbs: bool) -> Result<String, String> {
     if thumbs {
         crate::thumbpages::delete_all(s);
     }
-    s.mark_dirty();
-    s.save().map_err(|e| e.to_string())?;
-    let v = s.vault();
     for (_, o) in &ids {
-        let _ = v.delete_object(ObjectKind::Thumbnail, o);
+        s.delete_after_save(ObjectKind::Thumbnail, *o);
     }
-    drop(v);
+    s.mark_dirty();
+    s.save()?;
     let freed = reclaim(s).map(|r| r.reclaimed_bytes).unwrap_or(0);
     Ok(format!(
         "Deleted {} {}; {:.1} MB freed.{}",
@@ -186,18 +184,12 @@ pub fn delete_folder_previews(s: &Session, folders: &[i64]) -> Result<(usize, us
     if videos == 0 {
         return Ok((0, 0));
     }
-    // The library first, so nothing points at a deleted file if saving fails.
+    // They go with the save of the library that doesn't point at them.
+    for o in &gone {
+        s.delete_after_save(ObjectKind::Thumbnail, *o);
+    }
     s.mark_dirty();
     s.save()?;
-    let v = s.vault();
-    for o in &gone {
-        let _ = v.delete_object(ObjectKind::Thumbnail, o);
-    }
-    drop(v);
-    // The pack index changed: saved with the next save (also on lock and exit).
-    if !gone.is_empty() {
-        s.mark_dirty_bg();
-    }
     Ok((videos, gone.len()))
 }
 
@@ -371,6 +363,13 @@ fn is_there(v: &Vault, sizes: &PackSizes, kind: ObjectKind, hex: &str) -> Result
     }
 }
 
+/// Whether this original is in the vault.
+pub(crate) fn original_is_there(s: &Session, object: &str) -> Result<bool, String> {
+    let v = s.vault();
+    let sizes = v.packs().sizes().map_err(|e| e.to_string())?;
+    is_there(&v, &sizes, ObjectKind::Media, object)
+}
+
 /// Items (not in the trash) whose original isn't in the vault any more: id and name.
 pub fn missing_originals(s: &Session, stop: &dyn Fn() -> bool) -> Result<Vec<(i64, String)>, String> {
     let e = |x: rusqlite::Error| x.to_string();
@@ -426,6 +425,23 @@ fn forget_missing_made(s: &Session, stop: &dyn Fn() -> bool) -> Result<usize, St
         crate::diaglog::note(&format!("{gone} thumbnails, previews or 3D files weren't in the vault any more: they are made again"));
     }
     Ok(gone)
+}
+
+/// Whether any original the library lists (also in the trash) isn't where it
+/// says it is. Cheap: nothing is read.
+pub fn misses_originals(s: &Session, db: &rusqlite::Connection) -> Result<bool, String> {
+    let e = |x: rusqlite::Error| x.to_string();
+    let sizes = s.vault().packs().sizes().map_err(|e| e.to_string())?;
+    let mut st = db.prepare("SELECT DISTINCT object_id FROM media").map_err(e)?;
+    let mut rows = st.query([]).map_err(e)?;
+    while let Some(r) = rows.next().map_err(e)? {
+        if let Ok(id) = ObjectId::from_hex(&r.get::<_, String>(0).map_err(e)?)
+            && !s.vault().has_original(&id, &sizes)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Before any pack is rewritten: every original the library lists has to be
@@ -860,7 +876,7 @@ mod tests {
         library::trash_items(&s.db(), &[one]).unwrap();
         let o = library::delete_forever(&s.db(), &[one]).unwrap();
         s.save().unwrap();
-        import::remove_objects(&s, &o);
+        import::remove_objects(&s, &o).unwrap();
         assert!(info(&s).unwrap().reclaimable_bytes >= 100_000);
         assert_eq!(reclaim(&s).unwrap().reclaimed_bytes, 0, "the button's rule leaves it");
         let rep = reclaim_all_deleted(&s).unwrap();
@@ -892,7 +908,7 @@ mod tests {
             library::trash_items(&s.db(), &ids).unwrap();
             let o = library::delete_forever(&s.db(), &ids).unwrap();
             s.save().unwrap();
-            import::remove_objects(&s, &o);
+            import::remove_objects(&s, &o).unwrap();
         };
         // One of 20 (5%): the automatic reclaim leaves it.
         delete(&["00.jpg"]);
@@ -931,7 +947,7 @@ mod tests {
         library::trash_items(&s.db(), &[id]).unwrap();
         let o = library::delete_forever(&s.db(), &[id]).unwrap();
         s.save().unwrap();
-        import::remove_objects(s, &o);
+        import::remove_objects(s, &o).unwrap();
     }
 
     #[test]
@@ -1041,7 +1057,7 @@ mod tests {
         library::trash_items(&s.db(), &gone_ids).unwrap();
         let o = library::delete_forever(&s.db(), &gone_ids).unwrap();
         s.save().unwrap();
-        import::remove_objects(&s, &o);
+        import::remove_objects(&s, &o).unwrap();
         assert!(info(&s).unwrap().reclaimable_bytes > 1_500_000);
 
         // Stopped straight away: nothing rewritten, nothing lost.

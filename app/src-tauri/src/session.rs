@@ -10,12 +10,13 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use vault_core::db;
 use vault_core::open::open_library;
-use vault_core::pack::IndexCheck;
+use vault_core::pack::{IndexChange, IndexCheck};
 use vault_core::vault::{BackupKeep, BackupMade, HeaderKey, VaultHeader};
 use vault_core::{Access, Error, KdfParams, Vault, known};
 
 use crate::dbguard::{DbGuard, Library};
 use crate::diaglog::{self, Few, mb};
+use crate::library::{self, Orphans};
 
 pub const MIN_PASSWORD_CHARS: usize = 8;
 
@@ -76,11 +77,15 @@ pub struct Session {
     save_lock: Mutex<()>,
     /// Counts changes (so work that follows changes can tell when there were none).
     changes: std::sync::atomic::AtomicU64,
-    /// Stored files replaced by new ones, removed once the library no longer
-    /// pointing at them is saved (a crash before then leaves them, not a
-    /// library pointing at nothing).
-    retired: Mutex<Vec<(vault_core::ObjectKind, vault_core::ObjectId)>>,
+    /// Stored files that go with the next save (deleted for good, or replaced
+    /// by new ones), unless something uses them by then. A crash or a failed
+    /// save before that leaves library and files as they were.
+    retired: Mutex<Vec<Stored>>,
+    /// How many times the library was replaced by a backup of it.
+    replaced: std::sync::atomic::AtomicU64,
 }
+
+type Stored = (vault_core::ObjectKind, vault_core::ObjectId);
 
 /// Saving the library doesn't work at the moment; the changes are only in memory.
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -335,6 +340,7 @@ fn open_session(vault: Vault, needs_new_password: bool) -> Result<Session, Strin
         save_pending: AtomicBool::new(false),
         save_lock: Mutex::new(()),
         retired: Mutex::new(Vec::new()),
+        replaced: Default::default(),
         // Starts somewhere new for every opening (work that remembers a count from another vault never matches).
         changes: std::sync::atomic::AtomicU64::new(
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1) | 1,
@@ -448,12 +454,12 @@ impl Session {
         )
     }
 
-    /// Stored files waiting to be removed after the next save.
+    /// Stored files waiting to be removed with the next save.
     pub fn is_retired(&self, id: &vault_core::ObjectId) -> bool {
         self.retired.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(_, o)| o == id)
     }
 
-    /// Remove this stored file after the next save (see `retired`).
+    /// Remove this stored file with the next save (see `retired`).
     pub fn delete_after_save(&self, kind: vault_core::ObjectKind, id: vault_core::ObjectId) {
         self.retired.lock().unwrap_or_else(|e| e.into_inner()).push((kind, id));
     }
@@ -484,9 +490,13 @@ impl Session {
         self.changes.load(Ordering::SeqCst)
     }
 
-    /// Anything unsaved at all (your edits, background work, what was looked at).
+    /// Anything unsaved at all (your edits, background work, what was looked
+    /// at, files that go with the next save).
     pub fn is_dirty(&self) -> bool {
-        self.dirty.load(Ordering::SeqCst) || self.dirty_bg.load(Ordering::SeqCst) || self.soft.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+        self.dirty.load(Ordering::SeqCst)
+            || self.dirty_bg.load(Ordering::SeqCst)
+            || self.soft.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+            || !self.retired.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
     /// Unsaved edits of your own (saved within seconds).
@@ -536,6 +546,29 @@ impl Session {
     }
 
     fn save_now(&self) -> Result<(), SaveError> {
+        self.save_lib(false).map(|_| ())
+    }
+
+    /// Of the stored files waiting for this save: those nothing uses. Their
+    /// places leave the library that is about to be saved; with them comes
+    /// what puts those back, should the save fail.
+    fn let_go(&self, db: &rusqlite::Connection, waiting: &[Stored]) -> Result<(Vec<Stored>, Vec<IndexChange>), Error> {
+        use vault_core::{ObjectId, ObjectKind};
+        if waiting.is_empty() {
+            return Ok(Default::default());
+        }
+        let hex = |kind: ObjectKind| -> Vec<String> { waiting.iter().filter(|(k, _)| *k == kind).map(|(_, id)| id.to_hex()).collect() };
+        let unused = library::unused_only(db, Orphans { media: hex(ObjectKind::Media), thumbs: hex(ObjectKind::Thumbnail) }).map_err(Error::Invalid)?;
+        let ids = |kind: ObjectKind, list: Vec<String>| list.into_iter().filter_map(move |x| ObjectId::from_hex(&x).ok().map(|id| (kind, id)));
+        let gone: Vec<Stored> = ids(ObjectKind::Media, unused.media).chain(ids(ObjectKind::Thumbnail, unused.thumbs)).collect();
+        let packs = self.vault().packs();
+        let back = gone.iter().filter_map(|(_, id)| packs.location(id).map(|l| IndexChange::Put(*id, l))).collect();
+        db::apply_index_changes(db, &gone.iter().map(|(_, id)| IndexChange::Remove(*id)).collect::<Vec<_>>())?;
+        Ok((gone, back))
+    }
+
+    /// `hold`: the library stays held when this is done (and is returned).
+    fn save_lib(&self, hold: bool) -> Result<Option<DbGuard<'_>>, SaveError> {
         static SLOW_LINES: Few = Few::per_minute(6);
         let t0 = Instant::now();
         // Taken now: changes made while this save runs make the next one.
@@ -562,17 +595,9 @@ impl Session {
                 self.soft.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(f);
             }
         };
-        // Files retired before this point go once this save is done.
-        let retired: Vec<_> = std::mem::take(&mut *self.retired.lock().unwrap_or_else(|e| e.into_inner()));
-        let restore_retired = |r: Vec<_>| {
-            let mut g = self.retired.lock().unwrap_or_else(|e| e.into_inner());
-            let newer = std::mem::replace(&mut *g, r);
-            g.extend(newer);
-        };
-        let restore_first = || {
-            restore_first();
-            restore_retired(retired.clone());
-        };
+        // Files retired before this point go once this save is done (until
+        // then they stay on the list, so nobody takes them for lost ones).
+        let retired: Vec<Stored> = self.retired.lock().unwrap_or_else(|e| e.into_inner()).clone();
         // Where new encrypted files landed in the packs goes into the database
         // too, and how far the packs went just before (in this order).
         let known = self.vault().known_packs();
@@ -580,7 +605,7 @@ impl Session {
         // The library is held only while it is copied into memory; encrypting
         // and writing the copy happen after it is let go, so the window and
         // background work carry on meanwhile.
-        let bytes = {
+        let (bytes, gone, back, held) = {
             let db = self.db();
             if let Err(e) = db::apply_index_changes(&db, &changes) {
                 self.vault().restore_index_changes(changes);
@@ -591,15 +616,29 @@ impl Session {
                 // (Not being able to note it only means the packs are looked through once more.)
                 let _ = crate::util::quietly(&db, |c| known::store(c, &k));
             }
-            match db::serialize(&db) {
-                Ok(b) => b,
+            let (gone, back) = match self.let_go(&db, &retired) {
+                Ok((gone, back)) => (Some(gone), back),
                 Err(e) => {
+                    // (It can't be told whether they are used: next time.)
+                    diaglog::note(&format!("save: files to delete are kept for now: {}", log_error(&e)));
+                    (None, Vec::new())
+                }
+            };
+            let bytes = db::serialize(&db);
+            match bytes {
+                Ok(b) => (b, gone, back, hold.then_some(db)),
+                Err(e) => {
+                    self.vault().restore_index_changes(back);
                     restore_first();
                     return Err(SaveError { log: log_error(&e), text: friendly(e) });
                 }
             }
         };
         let copied = t0.elapsed();
+        let restore_first = || {
+            self.vault().restore_index_changes(back.clone());
+            restore_first();
+        };
         // A full drive: say so plainly (the library stays in memory, nothing is lost yet).
         let root = self.vault().root().to_path_buf();
         let need = bytes.len() as u64;
@@ -636,16 +675,12 @@ impl Session {
         if took >= Duration::from_millis(300) && SLOW_LINES.allow(Instant::now()) {
             diaglog::note(&format!("save: {} in {} ms (of it {} ms holding the library)", mb(need), took.as_millis(), copied.as_millis()));
         }
-        if !retired.is_empty() {
-            // Taking them out of the pack index is itself a change, saved next time.
-            let v = self.vault();
-            for (kind, id) in &retired {
-                let _ = v.delete_object(*kind, id);
-            }
-            drop(v);
-            self.mark_dirty_bg();
+        if let Some(gone) = gone.filter(|_| !retired.is_empty()) {
+            // (The library that was just saved has no place for them any more.)
+            self.vault().forget_saved(&gone);
+            self.retired.lock().unwrap_or_else(|e| e.into_inner()).drain(..retired.len());
         }
-        Ok(())
+        Ok(held)
     }
 
     /// What became of the library's backup copy: kept for Settings, noted once in the log.

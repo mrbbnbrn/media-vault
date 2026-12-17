@@ -1062,6 +1062,20 @@ impl Vault {
         self.stored_now.lock().unwrap_or_else(|e| e.into_inner()).contains(id)
     }
 
+    /// These have had their row: without one, they are files without an item like any other.
+    pub fn not_on_their_way(&self, ids: impl IntoIterator<Item = ObjectId>) {
+        let mut on_the_way = self.stored_now.lock().unwrap_or_else(|e| e.into_inner());
+        for id in ids {
+            on_the_way.remove(&id);
+        }
+    }
+
+    /// Whether the original is where the library says it is (cheap: nothing
+    /// is read; `sizes` from [`PackStore::sizes`]).
+    pub fn has_original(&self, id: &ObjectId, sizes: &pack::PackSizes) -> bool {
+        self.packs.in_place(id, sizes) || self.media_file(id).is_some() || self.object_path(ObjectKind::Media, id).is_file()
+    }
+
     // ---- without encryption ------------------------------------------------
 
     /// New objects are written without encryption (media as ordinary files).
@@ -1550,13 +1564,33 @@ impl Vault {
     /// Forget an object. Its space inside a pack is freed by [`Vault::compact`].
     pub fn delete_object(&self, kind: ObjectKind, id: &ObjectId) -> Result<()> {
         self.require_write()?;
+        let own = self.remove_own_file(kind, id);
+        self.packs.remove(id);
+        own
+    }
+
+    /// After a save of a library that lists neither these objects nor their
+    /// place any more (see `known_packs` for the order): the vault forgets
+    /// them as well. Nothing about it is left to save.
+    pub fn forget_saved(&self, gone: &[(ObjectKind, ObjectId)]) {
+        if self.require_write().is_err() {
+            return;
+        }
+        for (kind, id) in gone {
+            let _ = self.remove_own_file(*kind, id);
+        }
+        self.packs.forget_saved(&gone.iter().map(|(_, id)| *id).collect());
+    }
+
+    /// The file of an object that has one of its own (a vault without
+    /// encryption, or one from before the packs).
+    fn remove_own_file(&self, kind: ObjectKind, id: &ObjectId) -> Result<()> {
         if kind == ObjectKind::Media
             && let Some(p) = self.media_file(id)
         {
             self.remove_converted(&p)?;
             self.set_media_file(*id, None);
         }
-        self.packs.remove(id);
         match fs::remove_file(self.object_path(kind, id)) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),

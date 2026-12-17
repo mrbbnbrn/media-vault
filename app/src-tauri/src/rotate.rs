@@ -514,10 +514,15 @@ pub fn undo(s: &Session, t: &Turned) -> Result<(), String> {
         tx.commit().map_err(e)?;
         library::unused_only(&db, gone)?
     };
-    s.mark_dirty();
-    s.save()?;
-    import::remove_objects(s, &orphans);
-    Ok(())
+    import::remove_objects(s, &orphans)
+}
+
+/// A file kept for undoing a rotation may be the only copy left: the library
+/// is an older one (the rotation was undone after it), or something it lists
+/// isn't there. None of them goes then, and they are offered like any other
+/// file without an item.
+pub(crate) fn may_be_needed(s: &Session, db: &Connection) -> Result<bool, String> {
+    Ok(crate::strays::trash_is_held(db) || crate::storage::misses_originals(s, db)?)
 }
 
 /// When a vault opens: files kept for undoing rotations of an earlier session go.
@@ -531,9 +536,7 @@ pub fn clean_retired(s: &Session) -> Result<usize, String> {
         set_retired(&db, &Orphans::default())?;
         library::unused_only(&db, keep)?
     };
-    s.mark_dirty();
-    s.save()?;
-    import::remove_objects(s, &orphans);
+    import::remove_objects(s, &orphans)?;
     Ok(orphans.media.len())
 }
 
@@ -919,7 +922,7 @@ mod tests {
         // The trash emptied: the old file is gone, and the undo says so instead of breaking anything.
         let r = replace(&s, id, &webp(4), 1, false).unwrap();
         let o = library::delete_forever(&s.db(), &[r.kept.unwrap()]).unwrap();
-        import::remove_objects(&s, &o);
+        import::remove_objects(&s, &o).unwrap();
         assert!(!exists(&s, &before));
         assert!(undo(&s, &r).unwrap_err().contains("no longer there"));
         assert_eq!(object_of(&s, id), r.new_object);

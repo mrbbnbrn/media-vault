@@ -345,7 +345,7 @@ mod tests {
         assert_eq!(s.vault().read_object(ObjectKind::Media, &ObjectId::from_hex(&obj).unwrap()).unwrap()[..], vec![3u8; 70_000][..]);
         // Deleted for good: its file goes.
         let o = library::delete_forever(&s.db(), &[id_of("a.jpg")]).unwrap();
-        crate::import::remove_objects(&s, &o);
+        crate::import::remove_objects(&s, &o).unwrap();
         crate::plainfiles::arrange(&s).unwrap();
         assert_eq!(files_under(&files), vec!["Holiday/Day 1/b (2).png", "Holiday/Day 1/b.png"]);
         // On again, without a password.

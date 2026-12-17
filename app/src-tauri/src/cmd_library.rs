@@ -138,22 +138,23 @@ pub(crate) async fn move_folder(state: State<'_, Shared>, id: i64, parent: Optio
     edit_db(state.inner(), move |c| library::move_folder(c, id, parent)).await
 }
 
-/// Deletions are saved right away, before the encrypted files are removed,
-/// so a crash can never leave the library pointing at missing files.
+/// Delete rows for good, and their stored files: how many originals went, and whether anything did.
+pub(crate) fn delete_for_good(s: &session::Session, f: impl FnOnce(&rusqlite::Connection) -> Result<library::Orphans, String>) -> Result<(usize, bool), String> {
+    let orphans = timed_db(s, f)?;
+    import::remove_objects(s, &orphans)?;
+    Ok((orphans.media.len(), !orphans.media.is_empty() || !orphans.thumbs.is_empty()))
+}
+
+/// Deletions are saved right away, and the encrypted files go with that save
+/// (`import::remove_objects`), so a crash can never leave the library
+/// pointing at missing files, nor files without an item.
 async fn delete_and_clean(
     inner: &Shared,
     f: impl FnOnce(&rusqlite::Connection) -> Result<library::Orphans, String> + Send + 'static,
 ) -> Result<usize, String> {
     let s = sess(inner)?;
     let s2 = s.clone();
-    let n = blocking(move || {
-        let orphans = timed_db(&s, f)?;
-        s.mark_dirty();
-        s.save()?;
-        import::remove_objects(&s, &orphans);
-        Ok::<_, String>((orphans.media.len(), !orphans.media.is_empty() || !orphans.thumbs.is_empty()))
-    })
-    .await?;
+    let n = blocking(move || delete_for_good(&s, f)).await?;
     if n.1 {
         reclaim_soon(inner.clone(), s2);
     }

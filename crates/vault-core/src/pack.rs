@@ -333,7 +333,7 @@ struct Scanned {
 pub type PackSizes = HashMap<(u8, u32), u64>;
 
 /// The place lies inside a pack that exists.
-fn fits(sizes: &PackSizes, l: &Location) -> bool {
+pub fn fits(sizes: &PackSizes, l: &Location) -> bool {
     sizes
         .get(&(l.kind as u8, l.pack))
         .is_some_and(|size| l.offset.checked_add(l.len).is_some_and(|end| end <= *size))
@@ -491,6 +491,99 @@ impl PackStore {
             *l = loc;
             locked(&self.changes).push(IndexChange::Put(id, loc));
         }
+    }
+
+    /// The library was saved without these objects: they leave the index too,
+    /// and nothing about them is left to save.
+    pub fn forget_saved(&self, gone: &HashSet<ObjectId>) {
+        let mut idx = locked(&self.index);
+        for id in gone {
+            if idx.remove(id).is_some() {
+                locked(&self.removed).insert(*id);
+            }
+            locked(&self.lost).remove(id);
+        }
+        // (One that was copied to another pack meanwhile would be listed again.)
+        locked(&self.changes).retain(|c| match c {
+            IndexChange::Put(id, _) | IndexChange::Remove(id) => !gone.contains(id),
+        });
+    }
+
+    // ---- a library is put back ------------------------------------------------------
+
+    /// Where these objects are in the packs, for a library that lists them and
+    /// is put back: what was deleted since may still be there. First where the
+    /// index has them, then at `hints` (where that library says they are),
+    /// and originals anywhere in the packs. Only entry headers are read, and
+    /// the index isn't changed.
+    pub fn look_for(&self, wanted: &[(ObjectKind, ObjectId)], hints: &HashMap<ObjectId, Location>, stop: &dyn Fn() -> bool) -> Result<HashMap<ObjectId, Location>> {
+        let sizes = self.sizes()?;
+        let mut found = HashMap::new();
+        let mut missing: HashSet<ObjectId> = HashSet::new();
+        for (kind, id) in wanted {
+            if let Some(l) = self.location(id)
+                && fits(&sizes, &l)
+            {
+                found.insert(*id, l);
+            } else if let Some(l) = hints.get(id)
+                && l.kind == *kind
+                && fits(&sizes, l)
+                && self.open_at(id, l)?.is_some()
+            {
+                found.insert(*id, *l);
+            } else if *kind == ObjectKind::Media {
+                missing.insert(*id); // (the app makes the rest again)
+            }
+        }
+        let mut damaged = Vec::new();
+        for n in self.packs_on_disk(ObjectKind::Media)?.into_iter().rev() {
+            if missing.is_empty() {
+                break;
+            }
+            if stop() {
+                return Err(Error::Invalid("stopped".into()));
+            }
+            let part = self.scan_part(ObjectKind::Media, n, 0)?;
+            found.extend(part.entries.into_iter().filter(|(id, _)| missing.contains(id)));
+            missing.retain(|id| !found.contains_key(id));
+            if part.damaged {
+                damaged.push(n);
+            }
+        }
+        // Only the entry header in front of it is damaged?
+        for id in missing.iter().copied().collect::<Vec<_>>() {
+            if let Some(l) = hints.get(&id)
+                && l.kind == ObjectKind::Media
+                && self.open_past_header(l)?.is_some()
+            {
+                found.insert(id, *l);
+                missing.remove(&id);
+            }
+        }
+        if !missing.is_empty() {
+            damaged.into_iter().for_each(|n| self.doubt(ObjectKind::Media, n));
+        }
+        Ok(found)
+    }
+
+    /// The library that lists `wanted` was put back: none of them counts as
+    /// deleted any more, and those that were found are in the index again.
+    pub fn take_back(&self, wanted: &[(ObjectKind, ObjectId)], found: &HashMap<ObjectId, Location>) {
+        {
+            let mut removed = locked(&self.removed);
+            for (_, id) in wanted {
+                removed.remove(id);
+            }
+        }
+        let sizes = self.sizes().unwrap_or_default();
+        for (_, id) in wanted {
+            if let Some(l) = found.get(id)
+                && !self.in_place(id, &sizes)
+            {
+                self.record(IndexChange::Put(*id, *l));
+            }
+        }
+        *locked(&self.scanned) = None;
     }
 
     // ---- how the library and the packs fit together -------------------------------
