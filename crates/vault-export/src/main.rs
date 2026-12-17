@@ -149,6 +149,9 @@ fn info(root: PathBuf) -> R {
     } else if h.is_passwordless() {
         println!("Password:       none (anyone with this folder can open it)");
     }
+    if h.second_copy.is_some() {
+        println!("Second copy:    yes (the app keeps it up to date from the vault itself)");
+    }
     println!(
         "Password KDF:   {:?}, {} MiB, {} passes, {} lanes",
         h.kdf.alg,

@@ -23,6 +23,18 @@ pub enum Error {
     #[error("this vault uses format version {0}, which this program does not understand")]
     UnsupportedVersion(u32),
 
+    #[error("{0} is the second copy of a vault")]
+    SecondCopy(PathBuf),
+
+    #[error("{0} isn't the second copy of this vault any more")]
+    NotItsCopy(PathBuf),
+
+    #[error("not enough free space: {need} bytes are needed, {free} are free")]
+    NoSpace { need: u64, free: u64 },
+
+    #[error("a file of {0} bytes is too big for this drive")]
+    FileTooBig(u64),
+
     #[error("object not found: {0}")]
     NotFound(String),
 

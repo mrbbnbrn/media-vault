@@ -35,6 +35,8 @@ vault.lock                empty; prevents two programs writing at once
                           (older builds used ".lock"; still honoured, removed when free)
 ```
 
+A vault's **second copy** (see below) is such a folder too, with one or two files more.
+
 A file ending in `.damaged` (`meta.db.enc.damaged`, `vault.json.damaged`) is one that
 couldn't be read when a good copy took its place; it is never used again.
 
@@ -132,6 +134,40 @@ password again writes a normal `password_slot`, removes `open_slot` and sets
 media is never re-encrypted when switching. The empty `password_slot` is
 only kept so that programs made before version 3 can still read the version
 number and refuse the vault.
+
+## A second copy of a vault
+
+The app can keep a whole copy of an encrypted vault in another folder. It is an
+ordinary vault folder: everything in this document holds for it, and the same
+password, recovery words and master key open it. Its `vault.json` has one more
+field, with the copy's own id (the `vault_id` is the vault's):
+
+```json
+  "second_copy": "<32 hex chars>"
+```
+
+A program that writes to vaults should not write to a folder with this mark: the
+vault it belongs to does. Take the field out of `vault.json` and `vault.json.bak`
+to make an ordinary vault of it.
+
+Its packs have the vault's names and the same objects at the same places. Bytes
+that no object of the library uses may differ, and packs with nothing in use are
+missing. A new password or new recovery words reach the copy when it is next
+brought up to date; until then the earlier ones open it.
+
+Only the app needs these, for going on with an update that was cut short (ignore
+them when reading):
+
+```
+second-copy.json    how far the copy has come: which library is in it, up to where
+                    each pack was copied. No secrets. While the first copy isn't
+                    finished there is this file but no vault.json
+meta.db.enc.next    the vault's newer library, before it takes the place of meta.db.enc
+```
+
+While an update is under way a pack can have another number than the library says
+(900001 and up). As always, an object that isn't where the library says is found by
+walking the packs.
 
 ## Encrypted objects (`.bin` files and `meta.db.enc`)
 

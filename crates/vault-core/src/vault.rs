@@ -232,6 +232,10 @@ pub struct VaultHeader {
     /// Being changed: "plain" (encryption being removed) or "encrypted" (being added).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub converting: Option<String>,
+    /// This folder is the second copy of a vault (the copy's own id): it is
+    /// only written by the vault it belongs to (see second.rs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second_copy: Option<String>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -286,6 +290,10 @@ pub enum Access {
     ReadWrite,
     /// Export tool / inspection. Never writes anything.
     ReadOnly,
+    /// Like `ReadWrite`, also for a folder that is a vault's second copy
+    /// (which `ReadWrite` refuses): it is to be a vault of its own from now
+    /// on. Then call [`Vault::end_second_copy`].
+    TakeOver,
 }
 
 /// An object encrypted in memory by [`Vault::encrypt_to_memory`], not stored
@@ -346,7 +354,7 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn now_millis() -> u128 {
+pub(crate) fn now_millis() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
@@ -473,6 +481,59 @@ pub fn is_vault(path: &Path) -> bool {
     path.join(HEADER_FILE).is_file() || path.join(HEADER_BACKUP_FILE).is_file()
 }
 
+/// The header of a vault about to be opened. A second copy is never opened
+/// for writing by accident (two vaults would go on from the same point).
+fn header_to_open(root: &Path, access: Access) -> Result<VaultHeader> {
+    let h = read_header(root)?;
+    if access == Access::ReadWrite && h.second_copy.is_some() {
+        return Err(Error::SecondCopy(root.to_path_buf()));
+    }
+    Ok(h)
+}
+
+/// Lock a vault's folder: one program at a time writes there. Held until the
+/// returned file is dropped.
+pub(crate) fn lock_folder(root: &Path) -> Result<File> {
+    let f = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(root.join(LOCK_FILE))?;
+    match f.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => {
+            return Err(Error::Invalid("this vault is already open in another window".into()));
+        }
+        Err(fs::TryLockError::Error(e)) => return Err(Error::Io(e)),
+    }
+    // Held while the old lock is checked, so no newer build can slip in.
+    check_old_lock(root)?;
+    Ok(f)
+}
+
+/// An older build (up to build-115) locks [`OLD_LOCK_FILE`] instead of
+/// [`LOCK_FILE`]. Refuses when one holds it; removes it when it's free
+/// (it is empty: only a lock, no data).
+fn check_old_lock(root: &Path) -> Result<()> {
+    let path = root.join(OLD_LOCK_FILE);
+    let f = match OpenOptions::new().write(true).open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(Error::Io(e)),
+    };
+    match f.try_lock() {
+        Ok(()) => {
+            // Removed while still locked, so an older build can't take it in between.
+            let _ = fs::remove_file(&path);
+            Ok(())
+        }
+        Err(fs::TryLockError::WouldBlock) => Err(Error::Invalid(
+            "this vault is open in an older Media Vault: close it there first".into(),
+        )),
+        Err(fs::TryLockError::Error(e)) => Err(Error::Io(e)),
+    }
+}
+
 /// A vault folder whose vault.json and its copy are both gone (or neither can
 /// be read): the files are there, but nothing opens them without that header.
 pub fn misses_header(path: &Path) -> bool {
@@ -497,7 +558,7 @@ pub fn backup_ms(path: &Path) -> Option<u64> {
 
 /// The file is fine as far as we know, another program just has it open (or
 /// the drive isn't ready): not a reason to use an older copy.
-fn held_elsewhere(e: &std::io::Error) -> bool {
+pub(crate) fn held_elsewhere(e: &std::io::Error) -> bool {
     if cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 21 | 32 | 33)) {
         return true;
     }
@@ -591,6 +652,7 @@ impl Vault {
             open_slot,
             plain,
             converting: None,
+            second_copy: None,
         };
         atomic_write(&root.join(FORMAT_DOC_FILE), FORMAT_DOC.as_bytes())?;
         let mut vault = Vault {
@@ -615,7 +677,7 @@ impl Vault {
     }
 
     pub fn unlock(root: &Path, password: &str, access: Access) -> Result<Vault> {
-        let header = read_header(root)?;
+        let header = header_to_open(root, access)?;
         let Some(slot) = header.password_slot.as_ref() else {
             return Err(Error::NoPassword);
         };
@@ -629,7 +691,7 @@ impl Vault {
 
     /// Open a vault that has no password (see [`Vault::create_without_password`]).
     pub fn open_without_password(root: &Path, access: Access) -> Result<Vault> {
-        let header = read_header(root)?;
+        let header = header_to_open(root, access)?;
         let master = match header.open_slot.as_ref() {
             Some(slot) => read_open_slot(slot)?,
             // Without encryption: there is no key (a fresh one is only used if it gets encrypted).
@@ -640,7 +702,7 @@ impl Vault {
     }
 
     pub fn unlock_with_recovery(root: &Path, phrase: &str, access: Access) -> Result<Vault> {
-        let header = read_header(root)?;
+        let header = header_to_open(root, access)?;
         let entropy = crypto::words_to_entropy(phrase)?;
         let salt = hex::decode(&header.recovery_slot.salt)
             .map_err(|_| Error::Corrupt("vault.json: salt".into()))?;
@@ -660,6 +722,8 @@ impl Vault {
         master: Key,
         access: Access,
     ) -> Result<Vault> {
+        let take_over = access == Access::TakeOver;
+        let access = if take_over { Access::ReadWrite } else { access };
         // New objects are plain while the vault is (or is becoming) one without encryption.
         let plain = match header.converting.as_deref() {
             Some("plain") => true,
@@ -681,6 +745,10 @@ impl Vault {
         };
         if access == Access::ReadWrite {
             v.acquire_lock()?;
+            if take_over && v.header.second_copy.is_some() {
+                // What an update left half done: as the last whole state of the copy needs it.
+                crate::second::settle(root, &v.master)?;
+            }
             incoming::clear_leftovers(root);
             v.tidy();
         }
@@ -756,45 +824,8 @@ impl Vault {
     }
 
     fn acquire_lock(&mut self) -> Result<()> {
-        let f = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(self.root.join(LOCK_FILE))?;
-        match f.try_lock() {
-            Ok(()) => {}
-            Err(fs::TryLockError::WouldBlock) => {
-                return Err(Error::Invalid("this vault is already open in another window".into()));
-            }
-            Err(fs::TryLockError::Error(e)) => return Err(Error::Io(e)),
-        }
-        // Held while the old lock is checked, so no newer build can slip in.
-        self.check_old_lock()?;
-        self._lock = Some(f);
+        self._lock = Some(lock_folder(&self.root)?);
         Ok(())
-    }
-
-    /// An older build (up to build-115) locks [`OLD_LOCK_FILE`] instead of
-    /// [`LOCK_FILE`]. Refuses when one holds it; removes it when it's free
-    /// (it is empty: only a lock, no data).
-    fn check_old_lock(&self) -> Result<()> {
-        let path = self.root.join(OLD_LOCK_FILE);
-        let f = match OpenOptions::new().write(true).open(&path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(Error::Io(e)),
-        };
-        match f.try_lock() {
-            Ok(()) => {
-                // Removed while still locked, so an older build can't take it in between.
-                let _ = fs::remove_file(&path);
-                Ok(())
-            }
-            Err(fs::TryLockError::WouldBlock) => Err(Error::Invalid(
-                "this vault is open in an older Media Vault: close it there first".into(),
-            )),
-            Err(fs::TryLockError::Error(e)) => Err(Error::Io(e)),
-        }
     }
 
     /// The vault is closed: let go of the lock file at once (so it can be
@@ -816,7 +847,7 @@ impl Vault {
 
     fn require_write(&self) -> Result<()> {
         match self.access {
-            Access::ReadWrite => Ok(()),
+            Access::ReadWrite | Access::TakeOver => Ok(()),
             Access::ReadOnly => Err(Error::Invalid("vault was opened read-only".into())),
         }
     }
@@ -898,6 +929,35 @@ impl Vault {
         self.header.recovery_slot = slot;
         self.write_header()?;
         Ok(phrase)
+    }
+
+    /// What a second copy of this vault is made from, checked against and
+    /// repaired from (second.rs). A long job keeps this instead of the vault
+    /// itself, so nothing waits for it.
+    pub fn second_source(&self) -> Result<crate::second::Source> {
+        if self.header.plain || self.header.converting.is_some() {
+            return Err(Error::Invalid("this vault isn't encrypted (or is being changed)".into()));
+        }
+        if self.has_loose_objects()? {
+            return Err(Error::Invalid("some items are still stored one file each".into()));
+        }
+        Ok(crate::second::Source::new(&self.root, &self.header, &self.master, self.packs.clone()))
+    }
+
+    /// A second copy that was opened with [`Access::TakeOver`] is an ordinary
+    /// vault from now on: its marks go, and the vault it was made from
+    /// doesn't write to it any more.
+    pub fn end_second_copy(&mut self) -> Result<()> {
+        self.require_write()?;
+        if self.header.second_copy.is_none() {
+            return Ok(());
+        }
+        let mut h = self.header.clone();
+        h.second_copy = None;
+        self.write_header_of(&h)?;
+        self.header = h;
+        crate::second::forget_marks(&self.root);
+        Ok(())
     }
 
     // ---- objects ---------------------------------------------------------
@@ -1735,7 +1795,7 @@ impl Vault {
         // An older build that opened this vault after us only knows the old
         // lock file: never save over its changes.
         if self._lock.is_some() {
-            self.check_old_lock()?;
+            check_old_lock(&self.root)?;
         }
         self.check_home()?;
         // The database points into the packs, so they must be on disk first.
@@ -1953,7 +2013,7 @@ fn tmp_part(path: &Path) -> PathBuf {
 }
 
 /// The library backups in a vault folder, oldest first.
-fn list_backups(root: &Path) -> Result<Vec<PathBuf>> {
+pub(crate) fn list_backups(root: &Path) -> Result<Vec<PathBuf>> {
     let mut v: Vec<PathBuf> = match fs::read_dir(root.join(BACKUP_DIR)) {
         Ok(rd) => rd
             .filter_map(|e| e.ok().map(|e| e.path()))

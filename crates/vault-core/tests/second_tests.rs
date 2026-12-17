@@ -1,0 +1,963 @@
+//! The second copy of a vault. Whatever happens to it (stopped or pulled out
+//! at any moment, damage on either side, space reclaimed in between), it
+//! opens, and every object its library names is there and good.
+
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fs;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+use vault_core::open::open_library;
+use vault_core::pack::{Location, pack_file_name, parse_pack_name};
+use vault_core::second::{self, Ask, How, Outcome, Updated};
+use vault_core::{Access, Error, KdfParams, ObjectId, ObjectKind, Vault, db, export, is_vault, known, read_header};
+
+const PW: &str = "second copy password";
+const OTHER_PW: &str = "another password";
+const NEW_KEY_PW: &str = "the new password";
+const PACK: u64 = 60_000;
+
+fn data(seed: u64, len: usize) -> Vec<u8> {
+    let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect()
+}
+
+/// A repeatable source of "random" choices.
+struct Dice(u64);
+
+impl Dice {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n.max(1) as u64) as usize
+    }
+}
+
+/// A vault that is used, and its second copy.
+struct World {
+    dir: tempfile::TempDir,
+    v: Option<Vault>,
+    conn: db::Connection,
+    pw: String,
+    /// What the vault holds: object, kind and what is in it.
+    live: BTreeMap<ObjectId, (ObjectKind, Vec<u8>)>,
+    /// What it ever held.
+    ever: BTreeMap<ObjectId, (ObjectKind, Vec<u8>)>,
+    copy_id: String,
+    made: u64,
+    /// Every question is answered with "go on".
+    yes: bool,
+}
+
+impl World {
+    fn new() -> World {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut v, _) = Vault::create(&dir.path().join("v"), PW, KdfParams::TEST_ONLY).unwrap();
+        v.set_pack_limit(PACK);
+        let copy_id = second::begin(&dir.path().join("copy"), &v.header().vault_id).unwrap();
+        World { dir, v: Some(v), conn: db::create_empty().unwrap(), pw: PW.into(), live: BTreeMap::new(), ever: BTreeMap::new(), copy_id, made: 0, yes: false }
+    }
+
+    fn root(&self) -> PathBuf {
+        self.dir.path().join("v")
+    }
+
+    fn copy(&self) -> PathBuf {
+        self.dir.path().join("copy")
+    }
+
+    fn v(&self) -> &Vault {
+        self.v.as_ref().unwrap()
+    }
+
+    /// Like the app: how far the packs went, the index changes, the library.
+    fn save(&self) {
+        save(self.v(), &self.conn);
+    }
+
+    fn add(&mut self, kind: ObjectKind, len: usize) -> ObjectId {
+        self.made += 1;
+        let bytes = data(self.made, len);
+        let (id, w) = self.v().add_object(kind, &bytes[..]).unwrap();
+        if kind == ObjectKind::Media {
+            row(&self.conn, &id, self.made, &w.sha256_hex, len);
+        }
+        self.ever.insert(id, (kind, bytes.clone()));
+        self.live.insert(id, (kind, bytes));
+        id
+    }
+
+    fn add_some(&mut self, n: usize) -> Vec<ObjectId> {
+        (0..n)
+            .map(|i| {
+                let k = self.made as usize + i;
+                if k % 5 == 4 { self.add(ObjectKind::Thumbnail, 300 + k * 37 % 2000) } else { self.add(ObjectKind::Media, 900 + k * 997 % 16_000) }
+            })
+            .collect()
+    }
+
+    fn delete(&mut self, id: &ObjectId) {
+        let (kind, _) = self.live.remove(id).unwrap();
+        self.conn.execute("DELETE FROM media WHERE object_id = ?", [id.to_hex()]).unwrap();
+        self.v().delete_object(kind, id).unwrap();
+    }
+
+    fn originals(&self) -> Vec<ObjectId> {
+        self.live.iter().filter(|(_, (k, _))| *k == ObjectKind::Media).map(|(id, _)| *id).collect()
+    }
+
+    fn reclaim(&self) {
+        reclaim(self.v(), &self.conn);
+    }
+
+    fn reopen(&mut self) {
+        self.v = None;
+        let mut v = Vault::unlock(&self.root(), &self.pw, Access::ReadWrite).unwrap();
+        v.set_pack_limit(PACK);
+        let lib = open_library(&v).unwrap();
+        if lib.index.needs_mending {
+            v.packs().mend(&|| false).unwrap();
+        }
+        (self.v, self.conn) = (Some(v), lib.conn);
+        // What wasn't saved before: deleted things are back, new ones were found again or are gone.
+        let there: HashSet<ObjectId> = [ObjectKind::Media, ObjectKind::Thumbnail].into_iter().flat_map(|k| self.v().packs().ids(k)).collect();
+        self.live = self.ever.iter().filter(|(id, _)| there.contains(id)).map(|(id, x)| (*id, x.clone())).collect();
+    }
+
+    fn update(&self, how: &How) -> Outcome {
+        second::update(&self.v().second_source().unwrap(), &self.copy(), &self.copy_id, how).unwrap()
+    }
+
+    fn update_all(&self) -> Updated {
+        match self.update(&How { go_on: self.yes, ..How::until(&|| false) }) {
+            Outcome::Done(u) => u,
+            o => panic!("{o:?}"),
+        }
+    }
+
+    /// An update that stops when it asks for the `at`th time. False: it was done before that.
+    fn update_until(&self, at: usize) -> bool {
+        let asked = Cell::new(0);
+        let stop = || {
+            asked.set(asked.get() + 1);
+            asked.get() > at
+        };
+        match self.update(&How { go_on: self.yes, ..How::until(&stop) }) {
+            Outcome::Done(_) => false,
+            Outcome::Stopped => true,
+            o => panic!("{o:?}"),
+        }
+    }
+
+    /// The copy holds exactly what the vault does.
+    fn assert_same(&self) {
+        let c = look(&self.copy(), &self.pw);
+        assert!(c.bad.is_empty(), "damaged in the copy: {:?}", c.bad);
+        assert_eq!(c.ids, self.live.keys().copied().collect::<BTreeSet<_>>());
+        for (id, (kind, bytes)) in &self.live {
+            assert!(c.v.read_object(*kind, id).unwrap()[..] == bytes[..]);
+        }
+    }
+}
+
+fn row(conn: &db::Connection, id: &ObjectId, n: u64, sha: &str, len: usize) {
+    conn.execute(
+        "INSERT INTO media(object_id, kind, original_name, ext, size, sha256, imported_at) VALUES (?1, 'image', ?2, 'jpg', ?3, ?4, 0)",
+        rusqlite::params![id.to_hex(), format!("{n}.jpg"), len as i64, sha],
+    )
+    .unwrap();
+}
+
+fn save(v: &Vault, conn: &db::Connection) {
+    let seen = v.known_packs();
+    let ch = v.drain_index_changes();
+    db::apply_index_changes(conn, &ch).unwrap();
+    if let Some(k) = seen {
+        known::store(conn, &k).unwrap();
+    }
+    v.save_db_with(&db::serialize(conn).unwrap(), None).unwrap();
+}
+
+fn reclaim(v: &Vault, conn: &db::Connection) {
+    let plan = v.compact(1e-9).unwrap();
+    save(v, conn);
+    v.finish_compact(&plan).unwrap();
+    save(v, conn);
+}
+
+/// A copy as anyone would find it who opens it now.
+struct Seen {
+    v: Vault,
+    conn: db::Connection,
+    ids: BTreeSet<ObjectId>,
+    /// Named by its library, and not good.
+    bad: Vec<ObjectId>,
+}
+
+fn look(copy: &Path, pw: &str) -> Seen {
+    try_look(copy, pw).unwrap_or_else(|e| panic!("the copy doesn't open: {e}"))
+}
+
+fn try_look(copy: &Path, pw: &str) -> Result<Seen, Error> {
+    let v = Vault::unlock(copy, pw, Access::ReadOnly)?;
+    let lib = open_library(&v)?;
+    let mut ids = BTreeSet::new();
+    let mut bad = Vec::new();
+    for (id, l) in db::load_index(&lib.conn)? {
+        ids.insert(id);
+        if v.verify_object(l.kind, &id).is_err() {
+            bad.push(id);
+        }
+    }
+    // Every item's original is among them.
+    let mut st = lib.conn.prepare("SELECT object_id FROM media")?;
+    for hex in st.query_map([], |r| r.get::<_, String>(0))? {
+        let id = ObjectId::from_hex(&hex?)?;
+        if !ids.contains(&id) && v.verify_object(ObjectKind::Media, &id).is_err() {
+            bad.push(id);
+        }
+    }
+    drop(st);
+    Ok(Seen { v, conn: lib.conn, ids, bad })
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for e in fs::read_dir(from).unwrap().flatten() {
+        let (a, b) = (e.path(), to.join(e.file_name()));
+        if a.is_dir() {
+            copy_dir(&a, &b);
+        } else if e.file_name() != "vault.lock" {
+            fs::copy(&a, &b).unwrap();
+        }
+    }
+}
+
+fn state(copy: &Path) -> serde_json::Value {
+    serde_json::from_slice(&fs::read(copy.join(second::STATE_FILE)).unwrap()).unwrap()
+}
+
+/// The cable was pulled: whatever wasn't flushed yet may be cut off or garbage.
+fn lose_what_was_not_flushed(copy: &Path, dice: &mut Dice) {
+    let noted = state(copy);
+    let moved: HashSet<String> =
+        noted["moved"].as_object().unwrap().iter().filter(|(_, to)| copy.join("packs").join(to.as_str().unwrap()).is_file()).map(|(name, _)| name.clone()).collect();
+    let named: Vec<(ObjectId, Location)> = library_index(copy);
+    for e in fs::read_dir(copy.join("packs")).unwrap().flatten() {
+        let name = e.file_name().into_string().unwrap();
+        let Some((kind, n)) = parse_pack_name(&name) else { continue };
+        if n > 900_000 {
+            continue; // only renamed: it was whole before
+        }
+        let size = e.metadata().unwrap().len();
+        let flushed = noted["packs"][&name]["end"].as_u64().unwrap_or(0);
+        // What the library in the copy names was flushed before it was put there (unless the pack under that name is a new one).
+        let needed = named
+            .iter()
+            .filter(|(_, l)| !moved.contains(&name) && (l.kind, l.pack) == (kind, n))
+            .map(|(_, l)| l.offset + l.len)
+            .filter(|e| *e <= size)
+            .max()
+            .unwrap_or(0);
+        let good = flushed.max(needed).min(size);
+        if good == size {
+            continue;
+        }
+        let mut f = fs::OpenOptions::new().read(true).write(true).open(e.path()).unwrap();
+        let keep = good + dice.below((size - good) as usize + 1) as u64;
+        f.set_len(keep).unwrap();
+        if dice.below(2) == 0 {
+            f.seek(SeekFrom::Start(good)).unwrap();
+            f.write_all(&data(keep, (keep - good) as usize)).unwrap();
+        }
+    }
+}
+
+fn library_index(copy: &Path) -> Vec<(ObjectId, Location)> {
+    if !is_vault(copy) {
+        return Vec::new();
+    }
+    let v = [PW, OTHER_PW, NEW_KEY_PW].iter().find_map(|pw| Vault::unlock(copy, pw, Access::ReadOnly).ok()).unwrap();
+    db::load_index(&open_library(&v).unwrap().conn).unwrap()
+}
+
+/// Change bytes in the middle of an object, in the vault or in its copy.
+fn hurt(v: &Vault, kind: ObjectKind, id: &ObjectId) {
+    let (path, offset, len) = v.object_location(kind, id).unwrap();
+    flip(&path, offset + len / 2);
+}
+
+fn flip(path: &Path, at: u64) {
+    let mut f = fs::OpenOptions::new().read(true).write(true).open(path).unwrap();
+    let mut b = [0u8; 4];
+    f.seek(SeekFrom::Start(at)).unwrap();
+    f.read_exact(&mut b).unwrap();
+    f.seek(SeekFrom::Start(at)).unwrap();
+    f.write_all(&b.map(|x| !x)).unwrap();
+}
+
+// ---- cut short at every step ------------------------------------------------------------------------
+
+/// Cut an update short at its 1st, 2nd, 3rd… step, each time from the same
+/// state of the copy. After each: what `check` says; then, as if the cable
+/// had been pulled; then the update is done after all.
+fn at_every_step(w: &World, check: impl Fn(&Path)) -> usize {
+    let before = w.dir.path().join("before");
+    copy_dir(&w.copy(), &before);
+    let mut dice = Dice(7);
+    let mut at = 0;
+    loop {
+        fs::remove_dir_all(w.copy()).unwrap();
+        copy_dir(&before, &w.copy());
+        let stopped = w.update_until(at);
+        check(&w.copy());
+        if !stopped {
+            w.assert_same();
+            break;
+        }
+        lose_what_was_not_flushed(&w.copy(), &mut dice);
+        check(&w.copy());
+        if at % 3 == 0 {
+            // Cut short once more, somewhere else.
+            w.update_until(dice.below(40));
+            check(&w.copy());
+        }
+        w.update_all();
+        w.assert_same();
+        at += 1;
+    }
+    fs::remove_dir_all(&before).unwrap();
+    at
+}
+
+#[test]
+fn the_first_copy_is_whole_or_not_a_vault_yet() {
+    let mut w = World::new();
+    w.add_some(30);
+    w.save();
+    let steps = at_every_step(&w, |copy| {
+        if is_vault(copy) {
+            assert!(look(copy, PW).bad.is_empty());
+        }
+        assert!(second::marks(copy).is_some_and(|m| m.copy_id == w.copy_id), "found again whatever happened");
+    });
+    assert!(steps > 60, "only {steps} steps were tried");
+}
+
+#[test]
+fn an_update_cut_short_anywhere_leaves_a_whole_copy() {
+    let mut w = World::new();
+    let first = w.add_some(40);
+    w.save();
+    w.update_all();
+    w.assert_same();
+    let old: BTreeSet<ObjectId> = w.live.keys().copied().collect();
+    // Some go, their space is reclaimed (the rest moves to other packs), new ones come, the password changes.
+    for id in first.iter().step_by(3) {
+        w.delete(id);
+    }
+    w.save();
+    w.reclaim();
+    w.add_some(15);
+    w.save();
+    w.v.as_mut().unwrap().change_password(OTHER_PW).unwrap();
+    w.pw = OTHER_PW.into();
+    let new: BTreeSet<ObjectId> = w.live.keys().copied().collect();
+    let saw = RefCell::new(BTreeSet::new());
+    let steps = at_every_step(&w, |copy| {
+        // Until the very end the old password opens it, then the new one.
+        let (seen, pw) = match try_look(copy, PW) {
+            Ok(s) => (s, "old"),
+            Err(Error::WrongKey) => (look(copy, OTHER_PW), "new"),
+            Err(e) => panic!("{e}"),
+        };
+        assert!(seen.bad.is_empty(), "{:?}", seen.bad);
+        let which = if seen.ids == old { "old" } else if seen.ids == new { "new" } else { panic!("neither the old library nor the new one") };
+        assert!(pw == "old" || which == "new", "the header comes after the library");
+        saw.borrow_mut().insert((which, pw));
+    });
+    assert!(steps > 60, "only {steps} steps were tried");
+    assert!(saw.borrow().contains(&("old", "old")) && saw.borrow().contains(&("new", "new")), "{saw:?}");
+    let packs = |dir: &Path| fs::read_dir(dir.join("packs")).unwrap().flatten().map(|e| e.file_name()).collect::<BTreeSet<_>>();
+    assert!(packs(&w.copy()).is_subset(&packs(&w.root())), "packs the vault no longer has are gone from the copy");
+}
+
+/// Both went on from the same point: packs of the same name, with something else in them.
+#[test]
+fn a_vault_put_back_from_an_older_folder_replaces_packs_of_the_same_name() {
+    let mut w = World::new();
+    w.add_some(12);
+    w.save();
+    w.v = None;
+    let older = w.dir.path().join("older");
+    copy_dir(&w.root(), &older);
+    let known_then = w.live.clone();
+    w.reopen();
+    w.add_some(12);
+    w.save();
+    w.update_all();
+    let theirs: BTreeSet<ObjectId> = w.live.keys().copied().collect();
+    // The older folder takes the vault's place, and is used.
+    w.v = None;
+    fs::remove_dir_all(w.root()).unwrap();
+    copy_dir(&older, &w.root());
+    w.live = known_then;
+    w.reopen();
+    w.add_some(14);
+    w.save();
+    let ours: BTreeSet<ObjectId> = w.live.keys().copied().collect();
+    at_every_step(&w, |copy| {
+        let s = look(copy, PW);
+        assert!(s.bad.is_empty(), "{:?}", s.bad);
+        assert!(s.ids == theirs || s.ids == ours);
+    });
+    let aside = fs::read_dir(w.copy().join("packs")).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains("-90000")).count();
+    assert_eq!(aside, 0, "nothing is left under another name");
+}
+
+/// The encryption was taken off and put on again: another key, every object
+/// anew. The copy opens with the old password until it is whole again.
+#[test]
+fn a_vault_with_a_new_key_is_copied_again_without_a_gap() {
+    let mut w = World::new();
+    w.add_some(14);
+    w.save();
+    w.update_all();
+    let convert = |v: &mut Vault, conn: &db::Connection| {
+        let mut later = Vec::new();
+        for (k, id) in v.conversion_todo().unwrap() {
+            later.extend(v.convert_one(k, &id).unwrap().remove_after_save);
+        }
+        save(v, conn);
+        for p in later {
+            v.remove_converted(&p).unwrap();
+        }
+        reclaim(v, conn);
+        v.finish_conversion().unwrap();
+        save(v, conn);
+    };
+    let mut v = w.v.take().unwrap();
+    v.begin_plain().unwrap();
+    assert!(v.second_source().is_err(), "not while it is being changed");
+    convert(&mut v, &w.conn);
+    assert!(v.second_source().is_err(), "a vault without encryption has ordinary files");
+    drop(v);
+    let mut v = Vault::open_without_password(&w.root(), Access::ReadWrite).unwrap();
+    v.set_pack_limit(PACK);
+    w.conn = open_library(&v).unwrap().conn;
+    v.begin_encrypted(Some(NEW_KEY_PW)).unwrap();
+    convert(&mut v, &w.conn);
+    (w.v, w.pw) = (Some(v), NEW_KEY_PW.into());
+
+    let before = w.dir.path().join("before");
+    copy_dir(&w.copy(), &before);
+    let mut at = 0;
+    loop {
+        fs::remove_dir_all(w.copy()).unwrap();
+        copy_dir(&before, &w.copy());
+        let asked = Cell::new(0);
+        let stop = || {
+            asked.set(asked.get() + 1);
+            asked.get() > at
+        };
+        let out = w.update(&How::until(&stop));
+        let seen = match try_look(&w.copy(), PW) {
+            Err(Error::WrongKey) => look(&w.copy(), NEW_KEY_PW),
+            r => r.unwrap(),
+        };
+        assert!(seen.bad.is_empty(), "after {at} steps: {:?}", seen.bad);
+        assert_eq!(seen.ids.len(), w.live.len());
+        if matches!(out, Outcome::Done(_)) {
+            break;
+        }
+        at += 1;
+    }
+    assert!(at > 40, "{at}");
+    w.assert_same();
+    assert_eq!(w.update_all().copied, 0, "and it goes on as usual");
+}
+
+// ---- a long life ---------------------------------------------------------------------------------------
+
+/// Anything, in any order. After each step the copy opens and has every object its library names.
+#[test]
+fn whatever_happens_the_copy_opens_and_has_all_it_names() {
+    for seed in 1..=12u64 {
+        let mut w = World::new();
+        let mut dice = Dice(seed * 7919);
+        w.yes = true;
+        w.add_some(10);
+        w.save();
+        let mut finished = false;
+        for step in 0..60 {
+            match dice.below(14) {
+                0..=2 => {
+                    let n = 1 + dice.below(6);
+                    w.add_some(n);
+                }
+                3 | 4 => {
+                    for _ in 0..1 + dice.below(5) {
+                        let all: Vec<ObjectId> = w.live.keys().copied().collect();
+                        if all.len() > 6 {
+                            w.delete(&all[dice.below(all.len())]);
+                        }
+                    }
+                }
+                5 => w.reclaim(),
+                6 => {
+                    w.save();
+                    w.reopen();
+                }
+                7 => w.reopen(), // the app died: what wasn't saved is found again, or was never there
+                8 => w.save(),
+                9 => {
+                    w.save();
+                    w.update_all();
+                    w.assert_same();
+                }
+                _ => {
+                    w.save();
+                    if w.update_until(dice.below(90)) && dice.below(2) == 0 {
+                        lose_what_was_not_flushed(&w.copy(), &mut dice);
+                    }
+                }
+            }
+            if is_vault(&w.copy()) {
+                let s = look(&w.copy(), PW);
+                assert!(s.bad.is_empty(), "seed {seed}, step {step}: {:?}", s.bad);
+                finished = true;
+            } else {
+                assert!(!finished, "seed {seed}, step {step}: the copy is gone");
+            }
+        }
+        w.save();
+        w.update_all();
+        let s = look(&w.copy(), PW);
+        let names: BTreeSet<ObjectId> = db::load_index(&w.conn).unwrap().into_iter().map(|(id, _)| id).collect();
+        assert!(s.bad.is_empty() && s.ids == names, "seed {seed}");
+    }
+}
+
+/// The app goes on while the copy is made: files come and go, and space is
+/// reclaimed, at any moment.
+#[test]
+fn reclaiming_while_a_copy_is_made_takes_nothing_away_from_it() {
+    for at in [1, 5, 20, 45, 70] {
+        let mut w = World::new();
+        let ids = w.add_some(40);
+        w.save();
+        let src = w.v().second_source().unwrap();
+        let before: BTreeSet<ObjectId> = w.live.keys().copied().collect();
+        let files = || fs::read_dir(w.root().join("packs")).unwrap().count();
+        let asked = Cell::new(0);
+        let stop = || {
+            asked.set(asked.get() + 1);
+            if asked.get() == at {
+                for id in ids.iter().step_by(2) {
+                    w.v().delete_object(w.live[id].0, id).unwrap();
+                    w.conn.execute("DELETE FROM media WHERE object_id = ?", [id.to_hex()]).unwrap();
+                }
+                let (id, done) = w.v().add_object(ObjectKind::Media, &data(999, 5000)[..]).unwrap();
+                row(&w.conn, &id, 999, &done.sha256_hex, 5000);
+                let there = files();
+                w.reclaim();
+                assert!(files() >= there, "no pack goes while the copy is made");
+            }
+            false
+        };
+        let out = second::update(&src, &w.copy(), &w.copy_id, &How::until(&stop)).unwrap();
+        assert!(matches!(out, Outcome::Done(_)) && asked.get() > at);
+        let s = look(&w.copy(), PW);
+        assert!(s.bad.is_empty());
+        assert!(s.ids == before || (at == 1 && s.ids.len() == before.len() - 19), "as it was when the copy was begun");
+        // Afterwards the space is given back, and the copy follows.
+        assert!(w.v().packs().take_held_back() && !w.v().packs().is_pinned());
+        let there = files();
+        w.reclaim();
+        assert!(files() < there);
+        w.update_all();
+        let names: BTreeSet<ObjectId> = db::load_index(&w.conn).unwrap().into_iter().map(|(id, _)| id).collect();
+        let s = look(&w.copy(), PW);
+        assert!(s.bad.is_empty() && s.ids == names);
+    }
+}
+
+// ---- only what is new -------------------------------------------------------------------------------------
+
+#[test]
+fn only_new_parts_are_copied_and_the_first_copy_goes_on_where_it_stopped() {
+    let mut w = World::new();
+    w.add_some(50);
+    w.save();
+    let total: u64 = w.live.values().map(|(_, b)| b.len() as u64).sum();
+    assert!(w.v().second_source().unwrap().size().unwrap().bytes > total);
+    assert!(w.update_until(90));
+    assert!(!is_vault(&w.copy()));
+    let rest = w.update_all();
+    assert!(rest.copied > 0 && rest.copied < total * 3 / 4, "{} of {total}", rest.copied);
+    assert_eq!(rest.items, w.originals().len());
+    w.assert_same();
+    assert_eq!(w.update_all(), Updated { copied: 0, ..rest.clone() }, "nothing new");
+    let one = w.add(ObjectKind::Media, 3000);
+    w.save();
+    let u = w.update_all();
+    assert!((3000..3400).contains(&u.copied), "{}", u.copied);
+    // The last one of a pack goes, another takes its place behind it.
+    w.delete(&one);
+    w.add(ObjectKind::Media, 2000);
+    w.save();
+    assert!(w.update_all().copied < 2400);
+    w.assert_same();
+    // The notes are lost: found out again, nothing is copied twice.
+    fs::remove_file(w.copy().join(second::STATE_FILE)).unwrap();
+    assert_eq!(w.update(&How::until(&|| false)), Outcome::Asks(Ask::Changed));
+    let Outcome::Done(u) = w.update(&How { go_on: true, ..How::until(&|| false) }) else { panic!() };
+    assert_eq!(u.copied, 0);
+    w.assert_same();
+}
+
+#[test]
+fn the_copy_is_the_vault_for_every_other_program_too() {
+    let mut w = World::new();
+    w.add_some(12);
+    w.save();
+    w.update_all();
+    let out = |root: &Path, name: &str| {
+        let s = look(root, PW);
+        let dir = w.dir.path().join(name);
+        let items = export::list_items(&s.conn, None).unwrap();
+        let r = export::export_items(&s.v, &s.conn, &items, &dir, |_, _, _| {}).unwrap();
+        assert!(r.failed.is_empty());
+        let mut files: Vec<(String, Vec<u8>)> =
+            fs::read_dir(&dir).unwrap().flatten().map(|e| (e.file_name().into_string().unwrap(), fs::read(e.path()).unwrap())).collect();
+        files.sort();
+        files
+    };
+    let (a, b) = (out(&w.root(), "from the vault"), out(&w.copy(), "from the copy"));
+    assert!(!a.is_empty() && a == b);
+    // FORMAT.md says what its marks are.
+    let doc = fs::read_to_string(w.copy().join("FORMAT.md")).unwrap();
+    assert!(doc.contains("second_copy") && doc.contains(second::STATE_FILE));
+}
+
+// ---- damage --------------------------------------------------------------------------------------------------
+
+#[test]
+fn damage_in_the_vault_never_reaches_a_good_copy_and_is_repaired_from_it() {
+    let mut w = World::new();
+    let ids: Vec<ObjectId> = (0..12).map(|i| w.add(ObjectKind::Media, 4000 + i * 100)).collect();
+    w.save();
+    w.update_all();
+    // One is damaged; reclaiming then carries the damaged bytes to another pack.
+    hurt(w.v(), ObjectKind::Media, &ids[3]);
+    for id in [0, 1, 2, 5, 8] {
+        w.delete(&ids[id]);
+    }
+    w.save();
+    w.reclaim();
+    assert!(w.v().verify_object(ObjectKind::Media, &ids[3]).is_err());
+    let u = w.update_all();
+    assert_eq!((u.healed, u.lost), (vec![ids[3]], vec![]));
+    let s = look(&w.copy(), PW);
+    assert!(s.bad.is_empty(), "good in the copy");
+    assert!(s.v.read_object(ObjectKind::Media, &ids[3]).unwrap()[..] == w.live[&ids[3]].1[..]);
+
+    // Another one is missing altogether: its pack is cut short.
+    let (pack, offset, _) = w.v().object_location(ObjectKind::Media, &ids[11]).unwrap();
+    drop(s);
+    w.v = None;
+    fs::OpenOptions::new().write(true).open(&pack).unwrap().set_len(offset + 10).unwrap();
+    w.reopen();
+    assert!(w.v().verify_object(ObjectKind::Media, &ids[11]).is_err());
+    let u = w.update_all();
+    assert_eq!(u.copied, 0);
+    assert!(look(&w.copy(), PW).bad.is_empty(), "the copy keeps what it has");
+
+    let r = second::repair(&w.v().second_source().unwrap(), &w.copy(), &[ids[3], ids[11], ids[4], ObjectId::random()], &How::until(&|| false)).unwrap();
+    assert_eq!((r.put_right, r.fine, r.not.len(), r.stopped), (vec![ids[3], ids[11]], 1, 1, false));
+    w.save();
+    w.reopen();
+    for id in w.originals() {
+        assert!(w.v().read_object(ObjectKind::Media, &id).unwrap()[..] == w.live[&id].1[..]);
+    }
+    let u = w.update_all();
+    assert!(u.healed.is_empty() && u.lost.is_empty());
+    w.assert_same();
+}
+
+#[test]
+fn what_is_damaged_before_the_first_copy_is_told_and_tried_again() {
+    let mut w = World::new();
+    let ids: Vec<ObjectId> = (0..8).map(|_| w.add(ObjectKind::Media, 5000)).collect();
+    w.save();
+    let (pack, offset, len) = w.v().object_location(ObjectKind::Media, &ids[2]).unwrap();
+    flip(&pack, offset + len / 2);
+    let u = w.update_all();
+    assert_eq!(u.lost, [ids[2]]);
+    assert_eq!(look(&w.copy(), PW).bad, [ids[2]], "the others are all there");
+    let u = w.update_all();
+    assert_eq!((u.copied, u.lost), (0, vec![ids[2]]), "still told");
+    // It was the cable: the vault's file is fine after all.
+    flip(&pack, offset + len / 2);
+    let u = w.update_all();
+    assert!(u.lost.is_empty());
+    w.assert_same();
+}
+
+#[test]
+fn the_check_finds_damage_in_the_copy_and_puts_it_right() {
+    let mut w = World::new();
+    let ids = w.add_some(40);
+    w.save();
+    w.update_all();
+    let (src, dir, id) = (w.v().second_source().unwrap(), w.copy(), w.copy_id.clone());
+    let check = || second::check(&src, &dir, &id, &How::until(&|| false)).unwrap();
+    let c = check();
+    assert_eq!((c.objects, c.mended, c.needs_update), (40, 0, false));
+    assert!(c.damaged.is_empty() && !c.stopped);
+
+    // Two in the copy (one of them in the vault too), a header, one copy of the key file.
+    let copy = look(&w.copy(), PW);
+    let kind = |id: &ObjectId| w.live[id].0;
+    let (a, b) = (w.originals()[1], w.originals()[4]);
+    hurt(&copy.v, ObjectKind::Media, &a);
+    hurt(&copy.v, ObjectKind::Media, &b);
+    hurt(w.v(), ObjectKind::Media, &b);
+    let third = ids.iter().find(|id| kind(id) == ObjectKind::Thumbnail).unwrap();
+    hurt(&copy.v, ObjectKind::Thumbnail, third);
+    fs::write(w.copy().join("vault.json"), b"{").unwrap();
+    drop(copy);
+    let c = check();
+    assert_eq!((c.mended, c.damaged, c.made_damaged), (2, vec![b], 0));
+    assert_eq!(look(&w.copy(), PW).bad, [b]);
+    assert_eq!(fs::read(w.copy().join("vault.json")).unwrap(), fs::read(w.copy().join("vault.json.bak")).unwrap());
+
+    // A whole pack is gone, another one is cut short: the next update fills them.
+    let packs: Vec<PathBuf> = fs::read_dir(w.copy().join("packs")).unwrap().flatten().map(|e| e.path()).filter(|p| p.metadata().unwrap().len() > 9000).collect();
+    fs::remove_file(&packs[0]).unwrap();
+    fs::OpenOptions::new().write(true).open(&packs[1]).unwrap().set_len(5000).unwrap();
+    let c = check();
+    assert!(c.needs_update && c.drive.is_none());
+    let u = w.update_all();
+    assert!(u.copied > 0);
+    let bad = look(&w.copy(), PW).bad;
+    assert!(bad.is_empty() || bad == [b], "{bad:?}");
+
+    // Its library is damaged: said, and written again.
+    flip(&w.copy().join("meta.db.enc"), 5000);
+    assert!(check().needs_update);
+    let added = w.add(ObjectKind::Media, 1000);
+    w.save();
+    w.update_all();
+    assert!(!check().needs_update);
+    assert!(look(&w.copy(), PW).ids.contains(&added));
+    // Damaged, and the vault suddenly holds nothing: that is asked about.
+    flip(&w.copy().join("meta.db.enc"), 5000);
+    for b in fs::read_dir(w.copy().join("meta-backups")).unwrap().flatten() {
+        fs::remove_file(b.path()).unwrap();
+    }
+    for id in w.originals() {
+        w.delete(&id);
+    }
+    w.save();
+    assert_eq!(w.update(&How::until(&|| false)), Outcome::Asks(Ask::Unreadable));
+}
+
+#[test]
+fn a_damaged_object_is_put_right_where_it_is() {
+    let mut w = World::new();
+    let id = w.add(ObjectKind::Media, 3_000_000); // three chunks
+    w.add_some(5);
+    w.save();
+    w.update_all();
+    let copy = look(&w.copy(), PW);
+    let (path, offset, len) = copy.v.object_location(ObjectKind::Media, &id).unwrap();
+    drop(copy);
+    for at in [offset - 20, offset + 3, offset + 50, offset + len - 4] {
+        flip(&path, at);
+    }
+    let before = fs::metadata(&path).unwrap().len();
+    let c = second::check(&w.v().second_source().unwrap(), &w.copy(), &w.copy_id, &How::until(&|| false)).unwrap();
+    assert_eq!((c.mended, c.damaged.len()), (1, 0));
+    assert_eq!(fs::metadata(&path).unwrap().len(), before);
+    w.assert_same();
+    // Stopped at any time, the check changes nothing for the worse.
+    for at in 0..12 {
+        let asked = Cell::new(0);
+        let stop = || {
+            asked.set(asked.get() + 1);
+            asked.get() > at
+        };
+        let c = second::check(&w.v().second_source().unwrap(), &w.copy(), &w.copy_id, &How::until(&stop)).unwrap();
+        assert!(c.stopped || at > 5);
+        w.assert_same();
+    }
+}
+
+// ---- questions -------------------------------------------------------------------------------------------------
+
+#[test]
+fn a_vault_that_lost_a_lot_is_asked_about_and_the_copy_is_left_alone() {
+    let mut w = World::new();
+    w.add_some(60);
+    w.save();
+    w.update_all();
+    let all = w.originals();
+    for id in &all[..30] {
+        w.delete(id);
+    }
+    w.save();
+    w.reclaim();
+    let Outcome::Asks(Ask::Fewer(f)) = w.update(&How::until(&|| false)) else { panic!("not asked") };
+    assert_eq!((f.items, f.of), (30, all.len()));
+    let s = look(&w.copy(), PW);
+    assert!(s.bad.is_empty() && all.iter().all(|id| s.ids.contains(id)));
+    drop(s);
+    let Outcome::Done(u) = w.update(&How { go_on: true, ..How::until(&|| false) }) else { panic!() };
+    assert!(u.packs_removed > 0);
+    w.assert_same();
+    // A newly made, empty library in the vault's place.
+    for id in w.originals() {
+        w.delete(&id);
+    }
+    w.save();
+    assert!(matches!(w.update(&How::until(&|| false)), Outcome::Asks(Ask::Fewer(_))));
+}
+
+#[test]
+fn a_copy_is_not_opened_as_a_vault_by_accident() {
+    let mut w = World::new();
+    w.add_some(10);
+    w.save();
+    w.update_all();
+    let copy = w.copy();
+    assert_eq!(read_header(&copy).unwrap().vault_id, read_header(&w.root()).unwrap().vault_id);
+    assert!(read_header(&w.root()).unwrap().second_copy.is_none());
+    assert!(matches!(Vault::unlock(&copy, PW, Access::ReadWrite), Err(Error::SecondCopy(_))));
+    assert!(matches!(Vault::unlock_with_recovery(&copy, "x", Access::ReadWrite), Err(Error::SecondCopy(_))));
+    drop(look(&copy, PW)); // reading is fine
+
+    // Changed as a vault by a program that doesn't know the mark: asked about.
+    let v = Vault::unlock(&copy, PW, Access::TakeOver).unwrap();
+    let lib = open_library(&v).unwrap();
+    assert!(!lib.index.needs_mending, "{:?}", lib.index);
+    let (theirs, _) = v.add_object(ObjectKind::Media, &data(5, 4000)[..]).unwrap();
+    save(&v, &lib.conn);
+    // Nobody writes to a copy that is open.
+    assert!(second::update(&w.v().second_source().unwrap(), &copy, &w.copy_id, &How::until(&|| false)).is_err());
+    drop(v);
+    assert_eq!(w.update(&How::until(&|| false)), Outcome::Asks(Ask::Changed));
+    assert!(look(&copy, PW).ids.contains(&theirs), "and left as it is");
+    w.add_some(3);
+    w.save();
+    assert!(matches!(w.update(&How { go_on: true, ..How::until(&|| false) }), Outcome::Done(_)));
+    w.assert_same();
+
+    // Taken over for good: an ordinary vault, which the first one leaves alone.
+    let mut v = Vault::unlock(&copy, PW, Access::TakeOver).unwrap();
+    v.end_second_copy().unwrap();
+    drop(v);
+    drop(Vault::unlock(&copy, PW, Access::ReadWrite).unwrap());
+    assert!(second::marks(&copy).is_none() && !copy.join(second::STATE_FILE).exists());
+    let r = second::update(&w.v().second_source().unwrap(), &copy, &w.copy_id, &How { go_on: true, ..How::until(&|| false) });
+    assert!(matches!(r, Err(Error::NotItsCopy(_))));
+    assert!(second::begin(&copy, &w.v().header().vault_id).is_err(), "not made a copy again without being emptied");
+}
+
+/// The vault's drive died in the middle of an update: what is there of the
+/// copy becomes the vault, and goes on as one.
+#[test]
+fn a_copy_taken_over_in_the_middle_of_an_update_loses_nothing() {
+    let mut w = World::new();
+    w.add_some(12);
+    w.save();
+    w.v = None;
+    let older = w.dir.path().join("older");
+    copy_dir(&w.root(), &older);
+    let then = w.live.clone();
+    w.reopen();
+    w.add_some(12);
+    w.save();
+    w.update_all();
+    let theirs = w.live.clone();
+    // (Packs of the same name with something else in them: they are moved aside.)
+    w.v = None;
+    fs::remove_dir_all(w.root()).unwrap();
+    copy_dir(&older, &w.root());
+    w.live = then;
+    w.reopen();
+    w.add_some(14);
+    w.save();
+    let before = w.dir.path().join("before");
+    copy_dir(&w.copy(), &before);
+    let mut moved = 0;
+    for at in 0.. {
+        fs::remove_dir_all(w.copy()).unwrap();
+        copy_dir(&before, &w.copy());
+        let stopped = w.update_until(at);
+        moved += state(&w.copy())["moved"].as_object().unwrap().len();
+        let mut v = Vault::unlock(&w.copy(), PW, Access::TakeOver).unwrap();
+        v.set_pack_limit(PACK);
+        let lib = open_library(&v).unwrap();
+        if lib.index.needs_mending {
+            v.packs().mend(&|| false).unwrap();
+        }
+        v.end_second_copy().unwrap();
+        let names: BTreeSet<ObjectId> = db::load_index(&lib.conn).unwrap().into_iter().map(|(id, _)| id).collect();
+        let all = if names.iter().all(|id| theirs.contains_key(id)) { &theirs } else { &w.live };
+        save(&v, &lib.conn);
+        // Space is reclaimed, new things come: every old one is still there.
+        let gone = *all.keys().next().unwrap();
+        v.delete_object(all[&gone].0, &gone).unwrap();
+        save(&v, &lib.conn);
+        reclaim(&v, &lib.conn);
+        reclaim(&v, &lib.conn);
+        v.add_object(ObjectKind::Media, &data(1, 2000)[..]).unwrap();
+        save(&v, &lib.conn);
+        drop(v);
+        let v = Vault::unlock(&w.copy(), PW, Access::ReadWrite).unwrap();
+        open_library(&v).unwrap();
+        for (id, (kind, bytes)) in all.iter().filter(|(id, _)| **id != gone) {
+            assert!(v.read_object(*kind, id).is_ok_and(|b| b[..] == bytes[..]), "after {at} steps");
+        }
+        if !stopped {
+            break;
+        }
+    }
+    assert!(moved > 0, "a pack was under another name some of the time");
+}
+
+#[test]
+fn a_full_drive_and_one_that_takes_no_big_files_are_told_before_anything_is_copied() {
+    let mut w = World::new();
+    w.add_some(30);
+    w.save();
+    let src = w.v().second_source().unwrap();
+    let free = |_: &Path| Some(100_000u64);
+    let r = second::update(&src, &w.copy(), &w.copy_id, &How { free: &free, ..How::until(&|| false) });
+    assert!(matches!(r, Err(Error::NoSpace { free: 100_000, need }) if need > 100_000));
+    let r = second::update(&src, &w.copy(), &w.copy_id, &How { max_file: Some(20_000), ..How::until(&|| false) });
+    assert!(matches!(r, Err(Error::FileTooBig(_))));
+    assert_eq!(fs::read_dir(w.copy().join("packs")).unwrap().count(), 0);
+    w.update_all();
+    w.assert_same();
+    // Somewhere else, or nowhere.
+    assert!(second::update(&src, &w.dir.path().join("nowhere"), &w.copy_id, &How::until(&|| false)).is_err());
+    assert!(!w.dir.path().join("nowhere").exists());
+    assert!(matches!(second::begin(&w.copy(), "another vault"), Err(Error::NotItsCopy(_))));
+    let busy = w.dir.path().join("busy");
+    fs::create_dir(&busy).unwrap();
+    fs::write(busy.join("letter.txt"), b"x").unwrap();
+    assert!(second::begin(&busy, "any").is_err());
+    assert_eq!(second::begin(&w.copy(), src.vault_id()).unwrap(), w.copy_id, "found again");
+    assert_eq!(pack_file_name(ObjectKind::Media, 1), "media-000001.pack");
+}
