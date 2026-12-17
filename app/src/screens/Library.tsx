@@ -3188,7 +3188,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
           onClose={() => setDialog(null)} onPick={(f) => moveFolder(dialog.folder, f)} />
       )}
       {dialog?.t === 'deleteFolder' && dialog.keep && (
-        <FolderKeepDialog title={`Move “${dialog.folder.name}” to the trash?`} folders={1} keep={dialog.keep} onClose={() => setDialog(null)}
+        <FolderKeepDialog title={`Move “${dialog.folder.name}” to the trash?`} folders={1} keep={dialog.keep} note={<NamedElsewhere folders={[dialog.folder.id]} />} onClose={() => setDialog(null)}
           onKeep={() => trashFoldersKeeping([dialog.folder])} onDeleteAll={() => trashFolder(dialog.folder)} />
       )}
       {dialog?.t === 'deleteFolder' && !dialog.keep && (
@@ -3296,7 +3296,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
         ].filter(Boolean);
         if (dialog.keep) {
           return (
-            <FolderKeepDialog title={`Move ${parts.join(' and ')} to the trash?`} folders={dialog.folders.length} keep={dialog.keep}
+            <FolderKeepDialog title={`Move ${parts.join(' and ')} to the trash?`} folders={dialog.folders.length} keep={dialog.keep} note={<NamedElsewhere folders={dialog.folders.map((f) => f.id)} />}
               onClose={() => setDialog((d) => (d?.t === 'deleteMany' ? null : d))}
               lead={`${dialog.folders.slice(0, 6).map((f) => `“${f.name}”`).join(', ')}${dialog.folders.length > 6 ? ' …' : ''}.`}
               onKeep={() => trashFoldersKeeping(dialog.folders, dialog.items)} onDeleteAll={() => askTrash(dialog.folders, dialog.items)} />
@@ -3308,6 +3308,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
             onConfirm={() => askTrash(dialog.folders, dialog.items)}>
             {dialog.folders.length > 0 && <>{dialog.folders.slice(0, 6).map((f) => `“${f.name}”`).join(', ')}{dialog.folders.length > 6 ? ' …' : ''}. </>}
             Everything goes to the trash, where you can restore it for 30 days, or press Ctrl+Z right away.
+            {dialog.folders.length > 0 && <NamedElsewhere folders={dialog.folders.map((f) => f.id)} />}
           </ConfirmDialog>
         );
       })()}
