@@ -6,6 +6,7 @@
 // points), asked from the backend a few at a time and kept for the session.
 
 import { api, mediaUrl, onEvent, thumbUrl, type FaceMeasure, type PersonFace } from '../../api';
+import { onVaultClosed } from '../../vaultclosed';
 import {
   alignEyes, framePoints, grow, lerpPts, MESH, meshPoints, pointsFromBox, triAffine, type FivePoints, type Pt,
 } from '../../facecrops';
@@ -21,6 +22,7 @@ const THUMB_ENOUGH = 300;
 
 /** Faces measured this session (face id → numbers). */
 const measured = new Map<number, FaceMeasure>();
+onVaultClosed(() => measured.clear());
 let jobN = 0;
 
 export function measureOf(id: number): FaceMeasure | undefined {

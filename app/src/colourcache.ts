@@ -1,51 +1,31 @@
 // Colours of items for "Colour flow" (colour.ts): measured from a 16×16 copy
 // of each thumbnail, decoded and read off the window's thread
-// (picturecache.ts), a couple at a time. Kept in memory by item key, and the
-// numbers (never the picture) in localStorage so the next time starts sorted.
+// (picturecache.ts), a couple at a time. Kept in memory by item key until the
+// vault closes, never outside it.
 
-import { measureColour, packColour, rainbowPos, unpackColour, type Colour } from './colour';
+import { measureColour, rainbowPos, type Colour } from './colour';
 import { pixelsOffThread } from './picturecache';
+import { onVaultClosed } from './vaultclosed';
 
-const STORE = 'mv.colours.v1';
-/** Most colours remembered on disk (each is ~30 bytes). */
-const MAX_KEPT = 4000;
+/** Earlier builds kept the numbers in the browser's storage, outside the vault: that goes. */
+const OLD_STORE = 'mv.colours.v1';
 const AT_ONCE = 2;
 
 const known = new Map<string, Colour>();
 const failed = new Set<string>();
 const listeners = new Set<() => void>();
-let loaded = false;
-
-function load() {
-  if (loaded) return;
-  loaded = true;
-  try {
-    const raw = localStorage.getItem(STORE);
-    const o = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
-    for (const [k, v] of Object.entries(o)) {
-      const c = unpackColour(v);
-      if (c) known.set(k, c);
-    }
-  } catch {
-    // nothing remembered
-  }
-}
-
-let saveTimer: ReturnType<typeof setTimeout> | null = null;
-function saveSoon() {
-  if (saveTimer) return;
-  saveTimer = setTimeout(() => {
-    saveTimer = null;
-    try {
-      // Only vault items (files on this PC have their path as key: not kept).
-      const keys = [...known.keys()].filter((k) => /^v\d+$/.test(k)).slice(-MAX_KEPT);
-      const o: Record<string, string> = {};
-      for (const k of keys) o[k] = packColour(known.get(k)!);
-      localStorage.setItem(STORE, JSON.stringify(o));
-    } catch {
-      // full or blocked: memory only
-    }
-  }, 1500);
+/** Goes up when the vault closes: colours still being measured then are dropped. */
+let generation = 0;
+onVaultClosed(() => {
+  generation++;
+  known.clear();
+  failed.clear();
+  stopMeasuring();
+});
+try {
+  if (typeof localStorage !== 'undefined') localStorage.removeItem(OLD_STORE);
+} catch {
+  // blocked: nothing was kept there either
 }
 
 let tellTimer: ReturnType<typeof setTimeout> | null = null;
@@ -60,7 +40,6 @@ function tell() {
 
 /** The item's colour, when measured. */
 export function colourOf(key: string): Colour | null {
-  load();
   return known.get(key) ?? null;
 }
 
@@ -100,7 +79,6 @@ let running = 0;
  * thumbnail; the rest only from thumbnails.
  */
 export function measureColours(onScreen: Measurable[], rest: Measurable[] = []) {
-  load();
   const add = (i: Measurable, full: boolean, front: boolean) => {
     if (known.has(i.key) || failed.has(i.key) || queued.has(i.key) || !sourceOf(i, full)) return;
     queued.add(i.key);
@@ -127,16 +105,17 @@ function pump() {
       continue;
     }
     running++;
+    const gen = generation;
     pixelsOffThread(src, 16, 16)
       .then((px) => {
+        if (gen !== generation) return;
         const c = px ? measureColour(px.data) : null;
         if (c) {
           known.set(item.key, c);
-          saveSoon();
           tell();
         } else failed.add(item.key);
       })
-      .catch(() => failed.add(item.key))
+      .catch(() => void (gen === generation && failed.add(item.key)))
       .finally(() => {
         running--;
         queued.delete(item.key);

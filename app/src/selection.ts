@@ -73,6 +73,27 @@ export function moveFrom(order: readonly number[], selected: ReadonlySet<number>
 }
 
 /**
+ * What gets selected when these leave the page (deleted, moved away), as in Explorer:
+ * the one after the last of them, or the one before when they were at the end.
+ */
+export function nextAfter(order: readonly number[], gone: ReadonlySet<number>): number | null {
+  let last = order.length - 1;
+  while (last >= 0 && !gone.has(order[last])) last--;
+  if (last < 0) return null;
+  if (last + 1 < order.length) return order[last + 1];
+  while (last >= 0 && gone.has(order[last])) last--;
+  return last >= 0 ? order[last] : null;
+}
+
+/** The same ids in both? (Then nothing needs to draw again.) */
+export function sameIds(a: ReadonlySet<number>, b: ReadonlySet<number>): boolean {
+  if (a === b) return true;
+  if (a.size !== b.size) return false;
+  for (const x of a) if (!b.has(x)) return false;
+  return true;
+}
+
+/**
  * Back from the viewer, which showed `last` (opened on `opened`). If you came
  * back to the item you opened and it is still selected, the selection stays as
  * it was; otherwise the item you were looking at becomes the selection.

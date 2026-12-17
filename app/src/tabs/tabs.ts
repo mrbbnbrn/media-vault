@@ -62,6 +62,8 @@ export function navigate(s: TabsState, view: LibView): TabsState {
 
 /** Show a view in the active tab without adding a history step (coming back from the viewer). */
 export function replaceView(s: TabsState, view: LibView): TabsState {
+  // (The page it already shows: nothing to load again, and the selection stays.)
+  if (same(view, activeTab(s).view)) return s;
   return patchActive(s, (t) => ({ ...t, view }));
 }
 

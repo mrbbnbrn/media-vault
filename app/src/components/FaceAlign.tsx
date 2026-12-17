@@ -10,9 +10,11 @@ import { api, type FaceBox } from '../api';
 import { alignedCss, alignFace, faceTarget, mainFace, maxScaleFor, NO_ALIGN, zoomAbout, type Aligned } from '../facealign';
 import { drawnRect, type Fit } from '../flip';
 import type { PlayItem } from '../media';
+import { onVaultClosed } from '../vaultclosed';
 
 /** Faces per item, kept for the session (also for upcoming items). */
 const faceCache = new Map<number, FaceBox[]>();
+onVaultClosed(() => faceCache.clear());
 const GENTLE_ZOOM = 1.06;
 
 function pictureId(it: PlayItem | null | undefined): number | null {

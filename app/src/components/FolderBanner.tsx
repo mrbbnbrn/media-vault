@@ -5,14 +5,14 @@
 
 import { gateVideo } from '../previewgate';
 import { errText } from '../text';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, mediaUrl, thumbUrl, type FolderBanner, type FolderCard, type Item } from '../api';
 import { bannerRank, bannerSpan, dragFocus } from '../bannerlogic';
 import { Modal } from './Dialogs';
 import './folderbanner.css';
 import { useLayer } from '../keylayers';
 
-/** The banner of the folder shown (refetched whenever the folder is reloaded). */
+/** The banner of the folder shown (asked for when the folder opens, and again after `reload`: a change to it, an undo). */
 export function useFolderBanner(folder: FolderCard | null): [FolderBanner | null, () => void] {
   const [banner, setBanner] = useState<FolderBanner | null>(null);
   const [tick, setTick] = useState(0);
@@ -27,8 +27,9 @@ export function useFolderBanner(folder: FolderCard | null): [FolderBanner | null
     return () => {
       alive = false;
     };
-  }, [folder, id, tick]);
-  return [banner && banner.folder === id ? banner : null, () => setTick((t) => t + 1)];
+  }, [id, tick]);
+  const reload = useCallback(() => setTick((t) => t + 1), []);
+  return [banner && banner.folder === id ? banner : null, reload];
 }
 
 const reducedMotion = () => typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;

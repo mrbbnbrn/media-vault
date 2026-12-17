@@ -2,6 +2,7 @@
 // itself. Deleting only moves things to the trash, so it can be undone too.
 
 import { useSyncExternalStore } from 'react';
+import { count } from './text';
 
 export interface UndoEntry {
   /** What was done, e.g. "Moved 3 items". */
@@ -50,4 +51,4 @@ export function useUndoTop(): UndoEntry | null {
   );
 }
 
-export const plural = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString()} ${n === 1 ? one : many}`;
+export const plural = (n: number, one: string, many = `${one}s`) => `${count(n)} ${n === 1 ? one : many}`;

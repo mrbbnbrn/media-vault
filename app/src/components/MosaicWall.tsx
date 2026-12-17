@@ -15,10 +15,12 @@ import {
 import { measureColours, onColours, rainbowOf, stopMeasuring } from '../colourcache';
 import { ContextMenu } from './Dialogs';
 import { LockIcon } from './Icons';
+import { onVaultClosed } from '../vaultclosed';
 import './mosaic.css';
 
 /** Shapes measured when the media loaded (for files whose size the vault does not know). */
 const measured = new Map<string, number>();
+onVaultClosed(() => measured.clear());
 
 function aspectOf(i: PlayItem): number {
   const m = measured.get(i.key);

@@ -29,6 +29,7 @@ import { borderFor, borderTag, forgetLooks } from './looklayers';
 import { edgesStrength } from './layers';
 import { inpaintChoice, inpaintPack } from './inpaint';
 import { bitmapOffThread } from './picturecache';
+import { onVaultClosed } from './vaultclosed';
 
 /** No keyboard or mouse for this long counts as idle (ms). */
 export const IDLE_MS = 20000;
@@ -37,6 +38,7 @@ export const IDLE_MS = 20000;
 
 /** Pictures already prepared this session (per model), so they aren't asked about again. */
 const prepared = new Set<string>();
+onVaultClosed(() => prepared.clear());
 
 /**
  * Prepares `list()` (picture addresses, in order) while the app is idle, one

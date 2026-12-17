@@ -48,7 +48,7 @@ export function RecoveryWords({ nav, words, context }: { nav: Nav; words: string
             <div className="row">
               <button type="button" className="btn" onClick={() => window.print()}>Print</button>
               <button type="button" className="btn btn-primary" disabled={!confirmed}
-                onClick={() => nav.go(context === 'create' ? { name: 'library' } : { name: 'settings' })}>
+                onClick={() => nav.go(context === 'create' ? { name: 'library' } : { name: 'settings', page: 'security' })}>
                 {context === 'create' ? 'Continue to library' : 'Done'}
               </button>
             </div>

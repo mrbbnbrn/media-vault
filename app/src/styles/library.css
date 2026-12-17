@@ -18,7 +18,7 @@
 .side-row.tree { padding-right: 10px; gap: 2px; cursor: default; }
 .side-row .twisty { width: 20px; height: 24px; display: inline-flex; align-items: center; justify-content: center; border: none; background: none; color: var(--faint); cursor: pointer; padding: 0; flex-shrink: 0; }
 .side-row .tree-name { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; min-height: 32px; border: none; background: none; color: inherit; font-size: var(--fs-base); cursor: pointer; text-align: left; padding: 0 4px; }
-[data-drop].drop-over, .side-row.drop-over { border-color: var(--accent) !important; background: var(--accent-soft) !important; color: var(--accent-text) !important; }
+[data-drop].drop-over, [data-drop-files].drop-over, .side-row.drop-over { border-color: var(--accent) !important; background: var(--accent-soft) !important; color: var(--accent-text) !important; }
 
 .lib-main { flex: 1; min-width: 0; overflow: auto; padding: 18px 22px 40px; display: flex; flex-direction: column; gap: 16px; border: 2px dashed transparent; }
 .lib-main.drop-over { background: var(--ground) !important; }

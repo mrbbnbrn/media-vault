@@ -35,6 +35,7 @@ import { buildShapes, type ShapePanel, GRID_LAYOUTS, layoutDef, MAX_PANELS, SHAP
 import { fitRectInShape } from '../shapefit';
 import { SettingsMenu } from './Viewer';
 import { useLayer } from '../keylayers';
+import { onVaultClosed } from '../vaultclosed';
 import { freeEntry, freeSnapshot, restoreFree, type FreeSnapshot } from '../customLayouts';
 import { LayoutEditor, MyLayoutsMenu, useFreeLayouts, type EditTarget } from '../components/LayoutEditor';
 
@@ -161,6 +162,9 @@ const blankWall = (): WallState => ({ source: null, items: [], count: 20, speed:
 
 /** Panels survive leaving and coming back during this session (not saved to disk). */
 let remembered: { layout: string; panels: Panel[]; master: number; wall: WallState } | null = null;
+onVaultClosed(() => {
+  remembered = null;
+});
 let rememberedMosaic: MosaicSettings = DEFAULT_MOSAIC;
 let rememberedBreathe: BreatheSettings = DEFAULT_BREATHE;
 let rememberedGrids: GridModes = DEFAULT_GRID_MODES;

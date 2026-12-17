@@ -2,7 +2,7 @@
 // find & replace, added text, or one by one, with a preview. File
 // extensions are always kept.
 
-import { errText } from '../text';
+import { count, errText } from '../text';
 import { useMemo, useState } from 'react';
 import { FolderIcon } from './Icons';
 import { Modal } from './Dialogs';
@@ -25,6 +25,9 @@ export function splitName(e: RenameEntry): [string, string] {
   }
   return [e.name, ''];
 }
+
+/** At most this many are listed (and renamed one by one); numbering, replacing and adding work on all of them. */
+const ROWS = 200;
 
 type Mode = 'number' | 'replace' | 'add' | 'each';
 type Style = 'space' | 'paren' | 'under';
@@ -137,7 +140,8 @@ export function RenameDialog(props: {
       <form className="stack" onSubmit={(e) => { e.preventDefault(); submit(); }}>
         <div role="group" aria-label="How" className="seg" style={{ alignSelf: 'flex-start' }}>
           {([['number', 'Numbered'], ['replace', 'Find and replace'], ['add', 'Add text'], ['each', 'One by one']] as const).map(([m, l]) => (
-            <button key={m} type="button" className={mode === m ? 'on' : ''} onClick={() => setMode(m)}>{l}</button>
+            <button key={m} type="button" className={mode === m ? 'on' : ''} disabled={m === 'each' && props.entries.length > ROWS}
+              title={m === 'each' && props.entries.length > ROWS ? `For up to ${ROWS} at a time` : undefined} onClick={() => setMode(m)}>{l}</button>
           ))}
         </div>
 
@@ -187,7 +191,7 @@ export function RenameDialog(props: {
         )}
 
         <div className="rename-list" role="list" aria-label="New names">
-          {props.entries.map((e, i) => {
+          {props.entries.slice(0, ROWS).map((e, i) => {
             const [, suf] = splitName(e);
             const changed = names[i] !== e.name;
             return (
@@ -206,11 +210,12 @@ export function RenameDialog(props: {
               </div>
             );
           })}
+          {props.entries.length > ROWS && <div className="rename-row faint">and {count(props.entries.length - ROWS)} more, the same way</div>}
         </div>
 
         {(problem || err) && <div className="error" role="alert">{problem ?? err}</div>}
         <div className="row-between">
-          <span className="faint" style={{ fontSize: 13 }}>{changes.length ? `${changes.length} will change · Ctrl+Z undoes it` : 'Nothing changes yet'}</span>
+          <span className="faint" style={{ fontSize: 13 }}>{changes.length ? `${count(changes.length)} will change · Ctrl+Z undoes it` : 'Nothing changes yet'}</span>
           <span className="row" style={{ gap: 8 }}>
             <button type="button" className="btn" onClick={props.onClose}>Cancel</button>
             <button type="submit" className="btn btn-primary" disabled={!!problem || busy || !changes.length}>Rename {changes.length || ''}</button>

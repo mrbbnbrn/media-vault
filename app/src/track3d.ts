@@ -18,6 +18,7 @@
 
 import { api } from './api';
 import type { FrameInfo } from './video3dmath';
+import { onVaultClosed } from './vaultclosed';
 import { covers, frameStep, parseIndex, parseSegment, segmentFor, type Segment, type TrackIndex } from './trackformat';
 
 export * from './trackformat';
@@ -26,6 +27,7 @@ export * from './trackformat';
 
 /** Looked up already: "item|tag wanted" → its index. */
 const found = new Map<string, Promise<TrackIndex | null>>();
+onVaultClosed(() => found.clear());
 const subs = new Set<() => void>();
 
 /** Prepared 3D changed for an item (made, extended or deleted; none = any): it is looked up again. */

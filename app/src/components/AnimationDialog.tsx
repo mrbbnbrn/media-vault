@@ -4,7 +4,7 @@
 import { errText } from '../text';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { api, onEvent, thumbUrl, type AnimationDone, type AnimationRequest, type Item, type VideoToolInfo, type VideoToolProgress } from '../api';
-import { kickThumbnails } from '../media';
+import { showsResult } from '../toolresults';
 import { plural } from '../undo';
 import { Modal } from './Dialogs';
 
@@ -28,7 +28,7 @@ export function orderPictures(items: Item[], order: Order): Item[] {
   return list;
 }
 
-export function AnimationDialog(props: { items: Item[]; onClose: () => void; onDone?: (newId: number | null) => void }) {
+export function AnimationDialog(props: { items: Item[]; onClose: () => void }) {
   const pictures = useMemo(() => props.items.filter((i) => i.kind === 'image' || i.kind === 'gif'), [props.items]);
   const left = props.items.length - pictures.length;
   const [format, setFormat] = useState<AnimationRequest['format']>('gif');
@@ -81,10 +81,6 @@ export function AnimationDialog(props: { items: Item[]; onClose: () => void; onD
       onEvent<AnimationDone>('animation-done', (d) => {
         setRunning(false);
         setDone(d);
-        if (d.id != null) {
-          kickThumbnails();
-          props.onDone?.(d.id);
-        }
       }),
     ]);
     try {
@@ -102,6 +98,10 @@ export function AnimationDialog(props: { items: Item[]; onClose: () => void; onD
       setErr(errText(e));
     }
   };
+
+  // While it works this window shows the result itself; closed, the library does (toolresults.ts).
+  const showing = running || !!done;
+  useEffect(() => (showing ? showsResult('animation') : undefined), [showing]);
 
   if (tool === null || (tool !== 'loading' && !tool.available)) {
     return (
@@ -153,7 +153,7 @@ export function AnimationDialog(props: { items: Item[]; onClose: () => void; onD
   const total = ordered.length * spp;
 
   return (
-    <Modal title="Make an animation" wide onClose={() => (running ? undefined : props.onClose())}>
+    <Modal title="Make an animation" wide onClose={props.onClose}>
       {ordered.length < 2 ? (
         <p className="muted" style={{ margin: 0 }}>Select at least two pictures to make an animation.</p>
       ) : ordered.length > MAX_PICTURES ? (
@@ -216,7 +216,10 @@ export function AnimationDialog(props: { items: Item[]; onClose: () => void; onD
       {err && <div className="error">{err}</div>}
       <div className="row" style={{ justifyContent: 'flex-end' }}>
         {running
-          ? <button type="button" className="btn" onClick={() => api.cancelVideoTask('animation').catch(() => {})}>Stop</button>
+          ? <>
+              <button type="button" className="btn" onClick={() => api.cancelVideoTask('animation').catch(() => {})}>Stop</button>
+              <button type="button" className="btn" title="It goes on in the background; a message says when it is done" onClick={props.onClose}>Close, keep making it</button>
+            </>
           : <button type="button" className="btn" onClick={props.onClose}>Cancel</button>}
         <button type="button" className="btn btn-primary" disabled={running || ordered.length < 2 || ordered.length > MAX_PICTURES || tool === 'loading'} onClick={create}>
           {running ? 'Making…' : format === 'gif' ? 'Make GIF' : 'Make video'}

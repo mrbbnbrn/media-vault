@@ -53,6 +53,9 @@ function trim() {
   }
 }
 
+/** Is `src` here already? (Only asks: it doesn't count as a use.) */
+export const has = (src: string): boolean => cache.has(src);
+
 /** The kept copy of `src`, if there is one (without using it: see `take`). */
 export function peek(src: string): string | null {
   return touch(src)?.url ?? null;

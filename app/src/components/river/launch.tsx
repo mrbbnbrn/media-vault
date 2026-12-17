@@ -12,6 +12,7 @@ import { fromItem } from '../../media';
 import type { Nav } from '../../App';
 import { Viewer } from '../../screens/Viewer';
 import type { RiverItem } from './engine';
+import { onVaultClosed } from '../../vaultclosed';
 
 const River = lazy(() => import('./River'));
 
@@ -49,6 +50,9 @@ const toRiver = (i: Item): RiverItem => ({
 
 // Faces river: the photos behind the faces, looked up once per river (every item, as the vault river does).
 let allItems: Promise<Map<number, Item>> | null = null;
+onVaultClosed(() => {
+  allItems = null;
+});
 async function photosOf(media: number[]): Promise<Item[]> {
   allItems ??= api.queryItems({}).then((l) => new Map(l.map((i) => [i.id, i])));
   try {

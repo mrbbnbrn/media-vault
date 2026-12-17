@@ -1,5 +1,6 @@
 import { MessageStack } from './components/Messages';
-import { say } from './messages';
+import { forgetMessages, say } from './messages';
+import { forgetVault } from './vaultclosed';
 import { watchWindowErrors } from './diagwatch';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -117,7 +118,7 @@ export function App() {
   const [app, setApp] = useState<AppState | null>(null);
   const [screen, setScreen] = useState<Screen>({ name: 'start' });
   // Its messages go to the one message stack (messages.ts).
-  const setToast = (text: string | null) => { if (text) say(text, /fail|couldn|can't|error|retried/i.test(text) ? 'problem' : 'note'); };
+  const setToast = (text: string | null, opts?: { afterLock?: boolean }) => { if (text) say(text, /fail|couldn|can't|error|retried/i.test(text) ? 'problem' : 'note', opts); };
   /** "Lock anyway?": what would stop (keepopen.ts). */
   const [lockAsk, setLockAsk] = useState<string[] | null>(null);
   useEffect(() => {
@@ -137,6 +138,8 @@ export function App() {
   const viewerIds = useRef(new WeakMap<ViewerRoute, number>());
   const nextViewerId = useRef(1);
   // Library tabs, each with its own back / forward through views, like a web browser.
+  /** The library is mounted (maybe asleep under another screen). */
+  const libraryKept = useRef(false);
   const tabs = useLibraryTabs(app?.session && !app.session.needsNewPassword ? app.session.path : null);
   const tabsRef = useRef(tabs);
   tabsRef.current = tabs;
@@ -249,7 +252,7 @@ export function App() {
     window.addEventListener('keydown', onAltKey);
     window.addEventListener('keyup', onAltKey);
     // If the library can't be saved, say so (changes are kept and retried).
-    const offSave = onEvent<string>('save-failed', (m) => setToast(`${m} Your changes are kept and saving is retried; don't close the app yet.`));
+    const offSave = onEvent<string>('save-failed', (m) => setToast(`${m} Your changes are kept and saving is retried; don't close the app yet.`, { afterLock: true }));
     startExternalDrops();
     const unlisten = onLocked((reason) => {
       stopAllPlaying();
@@ -266,6 +269,10 @@ export function App() {
       clearJobs();
       clearTasks();
       clearTransfer();
+      // Everything else that remembers something about this vault (vaultclosed.ts), its messages, and an open "Lock anyway?".
+      forgetVault();
+      forgetMessages();
+      setLockAsk(null);
       setToast(reason === 'manual' && !hadPassword.current ? 'Vault closed.' : LOCK_MESSAGES[reason] ?? 'Vault locked.');
       refresh().catch(() => {});
     });
@@ -279,6 +286,10 @@ export function App() {
       unlisten.then((u) => u());
     };
   }, [refresh]);
+
+  // Once the vault's screens are gone too (they may have noted something on their way out).
+  const openVault = app?.session?.path ?? null;
+  useEffect(() => (openVault == null ? undefined : () => forgetVault()), [openVault]);
 
   // Turning encryption off or on: progress anywhere, and a change left unfinished carries on (encryptionjob.ts).
   useEffect(() => listenForEncryption(() => void refresh()), [refresh]);
@@ -332,8 +343,12 @@ export function App() {
   };
   // "More 3D settings…" in the viewer and the like open Settings on one page.
   setSettingsOpener((page, at) => go({ name: 'settings', page, at }));
+  // Once it has shown, the library stays there under Settings, Multi-screen and the viewer: coming back finds it
+  // as you left it (scroll position, selection, cut items, Ctrl+Z), without loading anything first.
+  const underneath = screen.name === 'settings' || screen.name === 'multi' || screen.name === 'player' || screen.name === 'viewer';
   const libraryShown = !!app.session && tabs.ready
-    && (screen.name === 'library' || (screen.name === 'viewer' && !!screen.overLibrary));
+    && (screen.name === 'library' || (screen.name === 'viewer' && !!screen.overLibrary) || (underneath && libraryKept.current));
+  libraryKept.current = libraryShown;
   const nav: Nav = {
     app, go, refresh,
     mini: (r) => {
@@ -377,9 +392,9 @@ export function App() {
       {screen.name === 'newPassword' && <NewPassword nav={nav} />}
       {screen.name === 'words' && <RecoveryWords nav={nav} words={screen.words} context={screen.context} />}
       {libraryShown && (
-        <Library nav={nav} view={tabs.view} setView={goView} frozen={screen.name !== 'library'}
+        <Library nav={nav} view={tabs.view} setView={goView} frozen={screen.name !== 'library'} covered={screen.name !== 'library' && screen.name !== 'viewer'}
           history={{ back: tabs.back, forward: tabs.forward, canBack: tabs.canBack, canForward: tabs.canForward }}
-          reveal={reveal} tabs={{ open: (v) => tabs.open(v), onFolders: tabs.onFolders }} />
+          reveal={reveal} tabs={{ open: (v) => tabs.open(v) }} />
       )}
       {screen.name === 'settings' && <Settings nav={nav} page={screen.page} at={screen.at} />}
       {viewerRoute && (

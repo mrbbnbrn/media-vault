@@ -13,13 +13,21 @@ import { api, type FaceBox, type FolderCard } from '../api';
 import type { Box } from '../flip';
 import { ContextMenu, PromptDialog } from './Dialogs';
 import { faceKind } from '../poorfaces';
+import { knownFolders, onFolderList } from '../folderstore';
+import { onVaultClosed } from '../vaultclosed';
 import './poorfaces.css';
 
 // Person folder names, loaded once and shared by every viewer.
 let people: Promise<FolderCard[]> | null = null;
+const forgetPeople = () => {
+  people = null;
+};
+onVaultClosed(forgetPeople);
+// Someone named, renamed or made a person folder meanwhile: the names are worked out again.
+onFolderList(forgetPeople);
 export function personFolders(fresh = false): Promise<FolderCard[]> {
   if (!people || fresh) {
-    people = api.folders().then((f) => f.filter((x) => x.person).sort((a, b) => a.name.localeCompare(b.name)));
+    people = (fresh ? api.folders() : knownFolders()).then((f) => f.filter((x) => x.person).sort((a, b) => a.name.localeCompare(b.name)));
     people.catch(() => {
       people = null;
     });

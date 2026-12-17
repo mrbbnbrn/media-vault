@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { api, pickFolder, type VaultEntry } from '../api';
 import type { Nav } from '../App';
 import { beginStep, dropStep } from '../perf';
@@ -36,10 +36,18 @@ export function Start({ nav, select }: { nav: Nav; select?: string }) {
     setPassword('');
     setError(null);
   }, [selected]);
+  // The password box has the keyboard whenever it is there to be typed in: another vault picked, and after a
+  // wrong password (marked, so typing replaces it).
+  const box = useRef<HTMLInputElement>(null);
+  const [wrong, setWrong] = useState(0);
+  useEffect(() => {
+    box.current?.focus();
+    box.current?.select();
+  }, [selected, wrong]);
 
   async function unlock(e: React.FormEvent) {
     e.preventDefault();
-    if (!vault || !password) return;
+    if (!vault || !password || busy) return;
     setBusy(true);
     setError(null);
     beginStep('Unlock', 'until the first page of the library shows');
@@ -51,6 +59,7 @@ export function Start({ nav, select }: { nav: Nav; select?: string }) {
     } catch (err) {
       dropStep('Unlock');
       setError((err as Error).message);
+      setWrong((n) => n + 1);
     } finally {
       setBusy(false);
     }
@@ -203,8 +212,9 @@ export function Start({ nav, select }: { nav: Nav; select?: string }) {
               </div>
               <div className="field">
                 <label htmlFor="pw">Password</label>
-                <input id="pw" className="input" type="password" autoFocus autoComplete="current-password"
-                  value={password} onChange={(e) => setPassword(e.target.value)} disabled={busy}
+                {/* (Read-only while it works, not disabled: a disabled box loses the keyboard.) */}
+                <input id="pw" ref={box} className="input" type="password" autoFocus autoComplete="current-password"
+                  value={password} onChange={(e) => setPassword(e.target.value)} readOnly={busy}
                   onKeyDown={checkCaps} onKeyUp={checkCaps} onMouseDown={checkCaps} onFocus={checkCaps} onBlur={() => setCaps(false)}
                   aria-describedby={caps ? 'pw-caps' : undefined} />
                 {caps && <span id="pw-caps" className="caps-warn" role="status">Caps Lock is on</span>}

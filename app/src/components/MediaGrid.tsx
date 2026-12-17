@@ -10,6 +10,7 @@ import { preloadPictures } from '../picturecache';
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { itemThumbUrl, mediaUrl, smallEnough, thumbUrl, type FaceBox, type Item } from '../api';
 import { formatBytes } from '../theme';
+import { count } from '../text';
 // ---- video previews (VideoPreview.tsx, previewplan.ts) ----
 import { preferPreviews, useMadePreviews } from '../previews';
 import { chooseLayers, type Layer, type TileWant } from '../previewplan';
@@ -66,8 +67,9 @@ export const MediaGrid = memo(function MediaGrid(props: {
   onQuickLook?: (item: Item) => void;
   /** Arrow keys etc. are on (off while a dialog or quick look is open). */
   keyboard?: boolean;
-  /** Scroll this item into view and flash it. */
+  /** Scroll this item into view and select it, once it is in the list. `onRevealed` is told when that is done. */
   reveal?: { id: number; n: number } | null;
+  onRevealed?: (n: number) => void;
   /** Name, size and length along the bottom of the hovered tile. */
   hoverInfo?: boolean;
   /** Faces per item (face boxes / face-aware cropping). */
@@ -108,7 +110,8 @@ export const MediaGrid = memo(function MediaGrid(props: {
   useLayoutEffect(() => {
     selStore.set(props.selected);
   }, [props.selected, selStore]);
-  // Thumbnails that have loaded: their tile no longer needs its (scroll-dependent) queue priority.
+  // Thumbnails that came in by themselves, past the kept copies (QueuedThumb's last resort), or failed: like
+  // the kept ones (thumbcache.ts), their tile no longer needs its (scroll-dependent) queue priority.
   const loaded = useRef(new Set<string>());
   useEffect(() => {
     const el = ref.current;
@@ -228,19 +231,40 @@ export const MediaGrid = memo(function MediaGrid(props: {
     if (y0 < sc.scrollTop + 8) sc.scrollTop = centre ? y0 - sc.clientHeight / 3 : y0 - 8;
     else if (y1 > sc.scrollTop + sc.clientHeight - 8) sc.scrollTop = centre ? y0 - sc.clientHeight / 3 : y1 - sc.clientHeight + 8;
   };
+  const revealing = useRef<{ n: number; stop: () => void } | null>(null);
+  useEffect(() => () => revealing.current?.stop(), []);
   useEffect(() => {
-    if (!props.reveal) return;
-    const i = props.items.findIndex((x) => x.id === props.reveal!.id);
-    if (i < 0) return;
-    // After the scroll position has been restored.
+    const r = props.reveal;
+    const sc = props.scroller.current;
+    // (Not in the list yet: looked for again each time the list changes.)
+    if (!r || !sc || revealing.current?.n === r.n || !props.items.some((x) => x.id === r.id)) return;
+    revealing.current?.stop();
+    const show = () => {
+      const i = itemsNow.current.findIndex((x) => x.id === r.id);
+      if (i >= 0) bringIntoView(i, true);
+    };
+    show();
+    // What comes in above the grid a moment later (folder cards, the banner) can push it away: looked at again,
+    // until you scroll yourself.
+    const frame = requestAnimationFrame(show);
+    const timers = [200, 600].map((ms) => setTimeout(show, ms));
+    const stop = () => {
+      cancelAnimationFrame(frame);
+      timers.forEach(clearTimeout);
+      sc.removeEventListener('wheel', stop);
+      sc.removeEventListener('pointerdown', stop);
+      window.removeEventListener('keydown', stop, true);
+    };
+    sc.addEventListener('wheel', stop, { passive: true });
+    sc.addEventListener('pointerdown', stop, { passive: true });
+    window.addEventListener('keydown', stop, true);
+    timers.push(setTimeout(stop, 700));
+    revealing.current = { n: r.n, stop };
     // Selected (ring and tick), so nothing else needs to flash.
-    const t = setTimeout(() => {
-      bringIntoView(i, true);
-      props.onSelect(new Set([props.reveal!.id]), props.reveal!.id, false);
-      props.onCursor?.(props.reveal!.id);
-    }, 200);
-    return () => clearTimeout(t);
-  }, [props.reveal?.n, props.items.length > 0]); // eslint-disable-line react-hooks/exhaustive-deps
+    props.onSelect(new Set([r.id]), r.id, false);
+    props.onCursor?.(r.id);
+    props.onRevealed?.(r.n);
+  }, [props.reveal?.n, props.items]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Closing the viewer: scroll the item's tile into view right away and say where it is (viewerflip.ts).
   useGridReveal((id) => {
@@ -399,9 +423,15 @@ export const MediaGrid = memo(function MediaGrid(props: {
     if (!props.onDropOnFolder) return;
     const ids = props.selected.has(item.id) ? [...props.selected] : [item.id];
     const n = `${ids.length} item${ids.length > 1 ? 's' : ''}`;
+    // (Worked out once, when it is first over a folder: a click is the start of a drag too.)
+    let homes: Set<string | null> | null = null;
     startMoveDrag(e, {
       label: (t) => (t ? `Move ${n} here` : n),
-      canDrop: (t) => t !== 'folder:' + (item.folderId ?? 'top') || ids.length > 1,
+      // Not onto the folder they are all in already.
+      canDrop: (t) => {
+        homes ??= new Set(ids.map((id) => { const it = byId.get(id); return it ? `folder:${it.folderId ?? 'top'}` : null; }));
+        return !(homes.size === 1 && homes.has(t));
+      },
       onDrop: (t) => props.onDropOnFolder?.(ids, t),
     });
     props.onDragStart?.(e, ids);
@@ -501,7 +531,7 @@ export const MediaGrid = memo(function MediaGrid(props: {
       {showMini && <Minimap items={props.items} layout={layout} gridW={width} scroller={props.scroller} grid={ref} view={view} labelAt={labelAt} />}
       {layout.headers.filter((h) => h.y + HEADER_H >= view.top - 600 && h.y <= view.bottom + 600).map((h) => (
         <div key={h.y} className="group-head" style={{ top: h.y, height: HEADER_H }}>
-          <b>{h.label}</b> <span className="faint">{h.count.toLocaleString()}</span>
+          <b>{h.label}</b> <span className="faint">{count(h.count)}</span>
         </div>
       ))}
       {props.items.slice(from, to).map((it, k) => {
@@ -516,7 +546,7 @@ export const MediaGrid = memo(function MediaGrid(props: {
         const faces = props.faceBoxes || props.faceCrop ? props.faces?.get(it.id) : undefined;
         return (
           <Tile key={it.id} it={it} x={b.x} y={b.y} w={b.w} h={b.h} mode={mode} store={selStore}
-            flinging={view.ahead > 900} prio={loaded.current.has(url) ? 0 : tilePriority(b.y, b.y + b.h, view.top, view.bottom, view.dir)}
+            flinging={view.ahead > 900} prio={thumbCache.has(url) || loaded.current.has(url) ? 0 : tilePriority(b.y, b.y + b.h, view.top, view.bottom, view.dir)}
             dimmed={!!props.dimmed?.has(it.id)} hoverInfo={!!props.hoverInfo}
             playing={playing} layer={playing && it.kind === 'video' ? layerOf(it.id) : 'thumb'} eager={hover === it.id}
             hasStrip={hasStrip(it)} hasTiny={hasTiny(it)}

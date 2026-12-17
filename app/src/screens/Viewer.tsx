@@ -4,7 +4,8 @@
 import { ECHO_LOOKS, echoLook, MIRROR_LOOKS, mirrorLook } from '../looks';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { api, type Named } from '../api';
+import { api, type FolderCard, type Named } from '../api';
+import { knownFolders, onFolderList } from '../folderstore';
 import type { Nav } from '../App';
 import { BeatStatusLine } from '../components/BeatStatus';
 import { Dropdown, PromptDialog } from '../components/Dialogs';
@@ -94,7 +95,10 @@ export function Viewer(props: {
   const mini = !!props.mini;
   const [folderNames, setFolderNames] = useState<Map<number, string>>(new Map());
   useEffect(() => {
-    if (props.nav.app.session) api.folders().then((f) => setFolderNames(new Map(f.map((x) => [x.id, x.name])))).catch(() => {});
+    if (!props.nav.app.session) return;
+    const names = (f: FolderCard[]) => setFolderNames(new Map(f.map((x) => [x.id, x.name])));
+    knownFolders().then(names).catch(() => {});
+    return onFolderList(names);
   }, [props.nav.app.session]);
   const rootRef = useRef<HTMLDivElement>(null);
   const back = () => {
