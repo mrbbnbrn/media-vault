@@ -1259,6 +1259,53 @@ mod tests {
         assert_eq!((some.when, some.remind_days), (When::Day, 14));
     }
 
+    fn app(dir: &Path) -> Shared {
+        Arc::new(crate::Inner {
+            config_dir: dir.to_path_buf(),
+            config: Mutex::default(),
+            session: Mutex::default(),
+            activity: Mutex::new(crate::activity::Activity::new(Instant::now())),
+            kdf: KdfParams::TEST_ONLY,
+            local: Default::default(),
+            imports: Mutex::default(),
+            import_gate: Mutex::default(),
+            next_job: Default::default(),
+            selftest: Mutex::default(),
+            tasks: Mutex::default(),
+            engine: crate::engine::EngineInfo { mode: "system".into(), available: false, version: None },
+        })
+    }
+
+    #[test]
+    fn by_itself_it_updates_when_due_and_says_once_that_its_drive_is_away() {
+        let h = home();
+        let (inner, mut w) = (app(h.t.path()), Watch::default());
+        add(&h.s, 1, 3000);
+        assert_eq!(look_after(&inner, &h.s, &mut w), None, "nothing at all until it is set up");
+        let copy = h.set();
+        assert_eq!(look_after(&inner, &h.s, &mut w), Some(Said::default()), "the first copy, without a word");
+        assert!(load(&h.s).unwrap().updated_at.is_some() && vault_core::is_vault(&copy));
+        assert_eq!(look_after(&inner, &h.s, &mut w), None, "not twice a day");
+
+        let away = h.t.path().join("away");
+        std::fs::rename(&copy, &away).unwrap();
+        let now = util::now_ms();
+        note(&h.s, |st| st.updated_at = Some(now - 2 * DAY_MS));
+        assert!(look_after(&inner, &h.s, &mut w).unwrap().text.unwrap().contains("isn't connected"));
+        assert_eq!(look_after(&inner, &h.s, &mut w), None, "said once");
+        note(&h.s, |st| (st.updated_at, st.reminded_at) = (Some(now - 20 * DAY_MS), 0));
+        let x = look_after(&inner, &h.s, &mut w).unwrap();
+        assert!(x.text.unwrap().contains("20 days ago") && x.button == Some("update"));
+        assert_eq!(look_after(&inner, &h.s, &mut w), None, "once a day");
+
+        // Connected again (the next time the vault is opened).
+        std::fs::rename(&away, &copy).unwrap();
+        assert_eq!(look_after(&inner, &h.s, &mut Watch::default()), Some(Said::default()));
+        let st = load(&h.s).unwrap();
+        assert!(st.updated_at.unwrap() >= now && !st.said_missing);
+        assert!(inner.tasks.lock().unwrap().is_empty() && running().is_none());
+    }
+
     #[test]
     fn places_that_will_not_do() {
         let h = home();
