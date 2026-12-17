@@ -1,6 +1,7 @@
 // Safety tools: export decrypted copies, check for damage, login history.
 
 import { errText } from '../text';
+import { inPlace } from '../words';
 import { dismissShare } from '../tasks';
 import { PROBLEM_MS, RESULT_MS, useAutoDismiss } from '../autodismiss';
 import { useEffect, useState } from 'react';
@@ -83,7 +84,7 @@ export function DamageReportView(props: { report: DamageReport; onTrashed?: () =
           <div className="damage-list">
             {r.damaged.map((d) => (
               <div key={d.id} className="row-between">
-                <span className="ellipsis"><b>{d.name}</b> <span className="faint">in {d.location}{d.inTrash ? ' (in the trash)' : ''}</span></span>
+                <span className="ellipsis"><b>{d.name}</b> <span className="faint">{inPlace(d.location)}{d.inTrash ? ' (in the trash)' : ''}</span></span>
                 <span className="faint" style={{ fontSize: 12 }}>{d.problem}</span>
               </div>
             ))}

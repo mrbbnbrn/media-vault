@@ -3,6 +3,7 @@
 // (direct or through a folder), recognised people and the filters it passed.
 
 import { errText } from '../text';
+import { NO_FOLDER } from '../words';
 import { useEffect, useState, type ReactNode } from 'react';
 import { api, thumbUrl, type Explanation, type Item, type Kind, type Ranges } from '../api';
 import { Modal } from './Dialogs';
@@ -62,7 +63,7 @@ export function WhyHere({ item, query, kind, onClose }: { item: Item; query: Why
   }, [item.id, query, kind]);
 
   const nameRanges: Ranges = x ? x.names.flatMap((n) => n.inName) : [];
-  const where = x?.folderPath.length ? x.folderPath.join(' › ') : 'Top level';
+  const where = x?.folderPath.length ? x.folderPath.join(' › ') : NO_FOLDER;
   return (
     <Modal title="Why is this here?" onClose={onClose}>
       <div className="why-head">

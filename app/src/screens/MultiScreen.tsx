@@ -126,7 +126,7 @@ const FIT_NAMES = { contain: 'Fit', cover: 'Fill', original: 'Original' } as con
 /** What "Apply to every window…" can copy, and the settings each part covers. */
 type ApplyPart = 'playback' | 'sound' | 'fit' | 'source';
 const APPLY_PARTS: { id: ApplyPart; label: string }[] = [
-  { id: 'playback', label: 'Playback (speed, order, repeat, timing, transitions)' },
+  { id: 'playback', label: 'Playback (speed, sort, repeat, timing, transitions)' },
   { id: 'sound', label: 'Sound (volume, mute)' },
   { id: 'fit', label: 'Fit and looks (mirror world, echo trail)' },
   { id: 'source', label: 'What it shows (source)' },
@@ -526,7 +526,7 @@ export function MultiScreen({ nav, onBack, vault }: { nav: Nav; onBack: () => vo
     return (
       <>
         <button type="button" className={`pbtn${ps.repeatThis ? ' on' : ''}`} aria-pressed={!!ps.repeatThis}
-          aria-label="Repeat this one" title={ps.repeatThis ? 'Repeating this one — click to go on with the slideshow' : 'Repeat this one: keep playing it over and over'}
+          aria-label="Stay on this one" title={ps.repeatThis ? 'Staying on this one: click to go on with the slideshow' : 'Stay on this one: a picture stays, a video plays again and again'}
           onClick={() => set({ repeatThis: !ps.repeatThis })}><LoopIcon size={14} /><small>1</small></button>
         <Dropdown up className="pbtn wide" label={FIT_NAMES[ps.fit] ?? 'Fit'} title="How it fits, and copying to every window" ariaLabel="Fit"
           items={() => [
@@ -818,7 +818,7 @@ export function MultiScreen({ nav, onBack, vault }: { nav: Nav; onBack: () => vo
               {wall.error && <span className="error-text">{wall.error}</span>}
               <GridIcon size={26} />
               <b>Wall</b>
-              <span className="muted">{wall.count} tiles that each change to a new picture, GIF or video at random times. Weights count; videos are muted.</span>
+              <span className="muted">{wall.count} tiles that each change to a new picture, GIF or video at random times. How often each one comes up counts; videos are muted.</span>
               <Dropdown className="btn btn-sm" label="Choose what to show ▾" items={pickMenu('wall')} />
             </div>
           )}

@@ -5,6 +5,7 @@
 // Click or ← / → = pick, ↓ = skip, Ctrl+Z = undo, Esc = close with a summary.
 
 import { errText } from '../text';
+import { howOften } from '../howoften';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, mediaUrl, thumbUrl, type DuelState, type Item } from '../api';
 import { pairKey, pickPair } from '../viewerlogic';
@@ -160,7 +161,7 @@ export function Duel({ items, onClose }: { items: Item[]; onClose: () => void })
         </span>
         <span className="duel-info">
           <span className="ellipsis">{it.name}</span>
-          <span className="faint mono">Weight {r?.weight ?? it.weight} · {r?.duels ?? 0} {r?.duels === 1 ? 'duel' : 'duels'}</span>
+          <span className="faint">Comes up {howOften(r?.weight ?? it.weight)} · {r?.duels ?? 0} {r?.duels === 1 ? 'duel' : 'duels'}</span>
         </span>
       </button>
     );
@@ -171,7 +172,7 @@ export function Duel({ items, onClose }: { items: Item[]; onClose: () => void })
       <div className="duel-top">
         <div>
           <b>Which do you like more?</b>
-          <span className="faint"> Your picks set the weights for weighted random.</span>
+          <span className="faint"> What you pick comes up more often in “Random, some more often”.</span>
         </div>
         <div className="row">
           <span className="faint mono">{history.length} {history.length === 1 ? 'duel' : 'duels'}</span>
@@ -200,14 +201,14 @@ export function Duel({ items, onClose }: { items: Item[]; onClose: () => void })
       {summary && (
         // The shared dialog frame: Esc means "Keep going", and keys stay in it.
         <Modal title={`Nice — ${history.length} ${history.length === 1 ? 'duel' : 'duels'}`} onClose={() => setSummary(false)}>
-            <p className="muted" style={{ margin: 0 }}>The weights below are used whenever a slideshow plays in “Weighted random” order.</p>
+            <p className="muted" style={{ margin: 0 }}>How often these come up whenever a slideshow plays with the sort “Random, some more often”.</p>
             {top.length > 0 && (
               <div className="duel-top-list">
                 {top.map(({ item, r }) => (
                   <div key={item.id} className="duel-top-row">
                     {item.thumb === 'ok' ? <img src={thumbUrl(item.id)} alt="" /> : <span className="duel-thumb-none" />}
                     <span className="ellipsis">{item.name}</span>
-                    <span className="mono faint">weight {r!.weight}</span>
+                    <span className="faint">{howOften(r!.weight)}</span>
                   </div>
                 ))}
               </div>

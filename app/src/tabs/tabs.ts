@@ -7,6 +7,7 @@
 // encrypted vault (api.uiSet), never into the plain config file.
 
 import type { LibView } from '../screens/Library';
+import { NO_FOLDER } from '../words';
 
 export interface Tab {
   id: number;
@@ -290,7 +291,7 @@ export function tabLook(v: LibView, folders: Map<number, FolderName>): { title: 
   switch (v.kind) {
     case 'folders': return { title: 'All folders', icon: 'folders', path: 'All folders' };
     case 'folder':
-      if (v.id == null) return { title: 'Top level', icon: 'folder', path: 'All folders › Top level' };
+      if (v.id == null) return { title: NO_FOLDER, icon: 'folder', path: NO_FOLDER };
       return { title: name(v.id, 'Folder'), icon: folders.get(v.id)?.person ? 'person' : 'folder', path: pathOf(v.id) };
     case 'all': return { title: 'All media', icon: 'images', path: 'All media' };
     case 'favourites': return { title: 'Favourites', icon: 'heart', path: 'Favourites' };

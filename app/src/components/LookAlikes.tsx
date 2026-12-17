@@ -128,7 +128,7 @@ export function LookAlikes(props: {
       </div>
 
       {pending && (
-        <div className="info">Making picture fingerprints: {count(fp!.done)} of {count(fp!.total)}. Groups update when it's done.</div>
+        <div className="info">Comparing pictures: {count(fp!.done)} of {count(fp!.total)}. Groups update when it's done.</div>
       )}
       {err && <div className="error" role="alert">{err}</div>}
 

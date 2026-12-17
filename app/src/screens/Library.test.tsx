@@ -195,8 +195,8 @@ describe('redo', () => {
     // (Beta is the folder used most then.)
     await drag(tile(12), $('.side-row[data-order="2"]'));
     tile(11).dispatchEvent(event('contextmenu', { clientX: 5, clientY: 5 }));
-    await until(() => button('Free copy to…'));
-    $$('.menu.context > .menu-item').find((b) => b.textContent.includes('Free copy to…')).dispatchEvent(event('pointerover'));
+    await until(() => button('Copy to…'));
+    $$('.menu.context > .menu-item').find((b) => b.textContent.includes('Copy to…')).dispatchEvent(event('pointerover'));
     await until(() => $$('.menu.sub .menu-item').length);
     await click($$('.menu.sub .menu-item').find((b) => b.textContent.startsWith('Beta')));
     await until(() => undo.peekUndo()?.label.startsWith('Made 1'));

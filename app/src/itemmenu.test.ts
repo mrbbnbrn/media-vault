@@ -28,10 +28,10 @@ describe('Delete in the viewer', () => {
     expect(peekUndo()).toBeNull();
   });
 
-  it('an original with free copies stays (the library asks what to do with them)', async () => {
+  it('an original with copies that take no space stays (the library asks what to do with them)', async () => {
     api.freeCopiesOf.mockResolvedValue([[7, [{ id: 8 }]]]);
     const going = vi.fn();
-    await expect(trashFromViewer(7, going)).rejects.toThrow(/free copies/);
+    await expect(trashFromViewer(7, going)).rejects.toThrow(/copies that take no space/);
     expect(going).not.toHaveBeenCalled();
     expect(api.deleteItems).not.toHaveBeenCalled();
   });

@@ -1,4 +1,4 @@
-// How often a picture or video comes up when the order is "Weighted random" (kept as a number: 1 is normal, 0 never).
+// How often a picture or video comes up when the sort is "Random, some more often" (kept as a number: 1 is normal, 0 never).
 
 /** The choices offered; any other number can be typed in the library. */
 export const HOW_OFTEN = [0, 0.5, 1, 2, 3, 5, 10];

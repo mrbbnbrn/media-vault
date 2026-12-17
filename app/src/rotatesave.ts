@@ -139,6 +139,6 @@ export async function saveRotation(item: PlayItem, r: Quarter, onProgress?: (f: 
 
 /** "Saved the rotation" with what else happened. */
 export function savedText(t: Turned): string {
-  const copies = t.copies === 1 ? ' (its free copy shares the file, so it turned too)' : t.copies > 1 ? ` (its ${t.copies} free copies share the file, so they turned too)` : '';
+  const copies = t.copies === 1 ? ' (its copy shares the file, so it turned too)' : t.copies > 1 ? ` (its ${t.copies} copies share the file, so they turned too)` : '';
   return `Saved the rotation${copies} · Ctrl+Z undoes it`;
 }

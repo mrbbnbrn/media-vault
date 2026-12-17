@@ -5,6 +5,7 @@ import { useEffect, useState } from 'react';
 import { api, thumbUrl, type FolderCard, type Item, type Merged } from '../api';
 import { formatBytes } from '../theme';
 import { plural } from '../undo';
+import { noSpaceCopies } from '../words';
 import { Modal } from './Dialogs';
 import { FolderIcon } from './Icons';
 
@@ -151,20 +152,20 @@ export function DeleteOriginalDialog(props: {
   const copies = props.groups.reduce((a, [, c]) => a + c.length, 0);
   const one = props.groups.length === 1;
   return (
-    <Modal title={one ? `“${props.groups[0][0].name}” has ${plural(copies, 'free copy', 'free copies')}` : `${plural(props.groups.length, 'item')} you're deleting have free copies`} onClose={props.onCancel}>
-      <p className="muted" style={{ margin: 0, fontSize: 14 }}>Free copies use the original's stored file. What should happen to them?</p>
+    <Modal title={one ? `“${props.groups[0][0].name}” has ${noSpaceCopies(copies)}` : `${plural(props.groups.length, 'item')} you're deleting have copies that take no space`} onClose={props.onCancel}>
+      <p className="muted" style={{ margin: 0, fontSize: 14 }}>These copies use the original's stored file. What should happen to them?</p>
       <div className="stack" style={{ gap: 6 }}>
-        <label className="check"><input type="radio" checked={mode === 'promote'} onChange={() => setMode('promote')} /> Make a free copy the new original <span className="faint">(the other copies link to it)</span></label>
+        <label className="check"><input type="radio" checked={mode === 'promote'} onChange={() => setMode('promote')} /> Make one of the copies the new original <span className="faint">(the other copies link to it)</span></label>
         {mode === 'promote' && props.groups.map(([o, cs]) => (
           <div key={o.id} className="row" style={{ gap: 8, paddingLeft: 30 }}>
             {!one && <span className="ellipsis faint" style={{ maxWidth: 180, fontSize: 13 }}>{o.name}:</span>}
             <select className="input" style={{ minHeight: 34 }} value={picks.get(o.id)} aria-label={`New original for ${o.name}`}
               onChange={(e) => setPicks((p) => new Map(p).set(o.id, Number(e.target.value)))}>
-              {cs.map((c) => <option key={c.id} value={c.id}>{c.name} — in {props.folderName ? props.folderName(c.folderId) : c.folderId == null ? 'Top level' : 'a folder'}</option>)}
+              {cs.map((c) => <option key={c.id} value={c.id}>{c.name}, {c.folderId == null ? 'not in a folder' : `in ${props.folderName?.(c.folderId) ?? 'a folder'}`}</option>)}
             </select>
           </div>
         ))}
-        <label className="check"><input type="radio" checked={mode === 'all'} onChange={() => setMode('all')} /> Delete the free copies too</label>
+        <label className="check"><input type="radio" checked={mode === 'all'} onChange={() => setMode('all')} /> Delete the copies too</label>
       </div>
       <div className="row" style={{ justifyContent: 'flex-end' }}>
         <button type="button" className="btn" onClick={props.onCancel}>Cancel</button>

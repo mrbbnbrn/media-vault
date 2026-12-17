@@ -15,6 +15,7 @@
 
 import { GifBar } from './GifBar';
 import { errText } from '../text';
+import { repeatName } from '../words';
 import { say } from '../messages';
 import { savedNextTo } from '../vieweractions';
 import { videoInto } from '../videopool';
@@ -2163,7 +2164,7 @@ export function Player(props: PlayerProps) {
     Promise.resolve(props.onWeight(it, w, was)).catch((e) => {
       setOverrides((o) => ({ ...o, [it.key]: { ...o[it.key], weight: was } }));
       if (cur) cur.weight = was;
-      setFlash(`Couldn't change the weight: ${errText(e)}`);
+      setFlash(`Couldn't change how often it comes up: ${errText(e)}`);
     });
   };
   // The library's actions for the right-click menu (itemmenu.ts), asked for when it opens.
@@ -2200,7 +2201,7 @@ export function Player(props: PlayerProps) {
   const beatBadge = s.beatSync && slideshow && !keepOne && (
     <span className={`beat-badge${beatProblem.problem && !paused ? ' problem' : ''}`} title={beatProblem.problem ? beatProblem.text : 'The slideshow follows the music playing on your computer'}>
       <span className="beat-meter" aria-hidden="true"><span style={{ transform: `scaleY(${Math.max(0.08, Math.min(1, beat.level))})` }} /></span>
-      {paused ? 'Beat sync paused' : beatProblem.problem ? "Beat sync can't hear anything (see Timing)" : beat.silent || !beat.bpm ? 'Listening… play some music on your computer' : `♪ ${Math.round(beat.bpm)} BPM`}
+      {paused ? 'Beat sync paused' : beatProblem.problem ? "Beat sync can't hear anything (see Slideshow ▾)" : beat.silent || !beat.bpm ? 'Listening… play some music on your computer' : `♪ ${Math.round(beat.bpm)} BPM`}
     </span>
   );
 
@@ -2487,7 +2488,7 @@ export function Player(props: PlayerProps) {
           </div>
           <div className="row">
             {item?.itemId != null && props.onWeight && (
-              <Dropdown className="btn btn-sm glass" label={<>Weight {weight}</>} title="How often this file comes up in Weighted random"
+              <Dropdown className="btn btn-sm glass" label={<>Comes up {howOften(weight)}</>} title="How often it comes up when the sort is “Random, some more often”"
                 items={HOW_OFTEN.map((w) => ({ label: howOften(w), checked: w === weight, onSelect: () => changeWeight(w) }))} />
             )}
             {item?.itemId != null && props.onFavourite && (
@@ -2527,8 +2528,8 @@ export function Player(props: PlayerProps) {
               }}>{slideshow && !paused ? <PauseIcon size={14} /> : <PlayIcon size={14} />}</button>
               <button type="button" className="pbtn" aria-label="Next" title="Next" onClick={() => go('next')}><NextIcon size={14} /></button>
               <Dropdown up className={`pbtn${s.order === 'shuffle' || s.order === 'random' || s.order === 'weighted' ? ' on' : ''}`}
-                ariaLabel={`Order: ${orderLabel}`} title={`Order: ${orderLabel}`} label={<ShuffleIcon size={14} />} items={orderItems} />
-              <button type="button" className={`pbtn${s.repeat !== 'off' ? ' on' : ''}`} aria-label={`Repeat: ${s.repeat}`} title={`Repeat: ${s.repeat}`}
+                ariaLabel={`Sort: ${orderLabel}`} title={`Sort: ${orderLabel}`} label={<ShuffleIcon size={14} />} items={orderItems} />
+              <button type="button" className={`pbtn${s.repeat !== 'off' ? ' on' : ''}`} aria-label={repeatName(s.repeat, item?.kind)} title={repeatName(s.repeat, item?.kind)}
                 onClick={cycleRepeat}><RepeatIcon size={14} />{s.repeat === 'one' && <small>1</small>}</button>
               <Dropdown up className="pbtn mono" ariaLabel={`Playback speed: ${s.speed}×`} title="Speed (videos)" label={`${s.speed}×`} items={speedItems} />
               <input type="range" min={0} max={1} step={0.01} value={s.volume} aria-label="Volume" className="vol"
@@ -2556,13 +2557,13 @@ export function Player(props: PlayerProps) {
             )}
             {timedTools}
             <span className="vsep" />
-            {/* With the video tools showing, order and repeat shrink to icons (names in the tooltip). */}
+            {/* With the video tools showing, sort and repeat shrink to icons (names in the tooltip). */}
             <Dropdown up className={`btn btn-sm glass${s.order === 'shuffle' || s.order === 'random' || s.order === 'weighted' ? ' accent-soft' : ''}`}
-              label={<><ShuffleIcon />{timedTools ? '' : ` ${orderLabel}`}</>} title={`Order: ${orderLabel}`} ariaLabel={`Order: ${orderLabel}`} items={orderItems} />
+              label={<><ShuffleIcon />{timedTools ? '' : ` ${orderLabel}`}</>} title={`Sort: ${orderLabel}`} ariaLabel={`Sort: ${orderLabel}`} items={orderItems} />
             <button type="button" className={`btn btn-sm glass${s.repeat !== 'off' ? ' accent-soft' : ''}`} onClick={cycleRepeat}
-              title={`${s.repeat === 'off' ? 'Repeat off' : s.repeat === 'all' ? 'Repeat all' : 'Repeat one'} (off → all → one)`}
-              aria-label={s.repeat === 'off' ? 'Repeat off' : s.repeat === 'all' ? 'Repeat all' : 'Repeat one'}>
-              <RepeatIcon />{timedTools ? (s.repeat === 'one' ? ' 1' : '') : ` ${s.repeat === 'off' ? 'Repeat off' : s.repeat === 'all' ? 'Repeat all' : 'Repeat one'}`}
+              title={`${repeatName(s.repeat, item?.kind)} (a click: off → all → this one)`}
+              aria-label={repeatName(s.repeat, item?.kind)}>
+              <RepeatIcon />{timedTools ? (s.repeat === 'one' ? ' 1' : '') : ` ${repeatName(s.repeat, item?.kind)}`}
             </button>
             {isVideo && speedButton}
             {beatBadge}

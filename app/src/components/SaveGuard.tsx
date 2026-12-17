@@ -104,12 +104,12 @@ export function StraysDialog({ found, onClose }: { found: Strays; onClose: () =>
         {found.count > 0 && (
           <p style={{ margin: '10px 0 0' }}>
             They came in after the library was last saved, or after the library backup that is used now; some may be files you deleted for
-            good whose space wasn't reclaimed yet. “Put them in a folder”
+            good whose space wasn't given back yet. “Put them in a folder”
             makes a folder “Recovered” with all of them. “Leave them” changes nothing: they stay in the vault, and Settings → Storage still offers it.
           </p>
         )}
         {found.missing > 0 && (
-          <p style={{ margin: '10px 0 0' }}>They were deleted for good after that library was saved. Moved to the trash, they no longer stand in the way of reclaiming space.</p>
+          <p style={{ margin: '10px 0 0' }}>They were deleted for good after that library was saved. Moved to the trash, they no longer stand in the way of giving back unused space.</p>
         )}
       </div>
       <div className="row" style={{ justifyContent: 'flex-end' }}>

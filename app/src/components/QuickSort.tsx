@@ -4,6 +4,7 @@
 // of a recognised face) are one click away. "#tag" tags instead.
 
 import { count, errText, fold } from '../text';
+import { NO_FOLDER } from '../words';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onlyShown } from '../kinds';
 import { api, mediaUrl, thumbUrl, type FolderCard, type Item } from '../api';
@@ -292,7 +293,7 @@ export function QuickSort(props: {
   return (
     <div className="qsort" role="dialog" aria-modal="false" aria-label="Quick sort" ref={rootRef}>
       <div className="qsort-head">
-        <b>Quick sort · {only?.name ?? `“${props.source?.name ?? 'Top level'}”`}</b>
+        <b>Quick sort · {only?.name ?? (props.source ? `“${props.source.name}”` : NO_FOLDER)}</b>
         {!only && (
           <label className="check">
             <input type="checkbox" checked={withSub} onChange={(e) => setWithSub(e.target.checked)} /> Also sort what's in subfolders
@@ -325,7 +326,7 @@ export function QuickSort(props: {
             {opts.map((o, k) => (
               <button key={o.t === 'folder' ? o.f.id : o.t} type="button" role="option" aria-selected={k === hi}
                 className={`menu-item${k === hi ? ' on' : ''}`} onMouseDown={(e) => { e.preventDefault(); choose(o); }}>
-                {o.t === 'folder' ? <><FolderIcon size={13} /> {o.f.name}<span className="hint">{o.f.path.map((c) => c.name).join(' › ') || 'top level'}{k === hi ? ' · Enter' : ''}</span></>
+                {o.t === 'folder' ? <><FolderIcon size={13} /> {o.f.name}<span className="hint">{o.f.path.map((c) => c.name).join(' › ') || 'main folder'}{k === hi ? ' · Enter' : ''}</span></>
                   : o.t === 'create' ? <>+ Create folder “{o.name}” and move here</>
                   : <><TagIcon size={13} /> Tag it #{o.name}</>}
               </button>

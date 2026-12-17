@@ -18,7 +18,7 @@ export const ORDERS: { id: Order; label: string; hint?: string }[] = [
   { id: 'listed', label: 'As listed', hint: 'like the page it came from' },
   { id: 'shuffle', label: 'Shuffle', hint: 'each once' },
   { id: 'random', label: 'Fully random', hint: 'repeats allowed' },
-  { id: 'weighted', label: 'Weighted random', hint: 'by weight' },
+  { id: 'weighted', label: 'Random, some more often', hint: 'as you chose for each' },
 ];
 
 export interface Entry {

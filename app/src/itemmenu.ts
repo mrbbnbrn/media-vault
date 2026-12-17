@@ -37,7 +37,7 @@ export function setItemTrasher(t: Trasher | null) {
 export async function trashFromViewer(id: number, going: () => void = () => {}): Promise<boolean> {
   if (trasher) return trasher(id, going);
   const copies = await api.freeCopiesOf([id]);
-  if (copies.some(([, list]) => list.length > 0)) throw new Error('it has free copies. Delete it in the library, which asks what to do with them.');
+  if (copies.some(([, list]) => list.length > 0)) throw new Error('it has copies that take no space. Delete it in the library, which asks what to do with them.');
   going();
   await api.deleteItems([id]);
   noteItemsChanged();

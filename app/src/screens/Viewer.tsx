@@ -2,6 +2,7 @@
 // player in a corner of the library, and as the speed round.
 
 import { errText } from '../text';
+import { NO_FOLDER } from '../words';
 import { ECHO_LOOKS, echoLook, MIRROR_LOOKS, mirrorLook } from '../looks';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
@@ -391,14 +392,14 @@ export function Viewer(props: {
         onClose={() => (clean ? toggleClean() : back())}
         subtitle={(it) => it.itemId != null && props.onShowFolder ? (
           <button type="button" className="link p-folder" title="Show this item in its folder" onClick={() => props.onShowFolder?.(it)}>
-            in {it.folderId == null ? 'Top level' : folderNames.get(it.folderId) ?? 'its folder'}
+            {it.folderId == null ? 'not in a folder' : `in ${folderNames.get(it.folderId) ?? 'its folder'}`}
           </button>
         ) : null}
         folderOf={(it) => it.itemId != null && props.onShowFolder ? (
           <button type="button" className="link" title="Show this item in its folder" onClick={() => props.onShowFolder?.(it)}>
-            {it.folderId == null ? 'Top level' : folderNames.get(it.folderId) ?? 'its folder'}
+            {it.folderId == null ? NO_FOLDER : folderNames.get(it.folderId) ?? 'its folder'}
           </button>
-        ) : it.itemId != null ? (it.folderId == null ? 'Top level' : folderNames.get(it.folderId) ?? '') : null}
+        ) : it.itemId != null ? (it.folderId == null ? NO_FOLDER : folderNames.get(it.folderId) ?? '') : null}
         activityId="viewer"
         title={
           <button type="button" className="btn btn-icon btn-sm glass" aria-label="Back" onClick={() => (clean ? toggleClean() : back())}>
@@ -410,7 +411,7 @@ export function Viewer(props: {
             {props.another && !mini && (
               <button type="button" className="btn btn-sm glass" title="Random journey: jump to another random item in a random folder" onClick={props.another}><DiceIcon size={14} /> Another one</button>
             )}
-            {vault && <Dropdown className="btn btn-sm glass" label={`Preset: ${presetName ?? 'custom'} ▾`} items={presetItems} />}
+            {vault && <Dropdown className="btn btn-sm glass" label={`Preset: ${presetName ?? 'none'} ▾`} items={presetItems} />}
             <SettingsMenu s={settings} set={(p) => { setSettings({ ...settings, ...p }); setPresetName(null); }}
               place={place ? { name: place.name, own, onUsual: toUsual, onMakeUsual: makeUsual } : undefined} />
           </>
@@ -440,7 +441,7 @@ export function Viewer(props: {
       )}
       {saving && (
         <PromptDialog title="Save preset" label="Name" confirm="Save" onClose={() => setSaving(false)}
-          hint="Saves picture duration, video and GIF timing, order, repeat, speed, sound, beat sync and slow pan and zoom."
+          hint="Saves picture duration, video and GIF timing, sort, repeat, speed, sound, beat sync and slow pan and zoom."
           onSubmit={async (name) => {
             await api.saveNamed('preset', { id: null, name, settings });
             setPresets(await api.listNamed<PlaybackSettings>('preset'));
@@ -467,7 +468,7 @@ export function SettingsMenu({ s, set, compact, place }: { s: PlaybackSettings; 
   return (
     <>
       <button type="button" className={compact ? 'pbtn' : 'btn btn-sm glass'} onClick={() => setOpen(true)} aria-label="Slideshow settings" title="Slideshow settings">
-        {compact ? '⚙' : 'Timing ▾'}
+        {compact ? '⚙' : 'Slideshow ▾'}
       </button>
       {open && <PlaybackDialog s={s} set={set} place={place} onClose={() => setOpen(false)} />}
     </>

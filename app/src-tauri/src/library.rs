@@ -1343,7 +1343,7 @@ pub fn trash_view(conn: &Connection) -> R<TrashView> {
             location: parent
                 .and_then(|p| paths.get(&p))
                 .map(|v| v.join(" › "))
-                .unwrap_or_else(|| "Top level".into()),
+                .unwrap_or_else(|| "Not in a folder".into()),
             deleted_at: stamp,
             items,
             bytes,
@@ -1661,7 +1661,7 @@ pub const MAX_WEIGHT: f64 = 1000.0;
 
 pub fn set_weight(conn: &Connection, ids: &[i64], weight: f64) -> R<()> {
     if !weight.is_finite() || !(0.0..=MAX_WEIGHT).contains(&weight) {
-        return Err(format!("Weight must be between 0 and {MAX_WEIGHT}."));
+        return Err(format!("How often it comes up is a number between 0 and {MAX_WEIGHT}."));
     }
     if ids.is_empty() {
         return Ok(());

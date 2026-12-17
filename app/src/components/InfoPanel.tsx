@@ -141,7 +141,7 @@ export function InfoPanel(props: {
                 ) : fav ? <><HeartIcon filled size={13} /> Yes</> : 'No'}
               </dd>
             </div>
-            <div title="How often it comes up when the order is “Weighted random”">
+            <div title="How often it comes up when the sort is “Random, some more often”">
               <dt>Comes up</dt>
               <dd>
                 {edit ? (

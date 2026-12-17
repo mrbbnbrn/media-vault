@@ -6,6 +6,7 @@ import { type FolderCard, type Item, type Kind } from '../../api';
 import type { ScrollAnchor } from '../../viewmemory';
 import { type Order } from '../../playlist';
 import { saveViewerPrefs } from '../../prefs';
+import { NO_FOLDER } from '../../words';
 import type { LibView } from '../Library';
 
 export const SORTS: { id: Order; label: string }[] = [
@@ -50,7 +51,7 @@ export const PREVIEWS: { id: 'all' | 'hover' | 'off'; label: string; hint: strin
 export function viewTitle(v: LibView, folder: FolderCard | null): string {
   switch (v.kind) {
     case 'folders': return 'All folders';
-    case 'folder': return v.id === null ? 'Top level' : folder?.name ?? 'Folder';
+    case 'folder': return v.id === null ? NO_FOLDER : folder?.name ?? 'Folder';
     case 'all': return 'All media';
     case 'favourites': return 'Favourites';
     case 'recent': return 'Recently added';

@@ -436,7 +436,7 @@ pub(crate) fn storage_task(app: AppHandle, state: State<'_, Shared>, task: Strin
                     r.packs_removed
                 );
                 if r.skipped_for_space > 0 {
-                    m.push_str(&format!(" {} pack files were left: the drive is too full to copy them. Free some space and press Reclaim again.", r.skipped_for_space));
+                    m.push_str(&format!(" {} pack files were left: the drive is too full to copy them. Free some space and press “Give back” again.", r.skipped_for_space));
                 }
                 if r.unreadable > 0 {
                     m.push_str(&format!(" {} pack files were left as they are: a file in them can't be read. Run “Check for damage”.", r.unreadable));

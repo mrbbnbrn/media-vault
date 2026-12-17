@@ -4,6 +4,7 @@
 // the viewer closes, its thumbnail is made, and Ctrl+Z takes it away again.
 
 import { api } from './api';
+import { howOften } from './howoften';
 import { kickThumbnails, noteItemsChanged, type PlayItem } from './media';
 import { pushUndo } from './undo';
 
@@ -57,5 +58,5 @@ export async function weightWithUndo(it: PlayItem, weight: number, was: number):
     noteItemsChanged();
   };
   await set(weight);
-  pushUndo(`Weight of “${it.name}” set to ${weight}`, () => set(was), () => set(weight));
+  pushUndo(`“${it.name}” comes up ${howOften(weight)}`, () => set(was), () => set(weight));
 }

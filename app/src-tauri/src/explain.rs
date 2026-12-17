@@ -260,7 +260,7 @@ pub fn explain(conn: &Connection, id: i64, filter: &ItemFilter) -> R<Explanation
             "folder",
             passed,
             if filter.recursive { "inside the chosen folders".into() } else { "directly in the chosen folders".into() },
-            chain.last().map(|(_, n)| format!("in “{n}”")).unwrap_or_else(|| "at the top level".into()),
+            chain.last().map(|(_, n)| format!("in “{n}”")).unwrap_or_else(|| "not in a folder".into()),
         );
     }
 

@@ -122,7 +122,7 @@ pub fn promote(conn: &Connection, old: i64, new: i64) -> R<Links> {
         .collect::<rusqlite::Result<_>>()
         .map_err(e)?;
     if !before.iter().any(|(i, _)| *i == new) {
-        return Err("That isn't a free copy of this item.".into());
+        return Err("That isn't a copy of this item.".into());
     }
     let tx = Step::begin(conn).map_err(e)?;
     tx.execute("UPDATE media SET copy_of = ?1 WHERE object_id = ?2 AND id <> ?1", params![new, obj]).map_err(e)?;
@@ -239,7 +239,7 @@ pub fn copy_into(s: &Session, ids: &[i64], folders: &[i64], target: Option<i64>,
         && free < bytes.saturating_add(64 << 20)
     {
         return Err(format!(
-            "There isn't enough free space on the vault's drive to copy this: it needs about {}, and {} is free. A free copy takes no extra space.",
+            "There isn't enough free space on the vault's drive to copy this: it needs about {}, and {} is free. “Copy to…” in the right-click menu makes copies that take no space.",
             crate::diskspace::size_text(bytes),
             crate::diskspace::size_text(free)
         ));

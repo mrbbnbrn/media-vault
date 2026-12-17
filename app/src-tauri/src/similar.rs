@@ -286,7 +286,7 @@ pub fn similar_to(conn: &Connection, id: i64, limit: usize) -> R<Vec<Hit>> {
     // (Only pictures, GIFs and videos get a fingerprint.)
     let fps = fingerprints(conn)?;
     let Some(me) = fps.get(&id) else {
-        return Err("This item doesn't have a fingerprint yet. It is made in the background; try again in a moment.".into());
+        return Err("This item hasn't been compared yet. That happens in the background; try again in a moment.".into());
     };
     let mut scored: Vec<(i64, u32)> = fps
         .iter()

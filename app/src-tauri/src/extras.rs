@@ -159,7 +159,7 @@ pub fn stats(conn: &Connection) -> R<Stats> {
     if let Some((n, b)) = own.get(&None).copied().filter(|(n, _)| *n > 0) {
         by_folder.push(FolderStat {
             id: None,
-            name: "Top level".into(),
+            name: "Not in a folder".into(),
             items: n,
             bytes: b,
         });

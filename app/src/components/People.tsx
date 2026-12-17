@@ -180,7 +180,7 @@ export function PeopleView(props: {
           {everyone.length > 6 && (
             <input className="input small people-find" type="search" placeholder="Find a person…" aria-label="Find a person" value={find} onChange={(e) => setFind(e.target.value)} />
           )}
-          <button type="button" className="btn btn-sm" title="Go through every recognised person and move (or free-copy) their photos into their folder — you choose, person by person"
+          <button type="button" className="btn btn-sm" title="Go through every recognised person and move their photos (or copy them, which takes no space) into their folder — you choose, person by person"
             onClick={() => openSortAll()}>Sort into folders…</button>
           {!noPack && <Dropdown className="btn btn-sm btn-primary" label={<><FaceIcon /> Scan for faces ▾</>} items={[
             { label: 'Scan everything not scanned yet', onSelect: () => scanAll(false) },
