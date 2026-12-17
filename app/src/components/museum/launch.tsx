@@ -136,13 +136,15 @@ export function MuseumHost({ nav, onShowFolder, onShowPerson, onOpenPerson }: {
     set({ ...was, viewing: null, returnTo: last != null ? { id: last, n: Date.now() } : was.returnTo });
     const { ids, turned } = seen.take();
     void lookAgain(was.items, ids, turned, was.changes).then((r) => {
-      // (Closed, or another museum, meanwhile.)
+      // (Closed, or another museum, meanwhile; or left for a folder: the museum to come back to.)
       if (r && session?.items === was.items) set({ ...session, changes: r.changes, changed: r.changed });
+      else if (r && !session && left?.items === was.items) leave({ ...left, changes: r.changes });
     });
   };
   /** Out of the museum into the library, with a way back to where you stood. */
   const out = (go: () => void) => {
-    if (session) leave({ ...session, viewing: null, returnTo: null });
+    closeViewer(null);
+    if (session) leave({ ...session, returnTo: null });
     go();
   };
   return (

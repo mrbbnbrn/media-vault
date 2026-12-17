@@ -181,13 +181,15 @@ export function RiverHost({ nav, onShowFolder, onShowPerson, onOpenPerson }: {
     set({ ...was, viewing: null, viewList: null });
     const { ids, turned } = seen.take();
     void lookAgain(was.viewList ?? was.items, ids, turned, was.changes).then((r) => {
-      // (Closed, or another river, meanwhile.)
+      // (Closed, or another river, meanwhile; or left for a folder: the river to come back to.)
       if (r && session?.items === was.items) set({ ...session, changes: r.changes, changed: r.changed });
+      else if (r && !session && left?.items === was.items) leave({ ...left, changes: r.changes });
     });
   };
   /** Out of the river into the library, with a way back. */
   const out = (go: () => void) => {
-    if (session) leave({ ...session, viewing: null, viewList: null });
+    closeViewer();
+    if (session) leave(session);
     go();
   };
   return (
