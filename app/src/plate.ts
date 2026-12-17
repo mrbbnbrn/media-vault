@@ -2,7 +2,8 @@
 // (still pictures only), kept in memory (dropped on lock); the plate and the
 // subject layer of pictures in the vault are also saved there (encrypted,
 // packed: layerpack.ts), so a picture prepared once (prepare.ts) or seen once
-// shows Lift-off and Layered 3D at once, without working anything out:
+// shows Lift-off and Layered 3D at once, without working anything out
+// (they also go when a picture's file is replaced: forget3d.ts):
 //
 // - the depth map with sharper edges (layers.ts refineEdges), kept for a few pictures;
 // - Layered 3D's background plate: the picture with the subject filled in
@@ -12,33 +13,43 @@
 // - the subject cut out at full size as a PNG with a transparent background
 //   ("Save subject as PNG").
 
-import { api, onLocked, type DepthMap, type SubjectMask } from './api';
+import { api, type DepthMap, type SubjectMask } from './api';
 import { savedChanged } from './derived';
+import { forgetEpoch, onForget3d } from './forget3d';
+import { layerSize, picturePixels } from './layerpixels';
 import { packedSize, packLayer, unpackLayer } from './layerpack';
 import { inpaintPack } from './inpaint';
 import { refineEdges } from './layers';
 import { pixelsOffThread } from './picturecache';
-import { composeFore, composePlate, holeSquare } from './platemath';
+import { composeFore, composePlate, holeSquare, holeTexture } from './platemath';
 
 const REFINED_KEEP = 8;
 const PLATES_KEEP = 4;
-/** The plate's longest side at most (its fill is soft anyway; the picture outside the subject is the picture itself). */
-const PLATE_MAX = 1600;
 
 const refined = new Map<string, DepthMap>();
 const plates = new Map<string, Promise<Plate | null>>();
 const fores = new Map<string, Promise<Plate | null>>();
-void onLocked(() => {
-  refined.clear();
-  plates.clear();
-  fores.clear();
-}).catch(() => {});
+const holes = new Map<string, Promise<Uint8Array | null>>();
 
 /** The saved ones were cleared (prepare again): the copies in memory go too. */
 export function forgetLayers() {
   refined.clear();
   plates.clear();
   fores.clear();
+  holes.clear();
+}
+onForget3d(forgetLayers);
+
+/**
+ * The names a picture's maps and layers are kept under in memory: what they are made from. The viewer, its
+ * look-ahead and the idle preparing use the same ones, so what was made ahead is there when the picture
+ * comes. `depth`: the depth model's tag, or 'flat'; `subject`: the outline model's tag.
+ */
+export function mapKey(src: string, depth: string, subject: string): string {
+  return `${src}|${depth}|${subject}`;
+}
+export function layerKey(src: string, depth: string, subject: string, edges: number): string {
+  return `${mapKey(src, depth, subject)}|${edges.toFixed(2)}`;
 }
 
 function keep<T>(m: Map<string, T>, key: string, v: T, max: number) {
@@ -72,11 +83,13 @@ export interface Plate {
   data: Uint8Array;
   /** How it was filled ('' = Simple). */
   model: string;
+  /** The fill model is there but failed this time (Simple stands in): not saved, tried again next time. */
+  failed?: boolean;
 }
 
 export interface PlateRequest {
   src: string;
-  /** The picture's size as drawn (the plate is at most PLATE_MAX). */
+  /** The picture's size as drawn (the plate is at most LAYER_MAX: layerpixels.ts). */
   w: number;
   h: number;
   mask: SubjectMask;
@@ -87,8 +100,9 @@ export interface PlateRequest {
   save?: { id: number; tag: string; wait?: boolean };
 }
 
-/** The plate for this picture (made once per key, a few kept in memory). */
-export function plateFor(key: string, r: PlateRequest): Promise<Plate | null> {
+/** The plate for this picture (made once per key and fill, a few kept in memory). */
+export function plateFor(layers: string, r: PlateRequest): Promise<Plate | null> {
+  const key = `${layers}|${r.model}`;
   const known = plates.get(key);
   if (known) {
     keep(plates, key, known, PLATES_KEEP);
@@ -97,7 +111,28 @@ export function plateFor(key: string, r: PlateRequest): Promise<Plate | null> {
   const p = savedOrMade('plate', r, () => makePlate(r), (x) => x.model === r.model).catch(() => null);
   keep(plates, key, p, PLATES_KEEP);
   void p.then((x) => {
-    if (!x && plates.get(key) === p) plates.delete(key);
+    // (One whose fill model failed shows now with Simple, but the model gets another chance next time.)
+    if ((!x || x.failed) && plates.get(key) === p) plates.delete(key);
+  });
+  return p;
+}
+
+/** Once every layer asked for so far is there (or didn't work out). */
+export async function layersSettled(): Promise<void> {
+  await Promise.all([...plates.values(), ...fores.values()]);
+}
+
+/**
+ * The outline with where the plate was filled in beside it (two bytes per pixel, as the drawing reads them):
+ * stills are drawn from the picture itself everywhere else, at its full sharpness.
+ */
+export function holeFor(subject: string, mask: SubjectMask): Promise<Uint8Array | null> {
+  const known = holes.get(subject);
+  if (known) return known;
+  const p = runLayerJob({ op: 'holeTexture', mask }).catch(() => null);
+  keep(holes, subject, p, PLATES_KEEP);
+  void p.then((x) => {
+    if (!x && holes.get(subject) === p) holes.delete(subject);
   });
   return p;
 }
@@ -114,18 +149,6 @@ function canvas2d(w: number, h: number): { c: OffscreenCanvas; ctx: OffscreenCan
 // ---- the work, away from the window's thread ------------------------------------------------------
 // The picture is decoded, resized and read in the decode worker (picturecache.ts), the maths
 // runs in the layer worker (layerworker.ts, platemath.ts). Only the fill models' call is here.
-
-/** The picture's pixels at the plate's size (one read for the plate and the subject layer). */
-const pixelsKept = new Map<string, Promise<{ data: Uint8ClampedArray; w: number; h: number } | null>>();
-function picturePixels(src: string, w: number, h: number) {
-  const key = `${src}|${w}x${h}`;
-  const known = pixelsKept.get(key);
-  if (known) return known;
-  const p = pixelsOffThread(src, w, h);
-  keep(pixelsKept, key, p, 2);
-  return p;
-}
-void onLocked(() => pixelsKept.clear()).catch(() => {});
 
 let worker: Worker | null | undefined;
 let jobId = 0;
@@ -157,6 +180,7 @@ type LayerJob =
   | { op: 'plate'; orig: Uint8ClampedArray; w: number; h: number; mask: SubjectMask; depth: DepthMap; fill: { data: Uint8ClampedArray; w: number; h: number } | null }
   | { op: 'fore'; orig: Uint8ClampedArray; w: number; h: number; mask: SubjectMask; depth: DepthMap }
   | { op: 'holeSquare'; mask: SubjectMask; side: number }
+  | { op: 'holeTexture'; mask: SubjectMask }
   | { op: 'pack'; orig: Uint8ClampedArray; layer: Uint8Array; w: number; h: number }
   | { op: 'unpack'; orig: Uint8ClampedArray; bytes: Uint8Array };
 
@@ -167,7 +191,7 @@ async function runLayerJob(j: LayerJob): Promise<Uint8Array> {
     const id = ++jobId;
     const msg: Record<string, unknown> = { ...j, id };
     const transfer: Transferable[] = [];
-    if (j.op !== 'holeSquare') {
+    if (j.op !== 'holeSquare' && j.op !== 'holeTexture') {
       const orig = j.orig.slice().buffer;
       msg.orig = orig;
       transfer.push(orig);
@@ -200,6 +224,7 @@ async function runLayerJob(j: LayerJob): Promise<Uint8Array> {
   if (j.op === 'unpack') return unpackLayer(j.orig, j.bytes);
   if (j.op === 'plate') return composePlate(j.orig, j.w, j.h, j.mask, j.depth, j.fill);
   if (j.op === 'fore') return composeFore(j.orig, j.w, j.h, j.mask, j.depth);
+  if (j.op === 'holeTexture') return holeTexture(j.mask);
   return holeSquare(j.mask, j.side);
 }
 
@@ -211,8 +236,10 @@ async function savedOrMade(kind: 'plate' | 'fore', r: { src: string; model?: str
     const got = await loadLayer(kind, r.src, r.save, r.model ?? '');
     if (got) return got;
   }
+  const epoch = forgetEpoch();
   const made = await make();
-  if (made && r.save && fits(made)) {
+  // (Not when the picture's file was replaced meanwhile: this was made from the old one.)
+  if (made && r.save && fits(made) && epoch === forgetEpoch()) {
     const saving = saveLayer(kind, r.src, r.save, made);
     if (r.save.wait) await saving;
   }
@@ -252,18 +279,14 @@ export function layerTags(depthTag: string, subjectTag: string, edges: number, f
   return { fore: base, plate: `${base}_${fill || 'simple'}` };
 }
 
-function plateSize(r: { w: number; h: number }) {
-  const k = Math.min(1, PLATE_MAX / Math.max(r.w, r.h));
-  return { w: Math.max(1, Math.round(r.w * k)), h: Math.max(1, Math.round(r.h * k)) };
-}
-
 async function makePlate(r: PlateRequest): Promise<Plate | null> {
-  const { w, h } = plateSize(r);
+  const { w, h } = layerSize(r.w, r.h);
   const pic = await picturePixels(r.src, w, h);
   if (!pic) return null;
   // A fill model's result (on a square copy of its size), else Simple (in the worker).
   let fill: { data: Uint8ClampedArray; w: number; h: number } | null = null;
   let used = '';
+  let failed = false;
   if (r.model) {
     try {
       const info = await inpaintPack(r.model);
@@ -279,10 +302,11 @@ async function makePlate(r: PlateRequest): Promise<Plate | null> {
       }
     } catch {
       fill = null; // Simple takes over
+      failed = true;
     }
   }
   const data = await runLayerJob({ op: 'plate', orig: pic.data, w: pic.w, h: pic.h, mask: r.mask, depth: r.depth, fill });
-  return { w: pic.w, h: pic.h, data, model: used };
+  return { w: pic.w, h: pic.h, data, model: used, failed };
 }
 
 /**
@@ -306,7 +330,7 @@ export function foreFor(key: string, r: Omit<PlateRequest, 'model'>): Promise<Pl
 }
 
 async function makeFore(r: Omit<PlateRequest, 'model'>): Promise<Plate | null> {
-  const { w, h } = plateSize(r);
+  const { w, h } = layerSize(r.w, r.h);
   const pic = await picturePixels(r.src, w, h);
   if (!pic) return null;
   const data = await runLayerJob({ op: 'fore', orig: pic.data, w: pic.w, h: pic.h, mask: r.mask, depth: r.depth });

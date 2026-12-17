@@ -7,26 +7,34 @@
 // Each frame is finished LOOK frames late: its depth and outline are calmed
 // again with the frames after it (where nothing moved), not only those before.
 //
-// In:  { id, op: 'init', w, h, fps, plate, subject }        → { id, codec }
-//      { id, op: 'calm', t, rgba, depth, mask, holeSide }    → { id, depth, mask, hole, cut, moving }
-//      { id, op: 'finish', fill, edges, info }               → { id, segments }
-//      { id, op: 'end' }                                     → { id, segments }
+// The window doesn't wait for a frame to be finished before it goes on with the
+// next ones, so jobs queue up here: one at a time, in order, except that frames
+// to calm go first (the graphics card waits for those). A frame is named by its
+// number `n` in both steps.
+//
+// In:  { id, op: 'init', w, h, fps, plate, subject }                → { id, codec }
+//      { id, op: 'calm', n, t, rgba, depth, mask, holeSide, square } → { id, depth, mask, hole, square, luma, cut, moving }
+//      { id, op: 'finish', n, fill, edges, info }                    → { id, segments, ms }   (ms: one frame's work here)
+//      { id, op: 'end', drop }                                       → { id, segments }
+// `drop`: stopped, so frames still waiting to be finished are left out (they are made next time).
 // A piece: { bytes, t0, t1, frames }. Out on failure: { id, error }.
 
 import type { DepthMap, SubjectMask } from './api';
 import { refineEdges } from './layers';
-import { composeFore, composePlate, holeSquare, plateHole } from './platemath';
+import { composeFore, composePlate, holeParts, holeSquare } from './platemath';
+import { squareCopier } from './squarecopy';
 import { SEG_FRAMES, packSegment } from './trackformat';
 import {
-  BG_FRESH, blendAhead, calmDepth, calmMask, cleanMask, COLS, LOOK, lumaGrid, motionBetween, newBgMemory, packTiles, rememberBackground, ROWS,
+  BG_FRESH, blendAhead, calmDepth, calmMask, cleanMask, COLS, foreNeeded, LOOK, lumaGrid, motionBetween, newBgMemory, onlyNeeded, packTiles, plateNeeded,
+  rememberBackground, ROWS,
   type BgMemory, type FrameInfo, type Motion,
 } from './video3dmath';
 
 type Msg =
   | { id: number; op: 'init'; w: number; h: number; fps: number; plate: boolean; subject: boolean }
-  | { id: number; op: 'calm'; t: number; rgba: ArrayBuffer; depth: DepthMap; mask: SubjectMask | null; holeSide: number }
-  | { id: number; op: 'finish'; fill: { data: ArrayBuffer; w: number; h: number } | null; edges: number; info: FrameInfo }
-  | { id: number; op: 'end' };
+  | { id: number; op: 'calm'; n: number; t: number; rgba: ArrayBuffer; depth: DepthMap; mask: SubjectMask | null; holeSide: number; square: boolean }
+  | { id: number; op: 'finish'; n: number; fill: { data: ArrayBuffer; w: number; h: number } | null; edges: number; info: FrameInfo }
+  | { id: number; op: 'end'; drop: boolean };
 
 const post = (msg: unknown, transfer: Transferable[] = []) => (self as unknown as Worker).postMessage(msg, transfer);
 
@@ -55,9 +63,9 @@ let prevLuma: Float32Array | null = null;
 let prevDepth: DepthMap | null = null;
 let prevMask: SubjectMask | null = null;
 let bg: BgMemory | null = null;
-// This frame's, between 'calm' and 'finish'.
-type Calmed = { t: number; rgba: Uint8ClampedArray; luma: Float32Array; depth: DepthMap; mask: SubjectMask | null; motion: Motion };
-let cur: Calmed | null = null;
+/** Frames calmed and not asked to be finished yet, by number. */
+type Calmed = { ms: number; t: number; rgba: Uint8ClampedArray; luma: Float32Array; depth: DepthMap; mask: SubjectMask | null; motion: Motion };
+const calmed = new Map<number, Calmed>();
 /** Frames waiting for the LOOK frames after them, with what 'finish' brought. */
 let pending: (Calmed & { fill: { data: ArrayBuffer; w: number; h: number } | null; edges: number; info: FrameInfo })[] = [];
 
@@ -109,6 +117,8 @@ async function encodeFrame(packed: Uint8ClampedArray, ts: number, key: boolean):
   }
   if (!encoder || encoder.state === 'closed') startEncoder();
   if (encodeError) throw new Error(encodeError);
+  // The encoder works on its own; not more than a few big pictures may wait for it.
+  while ((encoder?.encodeQueueSize ?? 0) > 4 && !encodeError) await new Promise((r) => setTimeout(r, 5));
   const frame = new VideoFrame(packed, { format: 'RGBA', codedWidth: cw, codedHeight: ch, timestamp: ts });
   try {
     encoder!.encode(frame, { keyFrame: key });
@@ -139,8 +149,8 @@ async function closeSegment(): Promise<{ bytes: Uint8Array; t0: number; t1: numb
 
 type Piece = { bytes: Uint8Array; t0: number; t1: number; frames: number };
 
-function reply(id: number, segments: Piece[]) {
-  post({ id, segments }, segments.map((x) => x.bytes.buffer as ArrayBuffer));
+function reply(id: number, segments: Piece[], ms = 0) {
+  post({ id, segments, ms }, segments.map((x) => x.bytes.buffer as ArrayBuffer));
 }
 
 /** The oldest waiting frame: calmed with the frames after it, its layers made, packed and encoded. */
@@ -148,18 +158,20 @@ async function finishOne(): Promise<Piece[]> {
   const c = pending.shift()!;
   // Each later frame counts where nothing moved between it and this one (up to a new scene).
   const later = pending.slice(0, LOOK).map((n) => ({ depth: n.depth, mask: n.mask, motion: motionBetween(n.luma, c.luma) }));
-  const calmed = blendAhead(c.depth, c.mask, later);
-  const mask = calmed.mask ? cleanMask(calmed.mask) : null;
-  const depth = mask && c.edges > 0 ? refineEdges(calmed.depth, mask, c.edges) : calmed.depth;
+  const still = blendAhead(c.depth, c.mask, later);
+  const mask = still.mask ? cleanMask(still.mask) : null;
+  const depth = mask && c.edges > 0 ? refineEdges(still.depth, mask, c.edges) : still.depth;
   let plate: Uint8Array | null = null;
   let fore: Uint8Array | null = null;
   if (mask) {
     if (wantPlate) {
       const fill = c.fill ? { data: new Uint8ClampedArray(c.fill.data), w: c.fill.w, h: c.fill.h } : null;
-      plate = composePlate(c.rgba, W, H, mask, depth, fill, bg ? { rgb: bg.rgb, age: bg.age, fresh: BG_FRESH } : undefined);
-      if (bg) rememberBackground(bg, c.rgba, plateHole(mask, W, H), c.motion);
+      const parts = holeParts(mask, W, H);
+      plate = composePlate(c.rgba, W, H, mask, depth, fill, bg ? { rgb: bg.rgb, age: bg.age, fresh: BG_FRESH } : undefined, parts);
+      if (bg) rememberBackground(bg, c.rgba, parts.sized, c.motion);
+      onlyNeeded(plate, plateNeeded(parts.distance, mask.w, mask.h, W, H));
     }
-    fore = composeFore(c.rgba, W, H, mask, depth);
+    fore = onlyNeeded(composeFore(c.rgba, W, H, mask, depth), foreNeeded(mask, W, H));
   } else if (bg) rememberBackground(bg, c.rgba, new Float32Array(W * H), c.motion);
   const packed = packTiles(W, H, { plate, fore, mask, depth });
   // Timestamps must go up (a frame without a time of its own gets one just after the last).
@@ -174,8 +186,11 @@ async function finishOne(): Promise<Piece[]> {
   return done ? [done] : [];
 }
 
-self.onmessage = async (e: MessageEvent<Msg>) => {
-  const m = e.data;
+/** Frames' square copies for the fill model. */
+let copySquare: ReturnType<typeof squareCopier> | null = null;
+
+async function handle(m: Msg): Promise<void> {
+  const t0 = performance.now();
   try {
     if (m.op === 'init') {
       W = m.w;
@@ -188,6 +203,8 @@ self.onmessage = async (e: MessageEvent<Msg>) => {
       prevDepth = null;
       prevMask = null;
       bg = wantPlate ? newBgMemory(W, H) : null;
+      copySquare = null;
+      calmed.clear();
       seg = [];
       pending = [];
       out.clear();
@@ -205,20 +222,22 @@ self.onmessage = async (e: MessageEvent<Msg>) => {
       const mask = wantSubject && m.mask ? calmMask(m.mask, prevMask, motion) : null;
       prevDepth = depth;
       prevMask = mask;
-      cur = { t: m.t, rgba, luma, depth, mask, motion };
+      // For the fill model: the hole, and the frame at its size (on the frames it may run on, and on a new scene).
       const hole = mask && m.holeSide > 0 ? holeSquare(mask, m.holeSide) : null;
-      post({ id: m.id, depth, mask, hole, cut: motion.cut, moving: motion.moving });
+      const square = hole && (m.square || motion.cut) ? (copySquare ??= squareCopier(W, H))(rgba, m.holeSide) : null;
+      calmed.set(m.n, { ms: performance.now() - t0, t: m.t, rgba, luma, depth, mask, motion });
+      post({ id: m.id, depth, mask, hole, square, luma, cut: motion.cut, moving: motion.moving }, square ? [square.buffer as ArrayBuffer] : []);
       return;
     }
     if (m.op === 'finish') {
-      const c = cur;
-      cur = null;
+      const c = calmed.get(m.n);
+      calmed.delete(m.n);
       if (!c) throw new Error('No frame to finish.');
       pending.push({ ...c, fill: m.fill, edges: m.edges, info: m.info });
       const segments: Piece[] = [];
       // The frame LOOK frames back now has the frames after it.
       while (pending.length > LOOK) segments.push(...(await finishOne()));
-      reply(m.id, segments);
+      reply(m.id, segments, c.ms + performance.now() - t0);
       return;
     }
     // 'end': the frames still waiting (with fewer after them), the last piece, then the encoder is let go.
@@ -236,4 +255,35 @@ self.onmessage = async (e: MessageEvent<Msg>) => {
   } catch (err) {
     post({ id: m.id, error: String(err) });
   }
+}
+
+// ---- one job at a time ---------------------------------------------------------------------------
+
+const queue: Msg[] = [];
+let busy = false;
+
+async function pump() {
+  if (busy) return;
+  busy = true;
+  try {
+    while (queue.length) {
+      // Frames to calm first: that takes a moment and the graphics card waits for it. The two steps share
+      // nothing, so frames can be calmed while earlier ones are still to be finished.
+      const at = queue.findIndex((m) => m.op === 'calm');
+      await handle(queue.splice(at > 0 ? at : 0, 1)[0]);
+    }
+  } finally {
+    busy = false;
+  }
+}
+
+self.onmessage = (e: MessageEvent<Msg>) => {
+  const m = e.data;
+  if (m.op === 'end' && m.drop) {
+    // Stopped: what hasn't been started is left out (everything before it is whole and in order).
+    for (const q of queue.splice(0)) if (q.op === 'finish') reply(q.id, []);
+      else post({ id: q.id, error: 'Stopped.' });
+  }
+  queue.push(m);
+  void pump();
 };

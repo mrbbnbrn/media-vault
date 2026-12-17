@@ -132,6 +132,8 @@ export interface ViewerSettings {
   poorFaces?: boolean;
   /** Discovery river: pictures, or round faces of known people (whose: riverPeople, empty = everyone; smallest face in px: riverFaceMin). */
   riverMode?: 'pictures' | 'faces';
+  /** Discovery river: only pictures, only videos, or both. */
+  riverKinds?: 'both' | 'pictures' | 'videos';
   riverPeople?: number[];
   riverFaceMin?: number;
   // ---- a person's faces (face wall, Best faces, face time-lapse) ----
@@ -163,7 +165,7 @@ export const DEFAULT_VIEWER: ViewerSettings = {
   depthWiggle: false, depthWiggleViews: 3, depthWiggleSpeed: 5, depthWiggleOrder: 'bounce', depthWiggleDir: 'side', depthWiggleSmooth: false, depthWiggleGifWidth: 640,
   riverFlow: 1, riverDensity: 1, riverLayers: 5, riverDir: 'left',
   poorFaces: false,
-  riverMode: 'pictures', riverPeople: [], riverFaceMin: 0,
+  riverMode: 'pictures', riverKinds: 'both', riverPeople: [], riverFaceMin: 0,
   faceWallMin: 40, bestFacesMin: 80, timelapseMin: 120, bestFacesCount: 24, timelapseFps: 8, timelapseMorph: false, timelapseMorphShare: 0.5,
   swipeNav: true,
 };

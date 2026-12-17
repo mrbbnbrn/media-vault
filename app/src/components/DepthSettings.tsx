@@ -5,7 +5,7 @@
 // the picture layers, the 3D looks (Focus, Border fill, Wiggle), and which
 // depth model (and how much detail) works out the depth.
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState, type ChangeEvent } from 'react';
 import { createPortal } from 'react-dom';
 import type { ViewerSettings } from '../api';
 import { autoSoft, depthPack, depthSetup, edgesSetting, MOTION_LABELS, MOTION_SHAPES, motionChoice, NO_DEPTH_PACK, shapeOutline, type MotionChoice } from '../depth';
@@ -40,6 +40,46 @@ function ShapeIcon({ shape }: { shape: MotionChoice }) {
     <svg width={W} height={H} viewBox={`0 0 ${W} ${H}`} aria-hidden="true">
       <path d={d} {...line} strokeWidth={shape === 'random' || shape === 'spiral' ? 1.1 : 1.6} />
     </svg>
+  );
+}
+
+/**
+ * A slider whose value is used once you let go of it (the mouse button or the key): these values are part of
+ * what the saved 3D data is made with, so every step on the way made and saved a new set.
+ */
+function useOnRelease(value: number, apply: (v: number) => void) {
+  const [held, setHeld] = useState<number | null>(null);
+  const last = useRef<number | null>(null);
+  const letGo = () => {
+    const v = last.current;
+    last.current = null;
+    setHeld(null);
+    if (v != null && v !== value) apply(v);
+  };
+  return {
+    value: held ?? value,
+    onChange: (e: ChangeEvent<HTMLInputElement>) => {
+      last.current = Number(e.target.value);
+      setHeld(last.current);
+    },
+    onPointerUp: letGo,
+    onKeyUp: letGo,
+    onBlur: letGo,
+  };
+}
+
+/** The same row as Slider, applied when you let go. */
+function ReleaseSlider(props: { id: string; label: string; title?: string; min: number; max: number; step: number; value: number; onChange: (v: number) => void; note?: string }) {
+  const input = useOnRelease(props.value, props.onChange);
+  return (
+    <>
+      <label htmlFor={props.id}>{props.label}</label>
+      <span className="row" style={{ gap: 8, flexWrap: 'wrap' }} title={props.title}>
+        <input id={props.id} type="range" min={props.min} max={props.max} step={props.step} {...input} style={{ flex: 1 }} />
+        <span className="faint" style={{ minWidth: 46, fontSize: 12, fontVariantNumeric: 'tabular-nums' }}>{Math.round(input.value * 100)}%</span>
+        {props.note && <span className="faint" style={{ fontSize: 12, flexBasis: '100%' }}>{props.note}</span>}
+      </span>
+    </>
   );
 }
 
@@ -125,8 +165,9 @@ function LooksSettings({ prefs }: { prefs: ViewerSettings }) {
       <Heading title="Edges" note="For still pictures. Worked out once per picture (in the background) and saved in the vault, encrypted." />
       <Check checked={!!prefs.depthBorder} label="Border fill" onChange={(v) => set({ depthBorder: v })}
         note="A thin border is painted around the picture, so the 3D needs less zoom (or can move further). Plain edges such as black bars are simply carried on." />
-      <Slider id="dp-bsize" label="Border size" title="How much is painted around the picture (share of its short side)" min={0.04} max={0.15} step={0.01}
-        value={prefs.depthBorderSize ?? 0.08} onChange={(v) => set({ depthBorderSize: v })} />
+      <ReleaseSlider id="dp-bsize" label="Border size" title="How much is painted around the picture (share of its short side)" min={0.04} max={0.15} step={0.01}
+        value={prefs.depthBorderSize ?? 0.08} onChange={(v) => set({ depthBorderSize: v })}
+        note="How much is painted around the picture. Used when you let go of the slider; each size is painted once per picture." />
       <Seg label="Use it for" value={prefs.depthBorderUse === 'moves' ? 'moves' : 'zoom'} onChange={(v) => set({ depthBorderUse: v })}
         options={[['zoom', 'Less zoom'], ['moves', 'Bigger moves']]}
         note="Less zoom: your framing is kept while it moves. Bigger moves: the camera goes up to 3 times as far. Also switchable in 3D ▾." />
@@ -156,17 +197,17 @@ function LooksSettings({ prefs }: { prefs: ViewerSettings }) {
 function EdgesSlider({ prefs }: { prefs: ViewerSettings }) {
   const set = edgesSetting(prefs.depthEdges);
   const auto = autoSoft(depthSetup()?.model ?? (prefs.depthModel || 'da3-mono-large'));
-  const v = set ?? auto;
+  const input = useOnRelease(set ?? auto, (v) => saveViewerPrefs({ depthEdges: v }));
   return (
     <>
       <label htmlFor="dp-edges">Edges</label>
-      <span className="row" style={{ gap: 8 }} title="Sharp: a good depth model's edges show (people and objects stand out more cleanly, the background stretches a little more at their edges). Soft: smoother stretching, less detail. Automatic: sharper for Best, as designed for Fast. Changing it works the depth out again.">
+      <span className="row" style={{ gap: 8, flexWrap: 'wrap' }} title="Sharp: a good depth model's edges show (people and objects stand out more cleanly, the background stretches a little more at their edges). Soft: smoother stretching, less detail. Automatic: sharper for Best, as designed for Fast. Changing it works the depth out again.">
         <span className="faint" style={{ fontSize: 12 }}>Sharp</span>
-        <input id="dp-edges" type="range" min={0.25} max={2} step={0.05} value={v} style={{ flex: 1 }}
-          onChange={(e) => saveViewerPrefs({ depthEdges: Number(e.target.value) })} />
+        <input id="dp-edges" type="range" min={0.25} max={2} step={0.05} {...input} style={{ flex: 1 }} />
         <span className="faint" style={{ fontSize: 12 }}>Soft</span>
         {set == null ? <span className="faint" style={{ minWidth: 64, fontSize: 12 }}>Automatic</span>
           : <button type="button" className="btn btn-sm" style={{ minWidth: 64 }} onClick={() => saveViewerPrefs({ depthEdges: 0 })}>Automatic</button>}
+        <span className="faint" style={{ fontSize: 12, flexBasis: '100%' }}>Used when you let go of the slider: the depth of each picture is then worked out again with it.</span>
       </span>
     </>
   );
@@ -285,8 +326,9 @@ export function DepthSettingsDialog({ prefs, onClose }: { prefs: ViewerSettings;
           </label>
           <span className="faint" style={{ fontSize: 12 }}>The depth follows the subject's outline, so the subject and the background move apart cleanly instead of smearing at the edge. Works with every 3D mode.</span>
         </span>
-        <Slider id="dp-edges3d" label="Edge strength" title="How firmly the depth is made to follow the outline" min={0.2} max={1} step={0.05}
-          value={edgesStrength(prefs.depthEdgesStrength)} onChange={(v) => saveViewerPrefs({ depthEdgesStrength: v })} />
+        <ReleaseSlider id="dp-edges3d" label="Edge strength" title="How firmly the depth is made to follow the outline" min={0.2} max={1} step={0.05}
+          value={edgesStrength(prefs.depthEdgesStrength)} onChange={(v) => saveViewerPrefs({ depthEdgesStrength: v })}
+          note="How firmly the depth follows the outline. Used when you let go of the slider." />
         <span />
         <span className="row" style={{ flexWrap: 'wrap', gap: 4 }}>
           <label className="check">

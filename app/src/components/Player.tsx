@@ -20,7 +20,7 @@ import { savedNextTo } from '../vieweractions';
 import { videoInto } from '../videopool';
 import { useHidden } from './gridmedia';
 import { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState, type ReactNode, type Ref } from 'react';
-import { setPlaying as reportPlaying } from '../activity';
+import { anythingPlaying, setPlaying as reportPlaying } from '../activity';
 import { copyName, isPhoneOriginal, typeBadge } from '../phoneoriginal';
 import { extOfName, savedVolume, saveVolume, storedOnly } from '../kinds';
 import { AudioView, FileView } from './StoredItems';
@@ -57,7 +57,7 @@ import { depthAhead, depthPack, depthSetup, frameFeed, motionChoice, NO_DEPTH_PA
 import { effectAmount, NEED_OUTLINE, NO_SUBJECT_PACK, subjectAhead, subjectOf, subjectPack } from '../subject';
 import { aheadCount, edgesStrength } from '../layers';
 import { notePictures } from '../derived';
-import { startIdlePrepare } from '../prepare';
+import { layersAhead, startIdlePrepare } from '../prepare';
 import { inpaintChoice, inpaintPack, noFillText } from '../inpaint';
 import { subjectPng } from '../plate';
 import { lazyPart } from '../lazypart';
@@ -91,7 +91,7 @@ import { useSpeedRamp } from '../speedrampHook';
 import { pickEffect, transitionMs, type Effect } from '../transitions';
 import { edgeZoneAt, followPx, isSideways, onPicture, swipeEnd, DRAG_START, type Side } from '../swipe';
 import { libraryItemMenu, trashFromViewer } from '../itemmenu';
-import { prep3dOf, stopPrepare3dOf, usePrep3d } from '../video3d';
+import { aboutTime, prep3dOf, stopPrepare3dOf, usePrep3d } from '../video3d';
 import { findTrack, onTrackChange, trackLook, type TrackIndex, type Video3dChoices } from '../track3d';
 import { Prepare3DDialog } from './Prepare3D';
 
@@ -1383,6 +1383,12 @@ export function Player(props: PlayerProps) {
     // The same for the subject outlines while something using them is on (pictures only).
     if (outlineWanted && subjectPackOk && !mini) subjectAhead(pickAhead(listRef.current?.peek(ahead * 2) ?? [], listRef.current?.peekBack(2) ?? [], ahead), ahead + 1);
   }, [item?.key, outlineWanted, subjectPackOk, subjectModelKey, mini, ahead]);
+  useEffect(() => {
+    // And the slow part for the next two pictures: their layers and border, once the picture here has its own.
+    const still = depthRunning || depthWiggle || depthFocus;
+    if (mini || props.compact || !(depthLift || ((depthLayered || depthSubjectOnly) && still) || (depthBorder && still && depthPackOk))) return;
+    layersAhead(item?.kind === 'image' ? item.src : null, pickAhead(listRef.current?.peek(ahead * 2) ?? [], [], 2));
+  }, [item?.key, depthRunning, depthPackOk, subjectPackOk, depthLift, depthLayered, depthSubjectOnly, depthBorder, depthWiggle, depthFocus, mini]); // eslint-disable-line react-hooks/exhaustive-deps
   // Saved depth maps and outlines: the still pictures here are vault items whose maps can be saved (derived.ts).
   useEffect(() => notePictures(props.items), [props.items]);
   // Prepare while idle: with a 3D or subject effect on, the pictures here are worked out (and saved) after a while
@@ -1398,7 +1404,7 @@ export function Player(props: PlayerProps) {
       const all = next.length ? next : props.items;
       return all.filter((x) => x.kind === 'image').map((x) => x.src);
     };
-    return startIdlePrepare(list, { depth: idleDepth, subject: idleSubject });
+    return startIdlePrepare(list, { depth: idleDepth, subject: idleSubject }, anythingPlaying);
   }, [idleOn, idleDepth, idleSubject, props.items]); // eslint-disable-line react-hooks/exhaustive-deps
   /** Turns Lift-off on or off (checks for the subject pack first). */
   const toggleSubject = async (patch: Partial<ViewerSettings>, on: boolean, text: string) => {
@@ -1540,7 +1546,9 @@ export function Player(props: PlayerProps) {
     const id = item.itemId;
     const thing = isVideo3d ? 'video' : 'GIF';
     if (prepHere != null) {
-      return [{ label: prepHere > 0 ? `Preparing 3D… ${Math.round(prepHere * 100)} %` : 'Waiting to prepare 3D…', hint: 'stop', sepBefore: true, onSelect: () => stopPrepare3dOf(id) }];
+      const now = prep.current?.id === id ? prep.current : null;
+      if (now && prep.stopping) return [{ label: 'Stopping 3D preparing…', disabled: true, sepBefore: true, onSelect: () => {} }];
+      return [{ label: prepHere > 0 ? `Preparing 3D… ${Math.round(prepHere * 100)} %` : 'Waiting to prepare 3D…', hint: now?.left != null ? `${aboutTime(now.left)} left · stop` : 'stop', sepBefore: true, onSelect: () => stopPrepare3dOf(id) }];
     }
     const idx = trackHere;
     const initial = idx?.choices ?? null;
@@ -2110,7 +2118,7 @@ export function Player(props: PlayerProps) {
     if (!menu || item?.itemId == null) return;
     let live = true;
     // Left out: what the viewer does itself (open, slideshow, favourite, weight) and what would leave it.
-    libraryItemMenu(item.itemId, ['open', 'play', 'showFolder', 'fav', 'weight', 'delete', 'similar', 'why', 'museum', 'speed', 'duel'])
+    libraryItemMenu(item.itemId, ['open', 'play', 'showFolder', 'fav', 'weight', 'delete', 'similar', 'why', 'museum', 'river', 'speed', 'duel'])
       .then((m) => live && setLibMenu(m));
     return () => {
       live = false;
@@ -2298,9 +2306,8 @@ export function Player(props: PlayerProps) {
                 calm={look ? look.calm : true}
                 beat={prefs.depthBeat ? { pulse: beat3d.pulse, kind: prefs.depthBeatKind === 'bounce' ? 'bounce' : 'push', amount: prefs.depthBeatAmount ?? 1 } : undefined}
                 motion={{ shape: motionChoice(prefs.depthShape), amount: depthMotion ? prefs.depthMotion ?? 1 : 0, speed: prefs.depthSpeed ?? 1 }}
-                endless={!slideshow} halted={(slideshow ? halted : !!props.hold) || !depthMotion}
-                looks={looksHere}
-                showMs={s.imageSeconds * 1000} sharpen={prefs.sharpen && prefs.smoothFit} />
+                halted={(slideshow ? halted : !!props.hold) || !depthMotion}
+                looks={looksHere} sharpen={prefs.sharpen && prefs.smoothFit} />
             )}
             {/* 3D photos (end) */}
             {up.src && item && (

@@ -93,7 +93,7 @@ describe('subject effects: the movement', () => {
     expect(off.shadow).toBe(0);
     expect(off.grow).toBe(0);
     const p = { x: 0.31, y: 0.25 };
-    expect(moveSubjectPoint(off, 1.5, p).x).toBeCloseTo(p.x, 12);
+    expect(moveSubjectPoint(off, p).x).toBeCloseTo(p.x, 12);
     const on = subjectFrame(st, 1.5, { level: 1, amount: 2 });
     expect(on.lift).toBeCloseTo(1 + LIFT_GROW * 2, 12);
     expect(on.shadow).toBeCloseTo(0.35, 12);
@@ -103,7 +103,7 @@ describe('subject effects: the movement', () => {
   it('the shader’s reverse move undoes the move', () => {
     const f = subjectFrame(st, 1.5, { level: 0.7, amount: 2 });
     for (const p of [{ x: 0.3, y: 0.2 }, { x: 0.7, y: 1 }, { x: 0.5, y: 0.5 }, { x: 0.1, y: 0.9 }]) {
-      const q = unmoveSubjectPoint(f, 1.5, moveSubjectPoint(f, 1.5, p));
+      const q = unmoveSubjectPoint(f, moveSubjectPoint(f, p));
       expect(q.x).toBeCloseTo(p.x, 10);
       expect(q.y).toBeCloseTo(p.y, 10);
     }

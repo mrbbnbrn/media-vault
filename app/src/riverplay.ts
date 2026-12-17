@@ -53,6 +53,29 @@ export function riverPreviews(cards: RiverCardWant[], nearest: number, budget: n
   return out;
 }
 
+// ---- what the mouse points at ------------------------------------------------------------------
+
+/** A mouse that hasn't moved for this long is resting: cards that drift under it aren't picked up. */
+export const RESTED_MS = 300;
+/** A card you pointed at stays held for this long after the mouse stopped. */
+export const LOOK_MS = 9000;
+/** A picture is loaded at its full sharpness once the mouse has stayed on it this long (passing over loads nothing). */
+export const STAY_MS = 220;
+
+/**
+ * The card that counts as pointed at: `under` is the one below the mouse, `hovered` the one held up now,
+ * `stillMs` how long ago the mouse last really moved. A mouse left lying on the desk holds nothing.
+ */
+export function pointedAt(under: number | null, hovered: number | null, stillMs: number): number | null {
+  if (under == null) return null;
+  return stillMs < (under === hovered ? LOOK_MS : RESTED_MS) ? under : null;
+}
+
+/** What drifts by: everything, or only one kind (GIFs count as pictures). */
+export type RiverKinds = 'both' | 'pictures' | 'videos';
+export const riverKinds = (v: unknown): RiverKinds => (v === 'pictures' || v === 'videos' ? v : 'both');
+export const ofKind = (kind: 'image' | 'gif' | 'video', want: RiverKinds) => want === 'both' || (kind === 'video') === (want === 'videos');
+
 // ---- the faces river ---------------------------------------------------------------------------
 
 export type RiverMode = 'pictures' | 'faces';

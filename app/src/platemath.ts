@@ -5,7 +5,7 @@
 // - the subject's own layer: its colours with a clean rim, its own depth in alpha.
 
 import type { DepthMap, SubjectMask } from './api';
-import { fillDepth, fillRgba, holeMask, resample, subjectColours, subjectOwnDepth } from './layers';
+import { fillDepth, fillRgba, holeFrom, outlineDistance, resample, subjectColours, subjectOwnDepth } from './layers';
 
 /** Simple fills on a copy this big (longest side), then enlarges. */
 export const SIMPLE_SIDE = 256;
@@ -24,9 +24,39 @@ export function resizeRgba(src: ArrayLike<number>, sw: number, sh: number, dw: n
 }
 
 /** What a fill replaces: the outline grown a little (its soft edge too), fading out at the rim. */
-function colourHole(mask: SubjectMask): Float32Array {
+function colourHole(mask: SubjectMask, distance = outlineDistance(mask)): Float32Array {
   const side = Math.min(mask.w, mask.h);
-  return holeMask(mask, side * 0.004, side * 0.004);
+  return holeFrom(distance, side * 0.004, side * 0.004);
+}
+
+/** An outline's distances and what a fill replaces: worked out once for everything one frame needs. */
+export interface HoleParts {
+  /** layers.ts outlineDistance, at the outline's size. */
+  distance: Float32Array;
+  /** What a fill replaces, at the outline's size (0–1). */
+  hole: Float32Array;
+  /** The same at the plate's size. */
+  sized: Float32Array;
+}
+
+export function holeParts(mask: SubjectMask, w: number, h: number): HoleParts {
+  const distance = outlineDistance(mask);
+  const hole = colourHole(mask, distance);
+  return { distance, hole, sized: resample(hole, mask.w, mask.h, w, h) };
+}
+
+/**
+ * For the drawing (still pictures): the outline (first byte) and what the plate's fill replaced
+ * (second byte) per pixel, at the outline's size. Where the second is 0 the plate is the picture.
+ */
+export function holeTexture(mask: SubjectMask): Uint8Array {
+  const hole = colourHole(mask);
+  const out = new Uint8Array(mask.w * mask.h * 2);
+  for (let i = 0; i < hole.length; i++) {
+    out[i * 2] = mask.data[i];
+    out[i * 2 + 1] = Math.round(hole[i] * 255);
+  }
+  return out;
 }
 
 /** The hole for a fill model at its square input size (0 / 255). */
@@ -35,11 +65,6 @@ export function holeSquare(mask: SubjectMask, s: number): Uint8Array {
   const mb = new Uint8Array(s * s);
   for (let i = 0; i < mb.length; i++) mb[i] = hs[i] > 0.02 ? 255 : 0;
   return mb;
-}
-
-/** What a fill replaces, at the plate's size (0–1). */
-export function plateHole(mask: SubjectMask, w: number, h: number): Float32Array {
-  return resample(colourHole(mask), mask.w, mask.h, w, h);
 }
 
 /** Background really seen in earlier frames (videos, video3dmath.ts): used before the fill where it's fresh. */
@@ -54,10 +79,10 @@ export interface Borrow {
 /**
  * The background plate (RGBA, `w` × `h`): colour with the subject filled in (by `fill`,
  * any size, or Simple when null; for videos real background seen before comes first),
- * alpha = the depth with the subject filled in.
+ * alpha = the depth with the subject filled in. `parts`: the outline's hole when it's known already.
  */
-export function composePlate(orig: Uint8ClampedArray, w: number, h: number, mask: SubjectMask, depth: DepthMap, fill: { data: ArrayLike<number>; w: number; h: number } | null, borrow?: Borrow): Uint8Array {
-  const hole = colourHole(mask);
+export function composePlate(orig: Uint8ClampedArray, w: number, h: number, mask: SubjectMask, depth: DepthMap, fill: { data: ArrayLike<number>; w: number; h: number } | null, borrow?: Borrow, parts = holeParts(mask, w, h)): Uint8Array {
+  const { hole, sized: hf } = parts;
   let F: Uint8ClampedArray;
   if (fill) F = resizeRgba(fill.data, fill.w, fill.h, w, h);
   else {
@@ -76,11 +101,10 @@ export function composePlate(orig: Uint8ClampedArray, w: number, h: number, mask
       for (let c = 0; c < 3; c++) F[i * 4 + c] = F[i * 4 + c] * (1 - k) + borrow.rgb[i * 3 + c] * k;
     }
   }
-  const hf = resample(hole, mask.w, mask.h, w, h);
   // The depth: a wider area than the colour's (the depth model blurs the subject's depth a
   // little way out into the background, which would otherwise swim along with the subject).
   const side = Math.min(mask.w, mask.h);
-  const depthHole = holeMask(mask, side * 0.015, side * 0.006);
+  const depthHole = holeFrom(parts.distance, side * 0.015, side * 0.006);
   const pd = fillDepth(depth, resample(depthHole, mask.w, mask.h, depth.w, depth.h));
   const df = resample(pd.data, pd.w, pd.h, w, h);
   const data = new Uint8Array(w * h * 4);

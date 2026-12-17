@@ -4,7 +4,7 @@ import {
   roundInfo, smoothInfo, tileRect, tileSize, type FrameInfo,
 } from './video3dmath';
 import { cleanChoices, covers, frameStep, needsOutline, packIndex, packSegment, parseIndex, parseSegment, parseTrackTag, segmentFor, trackLook, trackTag, type TrackIndex } from './trackformat';
-import { composePlate, plateHole } from './platemath';
+import { composePlate, holeParts } from './platemath';
 import { mapLabel } from './derived';
 
 /** A w × h RGBA frame, grey `v`, with a w2 × h2 block of grey `b` at (x0, y0). */
@@ -164,7 +164,7 @@ describe('prepared 3D: background seen before fills in behind the subject', () =
     expect(at(15)).toBe(200);
     expect(plate[(10 * w + 15) * 4 + 1]).toBe(200);
     // A moving camera forgets it all.
-    rememberBackground(mem, wall, plateHole(mask, w, h), { ...still, moving: 0.9 });
+    rememberBackground(mem, wall, holeParts(mask, w, h).sized, { ...still, moving: 0.9 });
     expect(mem.age[0]).toBe(65535);
   });
 });

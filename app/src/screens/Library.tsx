@@ -33,7 +33,7 @@ import type { WhyQuery } from '../components/WhyHere';
 import { FOLDER_SORTS, placeIds, sortFolders, sortPinned, sortSteady, sortTree, updateSnap, type FolderSort, type SortSnap } from '../foldersort';
 import { useFolderPrefs } from '../folderprefs';
 import { MuseumHost, museumOpen, openFolderMuseum, openMuseum } from '../components/museum/launch';
-import { openFolderRiver, openVaultRiver, RiverHost, RiverIcon, riverOpen } from '../components/river/launch';
+import { openFolderRiver, openRiver, openVaultRiver, RiverHost, RiverIcon, riverOpen } from '../components/river/launch';
 import { copyOut, readPaste, savePastedPicture } from '../winclip';
 import { maybeDragOut, lastDragOutError } from '../dragout';
 import { openRect, revealInGrid, setLibraryReveal, sourceElement, visibleRect } from '../viewerflip';
@@ -43,9 +43,10 @@ import { CoverImg, leaveCard, setHoveredCard } from '../components/CoverImg';
 import { askFaceScan, kickFaceScanner, noteFaceProgress } from '../ml/facescan';
 import { noteFolders } from '../folderbus';
 import { useTaskPart } from '../tasks';
-import { prepareFolder, prepareFolders, prepareItems } from '../prepare';
+import { folderFilters, prepareFolder, prepareFolders, prepareItems, type PrepareRequest } from '../prepare';
 import { Delete3DData, type Delete3DTarget } from '../components/Delete3DData';
 import { Prepare3DDialog } from '../components/Prepare3D';
+import { PrepareAllDialog } from '../components/PrepareAll';
 import type { Want3d } from '../video3d';
 import { SeparateFaces, type SeparateTarget } from '../components/SeparateFaces';
 import { MediaGrid } from '../components/MediaGrid';
@@ -147,6 +148,7 @@ type Dialog =
   | { t: 'forever'; ids: number[]; folder: number | null; what: string }
   | ({ t: 'del3d' } & Delete3DTarget)
   | { t: 'prep3d'; what: string; items: Want3d[] }
+  | { t: 'prepAll'; request: PrepareRequest }
   | { t: 'separate'; folder: { id: number; name: string }; items?: Item[]; what?: string }
   | { t: 'shortcuts' }
   | { t: 'sheet' }
@@ -1372,6 +1374,9 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
     setView({ kind: 'folder', id: it.folderId });
     showItem(it.id);
   };
+  /** From the river's and the museum's viewer: everything of this person, here or in a new tab. */
+  const everythingOf = (person: number) => setView({ kind: 'search', tags: [], names: [], people: [person] });
+  const openPersonTab = (person: number) => tabs?.open({ kind: 'search', tags: [], names: [], people: [person] });
   /** Shift + middle-click a folder: play it as a slideshow. */
   const playFolder = async (f: FolderCard) => {
     const list = await api.queryItems({ folder: f.id, recursive: true });
@@ -1490,9 +1495,9 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
     group('3D data', [
       // "Models in use": only the depth and outline models chosen in the 3D settings (quicker, less space).
       { label: 'Prepare 3D data, models in use', hint: 'the ones chosen in 3D settings', onSelect: () => prepNote(prepareFolder({ id: f.id, name: f.name, person: f.person }, false, true), `“${f.name}”`, false, true) },
-      { label: 'Prepare 3D data, every installed model', hint: 'takes longer', onSelect: () => prepNote(prepareFolder({ id: f.id, name: f.name, person: f.person }), `“${f.name}”`) },
+      { label: 'Prepare 3D data, every installed model…', hint: 'takes longer, asks first', onSelect: () => setDialog({ t: 'prepAll', request: { what: `“${f.name}”`, filters: folderFilters([f], true) } }) },
       { label: 'Pictures with faces only, models in use', hint: 'scanned ones', sepBefore: true, onSelect: () => prepNote(prepareFolder({ id: f.id, name: f.name, person: f.person }, true, true), `“${f.name}”`, true, true) },
-      { label: 'Pictures with faces only, every installed model', hint: 'scanned ones', onSelect: () => prepNote(prepareFolder({ id: f.id, name: f.name, person: f.person }, true), `“${f.name}”`, true) },
+      { label: 'Pictures with faces only, every installed model…', hint: 'scanned ones, asks first', onSelect: () => setDialog({ t: 'prepAll', request: { what: `“${f.name}”`, filters: folderFilters([f], true), onlyFaces: true } }) },
       { label: 'Prepare 3D for videos and GIFs…', hint: 'once, then they play in 3D', sepBefore: true,
         onSelect: () => { mediaOf([f], []).then((list) => setDialog({ t: 'prep3d', what: `“${f.name}”`, items: moving3d(list) })).catch((err) => setError(errText(err))); } },
       { label: 'Delete 3D data…', hint: 'choose which', danger: true, sepBefore: true, onSelect: () => setDialog({ t: 'del3d', what: `“${f.name}”`, folders: [{ id: f.id, name: f.name, person: f.person }], ids: [] }) },
@@ -2240,9 +2245,9 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
       !keptOnly && { id: 'convert', label: `Convert to…${inside}`, barLabel: 'Convert…', bar: true, run: itemsOnly && shownSel.length === nI ? () => setDialog({ t: 'convert', items: shownSel }) : onAll((list) => setDialog({ t: 'convert', items: list })) },
       // "Models in use": only the depth and outline models chosen in the 3D settings.
       ...([[false, true], [false, false], [true, true], [true, false]] as const).map(([faces, inUse], k) => {
-        const label = `${faces ? 'Pictures with faces only' : 'Prepare 3D data'}, ${inUse ? 'models in use' : 'every installed model'}`;
-        const hint = faces ? 'scanned ones' : inUse ? 'the ones chosen in 3D settings' : 'takes longer';
-        const go = () => prepNote(itemsOnly ? prepareItems(pics, what, faces, inUse)
+        const label = `${faces ? 'Pictures with faces only' : 'Prepare 3D data'}, ${inUse ? 'models in use' : 'every installed model…'}`;
+        const hint = faces ? 'scanned ones' : inUse ? 'the ones chosen in 3D settings' : 'takes longer, asks first';
+        const go = () => !inUse ? setDialog({ t: 'prepAll', request: itemsOnly ? { what, filters: [], ids: pics, onlyFaces: faces } : { what: nF === 1 ? `“${fRefs[0].name}”` : plural(nF, 'folder'), filters: folderFilters(fRefs, true), onlyFaces: faces } }) : prepNote(itemsOnly ? prepareItems(pics, what, faces, inUse)
           : nF === 1 ? prepareFolder(fRefs[0], faces, inUse) : prepareFolders(fRefs, plural(nF, 'folder'), faces, inUse), what, faces, inUse);
         return (itemsOnly ? pics.length > 0 : true) && { id: `prep3d-${k}`, group: '3D data', label, hint, sepBefore: k === 2, run: go };
       }),
@@ -2267,6 +2272,8 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
       oneFolder && { id: 'slots', group: 'More ways to play', label: 'Slot machine', hint: 'feeling lucky?', bar: true, title: 'Spin three reels of pictures from this folder', run: () => setDialog({ t: 'slots', folder: oneFolder }) },
       !keptOnly && { id: 'museum', group: 'More ways to play', label: 'Walk through as a museum', hint: '3D', bar: true, title: 'A 3D gallery of these pictures',
         run: onAll((list) => openMuseum(oneFolder ? oneFolder.name : one ? one.name : 'Selection', list, (text) => setNote({ text, at: 0 }))) },
+      !keptOnly && (many || nF > 0) && { id: 'river', group: 'More ways to play', label: 'Discovery river', hint: 'drift through them', bar: true, title: 'These pictures and videos float past in a slow river',
+        run: onAll((list) => openRiver(oneFolder ? oneFolder.name : 'Selection', 'Discovery river', list, (text) => setNote({ text, at: 0 }))) },
       { id: 'share', group: 'Share and export', label: 'Share as encrypted .7z…', barLabel: 'Share as .7z…', title: 'A password-protected archive', sepBefore: true, bar: true,
         run: () => setDialog({ t: 'share', ids, folders: fs.map((f) => f.id), what }) },
       { id: 'export', group: 'Share and export', label: 'Export decrypted…', barLabel: 'Export…', icon: <ExportIcon />, title: 'Write unencrypted copies to a folder', bar: true,
@@ -2953,6 +2960,13 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
                       <SheetIcon /> Contact sheet
                     </button>
                   )}
+                  {/* A search, a tag, Favourites… (folders have it in their right-click menu). */}
+                  {shown.length > 0 && view.kind !== 'folder' && (
+                    <button type="button" className="btn btn-sm" title="Discovery river: everything shown here floats past" aria-label="Discovery river of everything shown here"
+                      onClick={() => openRiver(viewTitle(view, folder), 'Discovery river', shown, (text) => setNote({ text, at: 0 }))}>
+                      <RiverIcon /> River
+                    </button>
+                  )}
                   {/* Sort, what to show, layout and size in one menu. */}
                   <Dropdown label="View ▾" title={`${timeline ? (sort === 'oldest' ? 'Oldest first' : 'Newest first') : SORTS.find((x) => x.id === sort)?.label} · ${KINDS.find((x) => x.id === kind)?.label} · ${faceWall ? 'face wall' : scrollMode ? 'scroll' : shape ? 'true shape' : 'tiles'}${!scrollMode && !faceWall ? ` · ${cols} per row` : ''}`}
                     items={() => [
@@ -3270,6 +3284,9 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
       {dialog?.t === 'prep3d' && (
         <Prepare3DDialog what={dialog.what} items={dialog.items} onClose={() => setDialog(null)} onStarted={(text) => setNote({ text, at: 0 })} />
       )}
+      {dialog?.t === 'prepAll' && (
+        <PrepareAllDialog request={dialog.request} onClose={() => setDialog(null)} onStarted={(r, inUse) => prepNote(r, dialog.request.what, !!dialog.request.onlyFaces, inUse)} />
+      )}
       {dialog?.t === 'emptyTrash' && (
         <ConfirmDialog title="Empty the trash?" confirm="Empty trash" danger onClose={() => setDialog(null)}
           onConfirm={async () => { await api.emptyTrash(); clearUndo(); await reload({ quiet: true }); }}>
@@ -3396,9 +3413,9 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
           onPlay={(list, title) => { setDialog(null); playList(list, true, undefined, title); }} />
       )}
       {dialog?.t === 'why' && <WhyHere item={dialog.item} query={dialog.query} kind={kind} onClose={() => setDialog(null)} />}
-      <MuseumHost nav={nav} view={view} />
+      <MuseumHost nav={nav} view={view} onShowFolder={showInFolder} onShowPerson={everythingOf} onOpenPerson={tabs ? openPersonTab : undefined} />
       <FaceToolsHost nav={nav} onChanged={() => { void reload({ quiet: true }); nav.refresh().catch(() => {}); }} />
-      <RiverHost nav={nav} />
+      <RiverHost nav={nav} onShowFolder={showInFolder} onShowPerson={everythingOf} onOpenPerson={tabs ? openPersonTab : undefined} />
       {dialog?.t === 'share' && <ShareDialog ids={dialog.ids} folders={dialog.folders} what={dialog.what} onClose={() => setDialog(null)} />}
       {dialog?.t === 'convert' && (
         <ConvertDialog items={dialog.items} target={dialog.target} onClose={() => setDialog(null)} onDone={() => { kickThumbnails(); reloadCalmly(); }} />

@@ -5,14 +5,12 @@
 // 'plate' with its own tag), so a picture seen once shows it at once next
 // time. docs/picture-3d-looks-plan.md (More layers was removed 2026-11-27).
 
-import { api, onLocked, type DepthMap } from './api';
+import { api, type DepthMap } from './api';
 import { savedChanged } from './derived';
+import { forgetEpoch, onForget3d } from './forget3d';
 import { inpaintPack } from './inpaint';
 import { borderPx } from './depthlook';
-import { pixelsOffThread } from './picturecache';
-
-/** The border plate's picture part at most this long (the fill is soft anyway; inside, the picture itself is drawn). */
-const BORDER_MAX = 1600;
+import { layerSize, picturePixels } from './layerpixels';
 
 export type LookJob =
   | { op: 'borderInput'; orig: Uint8ClampedArray; w: number; h: number; b: number; side: number }
@@ -71,50 +69,40 @@ function keep<T>(m: Map<string, T>, key: string, v: T, max: number) {
 }
 
 const borders = new Map<string, Promise<Border | null>>();
-const pixelsKept = new Map<string, Promise<{ data: Uint8ClampedArray; w: number; h: number } | null>>();
-void onLocked(() => {
-  borders.clear();
-  pixelsKept.clear();
-}).catch(() => {});
 
 /** The saved ones were cleared (prepare again): the copies in memory go too. */
 export function forgetLooks() {
   borders.clear();
 }
+onForget3d(forgetLooks);
 
-function picturePixels(src: string, w: number, h: number) {
-  const key = `${src}|${w}x${h}`;
-  const known = pixelsKept.get(key);
-  if (known) return known;
-  const p = pixelsOffThread(src, w, h);
-  keep(pixelsKept, key, p, 2);
-  return p;
+/** A fill model's answer for the border. */
+export interface BorderFill {
+  /** What it painted (null: Simple paints, or there was nothing to paint). */
+  fill: { data: Uint8ClampedArray; w: number; h: number } | null;
+  /**
+   * What's made with it is what the border's tag says, so it may be saved: Simple was wanted, the model
+   * painted, or it wasn't needed (plain edges). Not when the model is missing or failed (Simple stands in).
+   */
+  asAsked: boolean;
+  /** The model is there but failed: tried again next time. */
+  failed: boolean;
 }
 
-function fitIn(w: number, h: number, max: number) {
-  const k = Math.min(1, max / Math.max(w, h, 1));
-  return { w: Math.max(1, Math.round(w * k)), h: Math.max(1, Math.round(h * k)) };
-}
-
-/** A fill model's result for a square input (null: Simple, or the model isn't there / failed). */
-async function modelFill(model: string, input: () => Promise<{ rgba: Uint8Array; hole: Uint8Array } | null>): Promise<{ data: Uint8ClampedArray; w: number; h: number } | null> {
-  if (!model) return null;
+/** What the fill model paints around the picture (`input`: its square picture and hole; null = nothing to paint). */
+export async function modelFill(model: string, input: () => Promise<{ rgba: Uint8Array; hole: Uint8Array } | null>): Promise<BorderFill> {
+  if (!model) return { fill: null, asAsked: true, failed: false };
+  const info = await inpaintPack(model).catch(() => null);
+  if (!info?.available) return { fill: null, asAsked: false, failed: false };
   try {
-    const info = await inpaintPack(model);
-    if (!info?.available) return null;
     const got = await input();
-    if (!got) return null;
+    if (!got) return { fill: null, asAsked: true, failed: false };
     const s = Math.round(Math.sqrt(got.hole.length));
     const out = await api.inpaintEstimate({ width: s, height: s, model: info.model ?? model }, got.rgba, got.hole);
-    return { data: new Uint8ClampedArray(out.data), w: out.w, h: out.h };
+    return { fill: { data: new Uint8ClampedArray(out.data), w: out.w, h: out.h }, asAsked: true, failed: false };
   } catch {
-    return null;
+    return { fill: null, asAsked: false, failed: true };
   }
-}
-
-/** The fill model is there (or Simple is wanted): what's made is what its tag says, so it may be saved. */
-async function fillThere(model: string): Promise<boolean> {
-  return !model || !!(await inpaintPack(model).catch(() => null))?.available;
 }
 
 async function modelSide(model: string): Promise<number> {
@@ -132,6 +120,8 @@ export interface Border {
   W: number;
   H: number;
   data: Uint8Array;
+  /** The fill model failed and Simple stands in: not saved, tried again next time. */
+  failed?: boolean;
 }
 
 export interface BorderRequest {
@@ -151,7 +141,9 @@ export function borderTag(depthTag: string, size: number, fill: string): string 
   return `${depthTag}_b${Math.round(size * 100)}_${fill || 'simple'}`;
 }
 
-export function borderFor(key: string, r: BorderRequest): Promise<Border | null> {
+/** The border of the picture `layers` names (plate.ts layerKey, with its depth), made once per size and fill. */
+export function borderFor(layers: string, r: BorderRequest): Promise<Border | null> {
+  const key = `${layers}|b${r.size}|${r.model}`;
   const known = borders.get(key);
   if (known) {
     keep(borders, key, known, 3);
@@ -160,13 +152,18 @@ export function borderFor(key: string, r: BorderRequest): Promise<Border | null>
   const p = makeOrLoadBorder(r).catch(() => null);
   keep(borders, key, p, 3);
   void p.then((x) => {
-    if (!x && borders.get(key) === p) borders.delete(key);
+    if ((!x || x.failed) && borders.get(key) === p) borders.delete(key);
   });
   return p;
 }
 
+/** Once every border asked for so far is there (or didn't work out). */
+export async function bordersSettled(): Promise<void> {
+  await Promise.all(borders.values());
+}
+
 async function makeOrLoadBorder(r: BorderRequest): Promise<Border | null> {
-  const { w, h } = fitIn(r.natural.w, r.natural.h, BORDER_MAX);
+  const { w, h } = layerSize(r.natural.w, r.natural.h);
   const b = borderPx(w, h, r.size);
   const pic = await picturePixels(r.src, w, h);
   if (!pic || pic.w !== w || pic.h !== h) return null;
@@ -183,11 +180,13 @@ async function makeOrLoadBorder(r: BorderRequest): Promise<Border | null> {
       // made again
     }
   }
+  const epoch = forgetEpoch();
   const side = await modelSide(r.model);
-  const fill = await modelFill(r.model, () => run({ op: 'borderInput', orig: pic.data, w, h, b, side }));
-  const data = await run<Uint8Array>({ op: 'border', orig: pic.data, w, h, b, depth: r.depth, fill });
-  const made = { w, h, b, W, H, data };
-  if (r.save && (await fillThere(r.model))) {
+  const painted = await modelFill(r.model, () => run({ op: 'borderInput', orig: pic.data, w, h, b, side }));
+  const data = await run<Uint8Array>({ op: 'border', orig: pic.data, w, h, b, depth: r.depth, fill: painted.fill });
+  const made: Border = { w, h, b, W, H, data, failed: painted.failed };
+  // (Not when the picture's file was replaced meanwhile: this was made from the old one.)
+  if (r.save && painted.asAsked && epoch === forgetEpoch()) {
     const save = r.save;
     const saving = (async () => {
       try {

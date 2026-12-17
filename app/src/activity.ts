@@ -29,6 +29,9 @@ export function startActivityTracking(): () => void {
   return () => events.forEach((e) => window.removeEventListener(e, onInput));
 }
 
+/** A video, a slideshow or a multi-screen panel is playing right now. */
+export const anythingPlaying = () => playingSources.size > 0;
+
 /**
  * Mark something as playing (a slideshow, a video, a multi-screen panel).
  * While any source is playing, the vault never locks for being idle.

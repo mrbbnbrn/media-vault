@@ -18,7 +18,7 @@ import { useLayer } from '../keylayers';
 let demoStarted = false;
 
 /** The jobs "Pause background work" holds (they wait between items, bgpace.ts). */
-const BACKGROUND = /^(thumbs|previews|fingerprints|sharpen|thumbWebp|faces|analyse|prepare)/;
+const BACKGROUND = /^(thumbs|previews|fingerprints|sharpen|thumbWebp|faces|analyse|prepare|video3d)/;
 const usePaused = () => useSyncExternalStore(onBackgroundPause, backgroundPaused);
 const ago = (at: number, now: number) => {
   const m = Math.round((now - at) / 60_000);
@@ -131,7 +131,7 @@ export function ActivityRing(props: { notify?: boolean; rail?: boolean; titlebar
             <span className="faint">{running.length ? `${running.length} running` : waiting.length ? 'waiting' : shown.length ? 'all finished' : 'nothing running'}</span>
           </div>
           <button type="button" className={`btn btn-sm${paused ? ' accent-soft' : ''}`} aria-pressed={paused}
-            title="Thumbnails, preview clips, face scanning, fingerprints and 3D preparing wait until you resume. Imports, exports and other jobs you started keep going."
+            title="Thumbnails, preview clips, face scanning, fingerprints and 3D preparing (pictures and videos) wait until you resume. Imports, exports and other jobs you started keep going."
             onClick={() => setBackgroundPaused(!paused)}>
             <PauseIcon size={12} /> {paused ? 'Resume background work' : 'Pause background work'}
           </button>

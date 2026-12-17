@@ -14,11 +14,13 @@
 // starting again at the next picture (each picture takes over where the
 // camera is), like moving the mouse yourself with the 3D button.
 
-import { api, onLocked, type DepthDetail, type DepthInfo, type DepthMap, type ViewerSettings } from './api';
+import { api, type DepthDetail, type DepthInfo, type DepthMap, type ViewerSettings } from './api';
 import { viewerPrefs } from './prefs';
 import { savedId, savedOr } from './derived';
 import { Failures } from './failures';
+import { onForget3d } from './forget3d';
 import { pixelsOffThread } from './picturecache';
+import { noteMs, stillSpeed } from './speeds3d';
 
 /** The Fast model's input size, and the size used until the chosen model has said its own. */
 export const DEPTH_SIDE = 518;
@@ -161,7 +163,7 @@ function remember(key: string, m: DepthMap | null) {
   while (cache.size > KEEP) cache.delete(cache.keys().next().value as string);
 }
 
-/** Forget every depth map (the vault locked, or another model or detail was chosen). */
+/** Forget every depth map (the vault locked, a picture's file was replaced, or another model or detail was chosen). */
 export function forgetDepth() {
   generation += 1;
   cache.clear();
@@ -170,11 +172,13 @@ export function forgetDepth() {
   waiting.clear();
   aheadKeys = [];
 }
-void onLocked(() => forgetDepth()).catch(() => {});
+onForget3d(forgetDepth);
 
-/** The depth map of this picture if it's known already (null = it has none; undefined = not yet). */
+/** The depth map of this picture if it's known already (null = it has none; undefined = not yet, or it failed). */
 export function knownDepth(src: string): DepthMap | null | undefined {
-  return setup ? cache.get(depthKey(src, setup)) : undefined;
+  if (!setup) return undefined;
+  const key = depthKey(src, setup);
+  return failed.has(key) ? undefined : cache.get(key);
 }
 
 /**
@@ -313,12 +317,15 @@ export function setDepthCompute(f: Compute | null) {
 
 async function computeReal(src: string, s: DepthSetup): Promise<DepthMap | null> {
   const side = s.side;
+  const t0 = performance.now();
   // Straight to the model's size (square; the map is stretched back over the picture),
   // decoded and resized in the worker (picturecache.ts): the window doesn't freeze.
   const got = await pixelsOffThread(src, side, side);
-  if (!got) return null;
+  if (!got) throw new Error("the picture couldn't be read");
   const px = got.data;
-  return await api.depthEstimate({ width: side, height: side, model: s.model, detail: s.detail, soft: s.soft ?? 1 }, new Uint8Array(px.buffer, px.byteOffset, px.byteLength));
+  const m = await api.depthEstimate({ width: side, height: side, model: s.model, detail: s.detail, soft: s.soft ?? 1 }, new Uint8Array(px.buffer, px.byteOffset, px.byteLength));
+  noteMs(stillSpeed.depth(s), performance.now() - t0);
+  return m;
 }
 
 // ---- moving pictures: GIFs, animated WebP/PNG ----------------------------------------------------

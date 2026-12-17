@@ -71,7 +71,8 @@ export function needsOutline(c: Pick<Video3dChoices, 'lift' | 'subjectOnly' | 'e
 }
 
 export interface TrackIndex {
-  v: 1;
+  /** 2: the colour tiles hold only what is drawn from them (older builds would draw the rest too, so they leave it alone). */
+  v: 1 | 2;
   tag: string;
   kind: 'video' | 'gif';
   /** One tile's size; the packed picture is 3w × 2h. */
@@ -138,7 +139,7 @@ export function parseIndex(b: Uint8Array | null | undefined): TrackIndex | null 
   if (!b || b.length < 6 || dec.decode(b.subarray(0, 4)) !== 'MV3I') return null;
   try {
     const i = JSON.parse(dec.decode(b.subarray(4))) as TrackIndex;
-    if (i.v !== 1 || !Array.isArray(i.segs) || !(i.w > 0) || !(i.h > 0) || typeof i.codec !== 'string') return null;
+    if ((i.v !== 1 && i.v !== 2) || !Array.isArray(i.segs) || !(i.w > 0) || !(i.h > 0) || typeof i.codec !== 'string') return null;
     return i;
   } catch {
     return null;

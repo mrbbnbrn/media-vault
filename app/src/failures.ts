@@ -20,6 +20,10 @@ export class Failures {
     this.at.delete(key);
     return true;
   }
+  /** It failed (and nothing has come of it since). */
+  has(key: string): boolean {
+    return this.at.has(key);
+  }
   /** How many failed and wait. */
   get size() {
     return this.at.size;
