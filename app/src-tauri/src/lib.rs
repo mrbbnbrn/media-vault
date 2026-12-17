@@ -355,7 +355,7 @@ async fn edit_db_bg<T: Send + 'static>(
 
 /// A change from background work that can always be made again (thumbnail
 /// failures, fingerprints, face scans): saved with your
-/// next edit, or within a minute (session::BACKGROUND_SAVE_EVERY).
+/// next edit, or within a few minutes (session::BACKGROUND_SAVE_EVERY).
 async fn edit_db_derived<T: Send + 'static>(
     inner: &Shared,
     f: impl FnOnce(&rusqlite::Connection) -> Result<T, String> + Send + 'static,
@@ -421,7 +421,7 @@ fn start_watcher(app: AppHandle, inner: Shared) {
             // While you are using the window, at the latest after 20 s: saving
             // holds the library for a moment, and thumbnails would wait for it.
             // What background work alone changed (all of which can be made
-            // again) is saved at most once a minute, or with your next edit.
+            // again) is saved every few minutes, or with your next edit.
             let max_wait = if userbusy::busy() { 20 } else { 5 };
             // After a failed save, the next try waits longer each time (2 s, 5 s, 15 s, then a minute).
             let tried = backoff

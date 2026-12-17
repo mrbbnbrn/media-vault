@@ -14,8 +14,10 @@ use vault_core::{Access, Error, KdfParams, Vault};
 pub const MIN_PASSWORD_CHARS: usize = 8;
 
 /// Changes made only by background work are saved at least this often (and
-/// always when the vault locks or the app closes).
-pub const BACKGROUND_SAVE_EVERY: Duration = Duration::from_secs(60);
+/// always when the vault locks or the app closes). Each save writes the whole
+/// library again, so a long face scan shouldn't do it every minute; after a
+/// crash at most this much of it is done again.
+pub const BACKGROUND_SAVE_EVERY: Duration = Duration::from_secs(300);
 
 /// An unlocked vault. Shared (behind an `Arc`) between commands, the import
 /// worker and the media stream; dropping the last reference wipes the master
