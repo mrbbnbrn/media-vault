@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use serde::Serialize;
 use tauri::{AppHandle, State};
-use vault_core::export::safe_name;
+use vault_core::export::{DATE_SQL, safe_name};
 
 use crate::Shared;
 use crate::session::Session;
@@ -47,6 +47,8 @@ pub struct VFile {
     /// Hex object id in the vault.
     pub object: String,
     pub size: u64,
+    /// Its own date (seconds since 1970).
+    pub date: i64,
     /// Remove camera info, location and dates on the way out (the setting).
     pub strip: bool,
 }
@@ -56,6 +58,13 @@ impl VFile {
     /// only known once it has been read.
     pub fn known_size(&self, path: &str) -> Option<u64> {
         (!(self.strip && crate::stripmeta::changes_length(path))).then_some(self.size)
+    }
+
+    /// The date the copy gets, as Windows counts it (100 ns since 1601): its
+    /// own. None when dates are to be removed (then it is today's).
+    pub fn file_time(&self) -> Option<u64> {
+        let secs = u64::try_from(self.date.checked_add(11_644_473_600)?).ok()?;
+        secs.checked_mul(10_000_000).filter(|_| !self.strip && self.date != 0)
     }
 }
 
@@ -86,6 +95,7 @@ pub struct MediaRow {
     pub name: String,
     pub folder: Option<i64>,
     pub size: u64,
+    pub date: i64,
 }
 
 /// Explorer's limit for one name in the file list (MAX_PATH, without the
@@ -208,7 +218,7 @@ pub fn plan_entries(
             if let Some(path) = path {
                 out.push(VEntry {
                     path,
-                    file: Some(VFile { media: m.id, object: m.object.clone(), size: m.size, strip: false }),
+                    file: Some(VFile { media: m.id, object: m.object.clone(), size: m.size, date: m.date, strip: false }),
                 });
             }
         }
@@ -273,16 +283,24 @@ pub fn load_plan(s: &Session, ids: &[i64], picked: &[i64]) -> Result<Vec<VEntry>
         .map_err(e)?
         .collect::<rusqlite::Result<_>>()
         .map_err(e)?;
+    // Only items picked: only those are read, not the whole library.
+    let (only, args) = if picked.is_empty() {
+        let (list, args) = crate::library::id_list(ids);
+        (format!(" AND id IN ({list})"), args)
+    } else {
+        (String::new(), Vec::new())
+    };
     let media: Vec<MediaRow> = db
-        .prepare("SELECT id, object_id, original_name, folder_id, size FROM media WHERE deleted_at IS NULL")
+        .prepare(&format!("SELECT id, object_id, original_name, folder_id, size, {DATE_SQL} FROM media WHERE deleted_at IS NULL{only}"))
         .map_err(e)?
-        .query_map([], |r| {
+        .query_map(rusqlite::params_from_iter(args), |r| {
             Ok(MediaRow {
                 id: r.get(0)?,
                 object: r.get(1)?,
                 name: r.get(2)?,
                 folder: r.get(3)?,
                 size: r.get::<_, i64>(4)?.max(0) as u64,
+                date: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
             })
         })
         .map_err(e)?
@@ -575,7 +593,7 @@ mod tests {
         FolderRow { id, parent, name: name.into() }
     }
     fn m(id: i64, folder: Option<i64>, name: &str) -> MediaRow {
-        MediaRow { id, object: format!("{id:064x}"), name: name.into(), folder, size: id as u64 * 10 }
+        MediaRow { id, object: format!("{id:064x}"), name: name.into(), folder, size: id as u64 * 10, date: 0 }
     }
     fn paths(v: &[VEntry]) -> Vec<String> {
         v.iter().map(|e| if e.file.is_some() { e.path.clone() } else { format!("{}\\", e.path) }).collect()
@@ -755,6 +773,14 @@ mod tests {
         let plan = load_plan(&s, &[c], &[alex]).unwrap();
         assert_eq!(paths(&plan), vec!["Alex\\", "Alex\\Beach\\", "Alex\\Beach\\b.jpg", "Alex\\a.jpg", "c.jpg"]);
         assert_eq!(plan[2].file.as_ref().unwrap().size, 3000);
+        // Single items, with their own dates (as Windows counts them).
+        s.db().execute("UPDATE media SET file_mtime = 1234567890 WHERE id = ?", [c]).unwrap();
+        let plan = load_plan(&s, &[c, 999], &[]).unwrap();
+        assert_eq!(paths(&plan), vec!["c.jpg"]);
+        let mut file = plan[0].file.clone().unwrap();
+        assert_eq!(file.file_time(), Some(128_790_414_900_000_000));
+        file.strip = true;
+        assert_eq!(file.file_time(), None);
         assert!(load_plan(&s, &[], &[]).is_err());
         assert_eq!(paste_question(1), "Copy 1 file out of the vault?\n\nIt will be a normal, unencrypted file.");
     }

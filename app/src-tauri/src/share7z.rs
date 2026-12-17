@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde::{Deserialize, Serialize};
 use sevenz_rust2::encoder_options::{AesEncoderOptions, Lzma2Options};
 use sevenz_rust2::{ArchiveEntry, ArchiveWriter, EncoderConfiguration, EncoderMethod, Password};
-use vault_core::export::safe_name;
+use vault_core::export::{DATE_SQL, file_date, safe_name};
 use vault_core::{ObjectId, ObjectKind};
 use zeroize::Zeroize;
 
@@ -91,6 +91,7 @@ struct Planned {
     /// Path inside the archive ("/"-separated).
     path: String,
     size: u64,
+    date: i64,
 }
 
 struct Plan {
@@ -120,19 +121,19 @@ fn plan(s: &Session, req: &ShareRequest) -> Result<Plan, String> {
     let db = s.db();
     let e = |x: rusqlite::Error| x.to_string();
     let folders: HashMap<i64, (Option<i64>, String)> = db
-        .prepare("SELECT id, parent_id, name FROM folders ORDER BY name COLLATE NOCASE")
+        .prepare("SELECT id, parent_id, name FROM folders WHERE deleted_at IS NULL ORDER BY name COLLATE NOCASE")
         .map_err(e)?
         .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))
         .map_err(e)?
         .collect::<rusqlite::Result<_>>()
         .map_err(e)?;
     #[allow(clippy::type_complexity)]
-    let rows: Vec<(i64, String, String, Option<i64>, u64)> = db
-        .prepare(
-            "SELECT id, object_id, original_name, folder_id, size FROM media WHERE deleted_at IS NULL ORDER BY folder_id, original_name COLLATE NOCASE",
-        )
+    let rows: Vec<(i64, String, String, Option<i64>, u64, i64)> = db
+        .prepare(&format!(
+            "SELECT id, object_id, original_name, folder_id, size, {DATE_SQL} FROM media WHERE deleted_at IS NULL ORDER BY folder_id, original_name COLLATE NOCASE",
+        ))
         .map_err(e)?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get::<_, i64>(4)?.max(0) as u64)))
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get::<_, i64>(4)?.max(0) as u64, r.get::<_, Option<i64>>(5)?.unwrap_or(0))))
         .map_err(e)?
         .collect::<rusqlite::Result<_>>()
         .map_err(e)?;
@@ -215,7 +216,7 @@ fn plan(s: &Session, req: &ShareRequest) -> Result<Plan, String> {
             return;
         }
         let path = unique(dir, &safe_name(&r.2), taken);
-        files.push(Planned { object: r.1.clone(), name: r.2.clone(), path, size: r.4 });
+        files.push(Planned { object: r.1.clone(), name: r.2.clone(), path, size: r.4, date: r.5 });
     };
     for f in &folder_order {
         let dir = place.get(f).cloned().unwrap_or_default();
@@ -422,6 +423,14 @@ pub fn run(s: &Session, req: &ShareRequest, cancel: &AtomicBool, progress: &mut 
             return done;
         }
     };
+    // (Compressed, it may well fit: then only a drive that really gets full stops it.)
+    if req.level == 0
+        && let Some(dir) = base.parent()
+        && let Some(error) = crate::exporter::no_room(dir, total_bytes, "archive")
+    {
+        done.error = Some(error);
+        return done;
+    }
 
     let created: Rc<RefCell<Vec<PathBuf>>> = Rc::default();
     let result = write_archive(s, req, &plan, &base, cancel, progress, &mut done, created.clone());
@@ -461,7 +470,10 @@ fn write_archive(
 ) -> Result<(), String> {
     let total = plan.files.len();
     let total_bytes: u64 = plan.files.iter().map(|f| f.size).sum();
-    let write_err = |e: &dyn std::fmt::Display| format!("Couldn't write the archive: {e}");
+    let write_err = |e: &dyn std::fmt::Display| {
+        let e = e.to_string();
+        if crate::diskspace::is_full_error(&e) { "The drive is full, so the archive was not made.".into() } else { format!("Couldn't write the archive: {e}") }
+    };
 
     let pw = PartWriter::new(base, req.split_bytes, created);
     let mut writer = ArchiveWriter::new(BufWriter::with_capacity(1 << 20, pw)).map_err(|e| write_err(&e))?;
@@ -501,7 +513,12 @@ fn write_archive(
             }
         };
         let mut feed = Feed { inner: reader, cancel, session: s, damaged: false, cancelled: false, on_bytes: &mut on_bytes };
-        let entry = ArchiveEntry::new_file(&f.path);
+        let mut entry = ArchiveEntry::new_file(&f.path);
+        // Its own date, unless dates are to be removed.
+        if let Some(Ok(d)) = file_date(f.date).filter(|_| !req.strip).map(TryInto::try_into) {
+            entry.last_modified_date = d;
+            entry.has_last_modified_date = true;
+        }
         let r = if f.size == 0 {
             // An empty file has no data stream in a 7z archive.
             writer.push_archive_entry::<&[u8]>(entry, None).map(|_| ())
@@ -647,6 +664,40 @@ mod tests {
         let again = run(&f.s, &req(&dest, vec![c], vec![]), &AtomicBool::new(false), &mut |_| {});
         assert!(again.error.unwrap().contains("already a file"));
         assert_eq!(read_all(&dest, "s3cret pw").len(), 5, "the existing archive is untouched");
+    }
+
+    #[test]
+    fn deleted_folders_stay_out_and_files_keep_their_dates() {
+        let f = fixture();
+        let alex = library::find_child(&f.s.db(), None, "Alex").unwrap().unwrap();
+        let beach = library::find_child(&f.s.db(), Some(alex), "Beach").unwrap().unwrap();
+        library::trash_folder(&f.s.db(), beach).unwrap();
+        // A folder of the same name made after it isn't called "Beach (2)".
+        library::create_folder(&f.s.db(), Some(alex), "Beach").unwrap();
+        f.s.db().execute("UPDATE media SET file_mtime = 1234567890 WHERE original_name = 'a.jpg'", []).unwrap();
+        for strip in [false, true] {
+            let dest = f.out.join(format!("d-{strip}.7z"));
+            let mut r = req(&dest, vec![], vec![alex]);
+            r.strip = strip;
+            assert_eq!(run(&f.s, &r, &AtomicBool::new(false), &mut |_| {}).error, None);
+            let a = ArchiveReader::open(&dest, Password::from("s3cret pw")).unwrap();
+            let mut names: Vec<&str> = a.archive().files.iter().map(|e| e.name()).collect();
+            names.sort_unstable();
+            assert_eq!(names, vec!["Alex", "Alex/Beach", "Alex/a.jpg"]);
+            let e = a.archive().files.iter().find(|e| e.name() == "Alex/a.jpg").unwrap();
+            assert_eq!(e.has_last_modified_date, !strip);
+            if !strip {
+                let at: std::time::SystemTime = e.last_modified_date.into();
+                assert_eq!(at, std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_234_567_890));
+            }
+        }
+        // Not enough room: said before anything is written.
+        let _turn = crate::diskspace::TEST_TURN.lock().unwrap_or_else(|e| e.into_inner());
+        crate::diskspace::set_test_free(&f.out, Some(1000));
+        let d = run(&f.s, &req(&f.out.join("full.7z"), vec![], vec![alex]), &AtomicBool::new(false), &mut |_| {});
+        crate::diskspace::set_test_free(&f.out, None);
+        assert!(d.error.unwrap().contains("enough free space"));
+        assert!(!f.out.join("full.7z").exists());
     }
 
     #[test]

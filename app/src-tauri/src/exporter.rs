@@ -2,17 +2,20 @@
 //! original names (and folders). The copies are NOT encrypted, so the window
 //! warns before starting. Files are streamed straight from the vault to the
 //! chosen folder; a half-written file is removed if it fails or is cancelled.
+//! Each copy gets the date its file had (not when dates are to be removed).
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use vault_core::export::safe_name;
+use vault_core::export::{DATE_SQL, Flusher, file_date, safe_name};
 use vault_core::{ObjectId, ObjectKind};
 
+use crate::diskspace;
 use crate::session::Session;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -63,6 +66,7 @@ struct Row {
     name: String,
     folder: Option<i64>,
     size: u64,
+    date: i64,
 }
 
 /// "photo.jpg" -> "photo (2).jpg" until the name is free.
@@ -95,10 +99,17 @@ fn plan(s: &Session, req: &ExportRequest) -> Result<(String, Vec<(Row, PathBuf)>
         .collect::<rusqlite::Result<_>>()
         .map_err(e)?;
     let rows: Vec<Row> = db
-        .prepare("SELECT id, object_id, original_name, folder_id, size FROM media WHERE deleted_at IS NULL ORDER BY folder_id, original_name")
+        .prepare(&format!("SELECT id, object_id, original_name, folder_id, size, {DATE_SQL} FROM media WHERE deleted_at IS NULL ORDER BY folder_id, original_name"))
         .map_err(e)?
         .query_map([], |r| {
-            Ok(Row { id: r.get(0)?, object: r.get(1)?, name: r.get(2)?, folder: r.get(3)?, size: r.get::<_, i64>(4)?.max(0) as u64 })
+            Ok(Row {
+                id: r.get(0)?,
+                object: r.get(1)?,
+                name: r.get(2)?,
+                folder: r.get(3)?,
+                size: r.get::<_, i64>(4)?.max(0) as u64,
+                date: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
+            })
         })
         .map_err(e)?
         .collect::<rusqlite::Result<_>>()
@@ -183,6 +194,11 @@ pub fn run(s: &Session, req: &ExportRequest, cancel: &AtomicBool, progress: &mut
         done.error = Some(format!("{} isn't a folder that can be written to.", dest.display()));
         return done;
     }
+    let total_bytes: u64 = items.iter().map(|(r, _)| r.size).sum();
+    if let Some(error) = no_room(dest, total_bytes, "export") {
+        done.error = Some(error);
+        return done;
+    }
     let mut taken = HashSet::new();
     let root = unique_path(dest, &safe_name(&title), &mut taken);
     if let Err(e) = fs::create_dir_all(&root) {
@@ -191,7 +207,9 @@ pub fn run(s: &Session, req: &ExportRequest, cancel: &AtomicBool, progress: &mut
     }
     done.folder = root.display().to_string();
     let total = items.len();
-    let total_bytes: u64 = items.iter().map(|(r, _)| r.size).sum();
+    let mut full = false;
+    let flusher = Flusher::new();
+    let mut last_tick = Instant::now();
     let mut buf = vec![0u8; 1 << 20];
     for (i, (row, rel)) in items.iter().enumerate() {
         if cancel.load(Ordering::SeqCst) || s.is_closed() {
@@ -218,14 +236,23 @@ pub fn run(s: &Session, req: &ExportRequest, cancel: &AtomicBool, progress: &mut
                     }
                     out.write_all(&buf[..k]).map_err(|e| e.to_string())?;
                     n += k as u64;
+                    // A big file tells how far it is too.
+                    if last_tick.elapsed() >= TICK {
+                        last_tick = Instant::now();
+                        progress(&ExportProgress { done: i, total, bytes: done.bytes + n, total_bytes, name: row.name.clone() });
+                    }
                 }
-                out.sync_all().map_err(|e| e.to_string())
+                Ok(())
             })();
             if let Err(e) = r {
                 drop(out);
                 let _ = fs::remove_file(&target);
                 return Err(e);
             }
+            if let Some(d) = file_date(row.date).filter(|_| !req.strip) {
+                let _ = out.set_modified(d);
+            }
+            flusher.push(&row.name, out);
             Ok(n)
         })();
         match res {
@@ -237,11 +264,41 @@ pub fn run(s: &Session, req: &ExportRequest, cancel: &AtomicBool, progress: &mut
                 done.cancelled = true;
                 break;
             }
+            // Every file after this one would fail the same way: said once.
+            Err(e) if diskspace::is_full_error(&e) => {
+                full = true;
+                break;
+            }
             Err(e) => done.failed.push((row.name.clone(), e)),
         }
+        last_tick = Instant::now();
         progress(&ExportProgress { done: i + 1, total, bytes: done.bytes, total_bytes, name: row.name.clone() });
     }
+    for (name, why) in flusher.finish() {
+        done.exported = done.exported.saturating_sub(1);
+        full |= diskspace::is_full_error(&why);
+        done.failed.push((name, why));
+    }
+    if full {
+        done.error = Some(format!("The drive is full. {} of {total} files were written to {}.", done.exported, done.folder));
+    }
     done
+}
+
+/// How often a big file tells how far it is.
+const TICK: Duration = if cfg!(test) { Duration::ZERO } else { Duration::from_millis(100) };
+
+/// Not enough free space in `dest` for `need` bytes: what to tell (None: there is, or it can't be told).
+pub(crate) fn no_room(dest: &Path, need: u64, what: &str) -> Option<String> {
+    let free = diskspace::free_bytes(dest)?;
+    (free < need.saturating_add(16 << 20)).then(|| {
+        format!(
+            "There isn't enough free space in {} for this {what}: it needs about {}, and {} is free.",
+            dest.display(),
+            diskspace::size_text(need),
+            diskspace::size_text(free)
+        )
+    })
 }
 
 #[cfg(test)]
@@ -286,6 +343,52 @@ mod tests {
         assert!(PathBuf::from(&one.folder).join("b.jpg").exists());
         assert_ne!(one.folder, all.folder, "a new folder each time");
         assert_eq!(chrono_like_today().len(), 10);
+    }
+
+    #[test]
+    fn a_full_drive_and_a_big_file_are_told_in_time() {
+        let t = tempfile::tempdir().unwrap();
+        let (s, _) = session::create(t.path().to_str().unwrap(), "V", "long enough pw", vault_core::KdfParams::TEST_ONLY).unwrap();
+        import::add_bytes(&s, None, "big.mp4", &vec![7u8; 30_000_000]).unwrap();
+        let out = t.path().join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let req = ExportRequest { ids: vec![], folder: None, all: true, dest: out.display().to_string(), strip: false };
+        {
+            let _turn = diskspace::TEST_TURN.lock().unwrap_or_else(|e| e.into_inner());
+            diskspace::set_test_free(&out, Some(40_000_000));
+            let d = run(&s, &req, &AtomicBool::new(false), &mut |_| {});
+            diskspace::set_test_free(&out, None);
+            let why = d.error.unwrap();
+            assert!(why.contains("30 MB") && why.contains("40 MB is free"), "{why}");
+            assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0, "nothing was made");
+        }
+        // How far it is inside a file never runs ahead or backwards.
+        let cancel = AtomicBool::new(false);
+        let mut seen = Vec::new();
+        let d = run(&s, &req, &cancel, &mut |p| seen.push((p.done, p.bytes)));
+        assert_eq!((d.exported, d.bytes, d.error), (1, 30_000_000, None));
+        assert_eq!(seen.last(), Some(&(1, 30_000_000)));
+        assert!(seen.len() > 10 && seen.is_sorted(), "{seen:?}");
+    }
+
+    #[test]
+    fn copies_keep_the_date_of_the_file() {
+        let t = tempfile::tempdir().unwrap();
+        let (s, _) = session::create(t.path().to_str().unwrap(), "V", "long enough pw", vault_core::KdfParams::TEST_ONLY).unwrap();
+        let src = t.path().join("old.txt");
+        std::fs::write(&src, b"hello").unwrap();
+        let old = std::time::UNIX_EPOCH + Duration::from_secs(1_234_567_890);
+        std::fs::File::options().write(true).open(&src).unwrap().set_modified(old).unwrap();
+        let job = import::Job { id: 1, paths: vec![src.display().to_string()], target: None, password: None, archive_folder: true, keep_archives: false };
+        assert_eq!(import::run(&s, &job, &AtomicBool::new(false), &mut |_| {}).imported, 1);
+        let out = t.path().join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        for strip in [false, true] {
+            let d = run(&s, &ExportRequest { ids: vec![], folder: None, all: true, dest: out.display().to_string(), strip }, &AtomicBool::new(false), &mut |_| {});
+            let got = std::fs::metadata(PathBuf::from(&d.folder).join("old.txt")).unwrap().modified().unwrap();
+            // With "Remove camera info, location and dates" on, the date stays behind.
+            assert_eq!(got == old, !strip);
+        }
     }
 
     #[test]
