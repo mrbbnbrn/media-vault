@@ -66,7 +66,7 @@
 .sheet h1 { margin: 0; font-size: var(--fs-2xl); font-weight: 600; }
 .sheet header span { font-family: var(--mono); font-size: var(--fs-sm); color: #6a6c70; }
 .sheet-grid { display: grid; gap: 14px 12px; }
-.sheet figure { margin: 0; display: flex; flex-direction: column; gap: 4px; min-width: 0; cursor: default; }
+.sheet figure { margin: 0; display: flex; flex-direction: column; gap: 4px; min-width: 0; cursor: default; content-visibility: auto; contain-intrinsic-size: auto 160px; }
 .sheet-thumb { position: relative; aspect-ratio: 1; background: #e2dfd8; display: flex; align-items: center; justify-content: center; overflow: hidden; border-radius: 2px; }
 .sheet-thumb img { width: 100%; height: 100%; object-fit: contain; display: block; }
 .sheet-thumb.doc img { object-position: top; }
