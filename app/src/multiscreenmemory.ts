@@ -43,19 +43,6 @@ function today(s: Source | null | undefined, folders: Pick<FolderCard, 'id' | 'n
 
 export const hasSource = (s: LayoutSettings): boolean => s.panels.some((p) => p.source) || !!s.wall?.source;
 
-/** A set-up with what was chosen meanwhile put over it: the layout, and what a panel or the wall plays. */
-export function withPicks(s: LayoutSettings, layout: string | undefined, picks: ReadonlyMap<number | 'wall', Source>): LayoutSettings {
-  const out: LayoutSettings = { ...s, ...(layout ? { layout } : {}), panels: [...s.panels] };
-  for (const [at, source] of picks) {
-    if (at === 'wall') out.wall = { count: 20, speed: 'normal', ...s.wall, source } as LayoutSettings['wall'];
-    else {
-      while (out.panels.length <= at) out.panels.push({ source: null, settings: {} } as unknown as LayoutSettings['panels'][number]);
-      out.panels[at] = { ...out.panels[at], source };
-    }
-  }
-  return out;
-}
-
 /** The last set-up of this vault (null: none yet). Panels whose folder is gone are empty. Throws when the vault can't say. */
 export async function lastSetup(folders: Pick<FolderCard, 'id' | 'name'>[]): Promise<LayoutSettings | null> {
   const raw = await api.uiGet(KEY);

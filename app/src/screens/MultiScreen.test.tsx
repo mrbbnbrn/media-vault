@@ -3,7 +3,11 @@
 // and with no set-up yet the first panel shows the folder you came from.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { makePage, page } from '../testing/fakepage';
+import { event, makePage, page } from '../testing/fakepage';
+
+/** Files dropped from Windows go to this. */
+const drops = vi.hoisted(() => ({ to: null as ((paths: string[], target: string | null) => void) | null }));
+vi.mock('../drop', async (real) => ({ ...(await real<typeof import('../drop')>()), setDropHandler: (h: typeof drops.to) => { drops.to = h; } }));
 
 vi.setConfig({ testTimeout: 30_000 });
 
@@ -116,8 +120,9 @@ describe('Multi-screen', () => {
 
   it('what was chosen before the last set-up came back stays, the rest comes back', async () => {
     ui.set('multiscreen', JSON.stringify(SETTINGS));
-    slow = () => dropNow(['C:\\x.jpg'], 'player:0');
+    slow = () => drops.to!(['C:\\x.jpg'], 'player:0');
     await open();
+    await sleep(100);
     await leave();
     const s = kept();
     expect(s.panels.map((p: any) => p.source?.t)).toEqual(['local', 'favourites']);
@@ -127,10 +132,11 @@ describe('Multi-screen', () => {
   it('a layout chosen before the last set-up came back stays, with what the panels played', async () => {
     ui.set('multiscreen', JSON.stringify(SETTINGS));
     slow = async () => {
-      page.doc.querySelectorAll('button').find((b: any) => b.title?.startsWith('Wall') || b.textContent.trim() === 'Wall')!.dispatchEvent(event('click'));
+      for (const b of page.doc.querySelectorAll('button') as any[]) if (b.textContent.trim() === 'Wall') b.dispatchEvent(event('click'));
       await sleep(20);
     };
     await open();
+    await sleep(100);
     await leave();
     expect([kept().layout, kept().panels[0].source]).toEqual(['wall', folderSource(1, 'Alpha')]);
   });

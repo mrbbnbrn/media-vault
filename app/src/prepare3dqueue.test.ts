@@ -399,10 +399,18 @@ describe('3D preparing goes on after the vault was closed', { timeout: 60_000 },
     await resumeLeft();
     // (Counted at once: the app may go down before anything is saved.)
     expect([...starts.values()]).toEqual([expect.stringMatching(/^\w+ 1$/)]);
+    const run = [...starts.values()][0].split(' ')[0];
+    // (The name is kept with the list.)
     await written();
-    const run = (JSON.parse(kept!) as { run: string }).run;
-    expect([...starts.values()]).toEqual([`${run} 1`]);
+    expect((JSON.parse(kept!) as { run: string }).run).toBe(run);
     // An ordinary lock isn't the app going down: taken back, however often that happens with nothing finished.
+    lock();
+    await until(() => !prep3dState().running);
+    dismiss(said()!.id);
+    expect(starts.size).toBe(0);
+    kept = JSON.stringify({ run, videos: [{ c: choices, ids: [1] }], pictures: [] });
+    await resumeLeft();
+    expect([...starts.values()]).toEqual([`${run} 1`]);
     lock();
     await until(() => !prep3dState().running);
     dismiss(said()!.id);

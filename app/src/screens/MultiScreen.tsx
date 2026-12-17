@@ -41,7 +41,7 @@ import { favouriteWithUndo, weightWithUndo } from '../vieweractions';
 import { isRedoKey, pushUndo, redoLast, redoText, undoLast } from '../undo';
 import { freeEntry, freeSnapshot, restoreFree, setFreeLayouts, type FreeSnapshot } from '../customLayouts';
 import { onVaultClosed } from '../vaultclosed';
-import { hasSource, keepSetup, lastSetup, rememberSetup, sourceOf, withPicks } from '../multiscreenmemory';
+import { hasSource, keepSetup, lastSetup, rememberSetup, sourceOf } from '../multiscreenmemory';
 import type { LibView } from './Library';
 import { LayoutEditor, MyLayoutsMenu, useFreeLayouts, type EditTarget } from '../components/LayoutEditor';
 
@@ -287,8 +287,13 @@ export function MultiScreen({ nav, onBack, vault, from }: { nav: Nav; onBack: ()
         // What you chose while that was read stays: a layout, what a panel plays, or a whole saved layout.
         const { layout: mine, all } = early.current;
         const picks = new Map(asked.current);
-        const last = kept && !all ? withPicks(kept, mine, picks) : null;
-        if (last) await loadLayout({ id: null, name: 'last', settings: last }, false);
+        const last = all ? null : kept;
+        if (last) {
+          const filling = loadLayout({ id: null, name: 'last', settings: last }, false);
+          for (const [at, source] of picks) void assign(at, source);
+          if (mine) changeLayout(mine);
+          await filling;
+        }
         if (start && !all && !picks.size && !(last && hasSource(last))) await assign(last && isWallLayout(last.layout ?? '') ? 'wall' : 0, start);
       }
       if (live) setRestored(true);

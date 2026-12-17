@@ -219,7 +219,7 @@ describe('searching the settings', () => {
       await open('about');
       const all = [...await found('password'), ...await found('storage'), ...await found('smart search'), ...await found('without a place')];
       for (const t of ['Change password', 'Turn the password off', 'Tidy storage', 'Left over from smart search', 'Files without a place in the library']) expect(all).not.toContain(t);
-      expect(all).toContain('New recovery key');
+      expect(await found('recovery key')).toContain('New recovery key');
       expect(await found('trash')).toContain('Trash');
     } finally {
       app.session = session;

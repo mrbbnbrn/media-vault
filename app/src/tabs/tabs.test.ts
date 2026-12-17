@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   activate, activeTab, closeOthers, closeTab, closeToRight, cycle, duplicateTab, goBack, goForward, initialTabs, jumpTo, moveTab, navigate, openTab,
-  reopenClosed, replaceView, restoreTabs, serializeTabs, tabLook, type FolderName, type TabsState,
+  refine, reopenClosed, replaceView, restoreTabs, serializeTabs, tabLook, type FolderName, type TabsState,
 } from './tabs';
 import type { LibView } from '../screens/Library';
 
