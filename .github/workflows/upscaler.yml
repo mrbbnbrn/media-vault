@@ -7,7 +7,8 @@ name: upscaler pack
 # nothing in it needs Windows.
 #
 # The zip unzips next to the app and adds MediaVault\tools\upscaler\:
-#   onnxruntime.dll, DirectML.dll  official NuGet packages, checked against nuget.org
+#   onnxruntime.dll, DirectML.dll  only with "runtime" ticked: normally they come once for all
+#                                  packs in MediaVault-runtime-windows.zip (runtimepack.yml)
 #   realesrgan-x4plus.onnx         converted here from the official weights
 #   gfpgan-v1.4.onnx               converted here from the official weights
 #   LICENSES.txt, README.txt, SHA256SUMS.txt, VERSION.txt
@@ -17,6 +18,10 @@ on:
       tag:
         description: Release tag (default upscaler-<today>)
         required: false
+      runtime:
+        description: Put ONNX Runtime + DirectML in the zip too (normally off, they come once for all models in MediaVault-runtime-windows.zip, see runtimepack.yml)
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -82,6 +87,7 @@ jobs:
           ls -la pack
 
       - name: ONNX Runtime with DirectML (official NuGet packages, checked against nuget.org)
+        if: inputs.runtime
         run: |
           set -euo pipefail
           mkdir -p nuget && cd nuget
@@ -114,7 +120,7 @@ jobs:
           set -euo pipefail
           O=nuget/microsoft.ml.onnxruntime.directml
           D=nuget/microsoft.ai.directml
-          lic() { find "$1" -maxdepth 1 -iname "$2" | head -1; }
+          lic() { [ ! -d "$1" ] || find "$1" -maxdepth 1 -iname "$2" | head -1; }
           {
             echo "MEDIA VAULT — AI UPSCALER PACK: LICENCES"
             echo "========================================"
@@ -128,10 +134,12 @@ jobs:
             echo "    with the network definition of GFPGAN $GFPGAN_COMMIT."
             echo "    The face model builds on StyleGAN2 (NVIDIA Source Code License: non-commercial) and was"
             echo "    trained on FFHQ (CC BY-NC-SA 4.0). Use GFPGAN for PERSONAL, NON-COMMERCIAL purposes only."
-            echo "onnxruntime.dll         ONNX Runtime $ORT_DML_VERSION with DirectML (Microsoft, MIT licence),"
-            echo "    from the NuGet package Microsoft.ML.OnnxRuntime.DirectML $ORT_DML_VERSION."
-            echo "DirectML.dll            DirectML $DIRECTML_VERSION (Microsoft), from the NuGet package"
-            echo "    Microsoft.AI.DirectML $DIRECTML_VERSION; redistributed under its licence below."
+            if [ -f pack/onnxruntime.dll ]; then
+              echo "onnxruntime.dll         ONNX Runtime $ORT_DML_VERSION with DirectML (Microsoft, MIT licence),"
+              echo "    from the NuGet package Microsoft.ML.OnnxRuntime.DirectML $ORT_DML_VERSION."
+              echo "DirectML.dll            DirectML $DIRECTML_VERSION (Microsoft), from the NuGet package"
+              echo "    Microsoft.AI.DirectML $DIRECTML_VERSION; redistributed under its licence below."
+            fi
             echo
             for f in archs/RealESRGAN-LICENSE.txt archs/BasicSR-LICENSE.txt archs/GFPGAN-LICENSE.txt \
                      "$(lic $O 'LICENSE*')" "$(lic $O 'ThirdPartyNotices*')" "$(lic $D 'LICENSE*')" "$(lic $D 'ThirdPartyNotices*')"; do
@@ -151,12 +159,14 @@ jobs:
             "" \
             "Everything runs offline, on the graphics card (DirectML) when it can, otherwise on the processor." \
             "Nothing decrypted is ever written to disk." > pack/README.txt
+          [ -f pack/onnxruntime.dll ] || printf '%s\r\n' "" \
+            "It also needs MediaVault-runtime-windows.zip, the part all models share (once; unzip it the same way)." >> pack/README.txt
           tag="${{ github.event.inputs.tag }}"
           [ -n "$tag" ] || tag="upscaler-$(date -u +%Y-%m-%d)"
           echo "TAG=$tag" >> "$GITHUB_ENV"
           printf '%s\n' "$tag" "onnxruntime-directml $ORT_DML_VERSION" "directml $DIRECTML_VERSION" \
             "realesrgan-x4plus (fp32)" "gfpgan-v1.4 (fp32)" > pack/VERSION.txt
-          (cd pack && sha256sum *.onnx *.dll > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          (cd pack && sha256sum $(ls *.onnx *.dll 2>/dev/null) > SHA256SUMS.txt && cat SHA256SUMS.txt)
 
       - name: Zip and publish
         env:
@@ -168,6 +178,7 @@ jobs:
           (cd z && zip -qr -6 ../MediaVault-upscaler-windows.zip MediaVault)
           ls -la MediaVault-upscaler-windows.zip
           notes="The AI upscaler for the viewer (Real-ESRGAN x4plus and GFPGAN v1.4, ONNX Runtime $ORT_DML_VERSION with DirectML). Unzip into the same place as the app; it adds MediaVault\\tools\\upscaler. GFPGAN is for personal use only (see LICENSES.txt)."
+          [ -f pack/onnxruntime.dll ] || notes="$notes Also needed, once for all models: MediaVault-runtime-windows.zip (the newest runtime-... release)."
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" MediaVault-upscaler-windows.zip --clobber
           else

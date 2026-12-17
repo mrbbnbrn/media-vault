@@ -13,6 +13,7 @@ import { backgroundPaused, giveWay, onBackgroundPause, setBackgroundPaused } fro
 import { onFoldersChanged } from '../folderbus';
 import { saveAppConfig } from '../prefs';
 import { say } from '../messages';
+import { packText } from '../packs';
 import { askedFor, askedText, doneText, scanRow, stoppedText } from './scanprogress';
 
 /** Where to get the faces pack (shown when it isn't installed). */
@@ -22,9 +23,7 @@ export const NO_FACE_PACK =
 /** Why faces can't be looked for, in one or two sentences (null = they can): get the download, or what went wrong. */
 export function engineProblem(native: { available: boolean; problem: string | null } | null | undefined): string | null {
   if (!native || native.available) return null;
-  const p = native.problem;
-  if (!p || /isn't installed/.test(p)) return NO_FACE_PACK;
-  return /incomplete/.test(p) ? `${p} ${NO_FACE_PACK}` : p;
+  return packText(native.problem, NO_FACE_PACK);
 }
 
 /** Pictures are sent to the native model at most this big (it finds faces at 640, and lines them up from these pixels). */

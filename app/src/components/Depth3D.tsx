@@ -60,6 +60,7 @@ import { bgDepthNear } from '../layers';
 import { foreFor, holeFor, layerKey, layerTags, mapKey, peekRefined, plateFor, refinedDepth } from '../plate';
 import { OneShared } from '../onesurface';
 import { savedId } from '../derived';
+import { packText } from '../packs';
 import { DepthModelChoice } from './DepthModels';
 import { InpaintModelChoice } from './InpaintModels';
 import { SavedMapsSection } from './SavedMaps';
@@ -900,7 +901,7 @@ export function DepthSection(props: { viewer: ViewerSettings; setViewer: (patch:
         </div>
       ) : (
         <div className="notice">
-          Depth pack not found. {info.problem && info.problem !== "The depth pack isn't installed." ? `${info.problem} ` : ''}{NO_DEPTH_PACK}
+          {packText(info.problem, NO_DEPTH_PACK)}
         </div>
       ))}
       <h3 style={{ margin: '14px 0 8px', fontSize: 14 }}>Depth model</h3>

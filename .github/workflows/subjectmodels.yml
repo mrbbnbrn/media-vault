@@ -3,7 +3,7 @@ name: subject models
 # Builds the optional "subject outline" models (BiRefNet, MIT licence) as their
 # own downloads, MediaVault-subject-<id>-windows.zip, each unzipping to
 # MediaVault\tools\subject-<id>\ with model.onnx, subject.json (what the app
-# reads), ONNX Runtime + DirectML, and the licences:
+# reads) and the licences:
 #   birefnet-lite = "Fast" (BiRefNet lite), birefnet = "Best" (BiRefNet);
 #   birefnet-lite-fp16, birefnet-fp16 = the same two in half precision.
 #
@@ -32,9 +32,9 @@ on:
         description: Release tag (default subject-models-<today>)
         required: false
       runtime:
-        description: Put ONNX Runtime + DirectML in the zip (off = they come from MediaVault-runtime-windows.zip or another pack)
+        description: Put ONNX Runtime + DirectML in the zip too (normally off, they come once for all models in MediaVault-runtime-windows.zip, see runtimepack.yml)
         type: boolean
-        default: true
+        default: false
 
 permissions:
   contents: write
@@ -113,6 +113,7 @@ jobs:
           ls -la pack
 
       - name: ONNX Runtime with DirectML (official NuGet packages, checked against nuget.org)
+        if: inputs.runtime
         run: |
           set -euo pipefail
           mkdir -p nuget && cd nuget
@@ -160,7 +161,7 @@ jobs:
           read -r HF HF_REV WORST_CORR WORST_IOU < <(python -c "import json;d=json.load(open('pack/export.json'));print(d['repo'],d['revision'],round(d['worstCorrelation'],5),round(d['worstIoU'],5))")
           O=nuget/microsoft.ml.onnxruntime.directml
           D=nuget/microsoft.ai.directml
-          lic() { find "$1" -maxdepth 1 -iname "$2" | head -1; }
+          lic() { [ ! -d "$1" ] || find "$1" -maxdepth 1 -iname "$2" | head -1; }
           {
             echo "MEDIA VAULT — SUBJECT OUTLINE MODEL \"$NAME\": LICENCES"
             echo "===================================================="
@@ -170,8 +171,10 @@ jobs:
             echo "    ONNX (fp32, 1024 x 1024 in, the finest mask out) and checked against the PyTorch model"
             echo "    (worst mask correlation $WORST_CORR, worst IoU $WORST_IOU; details in CONVERSION.json)."
             [ "${HALF:-}" != 1 ] || echo "    Then converted to float16 (input and output kept float32) and checked against the fp32 model."
-            echo "onnxruntime.dll   ONNX Runtime $ORT_DML_VERSION with DirectML (Microsoft, MIT licence)."
-            echo "DirectML.dll      DirectML $DIRECTML_VERSION (Microsoft); redistributed under its licence below."
+            if [ -f pack/onnxruntime.dll ]; then
+              echo "onnxruntime.dll   ONNX Runtime $ORT_DML_VERSION with DirectML (Microsoft, MIT licence)."
+              echo "DirectML.dll      DirectML $DIRECTML_VERSION (Microsoft); redistributed under its licence below."
+            fi
             echo
             for f in BiRefNet/LICENSE "$(lic $O 'LICENSE*')" "$(lic $O 'ThirdPartyNotices*')" "$(lic $D 'LICENSE*')" "$(lic $D 'ThirdPartyNotices*')"; do
               [ -n "$f" ] && [ -f "$f" ] || continue
@@ -190,12 +193,13 @@ jobs:
             "" \
             "Everything runs offline, on the graphics card (DirectML) when it can, otherwise on the processor." \
             "Nothing decrypted is ever written to disk." > pack/README.txt
+          [ -f pack/onnxruntime.dll ] || printf '%s\r\n' "" \
+            "It also needs MediaVault-runtime-windows.zip, the part all models share (once; unzip it the same way)." >> pack/README.txt
           tag="${{ github.event.inputs.tag }}"
           [ -n "$tag" ] || tag="subject-models-$(date -u +%Y-%m-%d)"
           echo "TAG=$tag" >> "$GITHUB_ENV"
           printf '%s\n' "$tag" "$TITLE ($HF@$HF_REV, licence from BiRefNet source $BIREFNET_COMMIT)" "onnxruntime-directml $ORT_DML_VERSION" "directml $DIRECTML_VERSION" > pack/VERSION.txt
           cp pack/export.json pack/CONVERSION.json && rm pack/export.json
-          [ "${{ github.event.inputs.runtime }}" != "false" ] || rm -f pack/*.dll
           (cd pack && sha256sum $(ls model.onnx *.dll subject.json 2>/dev/null) > SHA256SUMS.txt && cat SHA256SUMS.txt)
 
       - name: Zip and publish
@@ -209,6 +213,7 @@ jobs:
           (cd z && zip -qr -6 "../$zip_name" MediaVault)
           ls -la "$zip_name"
           notes="Optional subject outline models (BiRefNet, MIT). Unzip into the same place as the app, then choose the model in View ▾ → 3D photo settings or Settings → AI & 3D. Fast = subject-birefnet-lite; Best = subject-birefnet; the -fp16 ones are the same in half precision (graphics card only, about half the memory)."
+          [ -f pack/onnxruntime.dll ] || notes="$notes Also needed, once for all models: MediaVault-runtime-windows.zip (the newest runtime-... release)."
           if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" "$zip_name" --clobber -R "$GITHUB_REPOSITORY"
           else

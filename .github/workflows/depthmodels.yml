@@ -3,7 +3,7 @@ name: depth models
 # Builds the optional "Best" 3D-photo depth model (Depth Anything 3 Mono
 # Large, Apache-2.0; "Balanced" = DA3 Base was retired: no sky detection) as its own download,
 # MediaVault-depth-<id>-windows.zip, each unzipping to MediaVault\tools\depth-<id>\
-# with model.onnx, depth.json (what the app reads), ONNX Runtime + DirectML,
+# with model.onnx, depth.json (what the app reads)
 # and the licences. The "Fast" model stays the depth pack (depthpack.yml);
 # "Fast (half precision)" is built by depthhalf.yml (same tag).
 #
@@ -27,9 +27,9 @@ on:
         description: Release tag (default depth-models-<today>)
         required: false
       runtime:
-        description: Put ONNX Runtime + DirectML in the zip (off = they come from MediaVault-runtime-windows.zip or another pack)
+        description: Put ONNX Runtime + DirectML in the zip too (normally off, they come once for all models in MediaVault-runtime-windows.zip, see runtimepack.yml)
         type: boolean
-        default: true
+        default: false
 
 permissions:
   contents: write
@@ -107,6 +107,7 @@ jobs:
           ls -la pack
 
       - name: ONNX Runtime with DirectML (official NuGet packages, checked against nuget.org)
+        if: inputs.runtime
         run: |
           set -euo pipefail
           mkdir -p nuget && cd nuget
@@ -154,7 +155,7 @@ jobs:
           PY
           O=nuget/microsoft.ml.onnxruntime.directml
           D=nuget/microsoft.ai.directml
-          lic() { find "$1" -maxdepth 1 -iname "$2" | head -1; }
+          lic() { [ ! -d "$1" ] || find "$1" -maxdepth 1 -iname "$2" | head -1; }
           {
             echo "MEDIA VAULT — 3D PHOTOS DEPTH MODEL \"$NAME\": LICENCES"
             echo "======================================================"
@@ -163,8 +164,10 @@ jobs:
             echo "    weights from https://huggingface.co/$HF under the Apache-2.0 licence, converted to ONNX"
             echo "    (one picture in, its depth out; camera and multi-view parts left out) from source commit $DA3_COMMIT."
             [ "${HALF:-}" != 1 ] || echo "    Then converted to float16 (input and output kept float32) and checked against the fp32 model (CONVERSION.json)."
-            echo "onnxruntime.dll   ONNX Runtime $ORT_DML_VERSION with DirectML (Microsoft, MIT licence)."
-            echo "DirectML.dll      DirectML $DIRECTML_VERSION (Microsoft); redistributed under its licence below."
+            if [ -f pack/onnxruntime.dll ]; then
+              echo "onnxruntime.dll   ONNX Runtime $ORT_DML_VERSION with DirectML (Microsoft, MIT licence)."
+              echo "DirectML.dll      DirectML $DIRECTML_VERSION (Microsoft); redistributed under its licence below."
+            fi
             echo
             for f in Depth-Anything-3/LICENSE pack/weights-LICENSE* "$(lic $O 'LICENSE*')" "$(lic $O 'ThirdPartyNotices*')" "$(lic $D 'LICENSE*')" "$(lic $D 'ThirdPartyNotices*')"; do
               [ -n "$f" ] && [ -f "$f" ] || continue
@@ -181,12 +184,13 @@ jobs:
             "" \
             "Everything runs offline, on the graphics card (DirectML) when it can, otherwise on the processor." \
             "Nothing decrypted is ever written to disk." > pack/README.txt
+          [ -f pack/onnxruntime.dll ] || printf '%s\r\n' "" \
+            "It also needs MediaVault-runtime-windows.zip, the part all models share (once; unzip it the same way)." >> pack/README.txt
           tag="${{ github.event.inputs.tag }}"
           [ -n "$tag" ] || tag="depth-models-$(date -u +%Y-%m-%d)"
           echo "TAG=$tag" >> "$GITHUB_ENV"
           printf '%s\n' "$tag" "$TITLE ($HF, source $DA3_COMMIT)" "onnxruntime-directml $ORT_DML_VERSION" "directml $DIRECTML_VERSION" > pack/VERSION.txt
           cp pack/export.json pack/CONVERSION.json && rm pack/export.json
-          [ "${{ github.event.inputs.runtime }}" != "false" ] || rm -f pack/*.dll
           (cd pack && sha256sum $(ls model.onnx *.dll 2>/dev/null) > SHA256SUMS.txt && cat SHA256SUMS.txt)
 
       - name: Zip and publish
@@ -200,6 +204,7 @@ jobs:
           (cd z && zip -qr -6 "../$zip_name" MediaVault)
           ls -la "$zip_name"
           notes="Optional 3D-photo depth models (Depth Anything 3, Apache-2.0). Unzip into the same place as the app, then choose the model in Settings → 3D photos → Depth model. Fast = the depth pack (depth-2026-10-15); Best = depth-da3-mono-large; Best (half precision) = depth-da3-mono-large-fp16 (graphics card only, about half the memory)."
+          [ -f pack/onnxruntime.dll ] || notes="$notes Also needed, once for all models: MediaVault-runtime-windows.zip (the newest runtime-... release)."
           if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" "$zip_name" --clobber -R "$GITHUB_REPOSITORY"
           else

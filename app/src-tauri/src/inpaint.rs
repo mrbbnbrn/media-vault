@@ -207,7 +207,7 @@ pub fn scan(base: Option<&Path>, any_name: bool, single: Option<&Path>, others: 
     for p in &mut packs {
         p.runtime = upscale::runtime_for(&p.dir, own.iter().chain(others.iter()));
         if p.problem.is_none() && p.runtime.is_none() {
-            p.problem = Some(format!("The background fill pack is incomplete ({}).", upscale::NO_RUNTIME));
+            p.problem = Some(upscale::NO_RUNTIME.into());
         }
     }
     packs
@@ -399,7 +399,7 @@ fn session_side(session: &ort::session::Session, want: usize) -> usize {
 }
 
 fn load(pack: &Pack, gpu: bool) -> Result<Loaded, String> {
-    let rt = pack.runtime.as_ref().ok_or_else(|| format!("The background fill pack is incomplete ({}).", upscale::NO_RUNTIME))?;
+    let rt = pack.runtime.as_ref().ok_or(upscale::NO_RUNTIME)?;
     let env = upscale::start_runtime(rt).map_err(|e| friendly(&e))?;
     let file = pack.dir.join(&pack.manifest.file);
     let session = upscale::open_session(env, &file, gpu, upscale::Pool::for_file(&file, false)).map_err(|e| friendly(&e))?;
@@ -918,7 +918,7 @@ mod tests {
         let base = t.path().join("tools");
         std::fs::create_dir_all(&base).unwrap();
         make_pack(&base, "inpaint-migan", Some(MI), &["model.onnx"]);
-        assert!(scan(Some(&base), false, None, &[])[0].problem.as_deref().unwrap().contains("onnxruntime"));
+        assert_eq!(scan(Some(&base), false, None, &[])[0].problem.as_deref(), Some(upscale::NO_RUNTIME));
         let dp = make_pack(&base, "depth", None, &[runtime_file()]);
         let p = scan(Some(&base), false, None, std::slice::from_ref(&dp));
         assert!(p[0].problem.is_none());
