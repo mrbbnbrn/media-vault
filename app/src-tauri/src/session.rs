@@ -577,15 +577,16 @@ impl Session {
         let first = self.first_unsaved.lock().unwrap_or_else(|e| e.into_inner()).take();
         let first_bg = self.first_unsaved_bg.lock().unwrap_or_else(|e| e.into_inner()).take();
         let soft = self.soft.lock().unwrap_or_else(|e| e.into_inner()).take();
-        // A failed save: everything it held is unsaved again.
+        // A failed save: everything it held is unsaved again. It is tried
+        // again soon, also when only background work made the changes.
         let restore_first = || {
-            if user {
+            if user || bg {
                 self.dirty.store(true, Ordering::SeqCst);
             }
             if bg {
                 self.dirty_bg.store(true, Ordering::SeqCst);
             }
-            if let Some(f) = first {
+            if let Some(f) = first.or(first_bg) {
                 self.first_unsaved.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(f);
             }
             if let Some(f) = first_bg {
@@ -1033,6 +1034,22 @@ mod tests {
         let dir = s.vault().root().join("meta-backups");
         let parts = std::fs::read_dir(&dir).map(|d| d.flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".part")).count()).unwrap_or(0);
         assert_eq!(parts, 0, "no half-made copy is left");
+    }
+
+    /// Files from the phone are saved as background work; when that fails,
+    /// the next try comes as soon as after an edit of your own.
+    #[test]
+    fn a_failed_save_of_background_work_is_tried_again_soon() {
+        let t = tempfile::tempdir().unwrap();
+        let (s, _) = create(t.path().to_str().unwrap(), "V", "long enough pw", KDF).unwrap();
+        s.save().unwrap();
+        s.mark_dirty_bg();
+        let in_the_way = s.vault().root().join("meta.db.enc.tmp");
+        std::fs::create_dir(&in_the_way).unwrap();
+        assert!(s.save().is_err());
+        std::fs::remove_dir(&in_the_way).unwrap();
+        s.save_if_settled(Duration::ZERO, Duration::ZERO, Duration::from_secs(3600)).unwrap();
+        assert!(!s.is_dirty(), "saved, long before background work usually is");
     }
 
     #[test]
