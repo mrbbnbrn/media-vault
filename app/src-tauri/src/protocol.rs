@@ -848,6 +848,20 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_finished_after_locking_is_not_kept() {
+        let t = tempfile::tempdir().unwrap();
+        let (s, id, data) = vault_with_video(t.path(), 100_000);
+        let oid = ObjectId::from_hex(&item_row(&s, id).unwrap().obj).unwrap();
+        let ask = || serve_cached(&s, &oid, "video/mp4", "bytes=0-99");
+        assert_eq!(ask().body()[..], data[..100]);
+        s.close();
+        forget_cache();
+        // A request that was already running when the vault locked.
+        assert_eq!(ask().body()[..], data[..100]);
+        assert!(chunks().file(&oid).is_none());
+    }
+
+    #[test]
     fn item_rows_are_kept_until_the_library_changes() {
         let t = tempfile::tempdir().unwrap();
         let (s, id, _) = vault_with_video(t.path(), 1000);

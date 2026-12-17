@@ -51,6 +51,7 @@ describe('what the window says', () => {
     expect(unsavedText(u)).toContain('between');
     expect(unsavedText({ ...u, since: at })).toContain('The last changes in “Photos”');
     expect(troubleText({ since: at, why: 'Full.', gone: false })).toContain('tried again by itself');
+    expect(troubleText({ since: at, why: 'Full; your changes are kept while the app stays open.', gone: false })).not.toContain('tried again');
   });
 
   it('tells files without an item from items without a file', () => {

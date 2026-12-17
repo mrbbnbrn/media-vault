@@ -31,7 +31,8 @@ function clock(ms: number): string {
 
 /** The red bar while saving doesn't work. */
 export function troubleText(t: SaveTrouble): string {
-  return `Nothing has been saved since ${clock(t.since)}. ${t.why}${t.gone ? '' : ' Your changes are kept while the app stays open, and saving is tried again by itself.'}`;
+  const kept = t.gone || /changes are kept/.test(t.why) ? '' : ' Your changes are kept while the app stays open, and saving is tried again by itself.';
+  return `Nothing has been saved since ${clock(t.since)}. ${t.why}${kept}`;
 }
 
 /** On the start screen: the last changes of a vault were lost. */

@@ -135,6 +135,7 @@ pub(crate) async fn create_vault(
 ) -> Result<Created, String> {
     let inner = state.inner().clone();
     blocking(move || {
+        closing::wait_for_locked();
         let (s, words) = match password {
             _ if encrypt == Some(false) => (session::create_plain(&parent, &name, inner.kdf)?, Vec::new()),
             Some(pw) => session::create(&parent, &name, &pw, inner.kdf)?,

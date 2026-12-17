@@ -168,9 +168,9 @@ pub fn replace(config_dir: &Path, old: Arc<Session>) {
 /// Lock the open vault: gone from the window at once, saved and wiped from
 /// memory in the background. Safe to call any time, from any thread; never waits.
 pub fn lock(app: &AppHandle, inner: &Inner, reason: LockReason) {
-    let taken = inner.session.lock().unwrap_or_else(|e| e.into_inner()).take();
     // Counted before anything else, so an unlock right after this waits.
     let turn = PENDING.begin();
+    let taken = inner.session.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some(s) = &taken {
         s.close(); // background work and everything being shown stop now
         cover(app, true);
