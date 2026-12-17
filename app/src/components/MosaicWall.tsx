@@ -6,7 +6,6 @@
 // the piece under the mouse. Double-click a piece to watch it alone.
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { onLocked } from '../api';
 import type { PlayItem } from '../media';
 import { emptyWhenGone } from '../videopool';
 import { pickWeighted } from './Wall';
@@ -17,12 +16,12 @@ import {
 import { measureColours, onColours, rainbowOf, stopMeasuring } from '../colourcache';
 import { ContextMenu } from './Dialogs';
 import { LockIcon } from './Icons';
+import { onVaultClosed } from '../vaultclosed';
 import './mosaic.css';
 
 /** Shapes measured when the media loaded (for files whose size the vault does not know). */
 const measured = new Map<string, number>();
-// (By item number: another vault's items have the same ones.)
-void onLocked(() => measured.clear()).catch(() => {});
+onVaultClosed(() => measured.clear());
 
 function aspectOf(i: PlayItem): number {
   const m = measured.get(i.key);

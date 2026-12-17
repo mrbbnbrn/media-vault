@@ -14,6 +14,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { DEFAULT_LAYERS, flowText, flowToSlider, MAX_DENSITY, MAX_LAYERS, MIN_DENSITY, MIN_LAYERS, normalizeDir, sliderToFlow, type RiverDir } from '../../river';
 import { bigEnough, FACE_MIN_MAX, faceCountText, ofKind, peopleText, riverKinds, type RiverFace, type RiverKinds, type RiverMode } from '../../riverplay';
 import { api, type FolderCard } from '../../api';
+import { knownFolders } from '../../folderstore';
 import { saveViewerPrefs, viewerPrefs } from '../../prefs';
 import { CloseIcon } from '../Icons';
 import { RoundCover } from '../RoundCover';
@@ -104,7 +105,7 @@ export default function River(props: {
   useEffect(() => {
     if (mode !== 'faces' && !picker) return;
     let live = true;
-    api.folders().then((fs) => {
+    knownFolders().then((fs) => {
       if (!live) return;
       const ps = fs.filter((f) => f.person);
       setPersons(ps);

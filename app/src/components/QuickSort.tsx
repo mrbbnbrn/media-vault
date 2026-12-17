@@ -3,7 +3,7 @@
 // name and press Enter. Most-used folders and suggestions (the person folder
 // of a recognised face) are one click away. "#tag" tags instead.
 
-import { fold } from '../text';
+import { count, errText, fold } from '../text';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onlyShown } from '../kinds';
 import { api, mediaUrl, thumbUrl, type FolderCard, type Item } from '../api';
@@ -22,7 +22,8 @@ export function QuickSort(props: {
   onMoved: (folder: number) => void;
   /** Record an undoable action (the library's Ctrl+Z history). */
   did: (label: string, undo: () => Promise<unknown>) => void;
-  undo: () => Promise<void>;
+  /** Undo the last action; false when there was nothing to undo or it didn't work. */
+  undo: () => Promise<boolean>;
   onClose: (changed: boolean) => void;
 }) {
   const sourceId = props.source?.id ?? null;
@@ -35,6 +36,23 @@ export function QuickSort(props: {
   const [sorted, setSorted] = useState(0);
   const [suggest, setSuggest] = useState<{ folder: number; reason: 'face' | 'look' }[]>([]);
   const history = useRef<Done[]>([]);
+  // Folders made here: the library's own list only catches up when this closes.
+  const [made, setMade] = useState<FolderCard[]>([]);
+  const folders = useMemo(() => [...made.filter((m) => !props.folders.some((f) => f.id === m.id)), ...props.folders], [made, props.folders]);
+  // One thing at a time: Enter (or Delete) held down, or pressed again before the first one was
+  // done, acted on the same picture twice and then took the next one out of the list unseen.
+  const working = useRef(false);
+  const oneAtATime = async (fn: () => Promise<void>) => {
+    if (working.current) return;
+    working.current = true;
+    try {
+      await fn();
+    } catch (e) {
+      setNote(errText(e));
+    } finally {
+      working.current = false;
+    }
+  };
   const input = useRef<HTMLInputElement>(null);
   const changed = useRef(false);
   const memKey = `quicksort:${sourceId ?? 'top'}`;
@@ -109,7 +127,7 @@ export function QuickSort(props: {
       const name = text.trim().replace(/^#+/, '').trim();
       return name ? [{ t: 'tag', name }] : [];
     }
-    const hits = props.folders
+    const hits = folders
       .filter((f) => f.id !== sourceId && fold(pathOf(f)).includes(q))
       .sort((a, b) =>
         Number(!fold(a.name).startsWith(q)) - Number(!fold(b.name).startsWith(q))
@@ -117,9 +135,9 @@ export function QuickSort(props: {
         || a.name.localeCompare(b.name))
       .slice(0, 8)
       .map((f): Opt => ({ t: 'folder', f }));
-    const exact = props.folders.some((f) => fold(f.name) === q);
+    const exact = folders.some((f) => fold(f.name) === q);
     return exact ? hits : [...hits, { t: 'create', name: text.trim() }];
-  }, [q, tagMode, props.folders]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [q, tagMode, folders]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => setHi(0), [q]);
 
   const advanceAfterRemove = useCallback((at: number) => {
@@ -127,44 +145,45 @@ export function QuickSort(props: {
     setIndex((i) => i); // the next item slides into this place
   }, []);
 
-  const send = async (folder: number, name: string) => {
+  const move = async (folder: number, name: string) => {
     if (!cur) return;
     const item = cur;
     const at = index;
-    try {
-      await api.moveItems([item.id], folder);
-      props.did(`Moved “${item.name}” to “${name}”`, () => api.moveItems([item.id], item.folderId));
-      props.onMoved(folder);
-      history.current.push({ kind: 'move', item, index: at, label: name });
-      changed.current = true;
-      setSorted((n) => n + 1);
-      setNote(`Sent to “${name}”`);
-      setText('');
-      advanceAfterRemove(at);
-    } catch (e) {
-      setNote(String(e));
-    }
+    await api.moveItems([item.id], folder);
+    props.did(`Moved “${item.name}” to “${name}”`, () => api.moveItems([item.id], item.folderId));
+    props.onMoved(folder);
+    history.current.push({ kind: 'move', item, index: at, label: name });
+    changed.current = true;
+    setSorted((n) => n + 1);
+    setNote(`Sent to “${name}”`);
+    setText('');
+    advanceAfterRemove(at);
   };
-  const create = async (name: string) => {
-    try {
-      const id = await api.createFolder(null, name);
-      await send(id, name);
-    } catch (e) {
-      setNote(String(e));
-    }
-  };
-  const tag = async (name: string) => {
+  const send = (folder: number, name: string) => oneAtATime(() => move(folder, name));
+  const create = (name: string) => oneAtATime(async () => {
+    const id = await api.createFolder(null, name);
+    changed.current = true;
+    setMade((m) => [...m, {
+      id, parentId: null, name, path: [], depth: 0, items: 0, directItems: 0, subfolders: 0, cover: null, coverKind: null, tags: [],
+      pinned: false, color: null, emoji: null, person: false, samples: [], note: null, createdAt: 0, bytes: 0,
+    }]);
+    await move(id, name);
+  });
+  const tag = (name: string) => oneAtATime(async () => {
     if (!cur) return;
     const item = cur;
     const added = await api.tagItems([item.id], [name]);
-    const real = added.filter(([, ids]) => ids.length);
-    if (real.length) props.did(`Tagged “${item.name}” #${name}`, () => api.untagItems([item.id], name));
-    history.current.push({ kind: 'tag', item, index, label: name });
-    changed.current = true;
-    setNote(real.length ? `Tagged #${name}` : `Already tagged #${name}`);
+    const real = added.some(([, ids]) => ids.length);
+    if (real) {
+      props.did(`Tagged “${item.name}” #${name}`, () => api.untagItems([item.id], name));
+      // (Only then: undoing "already tagged" would undo the action before it.)
+      history.current.push({ kind: 'tag', item, index, label: name });
+      changed.current = true;
+    }
+    setNote(real ? `Tagged #${name}` : `Already tagged #${name}`);
     setText('');
-  };
-  const trash = async () => {
+  });
+  const trash = () => oneAtATime(async () => {
     if (!cur) return;
     const item = cur;
     const at = index;
@@ -175,11 +194,15 @@ export function QuickSort(props: {
     setSorted((n) => n + 1);
     setNote('Moved to the trash');
     advanceAfterRemove(at);
-  };
-  const undoLast = async () => {
-    const h = history.current.pop();
+  });
+  const undoLast = () => oneAtATime(async () => {
+    const h = history.current[history.current.length - 1];
     if (!h) return;
-    await props.undo();
+    if (!(await props.undo())) {
+      setNote('Couldn’t undo that');
+      return;
+    }
+    history.current.pop();
     if (h.kind !== 'tag') {
       setQueue((qu) => {
         if (!qu) return qu;
@@ -191,7 +214,7 @@ export function QuickSort(props: {
     }
     setIndex(h.index);
     setNote('Undone');
-  };
+  });
   const choose = (o: Opt | undefined) => {
     if (!o) return;
     if (o.t === 'folder') send(o.f.id, o.f.name);
@@ -202,10 +225,11 @@ export function QuickSort(props: {
   const onKey = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
       e.preventDefault();
-      undoLast();
+      if (!e.repeat) undoLast();
     } else if (e.key === 'Enter') {
       e.preventDefault();
-      choose(opts[hi]);
+      // (Held down: it would go on to the next picture before you have seen it.)
+      if (!e.repeat) choose(opts[hi]);
     } else if (e.key === 'ArrowDown') {
       e.preventDefault();
       setHi((h) => Math.min(h + 1, Math.max(0, opts.length - 1)));
@@ -220,7 +244,7 @@ export function QuickSort(props: {
       setIndex((i) => Math.max(0, i - 1));
     } else if (e.key === 'Delete' && !text) {
       e.preventDefault();
-      trash();
+      if (!e.repeat) trash();
     } else if (e.key === 'Escape') {
       e.preventDefault();
       e.stopPropagation();
@@ -230,7 +254,7 @@ export function QuickSort(props: {
   };
 
   const total = queue?.length ?? 0;
-  const byId = new Map(props.folders.map((f) => [f.id, f]));
+  const byId = new Map(folders.map((f) => [f.id, f]));
   return (
     <div className="qsort" role="dialog" aria-modal="false" aria-label="Quick sort" ref={rootRef}>
       <div className="qsort-head">
@@ -238,7 +262,7 @@ export function QuickSort(props: {
         <label className="check">
           <input type="checkbox" checked={withSub} onChange={(e) => setWithSub(e.target.checked)} /> Also sort what's in subfolders
         </label>
-        <span className="faint">{queue ? (total ? `${Math.min(index + 1, total)} of ${total.toLocaleString()}` : 'Nothing left') : 'Loading…'} · {plural(sorted, 'item')} sorted</span>
+        <span className="faint">{queue ? (total ? `${Math.min(index + 1, total)} of ${count(total)}` : 'Nothing left') : 'Loading…'} · {plural(sorted, 'item')} sorted</span>
         <button type="button" className="btn btn-sm" style={{ marginLeft: 'auto' }} onClick={() => props.onClose(changed.current)}>Done</button>
       </div>
       <div className="qsort-chips">

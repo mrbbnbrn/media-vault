@@ -8,6 +8,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, type FolderCard } from '../api';
+import { onFolderList } from '../folderstore';
 import type { LibView } from '../screens/Library';
 import { armSelectionRestore, setMemoryScope } from '../viewmemory';
 import {
@@ -52,8 +53,6 @@ export interface LibraryTabs {
   jump: (n: number) => void;
   /** Show a view in a given tab (if it is still open) without a history step — coming back from the viewer. */
   returnTo: (tab: number | null, v: LibView) => void;
-  /** The library's folder list, for tab names. */
-  onFolders: (f: FolderCard[]) => void;
   /** Forget everything (the vault locked). */
   reset: () => void;
 }
@@ -112,12 +111,12 @@ export function useLibraryTabs(vault: string | null): LibraryTabs {
         loadedFor.current = vault;
         setReady(true);
       });
-    // Names for the tabs that are not showing yet.
-    api.folders().then((f) => live && setNames(namesOf(f))).catch(() => {});
     return () => {
       live = false;
     };
   }, [vault, reset]);
+  // Names for the tabs: from the library's own folder list, each time it loads (folderstore.ts).
+  useEffect(() => onFolderList((f) => setNames((was) => newNames(was, f))), []);
 
   // Save a moment after each change (encrypted, in the vault).
   useEffect(() => {
@@ -132,8 +131,6 @@ export function useLibraryTabs(vault: string | null): LibraryTabs {
       api.uiSet(STORE_KEY, raw).catch(() => {});
     }, 500);
   }, [state, ready]);
-
-  const onFolders = useCallback((f: FolderCard[]) => setNames(namesOf(f)), []);
 
   const tab = activeTab(state);
   const list = useMemo(
@@ -174,13 +171,17 @@ export function useLibraryTabs(vault: string | null): LibraryTabs {
     cycle: (dir) => void update((s) => cycle(s, dir)),
     jump: (n) => void update((s) => jumpTo(s, n)),
     returnTo: (id, v) => void update((s) => replaceView(id != null ? activate(s, id) : s, v)),
-    onFolders,
     reset,
   };
 }
 
-function namesOf(f: FolderCard[]): Map<number, FolderName> {
-  return new Map(f.map((x) => [x.id, { id: x.id, name: x.name, parentId: x.parentId, person: x.person }]));
+/** The names the tabs need; the same map as before when none of them changed (the title bar then stays as it is). */
+function newNames(was: Map<number, FolderName>, f: FolderCard[]): Map<number, FolderName> {
+  const same = was.size === f.length && f.every((x) => {
+    const n = was.get(x.id);
+    return n && n.name === x.name && n.parentId === x.parentId && n.person === x.person;
+  });
+  return same ? was : new Map(f.map((x) => [x.id, { id: x.id, name: x.name, parentId: x.parentId, person: x.person }]));
 }
 
 /** Tab keys: Ctrl+T, Ctrl+W, Ctrl+Shift+T, Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+PgUp/PgDn, Ctrl+1…9. */

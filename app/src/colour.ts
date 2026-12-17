@@ -175,17 +175,3 @@ export function bestMatch<T>(cands: T[], target: number | null, pos: (t: T) => n
   });
   return best;
 }
-
-// ---- remembering (numbers only, never pictures) ----------------------------------------------
-
-/** A colour as a short string for storage: "r,g,b,hue,sat,light". */
-export const packColour = (c: Colour) => `${c.r},${c.g},${c.b},${c.hue},${c.sat},${c.light}`;
-
-export function unpackColour(s: unknown): Colour | null {
-  if (typeof s !== 'string') return null;
-  const v = s.split(',').map(Number);
-  if (v.length !== 6 || v.some((x) => !Number.isFinite(x))) return null;
-  const [r, g, b, hue, sat, light] = v;
-  if ([r, g, b].some((x) => x < 0 || x > 255) || hue < 0 || hue > 360 || sat < 0 || sat > 1 || light < 0 || light > 1) return null;
-  return { r, g, b, hue, sat, light };
-}

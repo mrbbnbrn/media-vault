@@ -3,10 +3,16 @@
 // reloading the folder.
 
 import { useSyncExternalStore } from 'react';
+import { onVaultClosed } from './vaultclosed';
 
 const latest = new Map<number, number | null>();
 const subs = new Set<() => void>();
 let version = 0;
+onVaultClosed(() => {
+  latest.clear();
+  version++;
+  subs.forEach((f) => f());
+});
 
 /** The player saved (or cleared) where a video was left off. */
 export function noteResume(id: number, ms: number | null) {

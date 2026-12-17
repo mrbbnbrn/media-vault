@@ -3,6 +3,7 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import { api, type TagInfo } from '../api';
+import { errText, fold } from '../text';
 import { plural } from '../undo';
 import { ConfirmDialog, Modal } from './Dialogs';
 import { CloseIcon, SearchIcon, TagIcon } from './Icons';
@@ -22,7 +23,7 @@ export function TagManager(props: {
   const [palette, setPalette] = useState<string | null>(null);
   const [ask, setAsk] = useState<{ t: 'delete'; tag: TagInfo } | { t: 'merge'; tag: TagInfo; into: string } | null>(null);
   const [err, setErr] = useState<string | null>(null);
-  const load = useCallback(() => api.tagList().then(setTags).catch((e) => setErr(String(e))), []);
+  const load = useCallback(() => api.tagList().then(setTags).catch((e) => setErr(errText(e))), []);
   useEffect(() => {
     load();
   }, [load]);
@@ -48,7 +49,7 @@ export function TagManager(props: {
       props.did(`Renamed tag “${t.name}” to “${name}”`, () => api.restoreTag(before, name));
       await after();
     } catch (e) {
-      setErr(String(e));
+      setErr(errText(e));
     }
   };
   const remove = async (t: TagInfo) => {
@@ -57,24 +58,29 @@ export function TagManager(props: {
       props.did(`Deleted tag “${t.name}”`, () => api.restoreTag(before, null));
       await after();
     } catch (e) {
-      setErr(String(e));
+      setErr(errText(e));
     }
   };
   const color = async (t: TagInfo, c: string | null) => {
     setPalette(null);
-    const old = await api.setTagColor(t.name, c);
-    props.did(`Changed the colour of “${t.name}”`, () => api.setTagColor(t.name, old));
-    await after();
+    try {
+      const old = await api.setTagColor(t.name, c);
+      props.did(`Changed the colour of “${t.name}”`, () => api.setTagColor(t.name, old));
+      await after();
+    } catch (e) {
+      setErr(errText(e));
+    }
   };
 
-  const q = filter.trim().toLowerCase();
-  const shown = (tags ?? []).filter((t) => !q || t.name.toLowerCase().includes(q));
+  const q = fold(filter);
+  const shown = (tags ?? []).filter((t) => !q || fold(t.name).includes(q));
   return (
-    <Modal title="Tags" onClose={props.onClose} wide>
+    // (Esc while renaming a tag leaves the name as it was; a second Esc closes the window.)
+    <Modal title="Tags" onClose={() => (editing != null ? setEditing(null) : props.onClose())} wide>
       <div className="row" style={{ gap: 8 }}>
         <div className="search" style={{ flex: 1 }}>
           <SearchIcon />
-          <input value={filter} placeholder="Find a tag…" aria-label="Find a tag" onChange={(e) => setFilter(e.target.value)} autoFocus />
+          <input type="search" value={filter} placeholder="Find a tag…" aria-label="Find a tag" onChange={(e) => setFilter(e.target.value)} autoFocus />
         </div>
         <span className="faint" style={{ fontSize: 13 }}>{tags ? plural(tags.length, 'tag') : 'Loading…'}</span>
       </div>
@@ -97,7 +103,6 @@ export function TagManager(props: {
                 onChange={(e) => setDraft(e.target.value)} onBlur={() => rename(t, draft)}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') rename(t, draft);
-                  else if (e.key === 'Escape') { e.stopPropagation(); setEditing(null); }
                 }} />
             ) : (
               <button type="button" className="link tagman-name" title="Show everything with this tag" onClick={() => props.onSearch(t.name)}>

@@ -16,6 +16,7 @@ import { loopJob } from './jobs';
 import { makeVideoPreviews } from './tinyclip';
 import { previewsPaused, onPreviewsPaused, whenPreviewsMayRun } from './previewgate';
 import { giveWay } from './bgpace';
+import { onVaultClosed } from './vaultclosed';
 
 export const COLS = 8;
 export const ROWS = 6;
@@ -263,6 +264,11 @@ export function stopClip(el: HTMLElement) {
 
 let madeNow = new Map<number, Set<PreviewKind>>();
 const madeSubs = new Set<() => void>();
+onVaultClosed(() => {
+  madeNow = new Map();
+  prefer = [];
+  madeSubs.forEach((s) => s());
+});
 onPreviewMade((id, kind) => {
   const next = new Map(madeNow);
   next.set(id, new Set([...(next.get(id) ?? []), kind]));

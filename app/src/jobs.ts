@@ -250,6 +250,22 @@ function taskbar() {
 // ---- jobs the backend runs (events) ----------------------------------------------------------
 
 let listening = false;
+/** Imports that finished (a quick one can be done before anyone heard that it started). */
+const importsDone = new Set<number>();
+
+/**
+ * An import was asked for: it shows at once. The library takes one big job at a time, so it can have to
+ * wait for a damage check or for storage work; without this, dropping files then looked like nothing had happened.
+ */
+export function importAsked(job: number) {
+  const id = `import-${job}`;
+  if (importsDone.has(job) || jobs.some((j) => j.id === id)) return;
+  const first = jobs.find((j) => !j.endedAt && (j.id === 'check' || j.id === 'storage' || j.id.startsWith('import-')));
+  beginJob({
+    id, label: 'Importing', unit: 'files', long: true, detail: first ? `Waiting for: ${first.label}` : 'Starting…',
+    cancel: () => api.cancelImport(job).catch(() => {}),
+  });
+}
 
 /** Listen to the backend's progress events (once; the ring calls this). */
 export function listenForJobs() {
@@ -261,12 +277,13 @@ export function listenForJobs() {
       label: 'Importing', unit: 'files', long: true, cancel: () => api.cancelImport(p.job).catch(() => {}),
     }),
   );
-  onEvent<ImportReport>('import-done', (r) =>
+  onEvent<ImportReport>('import-done', (r) => {
+    importsDone.add(r.job);
     endJob(`import-${r.job}`, {
       summary: r.cancelled ? `Import stopped: ${many(r.imported, 'item')} added` : `Import finished: ${many(r.imported, 'item')}`,
       failed: !r.cancelled && r.imported === 0 && r.failed.length > 0,
-    }),
-  );
+    });
+  });
 
   onEvent<{ done: number; total: number }>('check-progress', (p) =>
     updateJob('check', { done: p.done, total: p.total }, { label: 'Checking for damage', long: true, cancel: () => api.cancelTask('check').catch(() => {}), cancelLabel: 'Stop' }),

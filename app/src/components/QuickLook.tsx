@@ -188,9 +188,14 @@ function QuickPicture({ item }: { item: Item }) {
   useLayoutEffect(() => {
     const c = canvas.current;
     if (!c || !pic) return;
-    c.width = pic.bmp.width;
-    c.height = pic.bmp.height;
-    c.getContext('2d')?.drawImage(pic.bmp, 0, 0);
+    try {
+      c.width = pic.bmp.width;
+      c.height = pic.bmp.height;
+      c.getContext('2d')?.drawImage(pic.bmp, 0, 0);
+    } catch {
+      // Let go of meanwhile (memory was needed): an ordinary picture then, not the whole window's "Something went wrong".
+      setFailed(true);
+    }
   }, [pic]);
   // Couldn't be decoded here: the browser tries it as an ordinary picture.
   if (failed) return <img src={src} alt={item.name} draggable={false} />;

@@ -39,6 +39,7 @@ import { say } from '../messages';
 import { favouriteWithUndo, weightWithUndo } from '../vieweractions';
 import { pushUndo, undoLast } from '../undo';
 import { freeEntry, freeSnapshot, restoreFree, setFreeLayouts, type FreeSnapshot } from '../customLayouts';
+import { onVaultClosed } from '../vaultclosed';
 import { LayoutEditor, MyLayoutsMenu, useFreeLayouts, type EditTarget } from '../components/LayoutEditor';
 
 export type Source =
@@ -169,6 +170,9 @@ const blankWall = (): WallState => ({ source: null, items: [], count: 20, speed:
  * folders and hold items by their number, so they go when it locks and never show in another vault.
  */
 let remembered: { vault: string; layout: string; panels: Panel[]; master: number; wall: WallState } | null = null;
+onVaultClosed(() => {
+  remembered = null;
+});
 let rememberedMosaic: MosaicSettings = DEFAULT_MOSAIC;
 let rememberedBreathe: BreatheSettings = DEFAULT_BREATHE;
 let rememberedGrids: GridModes = DEFAULT_GRID_MODES;

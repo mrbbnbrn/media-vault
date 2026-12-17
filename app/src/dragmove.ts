@@ -1,7 +1,8 @@
 // Moving things by dragging them onto folders: items from the grid, folders
 // from the sidebar tree, the pinned list and folder cards. Pointer based, so
 // it works alongside files dropped in from Windows. Any element with
-// data-drop="folder:<id>" or "folder:top" is a target.
+// data-drop="folder:<id>" or "folder:top" is a target. (The library's page itself
+// isn't: letting go over empty space must never move anything.)
 
 export interface MoveDrag {
   /** Text next to the pointer, given the target under it (or null). */

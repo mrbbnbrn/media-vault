@@ -4,7 +4,8 @@
 // fully random, and weighted random (an item with weight 5 comes up about
 // five times as often as one with weight 1; weight 0 never comes up).
 
-export type Order = 'nameAsc' | 'nameDesc' | 'newest' | 'oldest' | 'added' | 'largest' | 'shuffle' | 'random' | 'weighted';
+/** `listed`: the order the list came in (Continue watching, Find similar, the timeline: pages with an order of their own). */
+export type Order = 'nameAsc' | 'nameDesc' | 'newest' | 'oldest' | 'added' | 'largest' | 'listed' | 'shuffle' | 'random' | 'weighted';
 export type Repeat = 'off' | 'all' | 'one';
 
 export const ORDERS: { id: Order; label: string; hint?: string }[] = [
@@ -14,6 +15,7 @@ export const ORDERS: { id: Order; label: string; hint?: string }[] = [
   { id: 'oldest', label: 'Date, oldest' },
   { id: 'added', label: 'Recently added' },
   { id: 'largest', label: 'Size, largest' },
+  { id: 'listed', label: 'As listed', hint: 'like the page it came from' },
   { id: 'shuffle', label: 'Shuffle', hint: 'each once' },
   { id: 'random', label: 'Fully random', hint: 'repeats allowed' },
   { id: 'weighted', label: 'Weighted random', hint: 'by weight' },

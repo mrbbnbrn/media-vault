@@ -1,0 +1,208 @@
+// The real library screen (screens/Library.tsx) over a small made-up vault, in node.
+// `world.db` is the vault; every backend call is answered from it (and noted in
+// `world.log`), after `world.wait[command]` ms when a test wants a slow one.
+/* eslint-disable @typescript-eslint/no-explicit-any */
+
+import { event, makePage, page } from './fakepage';
+import type { LibView } from '../screens/Library';
+import type { FoldersProtected, Item, Kind } from '../api';
+
+makePage();
+const React = await import('react');
+const { createRoot } = await import('react-dom/client');
+const { mock, mockEmit } = await import('../apimock');
+const { setPrefsConfig } = await import('../prefs');
+const { Library } = await import('../screens/Library');
+const { MessageStack } = await import('../components/Messages');
+const { dismiss } = await import('../messages');
+const { forgetVault } = await import('../vaultclosed');
+export const undo = await import('../undo');
+
+interface FakeFolder { id: number; name: string; parentId: number | null }
+export const world = {
+  folders: [] as FakeFolder[],
+  items: [] as Item[],
+  trash: new Set<number>(),
+  /** Commands called, with what was asked. */
+  log: [] as [string, any][],
+  /** How long (ms) a command takes; 2 when it isn't here. */
+  wait: {} as Record<string, number>,
+  /** Commands that fail, with the message. */
+  fails: {} as Record<string, string>,
+  protected: { favourites: 0, copies: 0, originals: 0, total: 0 } as FoldersProtected,
+};
+export const calls = (cmd: string) => world.log.filter(([c]) => c === cmd);
+export const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+/** Lets React finish drawing, and what that started begin. */
+async function settle() {
+  for (let i = 0; i < 3; i++) {
+    await sleep(4);
+    await new Promise<void>((r) => setImmediate(r));
+  }
+}
+/** Waits until something holds (a window's code can take seconds to load on a busy PC), then a moment more so what follows from it is done too. */
+export async function until(what: () => unknown, say = 'what the test waits for') {
+  for (const end = Date.now() + 15_000; !what();) {
+    if (Date.now() > end) throw new Error(`never happened: ${say}`);
+    await sleep(5);
+  }
+  await settle();
+}
+
+export const folder = (id: number, name: string, parentId: number | null = null): FakeFolder => ({ id, name, parentId });
+export const item = (id: number, folderId: number | null, more: Partial<Item> = {}): Item => ({
+  id, kind: 'image' as Kind, name: `item ${id}.jpg`, ext: 'jpg', size: 1000, width: 400, height: 300, durationMs: null, favourite: false, weight: 1,
+  thumb: 'ok', thumbV: 'v', importedAt: 1000 + id, folderId, takenAt: 1000 + id, views: 0, deletedAt: null, preview: false, copyOf: null, linked: false,
+  note: null, resumeMs: null, sketch: null, ...more,
+} as Item);
+export const inFolder = (id: number) => world.items.find((i) => i.id === id)!.folderId;
+
+const alive = (i: Item) => !world.trash.has(i.id);
+function cards() {
+  return world.folders.map((f) => {
+    const path: { id: number; name: string }[] = [];
+    for (let p = world.folders.find((x) => x.id === f.parentId); p; p = world.folders.find((x) => x.id === p!.parentId)) path.unshift({ id: p.id, name: p.name });
+    const items = world.items.filter((i) => i.folderId === f.id && alive(i)).length;
+    return {
+      ...f, path, depth: path.length, items, directItems: items, subfolders: world.folders.filter((x) => x.parentId === f.id).length, cover: null, coverKind: null,
+      tags: [], pinned: false, color: null, emoji: null, person: false, samples: [], note: null, createdAt: 1, bytes: 1, newest: 1, oldest: 1, coverFace: null, coverPos: null,
+    };
+  });
+}
+const query = (f: any) => world.items.filter((i) => alive(i) && (f?.folder === undefined || i.folderId === f.folder) && (!f?.favouritesOnly || i.favourite));
+const set = (ids: number[], patch: Partial<Item>) => world.items.forEach((i) => { if (ids.includes(i.id)) Object.assign(i, patch); });
+
+/** Calls not answered yet. */
+let open = 0;
+mock.call = async (cmd: string, a: any) => {
+  world.log.push([cmd, a]);
+  open += 1;
+  try {
+    await sleep(world.wait[cmd] ?? 2);
+  } finally {
+    open -= 1;
+  }
+  if (world.fails[cmd]) throw new Error(world.fails[cmd]);
+  // (Answers are copies, as they are from the real backend.)
+  const answer = (): unknown => {
+    switch (cmd) {
+      case 'library_page': return { folders: cards(), tags: [], items: a.filter ? query(a.filter) : null };
+      case 'library_folders': return cards();
+      case 'query_items': return query(a.filter);
+      case 'continue_watching': return world.items.filter((i) => i.resumeMs != null).sort((x, y) => y.views - x.views);
+      case 'get_item': return world.items.find((i) => i.id === a.id);
+      case 'move_items': set(a.ids, { folderId: a.folder }); return a.ids.length;
+      case 'set_favourite': set(a.ids, { favourite: a.favourite ?? a.on }); return null;
+      case 'delete_items': a.ids.forEach((x: number) => world.trash.add(x)); return null;
+      case 'restore_items': a.ids.forEach((x: number) => world.trash.delete(x)); return a.ids.length;
+      case 'move_folders': for (const [id, p] of a.moves) world.folders.find((f) => f.id === id)!.parentId = p; return { done: a.moves.length, error: null };
+      case 'create_folder': {
+        const id = 1 + Math.max(0, ...world.folders.map((f) => f.id));
+        world.folders.push(folder(id, a.name, a.parent));
+        return id;
+      }
+      case 'delete_folder': world.folders = world.folders.filter((f) => f.id !== a.id); return 0;
+      case 'folders_protected': return world.protected;
+      case 'tag_items': return a.tags.map((t: string) => [t, a.ids]);
+      case 'storage_info': return { files: 1, totalBytes: 1, packFiles: 1, reclaimableBytes: 0, looseObjects: 0 };
+      case 'get_state': return app;
+      case 'faces_off_folders': case 'previews_off_folders': case 'faces_of_many': case 'free_copies_of': case 'suggest_folders': return [];
+      default: return null;
+    }
+  };
+  return structuredClone(answer()) as any;
+};
+export const app: any = structuredClone(mock.state);
+app.session = { path: 'D:\\v', name: 'v', items: 10, folders: 3, needsNewPassword: false, hasPassword: true, encrypted: true, converting: null, restoredFromBackup: null };
+app.config.todaysPick = false;
+setPrefsConfig(app.config);
+export { mockEmit };
+
+interface Shown { view: LibView; covered: boolean }
+let current: Shown;
+let change: (s: Partial<Shown>) => void = () => {};
+/** Screens the library asked for (the viewer…). */
+export let went: any[] = [];
+const nav: any = { app, go: (s: any) => went.push(s), refresh: async () => app };
+const history = { back: () => false, forward: () => false, canBack: false, canForward: false };
+
+function Host({ view }: { view: LibView }) {
+  const [s, setS] = React.useState<Shown>({ view, covered: false });
+  current = s;
+  change = (p) => setS((x) => ({ ...x, ...p }));
+  return (
+    <>
+      <Library nav={nav} view={s.view} setView={(v) => change({ view: v })} history={history} reveal={null} frozen={s.covered} covered={s.covered} />
+      <MessageStack />
+    </>
+  );
+}
+
+let root: { unmount: () => void } | null = null;
+/** Open the library at a view (after filling `world`). */
+export async function openLibrary(view: LibView) {
+  const host = page.doc.body.appendChild(page.doc.createElement('div'));
+  const r = createRoot(host);
+  root = r;
+  r.render(<Host view={view} />);
+  await loaded();
+}
+export async function goTo(view: LibView) {
+  const before = calls('library_page').length;
+  change({ view });
+  await loaded(before);
+}
+export const goToSoon = (view: LibView) => change({ view });
+export const cover = async (on: boolean) => {
+  change({ covered: on });
+  await sleep(30);
+};
+export const viewNow = () => current.view;
+const loaded = (before = 0) => until(() => calls('library_page').length > before && !open && !loading(), 'the page loads');
+
+/** Close it and empty the vault. */
+export function closeLibrary() {
+  root?.unmount();
+  root = null;
+  for (const c of [...page.doc.body.childNodes]) c.remove();
+  page.under = page.active = null;
+  went = [];
+  undo.clearUndo();
+  forgetVault();
+  for (let id = 0; id < 500; id++) dismiss(id);
+  Object.assign(world, { folders: [], items: [], log: [], wait: {}, fails: {}, protected: { favourites: 0, copies: 0, originals: 0, total: 0 } });
+  world.trash.clear();
+}
+
+// ---- looking and doing ----------------------------------------------------------------------
+export const $ = (s: string): any => page.doc.querySelector(s);
+export const $$ = (s: string): any[] => page.doc.querySelectorAll(s);
+export const heading = () => $('.lib-head h1')?.textContent;
+/** The problems said at the top right. */
+export const problems = () => $$('.msg-problem .msg-text').map((e) => e.textContent).join(' · ');
+export const loading = () => /loading…/.test($('.lib-head')?.textContent ?? '');
+export const tiles = () => $$('[data-item]').map((e) => Number(e.dataset.item));
+export const selected = () => $$('.tile.sel').map((e) => Number(e.dataset.item));
+export const tile = (id: number) => $(`[data-item="${id}"]`);
+export const key = async (k: string, o: Record<string, unknown> = {}) => {
+  page.doc.activeElement.dispatchEvent(event('keydown', { key: k, ...o }));
+  await settle();
+};
+export const click = async (e: any, o: Record<string, unknown> = {}) => {
+  if (!e) throw new Error('nothing to click');
+  for (const t of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) e.dispatchEvent(event(t, o));
+  await settle();
+};
+/** The button (or menu row) with this text. */
+export const button = (text: string) => $$('button').find((b) => b.textContent.includes(text));
+/** Press on `from`, move the pointer a little or onto `to`, let go. */
+export const drag = async (from: any, to: any = from) => {
+  from.dispatchEvent(event('pointerdown', { button: 0, buttons: 1, clientX: 100, clientY: 100 }));
+  page.under = to;
+  page.win.dispatchEvent(event('pointermove', { buttons: 1, clientX: 109, clientY: 103 }));
+  const lit = $('.drop-over');
+  page.win.dispatchEvent(event('pointerup', { clientX: 109, clientY: 103 }));
+  page.under = null;
+  await sleep(40);
+  return lit;
+};

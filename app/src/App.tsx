@@ -1,6 +1,7 @@
 import { MessageStack } from './components/Messages';
 import { TransferFailures } from './components/TransferFailures';
 import { dropVaultMessages, say } from './messages';
+import { forgetVault } from './vaultclosed';
 import { watchWindowErrors } from './diagwatch';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -143,6 +144,8 @@ export function App() {
   const viewerIds = useRef(new WeakMap<ViewerRoute, number>());
   const nextViewerId = useRef(1);
   // Library tabs, each with its own back / forward through views, like a web browser.
+  /** The library is mounted (maybe asleep under another screen). */
+  const libraryKept = useRef(false);
   const tabs = useLibraryTabs(app?.session && !app.session.needsNewPassword ? app.session.path : null);
   const tabsRef = useRef(tabs);
   tabsRef.current = tabs;
@@ -274,6 +277,9 @@ export function App() {
       clearTasks();
       clearTransfer();
       dropVaultMessages();
+      // Everything else that remembers something about this vault (vaultclosed.ts), and an open "Lock anyway?".
+      forgetVault();
+      setLockAsk(null);
       setToast(reason === 'manual' && !hadPassword.current ? 'Vault closed.' : LOCK_MESSAGES[reason] ?? 'Vault locked.');
       refresh().catch(() => {});
     });
@@ -286,6 +292,10 @@ export function App() {
       unlisten.then((u) => u());
     };
   }, [refresh]);
+
+  // Once the vault's screens are gone too (they may have noted something on their way out).
+  const openVault = app?.session?.path ?? null;
+  useEffect(() => (openVault == null ? undefined : () => forgetVault()), [openVault]);
 
   // Turning encryption off or on: progress anywhere, and a change left unfinished carries on (encryptionjob.ts).
   useEffect(() => listenForEncryption(() => void refresh()), [refresh]);
@@ -347,8 +357,12 @@ export function App() {
     showItem(item);
     setScreen({ name: 'library' });
   });
+  // Once it has shown, the library stays there under Settings, Multi-screen and the viewer: coming back finds it
+  // as you left it (scroll position, selection, cut items, Ctrl+Z), without loading anything first.
+  const underneath = screen.name === 'settings' || screen.name === 'multi' || screen.name === 'player' || screen.name === 'viewer';
   const libraryShown = !!app.session && tabs.ready
-    && (screen.name === 'library' || (screen.name === 'viewer' && !!screen.overLibrary));
+    && (screen.name === 'library' || (screen.name === 'viewer' && !!screen.overLibrary) || (underneath && libraryKept.current));
+  libraryKept.current = libraryShown;
   const nav: Nav = {
     app, go, refresh,
     mini: (r) => {
@@ -393,9 +407,9 @@ export function App() {
       {screen.name === 'newPassword' && <NewPassword nav={nav} />}
       {screen.name === 'words' && <RecoveryWords nav={nav} words={screen.words} context={screen.context} />}
       {libraryShown && (
-        <Library nav={nav} view={tabs.view} setView={goView} frozen={screen.name !== 'library'}
+        <Library nav={nav} view={tabs.view} setView={goView} frozen={screen.name !== 'library'} covered={screen.name !== 'library' && screen.name !== 'viewer'}
           history={{ back: tabs.back, forward: tabs.forward, canBack: tabs.canBack, canForward: tabs.canForward }}
-          reveal={reveal} tabs={{ open: (v) => tabs.open(v), onFolders: tabs.onFolders }} />
+          reveal={reveal} tabs={{ open: (v) => tabs.open(v) }} />
       )}
       {screen.name === 'settings' && <Settings nav={nav} page={screen.page} at={screen.at} />}
       {viewerRoute && (

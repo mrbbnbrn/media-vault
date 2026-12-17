@@ -9,31 +9,34 @@
 import { errText } from '../text';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { api, onLocked, type FaceBox, type FolderCard } from '../api';
+import { api, type FaceBox, type FolderCard } from '../api';
 import { onFacesPutBack, sayAboutFaces, undoable } from '../facesaid';
 import { onFoldersChanged } from '../folderbus';
 import { foldName } from '../peoplelogic';
 import type { Box } from '../flip';
 import { ContextMenu, PromptDialog } from './Dialogs';
 import { faceKind } from '../poorfaces';
+import { knownFolders, onFolderList } from '../folderstore';
+import { onVaultClosed } from '../vaultclosed';
 import './poorfaces.css';
 
 // Person folder names, loaded once and shared by every viewer.
 let people: Promise<FolderCard[]> | null = null;
+const forgetPeople = () => {
+  people = null;
+};
+onVaultClosed(forgetPeople);
+// Someone named, renamed or made a person folder meanwhile: the names are worked out again.
+onFolderList(forgetPeople);
 export function personFolders(fresh = false): Promise<FolderCard[]> {
   if (!people || fresh) {
-    people = api.folders().then((f) => f.filter((x) => x.person).sort((a, b) => a.name.localeCompare(b.name)));
+    people = (fresh ? api.folders() : knownFolders()).then((f) => f.filter((x) => x.person).sort((a, b) => a.name.localeCompare(b.name)));
     people.catch(() => {
       people = null;
     });
   }
   return people;
 }
-// Forgotten when the vault locks, and when folders change (a person renamed, added or deleted).
-const forgetPeople = () => {
-  people = null;
-};
-void onLocked(forgetPeople).catch(() => {});
 onFoldersChanged(forgetPeople);
 
 /** What a face's right-click menu and the picture's menu can do with faces. */

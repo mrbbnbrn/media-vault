@@ -123,10 +123,12 @@ function startMonitor() {
 // ---- one pooled player inside a layer ---------------------------------------------------------------
 
 /** Calls `onReady` once the first picture of `src` has been drawn. */
-function PooledVideo(props: { src: string; role: 'tiny' | 'real' | 'card'; startAt?: () => number; onReady: (v: HTMLVideoElement) => void; fit?: 'cover' | 'contain' }) {
+function PooledVideo(props: { src: string; role: 'tiny' | 'real' | 'card'; startAt?: () => number; onReady: (v: HTMLVideoElement) => void; onFail?: () => void; fit?: 'cover' | 'contain' }) {
   const slot = useRef<HTMLSpanElement>(null);
   const ready = useRef(props.onReady);
   ready.current = props.onReady;
+  const failed = useRef(props.onFail);
+  failed.current = props.onFail;
   useLayoutEffect(() => {
     const el = slot.current;
     if (!el) return;
@@ -157,9 +159,12 @@ function PooledVideo(props: { src: string; role: 'tiny' | 'real' | 'card'; start
     } else {
       v.addEventListener('playing', () => requestAnimationFrame(() => requestAnimationFrame(done)), { once: true });
     }
+    const fail = () => alive && failed.current?.();
+    v.addEventListener('error', fail);
     players.play(v);
     return () => {
       alive = false;
+      v.removeEventListener('error', fail);
       v.removeEventListener('loadedmetadata', seekTo);
       players.release(v);
     };
@@ -295,11 +300,17 @@ export function VideoPreview(props: {
 }
 
 /** A folder card's video cover: the still stays until the video's first picture is drawn. */
-export function CoverVideo(props: { id: number }) {
+export function CoverVideo(props: {
+  id: number;
+  /** The small preview clip, when there is one (several cards playing at once); else the video itself. */
+  light?: boolean;
+}) {
   const [shown, setShown] = useState(false);
+  // (Chosen when it starts: pointing at a card that plays doesn't start it over.)
+  const [light, setLight] = useState(!!props.light);
   return (
     <span className={`vlayer${shown ? ' ready' : ''}`} aria-hidden="true">
-      <PooledVideo src={mediaUrl(props.id)} role="card" onReady={() => setShown(true)} />
+      <PooledVideo src={light ? tinyUrl(props.id) : mediaUrl(props.id)} role="card" onReady={() => setShown(true)} onFail={() => setLight(false)} />
     </span>
   );
 }

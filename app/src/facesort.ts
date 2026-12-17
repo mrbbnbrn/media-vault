@@ -6,6 +6,7 @@ import { useSyncExternalStore } from 'react';
 import { api, onEvent, type ImportReport, type SortOffers } from './api';
 import { kickFaceScanner, onFaceProgress, onFaceScanDone } from './ml/facescan';
 import { calmly } from './calm';
+import { onVaultClosed } from './vaultclosed';
 
 export type Offer = SortOffers['offers'][number];
 
@@ -15,6 +16,13 @@ const MIN_IMPORT = 3;
 let pending: number[] = [];
 let offers: Offer[] = [];
 const subs = new Set<() => void>();
+// Nothing from this vault is offered in the next one.
+onVaultClosed(() => {
+  pending = [];
+  offers = [];
+  openSortAll(false);
+  emit();
+});
 const emit = () => {
   offers = [...offers];
   subs.forEach((s) => s());

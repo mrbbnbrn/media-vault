@@ -37,6 +37,8 @@
 /* ---- the viewer over the library (viewerflip.ts) ---------------------------------------------- */
 /* The library stays mounted under the viewer: its own pop-ups stay under it too. */
 .library.frozen { position: relative; z-index: 0; }
+/* Under Settings or Multi-screen: out of the way and not painted, but the same size, so every scroll position stays. */
+.library.covered { position: fixed; inset: var(--titlebar-h) 0 0; height: auto; visibility: hidden; }
 .vflip-layer { position: fixed; inset: 0; z-index: var(--z-flip); pointer-events: none; }
 .vflip-back { position: absolute; left: 0; right: 0; bottom: 0; top: var(--titlebar-h, 0px); background: #000; }
 .vflip-ghost { position: fixed; display: block; transform-origin: 0 0; pointer-events: none; }
