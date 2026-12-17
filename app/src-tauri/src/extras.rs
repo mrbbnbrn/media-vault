@@ -1,12 +1,12 @@
 //! Smaller library features: statistics, view counts, random picks
 //! (random journey, today's pick), folder card samples and video bookmarks.
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde::Serialize;
 
 use crate::library::{self, Item, R};
 
-use crate::util::sql_err as e;
+use crate::util::{quietly, sql_err as e};
 
 // ---- statistics ------------------------------------------------------------------------
 
@@ -56,28 +56,53 @@ pub struct Stats {
     pub most_viewed: Vec<Item>,
 }
 
+/// Items whose stored file is counted with another item: free copies share one
+/// file, which counts once, for the first item that isn't in the trash. (As a
+/// JSON list, for `NOT_AGAIN`.)
+fn counted_with_another(conn: &Connection) -> R<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut again: Vec<i64> = Vec::new();
+    let mut st = conn
+        .prepare(
+            "SELECT id, object_id FROM media WHERE object_id IN (SELECT object_id FROM media WHERE copy_of IS NOT NULL) \
+             ORDER BY deleted_at IS NOT NULL, id",
+        )
+        .map_err(e)?;
+    for row in st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))).map_err(e)? {
+        let (id, object) = row.map_err(e)?;
+        if !seen.insert(object) {
+            again.push(id);
+        }
+    }
+    Ok(format!("[{}]", crate::util::id_list(&again)))
+}
+
+/// An item's size, or 0 when its file is counted with another item (see `counted_with_another`, the query's ?1).
+const NOT_AGAIN: &str = "CASE WHEN id IN (SELECT value FROM json_each(?1)) THEN 0 ELSE size END";
+
 pub fn stats(conn: &Connection) -> R<Stats> {
     let one = |sql: &str| -> R<i64> { conn.query_row(sql, [], |r| r.get(0)).map_err(e) };
+    let again = counted_with_another(conn)?;
     let (items, bytes): (i64, i64) = conn
         .query_row(
-            "SELECT COUNT(*), IFNULL(SUM(size), 0) FROM media WHERE deleted_at IS NULL",
-            [],
+            &format!("SELECT COUNT(*), IFNULL(SUM({NOT_AGAIN}), 0) FROM media WHERE deleted_at IS NULL"),
+            [&again],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .map_err(e)?;
     let (trash_items, trash_bytes): (i64, i64) = conn
         .query_row(
-            "SELECT COUNT(*), IFNULL(SUM(size), 0) FROM media WHERE deleted_at IS NOT NULL",
-            [],
+            &format!("SELECT COUNT(*), IFNULL(SUM({NOT_AGAIN}), 0) FROM media WHERE deleted_at IS NOT NULL"),
+            [&again],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .map_err(e)?;
     let by_kind = conn
-        .prepare(
-            "SELECT kind, COUNT(*), IFNULL(SUM(size), 0) FROM media WHERE deleted_at IS NULL GROUP BY kind ORDER BY 3 DESC",
-        )
+        .prepare(&format!(
+            "SELECT kind, COUNT(*), IFNULL(SUM({NOT_AGAIN}), 0) FROM media WHERE deleted_at IS NULL GROUP BY kind ORDER BY 3 DESC"
+        ))
         .map_err(e)?
-        .query_map([], |r| {
+        .query_map([&again], |r| {
             Ok(KindStat {
                 kind: r.get(0)?,
                 items: r.get(1)?,
@@ -93,10 +118,10 @@ pub fn stats(conn: &Connection) -> R<Stats> {
     let mut own: std::collections::HashMap<Option<i64>, (i64, i64)> = Default::default();
     {
         let mut st = conn
-            .prepare("SELECT folder_id, COUNT(*), IFNULL(SUM(size), 0) FROM media WHERE deleted_at IS NULL GROUP BY folder_id")
+            .prepare(&format!("SELECT folder_id, COUNT(*), IFNULL(SUM({NOT_AGAIN}), 0) FROM media WHERE deleted_at IS NULL GROUP BY folder_id"))
             .map_err(e)?;
         for row in st
-            .query_map([], |r| {
+            .query_map([&again], |r| {
                 Ok((
                     r.get::<_, Option<i64>>(0)?,
                     r.get::<_, i64>(1)?,
@@ -142,12 +167,12 @@ pub fn stats(conn: &Connection) -> R<Stats> {
     by_folder.sort_by_key(|f| std::cmp::Reverse(f.bytes));
 
     let by_month = conn
-        .prepare(
-            "SELECT strftime('%Y-%m', imported_at, 'unixepoch'), COUNT(*), IFNULL(SUM(size), 0) FROM media \
-             WHERE deleted_at IS NULL GROUP BY 1 ORDER BY 1",
-        )
+        .prepare(&format!(
+            "SELECT strftime('%Y-%m', imported_at, 'unixepoch'), COUNT(*), IFNULL(SUM({NOT_AGAIN}), 0) FROM media \
+             WHERE deleted_at IS NULL GROUP BY 1 ORDER BY 1"
+        ))
         .map_err(e)?
-        .query_map([], |r| {
+        .query_map([&again], |r| {
             Ok(MonthStat {
                 month: r.get(0)?,
                 items: r.get(1)?,
@@ -158,10 +183,16 @@ pub fn stats(conn: &Connection) -> R<Stats> {
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(e)?;
 
-    let mut most_viewed = library::query_items(conn, &Default::default())?;
-    most_viewed.retain(|i| i.views > 0);
+    // (Not the whole library as items just to keep twelve of them.)
+    let top: Vec<i64> = conn
+        .prepare("SELECT id FROM media WHERE deleted_at IS NULL AND views > 0 ORDER BY views DESC, id DESC LIMIT 12")
+        .map_err(e)?
+        .query_map([], |r| r.get(0))
+        .map_err(e)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(e)?;
+    let mut most_viewed = library::items_by_ids(conn, &top)?;
     most_viewed.sort_by(|a, b| b.views.cmp(&a.views).then(b.id.cmp(&a.id)));
-    most_viewed.truncate(12);
 
     Ok(Stats {
         items,
@@ -181,10 +212,19 @@ pub fn stats(conn: &Connection) -> R<Stats> {
 }
 
 pub fn mark_viewed(conn: &Connection, id: i64) -> R<()> {
-    conn.execute(
-        "UPDATE media SET views = views + 1, last_viewed_at = ? WHERE id = ?",
-        params![library::now_secs(), id],
-    )
+    quietly(conn, |c| c.execute("UPDATE media SET views = views + 1, last_viewed_at = ? WHERE id = ?", params![library::now_secs(), id]))
+        .map_err(e)?;
+    Ok(())
+}
+
+/// Remember something about the window in this vault (cmd_misc.rs `ui_set`).
+pub fn ui_set(conn: &Connection, key: &str, value: &str) -> R<()> {
+    quietly(conn, |c| {
+        c.execute(
+            "INSERT INTO settings(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![format!("ui:{key}"), value],
+        )
+    })
     .map_err(e)?;
     Ok(())
 }
@@ -297,26 +337,17 @@ pub fn todays_pick(conn: &Connection, day: i64) -> R<Option<Item>> {
 /// A few items from inside a folder (and its subfolders) for the living
 /// folder card, in random order.
 pub fn folder_samples(conn: &Connection, folder: i64, n: i64) -> R<Vec<i64>> {
-    let items = library::query_items(
-        conn,
-        &library::ItemFilter {
-            folder: Some(Some(folder)),
-            recursive: true,
-            ..Default::default()
-        },
-    )?;
-    let mut ids: Vec<i64> = items
-        .into_iter()
-        .filter(|i| i.thumb == "ok")
-        .map(|i| i.id)
-        .collect();
-    let mut rng = Rng::seeded_now();
-    for i in (1..ids.len()).rev() {
-        let j = (rng.next() % (i as u64 + 1)) as usize;
-        ids.swap(i, j);
-    }
-    ids.truncate(n.max(0) as usize);
-    Ok(ids)
+    let (list, mut args) = library::id_list(&library::descendants(conn, &[folder])?);
+    args.push(n.max(0).into());
+    conn.prepare(&format!(
+        "SELECT id FROM media WHERE deleted_at IS NULL AND thumb_object_id IS NOT NULL AND thumb_object_id <> '' \
+         AND folder_id IN ({list}) ORDER BY random() LIMIT ?"
+    ))
+    .map_err(e)?
+    .query_map(params_from_iter(args), |r| r.get(0))
+    .map_err(e)?
+    .collect::<rusqlite::Result<_>>()
+    .map_err(e)
 }
 
 // ---- bookmarks -------------------------------------------------------------------------
@@ -469,5 +500,55 @@ mod tests {
             assert!(p.item == a && p.folder == Some(sub) || p.item == b && p.folder.is_none());
         }
         assert_eq!(folder_samples(&c, f, 5).unwrap(), vec![a]);
+    }
+
+    #[test]
+    fn folder_samples_are_different_pictures_that_can_be_shown() {
+        let c = db::create_empty().unwrap();
+        let f = library::create_folder(&c, None, "A").unwrap();
+        let sub = library::create_folder(&c, Some(f), "B").unwrap();
+        let mut can: std::collections::HashSet<i64> = (0..30).map(|i| add(&c, Some(if i % 2 == 0 { f } else { sub }), 1.0)).collect();
+        for (i, gone) in can.clone().into_iter().take(9).enumerate() {
+            let set = ["thumb_object_id = NULL", "thumb_object_id = ''", "deleted_at = 5"][i % 3];
+            c.execute(&format!("UPDATE media SET {set} WHERE id = ?"), [gone]).unwrap();
+            can.remove(&gone);
+        }
+        add(&c, None, 1.0);
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..40 {
+            let s = folder_samples(&c, f, 8).unwrap();
+            let s: std::collections::HashSet<i64> = s.into_iter().collect();
+            assert!(s.len() == 8 && s.is_subset(&can));
+            seen.extend(s);
+        }
+        assert!(seen.len() > 15, "not the same ones each time");
+        assert_eq!(folder_samples(&c, f, 100).unwrap().len(), 21);
+        assert!(folder_samples(&c, f, 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_file_shared_by_free_copies_is_counted_once() {
+        let c = db::create_empty().unwrap();
+        let a = library::create_folder(&c, None, "A").unwrap();
+        let b = library::create_folder(&c, None, "B").unwrap();
+        let one = add(&c, Some(a), 1.0);
+        add(&c, Some(b), 1.0);
+        let copies = crate::organize::free_copy(&c, &[one, one], Some(b)).unwrap();
+        let sizes = || {
+            let s = stats(&c).unwrap();
+            let folder = |id: i64| s.by_folder.iter().find(|f| f.id == Some(id)).map(|f| (f.items, f.bytes)).unwrap();
+            let sum = |v: Vec<i64>| v.into_iter().sum::<i64>();
+            assert_eq!(sum(s.by_kind.iter().map(|k| k.bytes).collect()), s.bytes);
+            assert_eq!(sum(s.by_month.iter().map(|m| m.bytes).collect()), s.bytes);
+            assert_eq!(sum(s.by_folder.iter().map(|m| m.bytes).collect()), s.bytes);
+            ((s.items, s.bytes), folder(a), folder(b), (s.trash_items, s.trash_bytes))
+        };
+        assert_eq!(sizes(), ((4, 200), (1, 100), (3, 100), (0, 0)));
+        // The original in the trash: its file is still in use by the copies.
+        library::trash_items(&c, &[one]).unwrap();
+        assert_eq!(sizes(), ((3, 200), (0, 0), (3, 200), (1, 0)));
+        // All of them there: deleting them for good frees it once.
+        library::trash_items(&c, &copies).unwrap();
+        assert_eq!(sizes(), ((1, 100), (0, 0), (1, 100), (3, 100)));
     }
 }

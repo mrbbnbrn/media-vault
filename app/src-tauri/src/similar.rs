@@ -8,12 +8,12 @@
 
 use std::collections::HashMap;
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, params, params_from_iter};
 use serde::Serialize;
 
 use crate::library::{self, Item, R};
 
-use crate::util::sql_err as e;
+use crate::util::{quietly, sql_err as e};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -52,16 +52,13 @@ pub fn save(conn: &Connection, id: i64, hash: &str, sharpness: f64) -> R<()> {
         return failed(conn, id);
     };
     let sharp = if sharpness.is_finite() { sharpness.max(0.0) } else { 0.0 };
-    conn.execute(
-        "UPDATE media SET phash = ?1, sharpness = ?2, phash_state = 1 WHERE id = ?3",
-        params![h as i64, sharp, id],
-    )
-    .map_err(e)?;
+    quietly(conn, |c| c.execute("UPDATE media SET phash = ?1, sharpness = ?2, phash_state = 1 WHERE id = ?3", params![h as i64, sharp, id]))
+        .map_err(e)?;
     Ok(())
 }
 
 pub fn failed(conn: &Connection, id: i64) -> R<()> {
-    conn.execute("UPDATE media SET phash_state = -1 WHERE id = ?", [id]).map_err(e)?;
+    quietly(conn, |c| c.execute("UPDATE media SET phash_state = -1 WHERE id = ?", [id])).map_err(e)?;
     Ok(())
 }
 
@@ -159,9 +156,19 @@ fn best_first(items: &mut [Item], sharp: &HashMap<i64, f64>) {
     });
 }
 
-/// Put the best of these first (same rule as look-alike groups).
+/// Put the best of these first (same rule as look-alike groups). Only reads
+/// these items' sharpness, not the whole library's.
 pub fn rank_best(conn: &Connection, items: &mut [Item]) -> R<()> {
-    let sharp: HashMap<i64, f64> = fingerprints(conn)?.into_iter().map(|(id, f)| (id, f.sharp)).collect();
+    let (list, args) = library::id_list(&items.iter().map(|i| i.id).collect::<Vec<_>>());
+    let sharp: HashMap<i64, f64> = conn
+        .prepare(&format!(
+            "SELECT id, IFNULL(sharpness, 0) FROM media WHERE phash_state = 1 AND phash IS NOT NULL AND deleted_at IS NULL AND id IN ({list})"
+        ))
+        .map_err(e)?
+        .query_map(params_from_iter(args), |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(e)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(e)?;
     best_first(items, &sharp);
     Ok(())
 }
@@ -276,9 +283,7 @@ fn groups(conn: &Connection, level: Level, folder: Option<i64>, videos: bool) ->
 
 /// Items that look like this one, most alike first (not including itself).
 pub fn similar_to(conn: &Connection, id: i64, limit: usize) -> R<Vec<Hit>> {
-    let items = library::query_items(conn, &library::ItemFilter::default())?;
-    let by_id: HashMap<i64, &Item> = items.iter().map(|i| (i.id, i)).collect();
-    let visual = |i: &&&Item| i.kind == "image" || i.kind == "gif" || i.kind == "video";
+    // (Only pictures, GIFs and videos get a fingerprint.)
     let fps = fingerprints(conn)?;
     let Some(me) = fps.get(&id) else {
         return Err("This item doesn't have a fingerprint yet. It is made in the background; try again in a moment.".into());
@@ -290,11 +295,11 @@ pub fn similar_to(conn: &Connection, id: i64, limit: usize) -> R<Vec<Hit>> {
         .filter(|(_, d)| *d <= 18)
         .collect();
     scored.sort_by_key(|&(k, d)| (d, k));
-    Ok(scored
-        .into_iter()
-        .filter_map(|(k, d)| by_id.get(&k).filter(visual).map(|it| Hit { item: (*it).clone(), score: 1.0 - d as f32 / 64.0 }))
-        .take(limit)
-        .collect())
+    scored.truncate(limit);
+    // The items themselves only for what is shown, not for the whole library.
+    let mut items: HashMap<i64, Item> =
+        library::items_by_ids(conn, &scored.iter().map(|(k, _)| *k).collect::<Vec<_>>())?.into_iter().map(|i| (i.id, i)).collect();
+    Ok(scored.into_iter().filter_map(|(k, d)| items.remove(&k).map(|item| Hit { item, score: 1.0 - d as f32 / 64.0 })).collect())
 }
 
 #[cfg(test)]

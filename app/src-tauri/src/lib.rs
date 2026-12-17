@@ -243,15 +243,10 @@ fn install_session(inner: &Shared, s: Session) -> SessionInfo {
 fn start_background(inner: Shared, s: Arc<Session>) {
     let s2 = s.clone();
     std::thread::spawn(move || {
-        let orphans = library::purge_trash(&s2.db(), library::TRASH_DAYS);
-        if let Ok(o) = orphans
-            && !o.media.is_empty()
-        {
-            s2.mark_dirty();
-            if s2.save().is_ok() {
-                import::remove_objects(&s2, &o);
-                cmd_library::reclaim_soon(inner.clone(), s2.clone());
-            }
+        match cmd_library::purge_old_trash(&s2) {
+            Ok(true) => cmd_library::reclaim_soon(inner.clone(), s2.clone()),
+            Ok(false) => {}
+            Err(x) => diaglog::note(&format!("the 30-day trash clean-up stopped: {x}")),
         }
         // Files kept for undoing rotations last time (the undo list is new now).
         let _ = rotate::clean_retired(&s2);
