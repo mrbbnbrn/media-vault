@@ -33,7 +33,7 @@ describe('what left the page', () => {
   /** Delete, pressed when nothing should be selected. */
   const deleteTakesNothing = async () => {
     await sleep(50);
-    expect([selected(), button('Move to')]).toEqual([[], undefined]);
+    expect([selected(), !!button('Move to')]).toEqual([[], false]);
     await key('Delete');
     await sleep(60);
     expect([...world.trash]).toEqual([]);
