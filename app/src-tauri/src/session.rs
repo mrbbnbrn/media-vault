@@ -277,21 +277,16 @@ fn backups_to_keep(free: Option<u64>) -> BackupKeep {
     }
 }
 
-fn library_size(db: &rusqlite::Connection) -> u64 {
-    let n = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0).max(0) as u64;
-    n("PRAGMA page_count") * n("PRAGMA page_size")
-}
-
 /// When more than a quarter of the library is empty pages (a lot was
 /// deleted), it is made smaller: every save writes all of it. (Its size before and now.)
 fn shrink(db: rusqlite::Connection) -> vault_core::Result<(rusqlite::Connection, Option<(u64, u64)>)> {
     let n = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0).max(0) as u64;
-    let (free, before) = (n("PRAGMA freelist_count") * n("PRAGMA page_size"), library_size(&db));
+    let (free, before) = (n("PRAGMA freelist_count") * n("PRAGMA page_size"), db::size(&db));
     if free * 4 <= before || free < 8 << 20 {
         return Ok((db, None));
     }
-    let db = db::compacted(db)?;
-    let now = library_size(&db);
+    let db = db::compacted(db);
+    let now = db::size(&db);
     Ok((db, Some((before, now))))
 }
 
@@ -311,7 +306,7 @@ fn open_session(vault: Vault, needs_new_password: bool) -> Result<Session, Strin
     let lib = open_library_with(&vault, &say_upgrading).map_err(failed)?;
     let mut line = format!("unlock: library {} read and checked in {} ms, {} files in the index", mb(lib.bytes as u64), t0.elapsed().as_millis(), vault.packs().index_len());
     if let Some(v) = lib.upgraded_from {
-        line.push_str(&format!("; upgraded from schema {v}, now {}", mb(library_size(&lib.conn))));
+        line.push_str(&format!("; upgraded from schema {v}, now {}", mb(db::size(&lib.conn))));
     }
     if let (Some(_), Some(why)) = (&lib.backup, &lib.why) {
         line.push_str(&format!("; the library file is damaged ({why}), a backup was used"));

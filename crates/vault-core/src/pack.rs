@@ -42,6 +42,16 @@ const COPY_BYTES: u64 = 2 << 20;
 /// isn't a crash any more: the library is an older one.
 const CRASH_THUMBS: u64 = 256 << 20;
 
+/// What is being written to a pack.
+#[derive(Debug, Clone, Copy)]
+enum Entry {
+    New,
+    /// Other bytes for an object the index has.
+    Again,
+    /// An object the index has, copied as it is from there.
+    CopyOf(Location),
+}
+
 /// Where an object lives inside the packs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Location {
@@ -516,11 +526,14 @@ impl PackStore {
         locked(&self.changes).push(c);
     }
 
-    /// An object was copied to a new place. One deleted while it was being
-    /// copied stays deleted.
-    fn record_moved(&self, id: ObjectId, loc: Location) {
+    /// An object the index has was written to a new place. One deleted
+    /// meanwhile stays deleted. `from`: it is a copy of what was there; when
+    /// the object was stored again meanwhile, those newer bytes stay.
+    fn record_again(&self, id: ObjectId, loc: Location, from: Option<Location>) {
         let mut idx = locked(&self.index);
-        if let Some(l) = idx.get_mut(&id) {
+        if let Some(l) = idx.get_mut(&id)
+            && from.is_none_or(|f| f == *l)
+        {
             *l = loc;
             locked(&self.changes).push(IndexChange::Put(id, loc));
         }
@@ -885,7 +898,7 @@ impl PackStore {
         id: ObjectId,
         write: impl FnOnce(&mut EntryWriter) -> Result<T>,
     ) -> Result<(T, Location)> {
-        self.append_as(kind, id, false, write)
+        self.append_as(kind, id, Entry::New, write)
     }
 
     /// Like [`PackStore::append`], for new bytes of an object the index
@@ -896,15 +909,14 @@ impl PackStore {
         id: ObjectId,
         write: impl FnOnce(&mut EntryWriter) -> Result<T>,
     ) -> Result<(T, Location)> {
-        self.append_as(kind, id, true, write)
+        self.append_as(kind, id, Entry::Again, write)
     }
 
-    /// `moving`: a copy of an object the index already has.
     fn append_as<T>(
         &self,
         kind: ObjectKind,
         id: ObjectId,
-        moving: bool,
+        entry: Entry,
         write: impl FnOnce(&mut EntryWriter) -> Result<T>,
     ) -> Result<(T, Location)> {
         let read_only = || Error::Invalid("vault was opened read-only".into());
@@ -968,10 +980,10 @@ impl PackStore {
                 locked(&self.unsynced).insert(self.path(kind, loc.pack));
                 // Listed before the place counts as known (see `known_packs`),
                 // and before anyone else can write.
-                if moving {
-                    self.record_moved(id, loc);
-                } else {
-                    self.record(IndexChange::Put(id, loc));
+                match entry {
+                    Entry::New => self.record(IndexChange::Put(id, loc)),
+                    Entry::Again => self.record_again(id, loc, None),
+                    Entry::CopyOf(from) => self.record_again(id, loc, Some(from)),
                 }
                 self.note_end(kind, loc.pack, loc.offset + len);
                 drop(guard);
@@ -995,7 +1007,7 @@ impl PackStore {
         id: ObjectId,
         src: impl Read,
     ) -> Result<Location> {
-        match self.copy_in(kind, id, false, COPY_BYTES, src, &|| false)? {
+        match self.copy_in(kind, id, Entry::New, COPY_BYTES, src, &|| false)? {
             Ok(loc) => Ok(loc),
             Err(NotCopied::Unreadable(e)) => Err(e.into()),
             Err(NotCopied::Stopped) => Err(Error::Invalid("stopped".into())),
@@ -1027,13 +1039,13 @@ impl PackStore {
         &self,
         kind: ObjectKind,
         id: ObjectId,
-        moving: bool,
+        entry: Entry,
         len: u64,
         mut src: impl Read,
         stop: &dyn Fn() -> bool,
     ) -> Result<std::result::Result<Location, NotCopied>> {
         let mut why: Option<NotCopied> = None;
-        let r = self.append_as(kind, id, moving, |w| {
+        let r = self.append_as(kind, id, entry, |w| {
             let mut buf = vec![0u8; len.clamp(4096, COPY_BYTES) as usize];
             loop {
                 if stop() {
@@ -1341,7 +1353,7 @@ impl PackStore {
                         None => self.open_past_header(&loc)?,
                     };
                     let copied = match src {
-                        Some(src) => self.copy_in(kind, id, true, loc.len, src, stop)?,
+                        Some(src) => self.copy_in(kind, id, Entry::CopyOf(loc), loc.len, src, stop)?,
                         None => Err(NotCopied::Unreadable(io::Error::other("it isn't where it should be"))),
                     };
                     match copied {
@@ -1472,5 +1484,22 @@ mod tests {
         std::fs::remove_dir(&bad).unwrap();
         assert!(set.sync().is_ok());
         assert!(set.unsynced.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_copy_of_the_old_bytes_never_takes_the_place_of_newer_ones() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(t.path().join(PACK_DIR)).unwrap();
+        let set = PackStore::new(t.path(), true);
+        let (kind, id) = (ObjectKind::Thumbnail, ObjectId([7; 16]));
+        let put = |w: &mut EntryWriter, b: &[u8]| w.write_all(b).map_err(Error::from);
+        let (_, old) = set.append(kind, id, |w| put(w, b"the old bytes")).unwrap();
+        // Reclaiming space has begun to copy it, and it is stored again before the copy is done.
+        let (_, newer) = set.append_again(kind, id, |w| put(w, b"new")).unwrap();
+        assert!(set.copy_in(kind, id, Entry::CopyOf(old), 13, &b"the old bytes"[..], &|| false).unwrap().is_ok());
+        assert_eq!(set.location(&id), Some(newer));
+        // A copy of what is there now counts.
+        let copy = set.copy_in(kind, id, Entry::CopyOf(newer), 3, &b"new"[..], &|| false).unwrap().ok().unwrap();
+        assert_eq!(set.location(&id), Some(copy));
     }
 }

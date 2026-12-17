@@ -339,6 +339,13 @@ pub struct Vault {
     db_damaged: AtomicBool,
     /// Which backups stay when a new one is made.
     keep: Mutex<BackupKeep>,
+    /// The library was upgraded, and the one it was made from (this file)
+    /// isn't kept yet: nothing is saved (see [`Vault::keep_before_upgrade`]).
+    unkept: Mutex<Option<PathBuf>>,
+    /// Tells how much room a drive has (None: nobody can say).
+    free: fn(&Path) -> Option<u64>,
+    /// Tests: as on a drive that can't give a file two names.
+    no_links: bool,
     /// Objects stored since the vault was opened (a row for them may still be on its way).
     stored_now: Mutex<HashSet<ObjectId>>,
     /// New objects are written without encryption (media as ordinary files).
@@ -553,6 +560,8 @@ fn written_ms(path: &Path) -> Option<u64> {
 
 /// In the name of the copy made right before an older library was upgraded.
 const BEFORE_UPGRADE: &str = "-before-upgrade";
+/// Besides the library itself, this much stays free when that copy is made.
+const ROOM_TO_SAVE: u64 = 64 << 20;
 
 /// When a backup was made, from its name (`meta-<ms>.db.enc` or `meta-<ms>-before-upgrade.db.enc`).
 pub fn backup_ms(path: &Path) -> Option<u64> {
@@ -560,7 +569,8 @@ pub fn backup_ms(path: &Path) -> Option<u64> {
     name.strip_suffix(BEFORE_UPGRADE).unwrap_or(name).parse().ok()
 }
 
-fn is_before_upgrade(path: &Path) -> bool {
+/// A backup is the copy made right before an upgrade.
+pub fn is_before_upgrade(path: &Path) -> bool {
     path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".db.enc") && n.contains(BEFORE_UPGRADE))
 }
 
@@ -672,6 +682,9 @@ impl Vault {
             _lock: None,
             db_damaged: AtomicBool::new(false),
             keep: Mutex::new(BackupKeep::USUAL),
+            unkept: Mutex::new(None),
+            free: |_| None,
+            no_links: false,
             stored_now: Default::default(),
             write_plain: AtomicBool::new(plain),
             files: Default::default(),
@@ -747,6 +760,9 @@ impl Vault {
             _lock: None,
             db_damaged: AtomicBool::new(false),
             keep: Mutex::new(BackupKeep::USUAL),
+            unkept: Mutex::new(None),
+            free: |_| None,
+            no_links: false,
             stored_now: Default::default(),
             write_plain: AtomicBool::new(plain),
             files: Default::default(),
@@ -1829,6 +1845,10 @@ impl Vault {
             check_old_lock(&self.root)?;
         }
         self.check_home()?;
+        // Nothing takes the place of a library from before an upgrade until a copy of it is there.
+        if let BackupMade::Failed(why) = self.try_way_back(sqlite_bytes.len() as u64) {
+            return Err(Error::NoWayBack(why));
+        }
         // The database points into the packs, so they must be on disk first.
         self.packs.sync()?;
         let current = self.root.join(DB_FILE);
@@ -1838,7 +1858,7 @@ impl Vault {
         }
         self.db_damaged.store(false, Ordering::SeqCst);
         let backup = match min_gap {
-            Some(gap) => self.back_up_db(gap, ""),
+            Some(gap) => self.back_up_db(gap),
             None => BackupMade::NotDue,
         };
         self.write_db_file(sqlite_bytes)?;
@@ -1846,13 +1866,26 @@ impl Vault {
     }
 
     /// Copy the library file as it is on disk to meta-backups/, when the
-    /// newest copy is older than `min_gap`. `what` goes into its name.
-    fn back_up_db(&self, min_gap: Duration, what: &str) -> BackupMade {
-        let current = self.root.join(DB_FILE);
+    /// newest copy is older than `min_gap`.
+    fn back_up_db(&self, min_gap: Duration) -> BackupMade {
+        self.back_up(&self.root.join(DB_FILE), min_gap, "", None)
+    }
+
+    /// Copy a library file to meta-backups/. `what` goes into the copy's name;
+    /// `leave`: not when less room than this would be left on the drive.
+    fn back_up(&self, current: &Path, min_gap: Duration, what: &str, leave: Option<u64>) -> BackupMade {
+        let room = |more: u64| match leave.map(|l| l + more).zip((self.free)(&self.root)) {
+            Some((need, free)) if free < need => Err(Error::NoSpace { need, free }),
+            _ => Ok(()),
+        };
         let made = (|| -> Result<bool> {
-            if !current.is_file() {
-                return Ok(false);
-            }
+            let size = match fs::metadata(current) {
+                Ok(m) if m.is_file() => m.len(),
+                Ok(_) => return Ok(false),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(e) => return Err(e.into()),
+            };
+            room(0)?;
             let backups = self.root.join(BACKUP_DIR);
             if let Err(e) = fs::create_dir(&backups)
                 && e.kind() != std::io::ErrorKind::AlreadyExists
@@ -1870,11 +1903,12 @@ impl Vault {
             // one and renames it), so a second name for it is a copy that takes
             // no time. Where the drive can't do that (exFAT), it is copied,
             // under another name first, so a failed copy never looks like a backup.
-            if fs::hard_link(&current, &name).is_err() {
+            if self.no_links || fs::hard_link(current, &name).is_err() {
+                room(size)?;
                 let tmp = tmp_part(&name);
-                let copied = fs::copy(&current, &tmp).and_then(|_| {
+                let copied = fs::copy(current, &tmp).and_then(|_| {
                     // Keeps when its content was saved (see `behind_backups`).
-                    if let Ok(t) = fs::metadata(&current).and_then(|m| m.modified())
+                    if let Ok(t) = fs::metadata(current).and_then(|m| m.modified())
                         && let Ok(f) = OpenOptions::new().write(true).open(&tmp)
                     {
                         let _ = f.set_modified(t);
@@ -1894,20 +1928,75 @@ impl Vault {
                 BackupMade::Made
             }
             Ok(false) => BackupMade::NotDue,
+            Err(Error::NoSpace { need, free }) => {
+                let mb = |n: u64| n.div_ceil(1_000_000);
+                BackupMade::Failed(format!("The drive is nearly full: about {} MB more have to be free.", mb(need.saturating_sub(free))))
+            }
             Err(e) => BackupMade::Failed(e.to_string()),
         }
     }
 
-    /// Right after the library passed its check, before anything is saved
-    /// (and so before an upgrade of an older library reaches the disk): keep
-    /// the file as it is as a backup, known to be good. Not again within ten
-    /// minutes, unless it is about to be upgraded: that copy is always made,
-    /// and stays for some weeks whatever comes after it.
-    pub fn back_up_checked(&self, upgrading: bool) -> BackupMade {
+    /// Right after the library passed its check, before anything is saved:
+    /// keep the file as it is as a backup, known to be good. Not again within
+    /// ten minutes.
+    pub fn back_up_checked(&self) -> BackupMade {
         if self.require_write().is_err() || self.fell_back() {
             return BackupMade::NotDue;
         }
-        if upgrading { self.back_up_db(Duration::ZERO, BEFORE_UPGRADE) } else { self.back_up_db(Duration::from_secs(600), "") }
+        self.back_up_db(Duration::from_secs(600))
+    }
+
+    /// An older library was upgraded (in memory; it takes `next` bytes now):
+    /// keep the one it was made from, the only one builds from before can
+    /// open. `from`: the backup that was used because the library file is
+    /// damaged. That copy stays for some weeks whatever comes after it. Until
+    /// it is there nothing is saved: each save tries again, and fails with
+    /// [`Error::NoWayBack`], unless [`Vault::go_on_without_way_back`] was called.
+    pub fn keep_before_upgrade(&self, from: Option<&Path>, next: u64) -> BackupMade {
+        if self.require_write().is_err() {
+            return BackupMade::NotDue;
+        }
+        let from = from.map_or_else(|| self.root.join(DB_FILE), Path::to_path_buf);
+        *self.unkept.lock().unwrap_or_else(|e| e.into_inner()) = Some(from);
+        self.try_way_back(next)
+    }
+
+    /// Make the copy from before the upgrade if it is still missing (NotDue:
+    /// it isn't). Only with room for saving the library (`next` bytes)
+    /// afterwards: a save writes the new one next to the old one.
+    pub fn try_way_back(&self, next: u64) -> BackupMade {
+        let mut unkept = self.unkept.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(from) = unkept.as_ref() else { return BackupMade::NotDue };
+        if !self.root.is_dir() {
+            return BackupMade::Failed("the vault's folder can't be reached".into());
+        }
+        let made = self.back_up(from, Duration::ZERO, BEFORE_UPGRADE, Some(next * 2 + ROOM_TO_SAVE));
+        if !matches!(made, BackupMade::Failed(_)) {
+            *unkept = None; // (NotDue: there is no file any more that could be kept)
+        }
+        made
+    }
+
+    /// The copy from before the upgrade is still missing, so nothing is saved.
+    pub fn misses_way_back(&self) -> bool {
+        self.unkept.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+
+    /// Save from now on although there is no copy from before the upgrade
+    /// (the person was asked: older builds can't open the vault after that).
+    pub fn go_on_without_way_back(&self) {
+        *self.unkept.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Who to ask how much room a drive has.
+    pub fn set_free_space(&mut self, ask: fn(&Path) -> Option<u64>) {
+        self.free = ask;
+    }
+
+    /// As on a drive that can't give a file two names (exFAT), for tests.
+    #[doc(hidden)]
+    pub fn set_no_links(&mut self) {
+        self.no_links = true;
     }
 
     /// How many backups stay from now on (fewer when the drive is short of space).

@@ -436,7 +436,7 @@ fn the_library_is_kept_as_it_was_before_an_upgrade_reaches_the_disk() {
     assert_eq!(lib.upgraded_from, None);
     assert_eq!(lib.kept, BackupMade::NotDue, "the newest backup is from a moment ago");
     // As for an upgrade: made whatever the age of the newest one.
-    assert_eq!(v.back_up_checked(true), BackupMade::Made);
+    assert_eq!(v.keep_before_upgrade(None, 0), BackupMade::Made);
     let newest = v.db_backups().unwrap().pop().unwrap();
     assert_eq!(fs::read(&newest).unwrap(), on_disk);
     tag(&lib.conn, "y");

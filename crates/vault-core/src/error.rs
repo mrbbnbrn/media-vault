@@ -35,6 +35,11 @@ pub enum Error {
     #[error("a file of {0} bytes is too big for this drive")]
     FileTooBig(u64),
 
+    /// An older library was upgraded (in memory), and nothing is saved over
+    /// it before a copy of it is there (see `Vault::keep_before_upgrade`).
+    #[error("the library as it was before the upgrade couldn't be kept: {0}")]
+    NoWayBack(String),
+
     #[error("object not found: {0}")]
     NotFound(String),
 
@@ -49,6 +54,17 @@ pub enum Error {
 
     #[error("vault header is unreadable: {0}")]
     Json(#[from] serde_json::Error),
+}
+
+impl Error {
+    /// There was too little memory: says nothing about the data.
+    pub fn is_out_of_memory(&self) -> bool {
+        match self {
+            Error::Db(rusqlite::Error::SqliteFailure(e, _)) => e.code == rusqlite::ErrorCode::OutOfMemory,
+            Error::Io(e) => e.kind() == std::io::ErrorKind::OutOfMemory,
+            _ => false,
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
