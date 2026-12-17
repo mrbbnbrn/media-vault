@@ -53,11 +53,14 @@ export function act(m: Message, a: MessageAction | undefined = m.actions?.[0]) {
   a?.run();
 }
 
-/** The vault was locked: messages that lead into it (their button, the names in them) go with it. Plain problems stay. */
+/**
+ * The vault was locked: every message goes, problems too (they can name files and folders, and their buttons
+ * lead into the vault). What couldn't be saved is told on its own (locking.ts, the start screen).
+ */
 export function dropVaultMessages() {
-  const before = list.length;
-  list = list.filter((m) => m.kind === 'problem' && !m.actions);
-  if (list.length !== before) changed();
+  if (!list.length) return;
+  list = [];
+  changed();
 }
 
 /** For code outside React (and the tests): what is shown now. */

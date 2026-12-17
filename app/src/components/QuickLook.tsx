@@ -55,7 +55,11 @@ export function QuickLook(props: {
       const k = e.key;
       const cur = p.items[at];
       const plain = !e.ctrlKey && !e.altKey && !e.metaKey;
-      if (k === ' ' || k === 'Escape' || k === 'Backspace') p.onClose();
+      // Held down: one picture only, not one after the other.
+      const once = e.repeat && (k === 'Delete' || k === 'f' || k === 'F');
+      if (once) {
+        // (nothing)
+      } else if (k === ' ' || k === 'Escape' || k === 'Backspace') p.onClose();
       else if (k === 'ArrowRight' && at < p.items.length - 1) p.onMove(p.items[at + 1].id);
       else if (k === 'ArrowLeft' && at > 0) p.onMove(p.items[at - 1].id);
       else if (k === 'Enter') p.onOpen(cur);

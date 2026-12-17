@@ -163,7 +163,8 @@ export function RiverHost({ nav, onShowFolder, onShowPerson, onOpenPerson }: {
   const s = now.session;
   const items = s?.viewList ?? s?.items;
   const changes = s?.changes;
-  const play = useMemo(() => (items ? items.filter((i) => !changes?.gone.has(i.id)).map(fromItem) : []), [items, changes]);
+  // (Made again when the viewer opens: hearts may have changed since.)
+  const play = useMemo(() => (items ? items.filter((i) => !changes?.gone.has(i.id)).map(fromItem) : []), [items, changes, s?.viewing != null]); // eslint-disable-line react-hooks/exhaustive-deps
   // The library's grid previews rest while the river covers them (the river plays its own).
   const open = !!s;
   useEffect(() => {

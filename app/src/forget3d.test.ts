@@ -45,15 +45,12 @@ describe('3D data after a saved rotation', () => {
     // The turned copy takes the file's place while the model is still on the old one.
     noteItemsChanged(true);
     finish(map(1));
-    expect(await p).toBeNull();
     await tick();
     expect(put).not.toHaveBeenCalled();
     expect(knownDepth(src)).toBeUndefined();
-    // Asked again: made from the turned picture, and saved.
-    const q = depthOf(src, true);
-    await tick();
+    // Still wanted: made again from the turned picture, and saved.
     finish(map(2));
-    expect((await q)?.data[0]).toBe(2);
+    expect((await p)?.data[0]).toBe(2);
     expect(asked).toBe(2);
     await tick();
     expect(put).toHaveBeenCalledTimes(1);

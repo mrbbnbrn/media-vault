@@ -155,7 +155,13 @@ export function forgetSubjects() {
   waiting.clear();
   aheadKeys = [];
 }
-onForget3d(forgetSubjects);
+onForget3d((replaced) => {
+  if (!replaced) return forgetSubjects();
+  // A picture was turned: what is wanted now is still wanted, and is worked out again (pump).
+  generation += 1;
+  cache.clear();
+  failed.clear();
+});
 
 /** The outline of this picture if it's known already (null = it has none; undefined = not yet, or it failed). */
 export function knownSubject(src: string): SubjectMask | null | undefined {

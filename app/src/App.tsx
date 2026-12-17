@@ -280,6 +280,7 @@ export function App() {
       // Everything else that remembers something about this vault (vaultclosed.ts), and an open "Lock anyway?".
       forgetVault();
       setLockAsk(null);
+      setReveal(null);
       setToast(reason === 'manual' && !hadPassword.current ? 'Vault closed.' : LOCK_MESSAGES[reason] ?? 'Vault locked.');
       refresh().catch(() => {});
     });

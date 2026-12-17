@@ -2458,7 +2458,7 @@ export function Player(props: PlayerProps) {
               <button type="button" className={`pbtn${s.repeat !== 'off' ? ' on' : ''}`} aria-label={`Repeat: ${s.repeat}`} title={`Repeat: ${s.repeat}`}
                 onClick={cycleRepeat}><RepeatIcon size={14} />{s.repeat === 'one' && <small>1</small>}</button>
               <Dropdown up className="pbtn mono" ariaLabel={`Playback speed: ${s.speed}×`} title="Speed (videos)" label={`${s.speed}×`} items={speedItems} />
-              <input type="range" min={0} max={1} step={0.01} value={s.volume} aria-label="Volume" className="vol"
+              <input type="range" min={0} max={1} step={0.01} value={sound.volume} aria-label="Volume" className="vol"
                 onChange={(e) => set({ volume: Number(e.target.value), muted: false })} />
               {props.panelExtra}
             </div>
