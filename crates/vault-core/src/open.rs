@@ -41,14 +41,14 @@ pub fn is_sound(bytes: &[u8]) -> bool {
 
 /// None: there is too little memory to tell.
 fn sound(bytes: &[u8]) -> Option<bool> {
-    let look = || -> rusqlite::Result<bool> {
+    let look = || -> Result<bool> {
         let mut c = Connection::open_in_memory()?;
         c.deserialize_read_exact(MAIN_DB, bytes, bytes.len(), true)?;
-        c.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0)).map(|r| r == "ok")
+        Ok(c.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))? == "ok")
     };
     match look() {
         Ok(good) => Some(good),
-        Err(e) if Error::from(e).is_out_of_memory() => None,
+        Err(e) if e.is_out_of_memory() => None,
         Err(_) => Some(false),
     }
 }
