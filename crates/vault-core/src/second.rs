@@ -571,8 +571,8 @@ impl Ask {
     /// was shown. `finishing`: a new library is in place already, only the
     /// notes about it are missing.
     fn covers(&self, now: &Ask, finishing: bool) -> bool {
-        if finishing {
-            return now.gone.items == 0 && now.why != Why::Unreadable;
+        if finishing && now.gone.items == 0 && now.why != Why::Unreadable {
+            return true;
         }
         // (Going on with an update after "changed", the notes know the library again.)
         let same_kind = self.why == now.why || (self.why == Why::Changed && now.why == Why::Apart);
@@ -1869,6 +1869,8 @@ mod tests {
         assert!(!yes.covers(&ask(Why::Fewer, 25, "b"), false), "the copy is another one since");
         assert!(ask(Why::Changed, 3, "a").covers(&ask(Why::Apart, 3, "a"), false));
         assert!(yes.covers(&ask(Why::Apart, 0, "b"), true) && !yes.covers(&ask(Why::Apart, 1, "b"), true));
+        let cut = ask(Why::Apart, 2, "b");
+        assert!(cut.covers(&cut, true), "asked while the last one was to be finished");
     }
 
     #[test]

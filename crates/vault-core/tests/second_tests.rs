@@ -560,6 +560,34 @@ fn an_update_the_vault_never_heard_of_is_asked_about_once() {
     assert!(matches!(out, Outcome::Asks(a) if a.why == Why::Apart));
 }
 
+/// Cut short right after the new library took its place, and then something is
+/// deleted in the vault: asked, and one yes is enough.
+#[test]
+fn a_yes_helps_also_when_the_last_update_was_cut_at_its_very_end() {
+    let mut w = World::new();
+    let ids = w.add_some(12);
+    w.save();
+    w.update_all();
+    w.add_some(2);
+    w.save();
+    let mut at = 0;
+    while w.update_until(at) && state(&w.copy())["next"].as_str() != Some(&head(&w.copy())) {
+        at += 1;
+    }
+    assert!(state(&w.copy())["next"].is_string(), "cut where it was meant to be");
+    w.delete(&ids[0]);
+    w.save();
+    let a = w.asks();
+    assert_eq!((a.why, a.gone.items), (Why::Apart, 1));
+    assert!(matches!(w.update(&How { answer: Some(&a), ..How::until(&|| false) }), Outcome::Done(_)));
+    w.assert_same();
+}
+
+/// What the notes call a library: the header of its file.
+fn head(copy: &Path) -> String {
+    fs::read(copy.join("meta.db.enc")).unwrap()[..83].iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// The name of the copy's library was lost (a drive without safe renames), or
 /// all of its libraries were.
 #[test]
