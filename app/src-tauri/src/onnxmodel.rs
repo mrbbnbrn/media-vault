@@ -76,6 +76,10 @@ impl Broken {
     pub fn note(&self, id: &str, why: &str) {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string(), (why.to_string(), Instant::now()));
     }
+    /// It works after all.
+    pub fn clear(&self, id: &str) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
+    }
     /// The ones to leave alone now (id, why); the older ones are tried again.
     pub fn now(&self) -> BTreeMap<String, String> {
         let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());

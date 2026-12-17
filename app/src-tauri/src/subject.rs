@@ -1124,7 +1124,7 @@ mod tests {
 
     #[test]
     fn info_and_benchmark_speak_camel_case() {
-        let i = SubjectInfo { available: false, problem: None, folder: None, device: None, device_known: false, model: None, model_name: None, input_side: 1024 };
+        let i = SubjectInfo { available: false, problem: None, folder: None, device: None, device_known: false, model: None, model_name: None, input_side: 1024, saved_as: None };
         let j = serde_json::to_value(&i).unwrap();
         for k in ["available", "problem", "folder", "device", "deviceKnown", "model", "modelName", "inputSide"] {
             assert!(j.get(k).is_some(), "{k}");

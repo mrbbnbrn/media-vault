@@ -172,6 +172,12 @@ pub(crate) async fn faces_find_owner(state: State<'_, Shared>, person: i64) -> R
     blocking(move || faces::find_owner(&*s, person)).await
 }
 
+/// Which of these items still wait to be scanned.
+#[tauri::command]
+pub(crate) async fn faces_waiting(state: State<'_, Shared>, ids: Vec<i64>) -> Result<Vec<i64>, String> {
+    read_db(state.inner(), move |c| faces::waiting(c, &ids)).await
+}
+
 /// How many photos elsewhere are named after these folders (the question before deleting them).
 #[tauri::command]
 pub(crate) async fn faces_named_elsewhere(state: State<'_, Shared>, folders: Vec<i64>) -> Result<usize, String> {

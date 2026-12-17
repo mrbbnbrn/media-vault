@@ -33,7 +33,6 @@
 //! While developing: MV_INPAINT names a single pack folder, MV_INPAINT_DIR a
 //! folder holding several pack folders.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 

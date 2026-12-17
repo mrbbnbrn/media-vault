@@ -350,6 +350,8 @@ pub fn check() -> Result<EngineCheck, String> {
         Ok(ms)
     };
     let mut out = EngineCheck { cpu_ms: run(&mut load(&dir, false)?)?, ..Default::default() };
+    // ("Try again": it works, so scanning doesn't wait for its rest to end.)
+    BROKEN.clear(CARD_KEY);
     if onnxmodel::can_use_gpu(runtime_dir(&dir).as_deref()) {
         let _turn = gpuroom::turn();
         match load(&dir, true) {

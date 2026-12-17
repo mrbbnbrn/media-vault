@@ -338,6 +338,16 @@ pub fn failed(conn: &Connection, media: i64, model: i64) -> R<()> {
     Ok(())
 }
 
+/// Which of these items still wait to be scanned.
+pub fn waiting(conn: &Connection, ids: &[i64]) -> R<Vec<i64>> {
+    conn.prepare(&format!("SELECT id FROM media WHERE faces_state = 2 AND id IN ({}) ORDER BY id", crate::util::id_list(ids)))
+        .map_err(e)?
+        .query_map([], |r| r.get(0))
+        .map_err(e)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(e)
+}
+
 /// Items whose faces couldn't be looked for: a folder's (with its subfolders), or all of them.
 pub fn unreadable(conn: &Connection, folder: Option<i64>) -> R<Vec<i64>> {
     let inside = match folder {
@@ -2934,6 +2944,29 @@ mod tests {
         assert_eq!(delete_folder_faces(&c, other).unwrap(), 1);
         let st: i64 = c.query_row("SELECT faces_state FROM media WHERE id = ?", [b], |r| r.get(0)).unwrap();
         assert_eq!(st, 0);
+    }
+
+    #[test]
+    fn what_couldnt_be_read_is_listed_and_tried_again_when_asked() {
+        let _serial = serial();
+        let l = lib(db::create_empty().unwrap());
+        let c = l.conn();
+        let top = library::create_folder(&c, None, "Trip").unwrap();
+        let inner = library::create_folder(&c, Some(top), "Day 1").unwrap();
+        let (a, b, d) = (add(&c, Some(inner)), add(&c, Some(top)), add(&c, None));
+        let ask = |folder: i64| queue(&c, &ScanRequest { folder: Some(folder), ..Default::default() }).unwrap();
+        assert_eq!(ask(top), 2);
+        assert_eq!(waiting(&c, &[a, b, d]).unwrap(), vec![a, b]);
+        save(&c, b, &[], ARCFACE).unwrap();
+        failed(&c, a, ARCFACE).unwrap();
+        failed(&c, d, ARCFACE).unwrap();
+        assert!(waiting(&c, &[a, b, d]).unwrap().is_empty(), "a failed one isn't waited for");
+        assert_eq!((unreadable(&c, Some(top)).unwrap(), unreadable(&c, None).unwrap()), (vec![a], vec![a, d]));
+        // Asking again tries only what failed; "everything not scanned yet" leaves it alone.
+        assert_eq!(queue(&c, &ScanRequest { all: true, ..Default::default() }).unwrap(), 0);
+        assert_eq!(ask(top), 1);
+        assert_eq!(waiting(&c, &[a, b, d]).unwrap(), vec![a]);
+        assert_eq!(unreadable(&c, Some(top)).unwrap(), Vec::<i64>::new());
     }
 
     fn status_queued(c: &Connection) -> i64 {

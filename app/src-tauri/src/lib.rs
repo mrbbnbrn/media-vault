@@ -758,6 +758,7 @@ pub fn run() {
             cmd_faces::faces_merge_people,
             cmd_faces::faces_part_people,
             cmd_faces::faces_named_elsewhere,
+            cmd_faces::faces_waiting,
             cmd_faces::faces_said,
             cmd_faces::faces_put_back,
             cmd_faces::faces_not_same,
