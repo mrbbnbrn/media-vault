@@ -529,7 +529,7 @@ fn undo_moves(packs: &Path, state: &mut State) -> Result<()> {
 pub struct Ask {
     pub why: Why,
     /// The library that is in the copy now (what the question is about).
-    library: Option<String>,
+    pub library: Option<String>,
     /// When the copy was made, and when the vault was saved last (milliseconds since 1970).
     pub copy_at: Option<u64>,
     pub vault_at: Option<u64>,
