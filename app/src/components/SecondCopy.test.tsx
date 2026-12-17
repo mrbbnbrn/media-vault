@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { api, type SecondCopy, type SecondDone, type SecondOffer, type SecondStatus } from '../api';
+import { api, type SecondCopy, type SecondDone, type SecondOffer, type SecondQuestion, type SecondStatus } from '../api';
 import { mock, mockEmit } from '../apimock';
 import { clearJobs, jobList, listenForJobs } from '../jobs';
 import { longJobs } from '../keepopen';
@@ -15,7 +15,10 @@ const DAY = 86_400_000;
 const now = 1_900_000_000_000;
 const copy = (over: Partial<SecondCopy> = {}): SecondCopy => ({
   path: 'E:\\V - second copy', here: true, when: 'day', remindDays: 14, updatedAt: now - DAY, items: 10, bytes: 2e9, checkedAt: null, check: '', checkOk: true,
-  oldPassword: false, repairable: 0, lost: 0, ask: null, trouble: null, ...over,
+  oldPassword: false, repairable: 0, lost: 0, ask: null, full: false, trouble: null, ...over,
+});
+const question = (over: Partial<SecondQuestion> = {}): SecondQuestion => ({
+  id: 'q', text: 'x', yes: 'Make the copy like the vault', copyAt: now - DAY, vaultAt: now - 30 * DAY, copyItems: 30, vaultItems: 1005, onlyCopy: 25, onlyVault: 1000, left: false, ...over,
 });
 const status = (c: SecondCopy, running: SecondStatus['running'] = null): SecondStatus => ({ notPossible: null, copy: c, running });
 const offer = (over: Partial<SecondOffer> = {}): SecondOffer => ({
@@ -41,7 +44,8 @@ describe('what the page says about the second copy', () => {
 
   it('puts what matters most first', () => {
     expect(headline(status(copy()), now)).toEqual({ text: 'All is well.', tone: 'good' });
-    expect(headline(status(copy({ ask: { text: 'x', yes: 'y' }, updatedAt: now - 90 * DAY })), now).text).toContain('question');
+    expect(headline(status(copy({ ask: question(), updatedAt: now - 90 * DAY })), now).text).toContain('question');
+    expect(headline(status(copy({ ask: question({ left: true }) })), now).tone).toBe('info');
     expect(headline(status(copy({ updatedAt: null })), now).tone).toBe('bad');
     expect(headline(status(copy({ updatedAt: null }), { what: 'update', byHand: true, done: 0, total: 0 }), now).text).toContain('being made');
     expect(headline(status(copy({ checkOk: false })), now).text).toContain('damage');
@@ -91,9 +95,14 @@ describe('the card of a second copy', () => {
     expect(busy).toContain('>Stop<');
   });
   it('shows the question with its own button, and the old password', () => {
-    const h = html(copy({ ask: { text: '25 of 30 files are gone.', yes: 'Update anyway' }, oldPassword: true }));
+    const h = html(copy({ ask: question({ text: '25 of 30 files are gone.' }), oldPassword: true }));
     expect(h).toContain('25 of 30 files are gone.');
-    expect(h).toContain('Update anyway');
+    expect(h).toContain('30 files (25 only there), last updated');
+    expect(h).toMatch(/1.?005 files \(1.000 only there\), last saved/);
+    for (const b of ['Make the copy like the vault', 'Leave the copy as it is', 'Bring them into the vault']) expect(h).toContain(b);
+    expect(html(copy({ ask: question({ onlyCopy: 0, left: true }) }))).not.toMatch(/Bring them|Leave the copy/);
+    expect(h).not.toContain('Start the copy over');
+    expect(html(copy({ full: true }))).toContain('Start the copy over');
     expect(h).toContain('still opens with the old one');
   });
 });

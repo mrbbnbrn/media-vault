@@ -14,7 +14,7 @@ import { lockListeners, mockListeners, mockUpscaleListeners } from './mockbus';
 let mockLoad: Promise<typeof import('./apimock')> | null = null;
 const demo = () => (mockLoad ??= import('./apimock'));
 import type {
-  AppConfig, VaultEntry, SessionInfo, LoginInfo, ExportRequest, ShareRequest, EngineInfo, ScanRequest, ScanStatus, FaceIn, FaceBox, PersonFace, FaceMeasure, FaceEngineStatus, FaceEngineCheck, FaceReview, FaceWas, PeopleMerge, ReviewRequest, OwnerProposal, SortOffers, AnalyseStatus, AnalyseReport, AppState, Kind, Item, FolderCard, FolderBanner, FolderView, ItemFilter, Extracted, TrashView, Stats, Bookmark, TagCount, Named, DropSummary, LocalSet, StorageInfo, CacheInfo, DataInfo, LibraryBackup, StorageTask, LockReason, TransferStatus, TransferQueued, Strays, LastCheck, UpdateInfo, UpdateStatus, SecondOffer, SecondStatus, SecondWhen,
+  AppConfig, VaultEntry, SessionInfo, LoginInfo, ExportRequest, ShareRequest, EngineInfo, ScanRequest, ScanStatus, FaceIn, FaceBox, PersonFace, FaceMeasure, FaceEngineStatus, FaceEngineCheck, FaceReview, FaceWas, PeopleMerge, ReviewRequest, OwnerProposal, SortOffers, AnalyseStatus, AnalyseReport, AppState, Kind, Item, FolderCard, FolderBanner, FolderView, ItemFilter, Extracted, TrashView, Stats, Bookmark, TagCount, Named, DropSummary, LocalSet, StorageInfo, CacheInfo, DataInfo, LibraryBackup, StorageTask, LockReason, TransferStatus, TransferQueued, Strays, LastCheck, UpdateInfo, UpdateStatus, SecondMissing, SecondOffer, SecondStatus, SecondWhen,
 } from './apitypes';
 
 let lastLogin: LoginInfo | null = null;
@@ -272,8 +272,14 @@ export const api = {
   secondLook: (folder: string) => call<SecondOffer>('second_look', { folder }),
   /** Make the second copy in this folder (or go on with the one that is there). */
   secondSet: (folder: string) => call<void>('second_set', { folder }),
-  /** `goOn`: the question about it was answered with yes. */
-  secondUpdate: (goOn = false) => call<void>('second_update', { goOn }),
+  /** `answer`: yes to the question with this id. `startOver`: the old copy may be deleted first when there isn't room for both. */
+  secondUpdate: (answer: string | null = null, startOver = false) => call<void>('second_update', { answer, startOver }),
+  /** "Leave the copy as it is": not updated, and not brought up again. */
+  secondLeave: () => call<void>('second_leave'),
+  /** What only the copy has comes into the vault, in the folder "Recovered". */
+  secondBring: () => call<void>('second_bring'),
+  /** Items whose file is missing in the vault: those the copy has. */
+  secondMissing: () => call<SecondMissing>('second_missing'),
   /** Read the copy back and check it. */
   secondCheck: () => call<void>('second_check'),
   /** Put damaged originals of the vault right from the copy: these items, or (null) those the updates found. */

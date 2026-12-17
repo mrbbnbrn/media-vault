@@ -242,8 +242,28 @@ const HEAD: usize = 256 * 1024;
 /// old name where one is known. Every byte is read once (so a damaged one
 /// isn't offered as fine). Returns how many came back, and how many are damaged.
 pub fn recover(s: &Session, cancel: &AtomicBool, progress: &mut dyn FnMut(usize, usize)) -> Result<(usize, usize), String> {
+    put_in_folder(s, unused(s)?, cancel, progress)
+}
+
+/// These originals, taken from the second copy, get items in "Recovered"
+/// (those no item points to). Returns how many.
+pub fn bring_back(s: &Session, ids: &[ObjectId]) -> Result<usize, String> {
+    let ids = {
+        let db = s.db();
+        let mut used = db.prepare("SELECT 1 FROM media WHERE object_id = ?").map_err(e)?;
+        let mut out = Vec::new();
+        for id in ids {
+            if !used.exists([id.to_hex()]).map_err(e)? && !s.is_retired(id) {
+                out.push(*id);
+            }
+        }
+        out
+    };
+    Ok(put_in_folder(s, ids, &AtomicBool::new(false), &mut |_, _| {})?.0)
+}
+
+fn put_in_folder(s: &Session, ids: Vec<ObjectId>, cancel: &AtomicBool, progress: &mut dyn FnMut(usize, usize)) -> Result<(usize, usize), String> {
     let stop = || cancel.load(Ordering::SeqCst) || s.is_closed();
-    let ids = unused(s)?;
     if ids.is_empty() {
         return Ok((0, 0));
     }

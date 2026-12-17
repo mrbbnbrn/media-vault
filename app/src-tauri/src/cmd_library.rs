@@ -185,6 +185,9 @@ pub(crate) fn purge_old_trash(s: &session::Session) -> Result<bool, String> {
     const PART: usize = 100;
     let cutoff = library::purge_cutoff();
     let mut any = false;
+    if !strays::trash_is_held(&s.db()) {
+        crate::second::rescue_trash(s, cutoff)?;
+    }
     while !s.is_closed() {
         // (After an older library was used, its trash isn't emptied for a while: strays.rs.)
         if strays::trash_is_held(&s.db()) {

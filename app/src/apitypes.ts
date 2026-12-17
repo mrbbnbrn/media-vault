@@ -1128,9 +1128,37 @@ export interface SecondCopy {
   repairable: number;
   lost: number;
   /** A question to answer before the next update. */
-  ask: { text: string; yes: string } | null;
+  ask: SecondQuestion | null;
+  /** No room for an update beside the old copy: it can be started over. */
+  full: boolean;
   /** Why the last update by itself didn't work. */
   trouble: string | null;
+}
+
+export interface SecondQuestion {
+  /** Goes back with the answer. */
+  id: string;
+  text: string;
+  yes: string;
+  /** When the copy was made, and the vault saved last (ms since 1970). */
+  copyAt: number | null;
+  vaultAt: number | null;
+  /** How many originals each has (null: nobody knows). */
+  copyItems: number | null;
+  vaultItems: number;
+  /** Originals only one of them has. */
+  onlyCopy: number;
+  onlyVault: number;
+  /** You said to leave the copy as it is. */
+  left: boolean;
+}
+
+/** Items whose file isn't in the vault any more, and the second copy. */
+export interface SecondMissing {
+  set: boolean;
+  here: boolean;
+  /** The items it has the file of. */
+  items: number[];
 }
 
 export interface SecondRunning {
