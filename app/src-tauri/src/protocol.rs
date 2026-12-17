@@ -880,8 +880,8 @@ mod tests {
         assert_eq!(ask().body()[..], data[..100]);
         s.close();
         forget_cache();
-        // A request that was already running when the vault locked.
-        assert_eq!(ask().body()[..], data[..100]);
+        // A request that was already running when the vault locked: no data, and nothing kept.
+        assert_eq!(ask().status(), StatusCode::FORBIDDEN);
         assert!(chunks().file(&oid).is_none());
     }
 

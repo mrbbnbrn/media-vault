@@ -188,6 +188,7 @@ fn describe<'a>(files: impl Iterator<Item = &'a str>, engine_version: Option<&st
                 Some("faces") => "Face recognition".into(),
                 Some("upscaler") => "AI upscaler".into(),
                 Some("depth") => "3D photos".into(),
+                Some("runtime") => "AI runtime".into(),
                 Some(d) => match d.split_once('-') {
                     Some(("depth", m)) => format!("3D depth model “{m}”"),
                     Some(("subject", m)) => format!("Outline model “{m}”"),
@@ -799,6 +800,7 @@ mod tests {
             ("MediaVault/tools/VERSION.txt", b"v", false),
             ("MediaVault/tools/faces/model.onnx", b"m", true),
             ("MediaVault/tools/depth-v2-small-fp16/model.onnx", b"m", true),
+            ("MediaVault/tools/runtime/onnxruntime.dll", b"d", true),
             ("MediaVault/WebView2/msedgewebview2.exe", b"e", false),
             ("MediaVault/WebView2/VERSION.txt", b"143.0.1.2\r\n", false),
             ("MediaVault/WebView2/Trust Protection Lists/Mu/LICENSE", b"l", false),
@@ -806,7 +808,7 @@ mod tests {
         .unwrap();
         assert!(!parts.app && parts.engine);
         assert_eq!(parts.version, Version::default());
-        assert_eq!(parts.what, ["Video tool (ffmpeg)", "Face recognition", "3D depth model “v2-small-fp16”", "Web engine 143.0.1.2"]);
+        assert_eq!(parts.what, ["Video tool (ffmpeg)", "Face recognition", "3D depth model “v2-small-fp16”", "AI runtime", "Web engine 143.0.1.2"]);
         let i = info(Path::new("x/MediaVault-faces-windows.zip"), &parts);
         assert_eq!((i.step, i.old_library, i.file.as_str()), ("parts", false, "MediaVault-faces-windows.zip"));
     }

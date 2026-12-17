@@ -172,7 +172,13 @@ export function forgetDepth() {
   waiting.clear();
   aheadKeys = [];
 }
-onForget3d(forgetDepth);
+onForget3d((replaced) => {
+  if (!replaced) return forgetDepth();
+  // A picture was turned: what is wanted now is still wanted, and is worked out again (pump).
+  generation += 1;
+  cache.clear();
+  failed.clear();
+});
 
 /** The depth map of this picture if it's known already (null = it has none; undefined = not yet, or it failed). */
 export function knownDepth(src: string): DepthMap | null | undefined {

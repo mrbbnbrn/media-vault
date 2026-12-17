@@ -246,9 +246,16 @@ export function MultiScreen({ nav, onBack, vault }: { nav: Nav; onBack: () => vo
   const def = layoutDef(isWall ? '4' : layout);
   const n = isWall ? 0 : def.count;
 
+  /** Deleted while watching one wall tile alone: they leave the wall when it shows again (the player there keeps its place meanwhile). */
+  const wallGone = useRef(new Set<string>());
   useEffect(() => {
     remembered = { vault: vaultPath, layout, panels, master, wall };
   }, [layout, panels, master, wall]); // eslint-disable-line react-hooks/exhaustive-deps
+  // Left while one tile of a wall was on its own: what was deleted there isn't in the remembered wall.
+  useEffect(() => () => {
+    const gone = wallGone.current;
+    if (remembered && gone.size) remembered.wall = { ...remembered.wall, items: remembered.wall.items.filter((x) => !gone.has(x.key)) };
+  }, []);
 
   useEffect(() => {
     if (!vault) return;
@@ -332,8 +339,6 @@ export function MultiScreen({ nav, onBack, vault }: { nav: Nav; onBack: () => vo
   const toggleSolo = (i: number) => (solo === i ? exitSolo() : solo == null ? enterSolo(i) : undefined);
 
   // ---- one tile of a wall on its own ----
-  /** Deleted while watching alone: they leave the wall when it shows again (the player there keeps its place meanwhile). */
-  const wallGone = useRef(new Set<string>());
   const closeWallSolo = () => {
     setWallSolo(null);
     const gone = wallGone.current;

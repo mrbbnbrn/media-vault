@@ -7,11 +7,11 @@
 import { onLocked } from './api';
 import { onItemsChanged } from './media';
 
-const subs = new Set<() => void>();
+const subs = new Set<(replaced: boolean) => void>();
 let epoch = 0;
 
-/** Called when everything made from the pictures must be forgotten. */
-export function onForget3d(cb: () => void): () => void {
+/** Called when everything made from the pictures must be forgotten (`replaced`: a file was replaced, the vault is still open). */
+export function onForget3d(cb: (replaced: boolean) => void): () => void {
   subs.add(cb);
   return () => subs.delete(cb);
 }
@@ -24,12 +24,12 @@ export function forgetEpoch(): number {
   return epoch;
 }
 
-function forget() {
+function forget(replaced: boolean) {
   epoch += 1;
-  subs.forEach((f) => f());
+  subs.forEach((f) => f(replaced));
 }
 
 onItemsChanged((replaced) => {
-  if (replaced) forget();
+  if (replaced) forget(true);
 });
-void onLocked(forget).catch(() => {});
+void onLocked(() => forget(false)).catch(() => {});

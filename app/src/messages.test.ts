@@ -25,12 +25,12 @@ describe('messages with a button', () => {
     expect(second).toHaveBeenCalledTimes(1);
   });
 
-  it('locking takes away everything that leads into the vault, a plain problem stays', () => {
+  it('locking takes every message away: they can name what is in the vault', () => {
     say('Moved to Holiday');
     say('12 items arrived', 'done', { label: 'Open folder', run: () => {} });
     say('2 files didn’t arrive', 'problem', { label: 'Show which', run: () => {} });
     say('The library couldn’t be saved', 'problem');
     dropVaultMessages();
-    expect(shownOrder([...messagesNow()]).map((m) => m.text)).toEqual(['The library couldn’t be saved']);
+    expect(shownOrder([...messagesNow()])).toEqual([]);
   });
 });
