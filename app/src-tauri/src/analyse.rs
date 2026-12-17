@@ -302,19 +302,23 @@ pub(crate) fn try_again(ids: &[i64]) {
 
 /// The faces of one item (none is an answer too), stored and counted.
 fn store_faces(s: &Session, id: i64, found: &[faces::FaceIn]) -> usize {
-    let n = faces::save(&s.db(), id, found, faces::ARCFACE).unwrap_or(0);
+    let db = s.db();
+    let n = faces::save(&db, id, found, faces::ARCFACE).unwrap_or(0);
+    facescan::note(Some(n));
+    drop(db);
     s.mark_dirty_bg();
     DONE.faces.fetch_add(1, Ordering::Relaxed);
-    facescan::note(Some(n));
     n
 }
 
 /// Its faces couldn't be looked for: marked, counted, not tried again by itself.
 fn faces_unreadable(s: &Session, id: i64) {
-    let _ = faces::failed(&s.db(), id, faces::ARCFACE);
+    let db = s.db();
+    let _ = faces::failed(&db, id, faces::ARCFACE);
+    facescan::note(None);
+    drop(db);
     s.mark_dirty_bg();
     DONE.faces.fetch_add(1, Ordering::Relaxed);
-    facescan::note(None);
 }
 
 /// A quick look at the stored thumbnail: the face finder never sees more than

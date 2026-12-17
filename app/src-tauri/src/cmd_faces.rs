@@ -85,21 +85,30 @@ pub(crate) async fn faces_left(state: State<'_, Shared>) -> Result<i64, String> 
 
 #[tauri::command]
 pub(crate) async fn faces_save(app: AppHandle, state: State<'_, Shared>, media: i64, faces: Vec<faces::FaceIn>, model: Option<i64>) -> Result<usize, String> {
-    let n = edit_db_derived(state.inner(), move |c| faces::save(c, media, &faces, model.unwrap_or(faces::ARCFACE))).await?;
-    scanned(app, state.inner(), Some(n)).await;
+    let n = edit_db_derived(state.inner(), move |c| {
+        let n = faces::save(c, media, &faces, model.unwrap_or(faces::ARCFACE))?;
+        facescan::note(Some(n));
+        Ok(n)
+    })
+    .await?;
+    scanned(app, state.inner()).await;
     Ok(n)
 }
 
 #[tauri::command]
 pub(crate) async fn faces_failed(app: AppHandle, state: State<'_, Shared>, media: i64, model: Option<i64>) -> Result<(), String> {
-    edit_db_derived(state.inner(), move |c| faces::failed(c, media, model.unwrap_or(faces::ARCFACE))).await?;
-    scanned(app, state.inner(), None).await;
+    edit_db_derived(state.inner(), move |c| {
+        faces::failed(c, media, model.unwrap_or(faces::ARCFACE))?;
+        facescan::note(None);
+        Ok(())
+    })
+    .await?;
+    scanned(app, state.inner()).await;
     Ok(())
 }
 
 /// The window looked at one item: it counts in the same progress line as the app's own pass.
-async fn scanned(app: AppHandle, inner: &Shared, found: Option<usize>) {
-    facescan::note(found);
+async fn scanned(app: AppHandle, inner: &Shared) {
     if let Ok(s) = sess(inner) {
         let _ = blocking(move || {
             analyse::window_did_one(&app, &s);
