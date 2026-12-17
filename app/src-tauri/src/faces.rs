@@ -585,6 +585,7 @@ static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
 pub fn forget_cache() {
     LAST_REFRESH.lock().unwrap_or_else(|x| x.into_inner()).clear();
     OFF_SQL.lock().unwrap_or_else(|x| x.into_inner()).clear();
+    FORGOTTEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     *CENTRES.lock().unwrap_or_else(|x| x.into_inner()) = None;
     match CACHE.try_lock() {
         Ok(mut c) => *c = None,
@@ -1895,6 +1896,9 @@ struct Centres {
     by: Arc<HashMap<(i64, i64), Average>>,
 }
 static CENTRES: Mutex<Option<Centres>> = Mutex::new(None);
+/// How often everything was forgotten: averages worked out while the vault
+/// locked aren't kept.
+static FORGOTTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Faces an average is made of at most.
 const AVERAGE_OF: usize = 200;
 
@@ -1917,6 +1921,8 @@ fn names_key(conn: &Connection) -> R<u64> {
 fn averages(conn: &Connection) -> R<Arc<HashMap<(i64, i64), Average>>> {
     // (Locked only for a moment each time: locking the vault empties it too.)
     let kept = || CENTRES.lock().unwrap_or_else(|x| x.into_inner());
+    let forgotten = || FORGOTTEN.load(std::sync::atomic::Ordering::SeqCst);
+    let since = forgotten();
     let state = crate::util::conn_state(conn);
     if let Some(c) = kept().as_ref().filter(|c| c.state == state) {
         return Ok(c.by.clone());
@@ -1952,7 +1958,11 @@ fn averages(conn: &Connection) -> R<Arc<HashMap<(i64, i64), Average>>> {
         }
     }
     let by = Arc::new(by);
-    *kept() = Some(Centres { state, key, by: by.clone() });
+    let mut k = kept();
+    if forgotten() == since {
+        *k = Some(Centres { state, key, by: by.clone() });
+    }
+    drop(k);
     Ok(by)
 }
 
@@ -2669,21 +2679,25 @@ mod tests {
             go.send(()).unwrap();
             busy.join().unwrap();
         });
-        // Only the library is busy, and there is something to save: not waited for either.
-        analyse_all(&held).unwrap();
-        photo_of(&l.conn(), None, 1, 9);
-        analyse_all(&held).unwrap();
-        {
-            let _library = l.lock().unwrap();
-            keep_graphs(&held);
-        }
-        assert!(graphs_unsaved(CACHE.lock().unwrap_or_else(|x| x.into_inner()).as_ref().unwrap()));
-        forget_cache();
         // What was kept goes as soon as the work on it ends.
         let start = std::time::Instant::now();
         while CACHE.lock().unwrap_or_else(|x| x.into_inner()).is_some() && start.elapsed() < std::time::Duration::from_secs(10) {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+        assert!(CACHE.lock().unwrap_or_else(|x| x.into_inner()).is_none());
+        // Only the library is busy, and there is something to save: not waited for either…
+        analyse_all(&held).unwrap();
+        CACHE.lock().unwrap_or_else(|x| x.into_inner()).as_mut().unwrap().removed = true;
+        let unsaved = || graphs_unsaved(CACHE.lock().unwrap_or_else(|x| x.into_inner()).as_ref().unwrap());
+        {
+            let _library = l.lock().unwrap();
+            keep_graphs(&held);
+        }
+        assert!(unsaved());
+        // …and saved when it is free.
+        keep_graphs(&held);
+        assert!(!unsaved());
+        forget_cache();
         assert!(CACHE.lock().unwrap_or_else(|x| x.into_inner()).is_none());
     }
 
