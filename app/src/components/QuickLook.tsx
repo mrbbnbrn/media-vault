@@ -22,6 +22,8 @@ const AHEAD = 2;
 export function QuickLook(props: {
   items: Item[];
   id: number;
+  /** Is this still the one to show? (Not while the next one is about to be drawn.) */
+  isNow?: (id: number) => boolean;
   onClose: () => void;
   onMove: (id: number) => void;
   onOpen: (item: Item) => void;
@@ -37,12 +39,9 @@ export function QuickLook(props: {
   /** Ctrl+Y: the library's redo. */
   onRedo?: () => void;
 }) {
-  // Left the page (a favourite taken off on the Favourites page, an undo)? Then the one that took its place, never the first of the page.
-  const at = props.items.findIndex((x) => x.id === props.id);
-  const last = useRef(0);
-  const i = at >= 0 ? at : Math.max(0, Math.min(last.current, props.items.length - 1));
-  last.current = i;
-  const it = props.items[i];
+  // (-1: it has left the page. The library then says which one took its place; never the first one instead.)
+  const i = props.items.findIndex((x) => x.id === props.id);
+  const it: Item | undefined = props.items[i];
   const prefs = useViewerPrefs();
   const video = useRef<HTMLVideoElement | null>(null);
   const [videoHere] = useState(() => videoInto(video));
@@ -67,9 +66,12 @@ export function QuickLook(props: {
       const plain = !e.ctrlKey && !e.altKey && !e.metaKey;
       // Held down: one picture only, not one after the other.
       const once = e.repeat && (k === 'Delete' || k === 'f' || k === 'F');
-      if (once) {
+      const closes = k === ' ' || k === 'Escape' || k === 'Backspace';
+      // What is on screen has left already: the key was meant for that, not for what comes.
+      const late = !cur || (p.isNow && !p.isNow(cur.id));
+      if (once || (late && !closes && !globalKey(e))) {
         // (nothing)
-      } else if (k === ' ' || k === 'Escape' || k === 'Backspace') p.onClose();
+      } else if (closes) p.onClose();
       else if (k === 'ArrowRight' && at < p.items.length - 1) p.onMove(p.items[at + 1].id);
       else if (k === 'ArrowLeft' && at > 0) p.onMove(p.items[at - 1].id);
       else if (k === 'Enter') p.onOpen(cur);

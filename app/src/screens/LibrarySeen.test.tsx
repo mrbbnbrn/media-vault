@@ -1,7 +1,8 @@
 // Keys reach only what is on the page: not what left it a moment ago.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { $, $$, button, click, closeLibrary, drag, folder, goTo, goToSoon, inFolder, item, key, openLibrary, selected, sleep, tile, tiles, until, world } from '../testing/libraryworld';
+import { event, page } from '../testing/fakepage';
+import { $, $$, button, calls, click, closeLibrary, drag, folder, goTo, goToSoon, inFolder, item, key, openLibrary, selected, sleep, tile, tiles, until, world } from '../testing/libraryworld';
 
 vi.setConfig({ testTimeout: 40_000 });
 const A = { kind: 'folder', id: 1 } as const;
@@ -121,6 +122,65 @@ describe('what left the page', () => {
     await key('Delete');
     await sleep(60);
     expect([...world.trash]).toEqual([second]);
+  });
+
+  const inQuickLook = () => $('.qlook-bar b')?.textContent;
+  it('quick look with a filter: F takes it off the page, and it goes on with the one that took its place', async () => {
+    await openLibrary(A);
+    await click(button('Filter'));
+    await click($$('.filter-pick').find((x) => x.textContent === 'Not favourites'));
+    await key('Escape');
+    const order = tiles();
+    await click(tile(order[2]));
+    await key(' ');
+    await until(inQuickLook);
+    await key('f');
+    await until(() => tiles().length === 4);
+    await sleep(50);
+    expect([inQuickLook(), selected()]).toEqual([`item ${order[3]}.jpg`, [order[3]]]);
+    // At the end: the one before. Nothing left: it closes.
+    await key('ArrowRight');
+    expect(inQuickLook()).toBe(`item ${order[4]}.jpg`);
+    await key('f');
+    await until(() => tiles().length === 3);
+    await sleep(50);
+    expect(inQuickLook()).toBe(`item ${order[3]}.jpg`);
+    for (let n = 2; n >= 0; n--) {
+      await key('f');
+      await until(() => tiles().length === n);
+      await sleep(50);
+    }
+    expect($('.qlook')).toBeNull();
+  });
+
+  it('quick look after Delete, Ctrl+Z, back to it, Ctrl+Y: the neighbour, not the first', async () => {
+    await openLibrary(A);
+    const order = tiles();
+    await click(tile(order[2]));
+    await key(' ');
+    await until(inQuickLook);
+    await key('Delete');
+    await until(() => tiles().length === 4);
+    await key('z', { ctrlKey: true });
+    await until(() => tiles().length === 5);
+    await key('ArrowLeft');
+    expect(inQuickLook()).toBe(`item ${order[2]}.jpg`);
+    await key('y', { ctrlKey: true });
+    await until(() => tiles().length === 4);
+    await sleep(50);
+    expect(inQuickLook()).toBe(`item ${order[3]}.jpg`);
+  });
+
+  it('quick look: a key pressed before the next one is drawn acts on nothing', async () => {
+    await openLibrary(A);
+    const order = tiles();
+    await click(tile(order[1]));
+    await key(' ');
+    await until(inQuickLook);
+    for (const k of ['Delete', 'Delete', 'f']) page.doc.activeElement.dispatchEvent(event('keydown', { key: k }));
+    await sleep(100);
+    expect([[...world.trash], calls('delete_items').length, calls('set_favourite').length]).toEqual([[order[1]], 1, 0]);
+    expect(inQuickLook()).toBe(`item ${order[2]}.jpg`);
   });
 
   it('quick look goes on with the neighbour, not with the first of the page', async () => {

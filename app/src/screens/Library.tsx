@@ -44,7 +44,7 @@ import { openFolderRiver, openRiver, openVaultRiver, RiverHost, RiverIcon, river
 import { copyOut, readPaste, savePastedPicture } from '../winclip';
 import { maybeDragOut, lastDragOutError } from '../dragout';
 import { openRect, revealInGrid, setLibraryReveal, sourceElement, visibleRect } from '../viewerflip';
-import { bandPick, folderPick, MemberStore, nextAfter, returnPick, sameIds } from '../selection';
+import { bandPick, folderPick, MemberStore, inPlaceOf, nextAfter, returnPick, sameIds } from '../selection';
 import { ExportDialog, LoginBanner, TaskCards, hasTaskCards } from '../components/Safety';
 import { setHoveredCard } from '../components/CoverImg';
 import { askFaceScan, kickFaceScanner, noteFaceProgress, onFaceProgress } from '../ml/facescan';
@@ -336,7 +336,21 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
   }, [s.path]);
   // Keyboard cursor in the grid, quick look, and the item to show.
   const [cursor, setCursor] = useState<number | null>(null);
-  const [quick, setQuick] = useState<number | null>(null);
+  const [quick, setQuickRaw] = useState<number | null>(null);
+  /** The same at once, before it is drawn: a key pressed in between must not reach the picture from before. */
+  const quickNow = useRef<number | null>(null);
+  const setQuick = useCallback((id: number | null) => {
+    quickNow.current = id;
+    setQuickRaw(id);
+  }, []);
+  /** Quick look on this one, and it is what is selected (null: closed). */
+  const quickOn = useCallback((id: number | null) => {
+    setQuick(id);
+    if (id == null) return;
+    setCursor(id);
+    setAnchor(id);
+    setSelected(new Set([id]));
+  }, [setQuick, setSelected]);
   const [revealHere, setRevealHere] = useState<{ id: number; n: number } | null>(null);
   const [resume, setResume] = useState<LastPlace | null>(null);
   // "Where you left off" goes away by itself too (it is only an offer).
@@ -802,6 +816,9 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
       const still = back.items.filter((id) => here.has(id));
       if (still.length) setPicked((was) => (was.size ? was : new Set(still)));
     }
+    // Quick look goes on with the one that took its place.
+    const q = quickNow.current;
+    if (q != null && !here.has(q)) return quickOn(inPlaceOf(n.shown.map((i) => i.id), q, here));
     if (!next || !n.pickNext || !gone.size || gone.size < n.selected.size) return;
     const to = nextAfter(n.shown.map((i) => i.id).filter((id) => here.has(id) || gone.has(id)), gone);
     if (to == null) return;
@@ -1136,6 +1153,14 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
     const at = viewKRef.current;
     const gone = new Set(ids);
     patchItems(ids, () => null);
+    const q = quickNow.current;
+    if (q != null && gone.has(q)) {
+      const to = inPlaceOf(n.shown.map((i) => i.id), q, { has: (id) => !gone.has(id) });
+      quickOn(to);
+      return () => {
+        if (viewKRef.current === at && to != null && quickNow.current === to) quickOn(q);
+      };
+    }
     const rest = new Set([...n.selected].filter((id) => !gone.has(id)));
     if (rest.size === n.selected.size) return () => {};
     if (rest.size || !n.pickNext) setSelected(rest);
@@ -3649,19 +3674,15 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
       </div>, noteSlot)}
 
       {quick != null && (
-        <QuickLook items={shown} id={quick} onClose={() => setQuick(null)}
-          onMove={(id) => { setQuick(id); setCursor(id); setSelected(new Set([id])); setAnchor(id); }}
+        <QuickLook items={shown} id={quick} isNow={(id) => quickNow.current === id} onClose={() => setQuick(null)}
+          onMove={quickOn}
           onOpen={(it) => { setQuick(null); playItems(false, it.id); }}
           onShowFolder={view.kind === 'folder' ? undefined : (it) => { setQuick(null); showInFolder(it); }}
           onFavourite={view.kind === 'trash' ? undefined : (it) => void setFav([it.id], !it.favourite)}
           onDelete={view.kind === 'trash' ? undefined : (it, next) => {
             // The next one shows straight away; back to this one if it didn't go (cancelled, or failed).
-            const go = (id: number | null) => {
-              setQuick(id);
-              if (id != null) { setCursor(id); setSelected(new Set([id])); setAnchor(id); }
-            };
-            go(next?.id ?? null);
-            trashRef.current(it.id, () => {}).then((ok) => { if (!ok) go(it.id); }, () => go(it.id));
+            quickOn(next?.id ?? null);
+            trashRef.current(it.id, () => {}).then((ok) => { if (!ok) quickOn(it.id); }, () => quickOn(it.id));
           }}
           onTags={view.kind === 'trash' ? undefined : (it) => setDialog({ t: 'tagItems', ids: [it.id] })}
           onUndo={() => void undo()} onRedo={() => void redo()} />
