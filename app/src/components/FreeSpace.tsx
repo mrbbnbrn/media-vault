@@ -70,8 +70,14 @@ export function spaceRows(s: SpaceSizes, makesPreviews: boolean): SpaceRow[] {
     'Every face found, and every answer about who it is. Person folders and the pictures in them stay. Scanning again finds the faces again, not your answers.', 'Delete…');
   add('smart', data?.clipItems ? data.clipBytes : 0, `Left over from smart search · ${plural(data?.clipItems ?? 0, 'item')}`,
     'Nothing is lost: smart search is no longer part of the app, and nothing uses this.', 'Delete…');
-  add('strays', strays?.count ? strays.bytes : 0, `Files without a place in the library · ${count(strays?.count ?? 0)}`,
-    'Left behind when the app was closed the hard way, or by an older library that was put back. They can be put in a folder to look through; nothing is deleted here.', 'Choose…');
+  // (Shown without a size too: items whose file is gone stand in the way of giving space back.)
+  if (strays && strays.count > 0) {
+    rows.push({ id: 'strays', bytes: strays.bytes, title: `Files without a place in the library · ${count(strays.count)}`, button: 'Choose…',
+      desc: 'Left behind when the app was closed the hard way, or by an older library that was put back. They can be put in a folder to look through; nothing is deleted here.' });
+  } else if (strays && strays.missing > 0) {
+    rows.push({ id: 'strays', bytes: 0, title: `Items without their file · ${count(strays.missing)}`, button: 'Choose…',
+      desc: 'They were deleted for good after the library that was put back had been saved. Moved to the trash, they no longer stand in the way of giving space back.' });
+  }
   return rows.sort((a, b) => b.bytes - a.bytes);
 }
 
@@ -174,7 +180,7 @@ export function FreeSpaceSection({ cfg }: { cfg: AppConfig }) {
             <span className="title">{r.title}</span>
             <span className="desc">{r.desc}</span>
           </div>
-          <b className="space-size">{formatBytes(r.bytes)}</b>
+          <b className="space-size">{r.bytes > 0 && formatBytes(r.bytes)}</b>
           <span className="space-act">
             <button type="button" className="btn" disabled={!!busy && r.id !== 'files'} onClick={() => press(r.id)}>{r.button}</button>
             {r.id === 'files' && <button type="button" className="link" onClick={() => openView({ kind: 'lookalikes', folder: null })}>Look-alikes</button>}

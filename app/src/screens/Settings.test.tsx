@@ -223,6 +223,8 @@ describe('Free up space', () => {
     await open('space');
     expect($$('[data-space]').map((r) => r.dataset.space)).toEqual(['files', 'tracks', 'maps', 'unused', 'trash', 'previews', 'thumbs', 'backups', 'faces', 'smart', 'strays']);
     expect(spaceRows({ stats: { trashBytes: 5, trashItems: 1, bytes: 0, items: 0 } as any, data: { faces: 0, faceBytes: 0, clipItems: 0, clipBytes: 9, backups: 0, backupBytes: 0, libraryBytes: 0 } }, true).map((r) => r.id)).toEqual(['trash']);
+    // Items whose file is gone take no room, but this is the place to deal with them.
+    expect(spaceRows({ strays: { count: 0, bytes: 0, missing: 4, tell: false } }, true).map((r) => r.title)).toEqual(['Items without their file · 4']);
   });
 
   it('asks before it deletes, every time', async () => {
