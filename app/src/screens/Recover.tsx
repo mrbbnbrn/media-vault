@@ -3,6 +3,7 @@ import { api } from '../api';
 import type { Nav } from '../App';
 import { Busy, ErrorBox, TopBar } from '../components/Chrome';
 import { BackIcon } from '../components/Icons';
+import { useHiddenFromCapture } from '../secretscreen';
 
 /** Count words the way the backend does: ignores numbering and punctuation. */
 export function countWords(text: string): number {
@@ -18,6 +19,7 @@ export function Recover({ nav, path }: { nav: Nav; path: string }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const n = countWords(text);
+  useHiddenFromCapture();
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();

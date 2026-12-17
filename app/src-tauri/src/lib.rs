@@ -532,6 +532,9 @@ pub fn run() {
         // screenshots and screen sharing when the setting is on.
         .on_page_load(|webview, _| {
             let app = webview.app_handle();
+            if webview.label() == "main" {
+                nocapture::release();
+            }
             nocapture::apply(&webview.window(), nocapture::enabled(app));
         })
         .register_asynchronous_uri_scheme_protocol("vault", |ctx, req, responder| {
@@ -615,6 +618,7 @@ pub fn run() {
             transfer::transfer_send,
             transfer::transfer_cancel,
             transfer::transfer_copies_stop,
+            nocapture::capture_hold,
             cmd_vault::get_state,
             cmd_vault::vault_sizes,
             cmd_vault::save_config,

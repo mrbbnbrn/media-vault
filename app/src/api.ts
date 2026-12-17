@@ -46,6 +46,8 @@ export const api = {
   /** The 3D models' last runs: device, waiting, loading and running times (gpuroom.rs; the timing panel's report). */
   modelsLog: () => call<import('./perf').ModelRun[]>('models_log'),
   /** A step into diagnostics.log on this PC (steps and sizes only, never names; diaglog.rs). */
+  /** Secrets (the recovery words) show: the window is left out of screenshots whatever the setting says. */
+  captureHold: (on: boolean): Promise<void> => (inTauri ? call<void>('capture_hold', { on }).catch(() => {}) : Promise.resolve()),
   diagNote: (text: string): Promise<void> => (inTauri ? call<void>('diag_note', { text }).catch(() => {}) : Promise.resolve()),
   /** How much of the graphics card each 3D model took when it ran on this PC (gpuroom.rs). Preview: Best outlines too big. */
   modelsFit: (): Promise<ModelFit[]> =>
