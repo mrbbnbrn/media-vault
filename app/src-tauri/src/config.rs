@@ -343,6 +343,9 @@ pub struct AppConfig {
     pub todays_pick: bool,
     /// The face scan is paused (remembered across restarts).
     pub faces_paused: bool,
+    /// New pictures are scanned for faces only while nobody is at the
+    /// computer (no key or mouse for two minutes). Scans you ask for start at once.
+    pub faces_away: bool,
 }
 
 // ---- poor faces settings (begin) ----
@@ -446,6 +449,7 @@ impl Default for AppConfig {
             reclaim_all: false,
             todays_pick: true,
             faces_paused: false,
+            faces_away: false,
         }
     }
 }

@@ -4,10 +4,10 @@
 //! the faces of an item, the faces river, and each person's items.
 
 use serde::Serialize;
-use tauri::State;
+use tauri::{AppHandle, State};
 
 use crate::{Shared, blocking, edit_db, edit_db_bg, edit_db_derived, read_db, sess};
-use crate::{analyse, faces, library, riverfaces};
+use crate::{analyse, faces, facescan, library, riverfaces};
 
 // ---- face recognition -----------------------------------------------------------------
 
@@ -16,15 +16,26 @@ pub(crate) async fn set_person_folder(state: State<'_, Shared>, folder: i64, on:
     edit_db(state.inner(), move |c| faces::set_person(c, folder, on)).await
 }
 
+/// "Scan for faces": these items are scanned next, before everything else that waits.
 #[tauri::command]
 pub(crate) async fn faces_queue(state: State<'_, Shared>, request: faces::ScanRequest) -> Result<usize, String> {
-    edit_db(state.inner(), move |c| faces::queue(c, &request)).await
+    let n = edit_db(state.inner(), move |c| facescan::ask(c, &request)).await?;
+    analyse::kick();
+    Ok(n)
+}
+
+/// The items whose faces couldn't be looked for (files that can't be read):
+/// in a folder and its subfolders, or in the whole vault.
+#[tauri::command]
+pub(crate) async fn faces_unreadable(state: State<'_, Shared>, folder: Option<i64>) -> Result<Vec<i64>, String> {
+    read_db(state.inner(), move |c| faces::unreadable(c, folder)).await
 }
 
 /// "Disable / Enable face search for this folder" (folder right-click).
 #[tauri::command]
 pub(crate) async fn faces_folder_off(state: State<'_, Shared>, folder: i64, off: bool) -> Result<usize, String> {
     let n = edit_db(state.inner(), move |c| faces::set_folder_off(c, folder, off)).await?;
+    facescan::recount();
     analyse::kick();
     Ok(n)
 }
@@ -38,7 +49,14 @@ pub(crate) async fn faces_off_folders(state: State<'_, Shared>) -> Result<Vec<i6
 /// "Stop face search": everything waiting leaves the queue.
 #[tauri::command]
 pub(crate) async fn faces_stop(state: State<'_, Shared>) -> Result<usize, String> {
-    edit_db(state.inner(), faces::stop).await
+    let n = edit_db(state.inner(), |c| {
+        let n = faces::stop(c)?;
+        facescan::stopped(c)?;
+        Ok(n)
+    })
+    .await?;
+    analyse::kick();
+    Ok(n)
 }
 
 /// "Delete face data…" for a folder and everything inside it.
@@ -66,13 +84,29 @@ pub(crate) async fn faces_left(state: State<'_, Shared>) -> Result<i64, String> 
 }
 
 #[tauri::command]
-pub(crate) async fn faces_save(state: State<'_, Shared>, media: i64, faces: Vec<faces::FaceIn>, model: Option<i64>) -> Result<usize, String> {
-    edit_db_derived(state.inner(), move |c| faces::save(c, media, &faces, model.unwrap_or(faces::ARCFACE))).await
+pub(crate) async fn faces_save(app: AppHandle, state: State<'_, Shared>, media: i64, faces: Vec<faces::FaceIn>, model: Option<i64>) -> Result<usize, String> {
+    let n = edit_db_derived(state.inner(), move |c| faces::save(c, media, &faces, model.unwrap_or(faces::ARCFACE))).await?;
+    scanned(app, state.inner(), Some(n)).await;
+    Ok(n)
 }
 
 #[tauri::command]
-pub(crate) async fn faces_failed(state: State<'_, Shared>, media: i64, model: Option<i64>) -> Result<(), String> {
-    edit_db_derived(state.inner(), move |c| faces::failed(c, media, model.unwrap_or(faces::ARCFACE))).await
+pub(crate) async fn faces_failed(app: AppHandle, state: State<'_, Shared>, media: i64, model: Option<i64>) -> Result<(), String> {
+    edit_db_derived(state.inner(), move |c| faces::failed(c, media, model.unwrap_or(faces::ARCFACE))).await?;
+    scanned(app, state.inner(), None).await;
+    Ok(())
+}
+
+/// The window looked at one item: it counts in the same progress line as the app's own pass.
+async fn scanned(app: AppHandle, inner: &Shared, found: Option<usize>) {
+    facescan::note(found);
+    if let Ok(s) = sess(inner) {
+        let _ = blocking(move || {
+            analyse::tell_soon(&app, &s);
+            Ok(())
+        })
+        .await;
+    }
 }
 
 #[tauri::command]
@@ -80,12 +114,23 @@ pub(crate) async fn faces_status(state: State<'_, Shared>) -> Result<faces::Scan
     read_db(state.inner(), faces::status).await
 }
 
+/// Run something about everyone's faces, noting it in diagnostics.log when it took long.
+fn timed<T>(what: &str, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let start = std::time::Instant::now();
+    let r = f();
+    let took = start.elapsed();
+    if took > std::time::Duration::from_secs(1) {
+        crate::diaglog::note(&format!("faces: {what} took {:.1} s", took.as_secs_f64()));
+    }
+    r
+}
+
 /// Everything the People page shows (names sure faces automatically first).
 #[tauri::command]
 pub(crate) async fn faces_review(state: State<'_, Shared>, request: Option<faces::ReviewRequest>) -> Result<faces::Review, String> {
     let s = sess(state.inner())?;
     blocking(move || {
-        let r = faces::review(&*s, &request.unwrap_or_default())?;
+        let r = timed("the People page", || faces::review(&*s, &request.unwrap_or_default()))?;
         if r.changed > 0 {
             s.mark_dirty_bg(); // automatic names only
         }
@@ -99,7 +144,7 @@ pub(crate) async fn faces_review(state: State<'_, Shared>, request: Option<faces
 pub(crate) async fn faces_auto(state: State<'_, Shared>) -> Result<usize, String> {
     let s = sess(state.inner())?;
     blocking(move || {
-        let n = faces::refresh(&*s)?;
+        let n = timed("naming", || faces::refresh(&*s))?;
         if n > 0 {
             s.mark_dirty_bg(); // automatic names only
         }
@@ -127,15 +172,39 @@ pub(crate) async fn faces_find_owner(state: State<'_, Shared>, person: i64) -> R
     blocking(move || faces::find_owner(&*s, person)).await
 }
 
+/// How many photos elsewhere are named after these folders (the question before deleting them).
+#[tauri::command]
+pub(crate) async fn faces_named_elsewhere(state: State<'_, Shared>, folders: Vec<i64>) -> Result<usize, String> {
+    read_db(state.inner(), move |c| faces::named_elsewhere(c, &folders)).await
+}
+
 /// "Not important" (hidden = true) or show again.
 #[tauri::command]
 pub(crate) async fn faces_hide(state: State<'_, Shared>, face_ids: Vec<i64>, hidden: bool) -> Result<usize, String> {
     edit_db(state.inner(), move |c| faces::hide(c, &face_ids, hidden)).await
 }
 
+/// "Keep X": two people are the same. Returns what changed, for undo (`faces_part_people`).
 #[tauri::command]
-pub(crate) async fn faces_merge_people(state: State<'_, Shared>, keep: i64, other: i64) -> Result<usize, String> {
+pub(crate) async fn faces_merge_people(state: State<'_, Shared>, keep: i64, other: i64) -> Result<faces::PeopleMerge, String> {
     edit_db(state.inner(), move |c| faces::merge_people(c, keep, other)).await
+}
+
+#[tauri::command]
+pub(crate) async fn faces_part_people(state: State<'_, Shared>, merged: faces::PeopleMerge) -> Result<(), String> {
+    edit_db(state.inner(), move |c| faces::part_people(c, &merged)).await
+}
+
+/// Who these faces are now (asked before a change, so it can be undone)…
+#[tauri::command]
+pub(crate) async fn faces_said(state: State<'_, Shared>, face_ids: Vec<i64>) -> Result<Vec<faces::FaceWas>, String> {
+    read_db(state.inner(), move |c| faces::said_about(c, &face_ids)).await
+}
+
+/// …and back to that.
+#[tauri::command]
+pub(crate) async fn faces_put_back(state: State<'_, Shared>, was: Vec<faces::FaceWas>) -> Result<usize, String> {
+    edit_db(state.inner(), move |c| faces::put_back(c, &was)).await
 }
 
 #[tauri::command]
@@ -147,7 +216,9 @@ pub(crate) async fn faces_not_same(state: State<'_, Shared>, a: i64, b: i64) -> 
 /// recognition is in use). Returns them.
 #[tauri::command]
 pub(crate) async fn faces_after_import(state: State<'_, Shared>, since: i64) -> Result<Vec<i64>, String> {
-    edit_db_bg(state.inner(), move |c| faces::after_import(c, since)).await
+    let ids = edit_db_bg(state.inner(), move |c| faces::after_import(c, since)).await?;
+    facescan::recount();
+    Ok(ids)
 }
 
 /// "47 of these are Baran — put them in his folder?"
@@ -170,7 +241,9 @@ pub(crate) async fn faces_sort_all(state: State<'_, Shared>, ids: Option<Vec<i64
     let s = sess(state.inner())?;
     blocking(move || {
         // Only these items, or one folder and its subfolders; nothing given = the whole vault.
-        let r = if ids.is_some() || folder.is_some() { faces::sort_scoped(&*s, &ids.unwrap_or_default(), folder)? } else { faces::sort_all(&*s)? };
+        let r = timed("sorting people into folders", || {
+            if ids.is_some() || folder.is_some() { faces::sort_scoped(&*s, &ids.unwrap_or_default(), folder) } else { faces::sort_all(&*s) }
+        })?;
         if r.changed > 0 {
             s.mark_dirty_bg(); // automatic names only
         }
@@ -224,7 +297,13 @@ pub(crate) async fn faces_matches(state: State<'_, Shared>, face: i64) -> Result
 /// "Reset and re-scan" the faces of these items (viewer right-click).
 #[tauri::command]
 pub(crate) async fn faces_reset(state: State<'_, Shared>, media: Vec<i64>) -> Result<usize, String> {
-    let n = edit_db(state.inner(), move |c| faces::reset(c, &media)).await?;
+    // Asked for by hand: these come first.
+    let n = edit_db(state.inner(), move |c| {
+        let n = faces::reset(c, &media)?;
+        facescan::ask(c, &faces::ScanRequest { ids: media, ..Default::default() })?;
+        Ok(n)
+    })
+    .await?;
     analyse::kick();
     Ok(n)
 }

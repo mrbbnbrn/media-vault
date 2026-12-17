@@ -28,7 +28,8 @@ use zeroize::Zeroizing;
 use crate::library::R;
 use crate::picture;
 use crate::session::Session;
-use crate::{faceid, faces, similar};
+use crate::userbusy::{self, Work};
+use crate::{faceid, faces, facescan, focus, similar};
 
 /// Items looked at per round.
 const ROUND: i64 = 16;
@@ -45,6 +46,9 @@ pub struct Options {
     /// People → "Pause scanning".
     #[serde(default)]
     pub faces_paused: bool,
+    /// Faces nobody asked for only while nobody is at the computer.
+    #[serde(default)]
+    pub faces_away: bool,
 }
 
 struct Runner {
@@ -53,7 +57,7 @@ struct Runner {
 }
 
 static RUNNER: Mutex<Option<Runner>> = Mutex::new(None);
-static OPTIONS: Mutex<Options> = Mutex::new(Options { faces_paused: false });
+static OPTIONS: Mutex<Options> = Mutex::new(Options { faces_paused: false, faces_away: false });
 static WAKE: crate::util::Wake = crate::util::Wake::new();
 /// Pictures this pass couldn't decode (left to the window until the app restarts).
 static NOT_HERE: Mutex<BTreeSet<i64>> = Mutex::new(BTreeSet::new());
@@ -81,11 +85,19 @@ fn running() -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Caps {
     pub faces: bool,
+    /// Only the faces you asked for ("only when I'm away", and you are there).
+    pub asked_only: bool,
+}
+
+/// What the settings allow the face scan now.
+fn allowed() -> facescan::Allowed {
+    let o = *OPTIONS.lock().unwrap_or_else(|e| e.into_inner());
+    facescan::Allowed { paused: o.faces_paused, asked_only: o.faces_away && !userbusy::away() }
 }
 
 fn caps() -> Caps {
-    let o = *OPTIONS.lock().unwrap_or_else(|e| e.into_inner());
-    Caps { faces: !o.faces_paused && faceid::info().available }
+    let a = allowed();
+    Caps { faces: !a.paused && faceid::info().available, asked_only: a.asked_only }
 }
 
 /// `here_sql` as last made (made again only when NOT_HERE changes, so the
@@ -129,10 +141,10 @@ fn window_faces_sql() -> String {
     if running() && faceid::info().available { format!(" AND NOT {}", here_sql()) } else { String::new() }
 }
 
-/// How many items the window still has to scan for faces (its scan job's "left").
+/// How many items the window still has to scan for faces.
 pub fn window_faces_left(conn: &Connection) -> R<i64> {
     conn.prepare_cached(&format!(
-        "SELECT COUNT(*) FROM media WHERE faces_state = 2 AND deleted_at IS NULL{}{}",
+        "SELECT COUNT(*) FROM media INDEXED BY media_faces_queued WHERE faces_state = 2 AND deleted_at IS NULL{}{}",
         faces::off_sql(),
         window_faces_sql()
     ))
@@ -141,16 +153,23 @@ pub fn window_faces_left(conn: &Connection) -> R<i64> {
     .map_err(e)
 }
 
-/// Faces still for the window (videos, pictures only it can read).
+/// Faces still for the window (videos, pictures only it can read). Nothing
+/// while the scan is paused or waits for you to be away.
 pub fn window_faces(conn: &Connection, limit: i64) -> R<Vec<faces::ScanTask>> {
     if !(running() && faceid::info().available) {
         return faces::needed(conn, limit);
     }
+    let a = allowed();
+    let asked = facescan::asked_sql();
+    if a.paused || (a.asked_only && asked.is_empty()) {
+        return Ok(Vec::new());
+    }
+    let only = if a.asked_only { format!(" AND {asked}") } else { String::new() };
     conn.prepare_cached(&format!(
-        "SELECT id, kind, duration_ms FROM media WHERE faces_state = 2 AND deleted_at IS NULL{}{} ORDER BY {}id LIMIT ?",
+        "SELECT id, kind, duration_ms FROM media WHERE faces_state = 2 AND deleted_at IS NULL{}{}{only} ORDER BY {}id LIMIT ?",
         faces::off_sql(),
         window_faces_sql(),
-        crate::focus::order()
+        facescan::order()
     ))
     .map_err(e)?
     .query_map([limit], |r| Ok(faces::ScanTask { id: r.get(0)?, kind: r.get(1)?, duration_ms: r.get(2)? }))
@@ -169,14 +188,18 @@ struct Task {
     make_thumb: bool,
     print: bool,
     faces: bool,
+    /// A still picture (its thumbnail shows all of it).
+    still: bool,
+    /// Who waits for it.
+    work: Work,
 }
 
 /// The ids with something to do here: one part per step, each reading only
 /// the items waiting for that step (the partial indexes in db.rs, "speed
 /// indexes"), instead of one big OR that has to look at every item.
 /// ?1 = faces on.
-fn todo_sql(here: &str) -> String {
-    let off = faces::off_sql();
+fn todo_sql(here: &str, asked_only: bool) -> String {
+    let off = faces_where(asked_only);
     format!(
         "SELECT id AS qid FROM media WHERE thumb_object_id IS NULL AND {here} \
          UNION SELECT id FROM media WHERE phash_state = 0 AND IFNULL(thumb_object_id, '') <> '' AND deleted_at IS NULL AND kind IN {KINDS} \
@@ -184,25 +207,37 @@ fn todo_sql(here: &str) -> String {
     )
 }
 
-fn select_sql(only: Option<&[i64]>) -> String {
+/// Faces: not in folders where face search is off, and only what you asked for if so.
+fn faces_where(asked_only: bool) -> String {
+    let asked = if asked_only { facescan::asked_sql() } else { String::new() };
+    match (asked_only, asked.is_empty()) {
+        (false, _) => faces::off_sql(),
+        (true, true) => " AND 0".into(),
+        (true, false) => format!("{} AND {asked}", faces::off_sql()),
+    }
+}
+
+fn select_sql(only: Option<&[i64]>, asked_only: bool) -> String {
     let here = here_sql();
-    let off = faces::off_sql();
+    let off = faces_where(asked_only);
+    let urgency = facescan::urgency_sql();
     let ids = only.map(|ids| format!(" WHERE m.id IN ({})", crate::util::id_list(ids))).unwrap_or_default();
     // The waiting ids first (CROSS JOIN keeps them first), then their rows.
     format!(
         "SELECT m.id, m.object_id, m.thumb_object_id, \
            (m.thumb_object_id IS NULL AND {here}), \
            (m.phash_state = 0 AND m.deleted_at IS NULL AND m.kind IN {KINDS}), \
-           (?1 AND m.faces_state = 2 AND m.deleted_at IS NULL AND {here}{off}) \
+           (?1 AND m.faces_state = 2 AND m.deleted_at IS NULL AND {here}{off}), \
+           m.kind = 'image', {urgency} \
          FROM ({}) AS q CROSS JOIN media AS m ON m.id = q.qid{ids} ORDER BY {}m.id DESC LIMIT ?2",
-        todo_sql(&here),
-        crate::focus::order()
+        todo_sql(&here, asked_only),
+        facescan::order()
     )
 }
 
 fn select(conn: &Connection, caps: Caps, limit: i64, only: Option<&[i64]>) -> R<Vec<Task>> {
     // The text only changes with what is on screen, so the prepared query is kept.
-    conn.prepare_cached(&select_sql(only))
+    conn.prepare_cached(&select_sql(only, caps.asked_only))
         .map_err(e)?
         .query_map(params![caps.faces, limit], |r| {
             Ok(Task {
@@ -212,6 +247,8 @@ fn select(conn: &Connection, caps: Caps, limit: i64, only: Option<&[i64]>) -> R<
                 make_thumb: r.get(3)?,
                 print: r.get(4)?,
                 faces: r.get(5)?,
+                still: r.get(6)?,
+                work: facescan::work_of(r.get(7)?),
             })
         })
         .map_err(e)?
@@ -221,7 +258,7 @@ fn select(conn: &Connection, caps: Caps, limit: i64, only: Option<&[i64]>) -> R<
 
 /// How many items still have something to be done here.
 fn left(conn: &Connection, caps: Caps) -> R<i64> {
-    conn.prepare_cached(&format!("SELECT COUNT(*) FROM ({})", todo_sql(&here_sql())))
+    conn.prepare_cached(&format!("SELECT COUNT(*) FROM ({})", todo_sql(&here_sql(), caps.asked_only)))
         .map_err(e)?
         .query_row(params![caps.faces], |r| r.get(0))
         .map_err(e)
@@ -252,14 +289,89 @@ fn not_here(id: i64) {
     }
 }
 
-/// Everything for one item.
+/// The faces of one item (none is an answer too), stored and counted.
+fn store_faces(s: &Session, id: i64, found: &[faces::FaceIn]) -> usize {
+    let n = faces::save(&s.db(), id, found, faces::ARCFACE).unwrap_or(0);
+    s.mark_dirty_bg();
+    DONE.faces.fetch_add(1, Ordering::Relaxed);
+    facescan::note(Some(n));
+    n
+}
+
+/// Its faces couldn't be looked for: marked, counted, not tried again by itself.
+fn faces_unreadable(s: &Session, id: i64) {
+    let _ = faces::failed(&s.db(), id, faces::ARCFACE);
+    s.mark_dirty_bg();
+    DONE.faces.fetch_add(1, Ordering::Relaxed);
+    facescan::note(None);
+}
+
+/// A quick look at the stored thumbnail: the face finder never sees more than
+/// 640 px of a picture anyway, and that is what a thumbnail is. Nothing like a
+/// face in it: the picture itself needn't be read and decoded at all. Only
+/// where finding faces is quick (the graphics card), and only with a
+/// full-size thumbnail. Returns the thumbnail, and whether there may be faces.
+fn look_at_thumb(s: &Session, t: &Task) -> Option<(Zeroizing<Vec<u8>>, bool)> {
+    if !t.still || !faceid::on_card() {
+        return None;
+    }
+    let bytes = read(s, ObjectKind::Thumbnail, t.thumb.as_deref().filter(|h| !h.is_empty())?).ok()?;
+    let th = picture::decode(&bytes).ok().filter(full_size)?;
+    let (rgba, w, h) = picture::faces_input(&th);
+    let may = faceid::may_have_faces(&rgba, w, h).ok()?;
+    Some((bytes, may))
+}
+
+/// As big as thumbnails are made now (older or small ones show too little).
+fn full_size(th: &picture::Rgb) -> bool {
+    th.w.max(th.h) >= picture::THUMB_MAX
+}
+
+/// One item, and nothing it does can end the whole pass: if its picture makes
+/// the app's code crash, it is marked as unreadable and the next one comes.
 fn work(s: &Session, t: &Task, caps: Caps, emit: &dyn Fn(i64)) -> ItemReport {
+    guarded(s, t, caps, || work_on(s, t, caps, emit))
+}
+
+fn guarded(s: &Session, t: &Task, caps: Caps, f: impl FnOnce() -> ItemReport) -> ItemReport {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| {
+        crate::diaglog::note(&format!(
+            "analysis: one item crashed and was marked as unreadable (thumbnail {}, fingerprint {}, faces {})",
+            t.make_thumb, t.print, t.faces
+        ));
+        if t.make_thumb {
+            not_here(t.id); // the window tries, and marks it when it can't either
+        } else if t.faces && caps.faces {
+            faces_unreadable(s, t.id);
+        }
+        if t.print {
+            let _ = similar::failed(&s.db(), t.id);
+            s.mark_dirty_bg();
+        }
+        DONE.items.fetch_add(1, Ordering::Relaxed);
+        ItemReport { id: t.id, left_to_window: t.make_thumb, ..Default::default() }
+    })
+}
+
+/// Everything for one item.
+fn work_on(s: &Session, t: &Task, caps: Caps, emit: &dyn Fn(i64)) -> ItemReport {
     let start = Instant::now();
     let mut rep = ItemReport { id: t.id, ..Default::default() };
     let mut thumb_bytes: Option<Zeroizing<Vec<u8>>> = None;
     let mut thumb_id = t.thumb.clone();
     let mut print = t.print;
-    if t.make_thumb || (t.faces && caps.faces) {
+    let mut scan = t.faces && caps.faces;
+    if scan
+        && !t.make_thumb
+        && let Some((bytes, may)) = look_at_thumb(s, t)
+    {
+        thumb_bytes = Some(bytes);
+        if !may {
+            scan = false;
+            rep.faces = Some(store_faces(s, t.id, &[]));
+        }
+    }
+    if t.make_thumb || scan {
         match read(s, ObjectKind::Media, &t.object).and_then(|b| picture::decode(&b)) {
             Err(_) => {
                 not_here(t.id);
@@ -296,22 +408,14 @@ fn work(s: &Session, t: &Task, caps: Caps, emit: &dyn Fn(i64)) -> ItemReport {
                         }
                     }
                 }
-                if t.faces && caps.faces {
+                if scan {
                     let (rgba, w, h) = picture::faces_input(&pic);
                     drop(pic);
                     match faceid::faces_in(&rgba, w, h, 0) {
-                        Ok(found) => {
-                            let n = faces::save(&s.db(), t.id, &found, faces::ARCFACE).unwrap_or(0);
-                            s.mark_dirty_bg();
-                            DONE.faces.fetch_add(1, Ordering::Relaxed);
-                            rep.faces = Some(n);
-                        }
+                        Ok(found) => rep.faces = Some(store_faces(s, t.id, &found)),
                         // The model itself failing: left as it is (scanned when it works again).
                         Err(_) if !faceid::info().available => {}
-                        Err(_) => {
-                            let _ = faces::failed(&s.db(), t.id, faces::ARCFACE);
-                            s.mark_dirty_bg();
-                        }
+                        Err(_) => faces_unreadable(s, t.id),
                     }
                 }
             }
@@ -359,23 +463,32 @@ fn workers() -> usize {
     std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).saturating_sub(1).clamp(1, 6)
 }
 
-/// One round: the tasks on all cores but one.
-fn process(s: &Session, tasks: &[Task], caps: Caps, stop: &AtomicBool, emit: &(dyn Fn(i64) + Sync)) -> Vec<ItemReport> {
+/// One round: the tasks on all cores but one (fewer while a video plays). What
+/// is on screen never waits; the rest steps aside while you use the window.
+/// `done`: called after every item.
+fn process(s: &Session, tasks: &[Task], caps: Caps, stop: &AtomicBool, emit: &(dyn Fn(i64) + Sync), done: &(dyn Fn() + Sync)) -> Vec<ItemReport> {
     let next = AtomicUsize::new(0);
     let reports: Mutex<Vec<ItemReport>> = Mutex::new(Vec::new());
+    let shown = focus::changes();
+    let halted = || stop.load(Ordering::SeqCst) || s.is_closed();
+    let most_urgent = tasks.iter().map(|t| t.work).min().unwrap_or(Work::Quiet);
+    let n = userbusy::now().workers(most_urgent, workers()).clamp(1, tasks.len().max(1));
     std::thread::scope(|sc| {
-        for _ in 0..workers().min(tasks.len()) {
+        for _ in 0..n {
             sc.spawn(|| {
                 polite_thread();
                 loop {
-                    // While you are using the window, wait between items (userbusy.rs).
-                    crate::userbusy::give_way(&|| stop.load(Ordering::SeqCst) || s.is_closed());
                     let i = next.fetch_add(1, Ordering::SeqCst);
-                    if i >= tasks.len() || stop.load(Ordering::SeqCst) || s.is_closed() {
+                    let Some(t) = tasks.get(i) else { break };
+                    // Waiting ends when something else is on screen: that comes first then.
+                    if !userbusy::give_way_for(t.work, &|| halted() || focus::changes() != shown) || halted() {
                         break;
                     }
-                    let rep = work(s, &tasks[i], caps, emit);
+                    // (Paused meanwhile: the rest of it, without looking for faces.)
+                    let caps = Caps { faces: caps.faces && !allowed().paused, ..caps };
+                    let rep = work(s, t, caps, emit);
                     reports.lock().unwrap_or_else(|e| e.into_inner()).push(rep);
+                    done();
                 }
             });
         }
@@ -383,11 +496,90 @@ fn process(s: &Session, tasks: &[Task], caps: Caps, stop: &AtomicBool, emit: &(d
     reports.into_inner().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Naming sure faces compares everyone with everyone, and the scan stands
+/// still meanwhile: at the end of a scan, and now and then during a long one.
+struct Naming {
+    wanted: bool,
+    last: Instant,
+    took: Duration,
+}
+
+/// During a scan at most this often (and never more than a tenth of the time).
+const NAME_EVERY: Duration = Duration::from_secs(180);
+/// With nothing left to scan at most this often (the window's part comes in one by one).
+const NAME_REST: Duration = Duration::from_secs(20);
+
+impl Naming {
+    fn new() -> Self {
+        Naming { wanted: false, last: Instant::now(), took: Duration::ZERO }
+    }
+
+    /// Time for it, in the middle of the work (`resting`: nothing to do right now)?
+    fn due(&mut self, resting: bool) -> bool {
+        self.wanted |= facescan::take_found();
+        self.wanted && self.last.elapsed() >= if resting { NAME_REST } else { NAME_EVERY.max(self.took * 10) }
+    }
+
+    fn run(&mut self, s: &Session) {
+        self.wanted |= facescan::take_found();
+        if !std::mem::take(&mut self.wanted) {
+            return;
+        }
+        let start = Instant::now();
+        if faces::refresh(s).unwrap_or(0) > 0 {
+            s.mark_dirty_bg();
+        }
+        self.took = start.elapsed();
+        self.last = Instant::now();
+        if self.took > Duration::from_secs(5) {
+            crate::diaglog::note(&format!("faces: naming took {:.1} s", self.took.as_secs_f64()));
+        }
+    }
+}
+
 fn sleep_until_woken(ms: u64) {
     WAKE.sleep(ms);
 }
 
-fn run_loop(app: AppHandle, s: Arc<Session>, stop: Arc<AtomicBool>) {
+/// How far the pass and the face scan are, for the window. Sent after every
+/// round, so the window needn't keep asking.
+fn tell(app: &AppHandle, s: &Session, fresh: bool) {
+    if let Ok(st) = status(s, fresh) {
+        *TOLD.lock().unwrap_or_else(|x| x.into_inner()) = Some(st.scan.clone());
+        let _ = app.emit("analyse-status", st);
+    }
+}
+/// The progress line as last sent.
+static TOLD: Mutex<Option<facescan::State>> = Mutex::new(None);
+/// The window's part of the scan reports through here too, about once a second.
+static OFTEN: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// The window stored an item's faces: say how far it is now.
+pub fn tell_soon(app: &AppHandle, s: &Session) {
+    {
+        let mut last = OFTEN.lock().unwrap_or_else(|x| x.into_inner());
+        if last.is_some_and(|t| t.elapsed() < Duration::from_millis(900)) {
+            return;
+        }
+        *last = Some(Instant::now());
+    }
+    if running() {
+        tell(app, s, false);
+    }
+}
+
+/// The scan (or the part you asked for) is done: name who is sure, write one
+/// line down and tell the window what it found.
+fn finish_scan(app: &AppHandle, s: &Session, naming: &mut Naming) {
+    if let Ok(Some(done)) = facescan::ended(s) {
+        naming.run(s);
+        crate::diaglog::note(&facescan::line(&done));
+        tell(app, s, true);
+        let _ = app.emit("faces-scan-done", done);
+    }
+}
+
+fn run_loop(app: &AppHandle, s: &Session, stop: &AtomicBool) {
     polite_thread();
     // New thumbnails go to the window in batches, at most about ten times a second.
     let pending: Mutex<(Vec<i64>, crate::throttle::Throttle)> = Mutex::new((Vec::new(), crate::throttle::Throttle::new()));
@@ -402,39 +594,30 @@ fn run_loop(app: AppHandle, s: Arc<Session>, stop: Arc<AtomicBool>) {
         pending.lock().unwrap_or_else(|x| x.into_inner()).0.push(id);
         send(false);
     };
-    let mut last_naming = Instant::now();
-    let mut named = false;
-    // How far it got, after every round (and when it runs out of work), so the
-    // window needn't keep asking. `fresh`: count what is left again.
-    let tell = |fresh: bool, nothing_left: bool| {
-        if nothing_left {
-            let _ = note_count(&s, caps(), true);
-        }
-        if let Ok(st) = status(&s, fresh && !nothing_left) {
-            let _ = app.emit("analyse-status", st);
-        }
-    };
+    let mut naming = Naming::new();
     let mut idle = true;
     while !stop.load(Ordering::SeqCst) && !s.is_closed() {
         let c = caps();
         let tasks = select(&s.db(), c, ROUND, None).unwrap_or_default();
         // Poor faces: faces found before they were measured, a few pictures
         // at a time when there's nothing else to do (names are kept).
-        if tasks.is_empty() && c.faces && crate::poorfaces::measure_round(&s, &here_sql()) > 0 {
-            named = true; // auto-names of faces now known to be poor are taken back
+        if tasks.is_empty() && c.faces && !c.asked_only && crate::poorfaces::measure_round(s, &here_sql()) > 0 {
+            naming.wanted = true; // auto-names of faces now known to be poor are taken back
             continue;
         }
         if tasks.is_empty() {
             BUSY.store(false, Ordering::SeqCst);
-            if !idle {
-                idle = true;
-                tell(false, true);
+            if !std::mem::replace(&mut idle, true) {
+                let _ = note_count(s, c, true);
+                tell(app, s, false);
             }
-            if named {
-                named = false;
-                if faces::refresh(&*s).unwrap_or(0) > 0 {
-                    s.mark_dirty_bg();
-                }
+            finish_scan(app, s, &mut naming);
+            if naming.due(true) {
+                naming.run(s);
+            }
+            // What the line says may change by itself: you left, the pause ended, the window went on.
+            if facescan::state(s, allowed(), false).ok() != *TOLD.lock().unwrap_or_else(|x| x.into_inner()) {
+                tell(app, s, false);
             }
             sleep_until_woken(5000);
             continue;
@@ -442,22 +625,37 @@ fn run_loop(app: AppHandle, s: Arc<Session>, stop: Arc<AtomicBool>) {
         BUSY.store(true, Ordering::SeqCst);
         // New work after a rest (an import): count what is left again.
         let woke = std::mem::replace(&mut idle, false);
-        let reports = process(&s, &tasks, c, &stop, &emit);
-        send(true);
-        tell(woke, false);
-        if reports.iter().any(|r| r.faces.is_some_and(|n| n > 0)) {
-            named = true;
+        if woke {
+            facescan::recount();
+            tell(app, s, true);
         }
-        // Name sure faces now and then while scanning (and at the end).
-        if named && last_naming.elapsed() > Duration::from_secs(20) {
-            last_naming = Instant::now();
-            named = false;
-            if faces::refresh(&*s).unwrap_or(0) > 0 {
-                s.mark_dirty_bg();
-            }
+        process(s, &tasks, c, stop, &emit, &|| tell_soon(app, s));
+        send(true);
+        tell(app, s, false);
+        finish_scan(app, s, &mut naming);
+        if naming.due(false) {
+            naming.run(s);
         }
         std::thread::sleep(Duration::from_millis(30));
     }
+    BUSY.store(false, Ordering::SeqCst);
+}
+
+/// The pass on its own thread. If it ever crashes it starts again (a few
+/// times); after that the window does the work, as it does without this pass.
+fn run(app: AppHandle, s: Arc<Session>, stop: Arc<AtomicBool>) {
+    // What you asked for last time still comes first.
+    if !stop.load(Ordering::SeqCst) {
+        let _ = facescan::load(&s.db());
+    }
+    for left in (0..4).rev() {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_loop(&app, &s, &stop))).is_ok() {
+            return;
+        }
+        crate::diaglog::note(&format!("analysis: the background pass crashed{}", if left > 0 { ": started again" } else { "; the window goes on with the work" }));
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    stop.store(true, Ordering::SeqCst);
     BUSY.store(false, Ordering::SeqCst);
 }
 
@@ -468,6 +666,8 @@ pub fn stop() {
     }
     forget_not_here();
     *COUNTED.lock().unwrap_or_else(|x| x.into_inner()) = None;
+    *TOLD.lock().unwrap_or_else(|x| x.into_inner()) = None;
+    facescan::forget();
     kick();
 }
 
@@ -487,12 +687,13 @@ pub fn start(app: AppHandle, s: Arc<Session>, opts: Options) {
         // Another vault: what couldn't be decoded there means nothing here.
         forget_not_here();
         *COUNTED.lock().unwrap_or_else(|x| x.into_inner()) = None;
+        *TOLD.lock().unwrap_or_else(|x| x.into_inner()) = None;
         let stop = Arc::new(AtomicBool::new(false));
         *r = Some(Runner { session: s.clone(), stop: stop.clone() });
         for c in [&DONE.items, &DONE.thumbs, &DONE.prints, &DONE.faces] {
             c.store(0, Ordering::SeqCst);
         }
-        let _ = std::thread::Builder::new().name("analyse".into()).spawn(move || run_loop(app, s, stop));
+        let _ = std::thread::Builder::new().name("analyse".into()).spawn(move || run(app, s, stop));
     }
     drop(r);
     kick();
@@ -515,6 +716,8 @@ pub struct AnalyseStatus {
     pub left: i64,
     /// Faces are part of what is left.
     pub faces_left: i64,
+    /// The whole face scan: this pass and the window's part together.
+    pub scan: facescan::State,
 }
 
 /// What is left, as last counted: counting holds the library, so it is
@@ -535,7 +738,11 @@ fn count_left(s: &Session, c: Caps) -> R<(i64, i64)> {
     let db = s.db();
     let left = left(&db, c)?;
     let faces_left = if c.faces {
-        db.prepare_cached(&format!("SELECT COUNT(*) FROM media WHERE faces_state = 2 AND deleted_at IS NULL{} AND {}", faces::off_sql(), here_sql()))
+        db.prepare_cached(&format!(
+            "SELECT COUNT(*) FROM media INDEXED BY media_faces_queued WHERE faces_state = 2 AND deleted_at IS NULL{} AND {}",
+            faces_where(c.asked_only),
+            here_sql()
+        ))
             .map_err(e)?
             .query_row([], |r| r.get(0))
             .map_err(e)?
@@ -587,6 +794,7 @@ fn status(s: &Session, fresh: bool) -> R<AnalyseStatus> {
         faces: DONE.faces.load(Ordering::Relaxed),
         left,
         faces_left,
+        scan: facescan::state(s, allowed(), fresh)?,
     })
 }
 
@@ -644,9 +852,9 @@ pub async fn analyse_thumb(state: State<'_, crate::Shared>, id: i64) -> Result<b
 pub async fn analyse_now(state: State<'_, crate::Shared>, ids: Vec<i64>) -> Result<Vec<ItemReport>, String> {
     let s = crate::sess(&state)?;
     tauri::async_runtime::spawn_blocking(move || -> Result<Vec<ItemReport>, String> {
-        let c = Caps { faces: faceid::info().available };
+        let c = Caps { faces: faceid::info().available, ..Default::default() };
         let tasks = select(&s.db(), c, ids.len().max(1) as i64, Some(&ids))?;
-        let out = process(&s, &tasks, c, &AtomicBool::new(false), &|_| {});
+        let out = process(&s, &tasks, c, &AtomicBool::new(false), &|_| {}, &|| {});
         s.mark_dirty();
         Ok(out)
     })
@@ -669,8 +877,8 @@ mod tests {
         c.last_insert_rowid()
     }
 
-    /// NOT_HERE is shared: tests that use it take turns.
-    static TURN: Mutex<()> = Mutex::new(());
+    /// NOT_HERE and what comes first are shared: tests that use them take turns.
+    use crate::facescan::TEST_TURN as TURN;
 
     #[test]
     fn one_decode_makes_the_thumbnail_and_fingerprint() {
@@ -686,7 +894,7 @@ mod tests {
         let tasks = select(&s.db(), caps, 10, Some(&[good, bad])).unwrap();
         assert_eq!(tasks.len(), 2);
         let made = Mutex::new(Vec::new());
-        let reps = process(&s, &tasks, caps, &AtomicBool::new(false), &|id| made.lock().unwrap_or_else(|e| e.into_inner()).push(id));
+        let reps = process(&s, &tasks, caps, &AtomicBool::new(false), &|id| made.lock().unwrap_or_else(|e| e.into_inner()).push(id), &|| {});
         assert_eq!(made.into_inner().unwrap(), vec![good], "grids hear about the new thumbnail");
         let (thumb, w, h, ps): (String, i64, i64, i64) = s
             .db()
@@ -726,7 +934,7 @@ mod tests {
         assert!(t[1].make_thumb && t[0].print && !t[0].make_thumb);
         // Faces queued: only for pictures it reads.
         c.execute("UPDATE media SET faces_state = 2", []).unwrap();
-        let both = Caps { faces: true };
+        let both = Caps { faces: true, ..Default::default() };
         assert_eq!(ids(select(&c, both, 10, None).unwrap()), vec![done, vid_thumb, jpg]);
         assert_eq!(left(&c, both).unwrap(), 3);
         // A picture it couldn't decode goes to the window.
@@ -800,10 +1008,10 @@ mod tests {
             if faces_on {
                 faces::queue(&s.db(), &faces::ScanRequest { ids: ids.clone(), folder: None, all: false, again: true }).unwrap();
             }
-            let c = Caps { faces: faces_on };
+            let c = Caps { faces: faces_on, ..Default::default() };
             let t0 = Instant::now();
             let tasks = select(&s.db(), c, 10, Some(&ids)).unwrap();
-            let reps = process(&s, &tasks, c, &AtomicBool::new(false), &|_| {});
+            let reps = process(&s, &tasks, c, &AtomicBool::new(false), &|_| {}, &|| {});
             eprintln!("pass over {} pictures in a vault: {:?} ({:?})", ids.len(), t0.elapsed(), reps);
             for id in &ids {
                 let (ps, fs): (i64, i64) = s
@@ -840,12 +1048,12 @@ mod tests {
         // Something on screen and a picture it couldn't read: the SQL still uses the indexes.
         crate::focus::set(Some(crate::focus::Focus { folder: Some(999_999), in_folder: true, ids: vec![999_998] }));
         not_here(999_997);
-        let all = select_sql(None).replace("?3", "5");
+        let all = select_sql(None, false).replace("?3", "5");
         assert_no_full_scan(&c, &all, "media_need_thumb");
         for index in ["media_need_print", "media_faces_queued"] {
             assert_no_full_scan(&c, &all, index);
         }
-        let left = format!("SELECT COUNT(*) FROM ({})", todo_sql(&here_sql()));
+        let left = format!("SELECT COUNT(*) FROM ({})", todo_sql(&here_sql(), false));
         assert_no_full_scan(&c, &left, "media_need_print");
         assert_no_full_scan(&c, &faces::needed_sql().replace('?', "5"), "media_faces_queued");
         assert_no_full_scan(&c, &crate::cmd_media::thumbs_needed_sql().replace('?', "5"), "media_need_thumb");
@@ -853,6 +1061,100 @@ mod tests {
         assert_no_full_scan(&c, crate::meta::BACKFILL_SQL, "media_need_taken");
         crate::focus::set(None);
         forget_not_here();
+    }
+
+    fn vault_with(n: usize) -> (tempfile::TempDir, Session, Vec<i64>) {
+        let t = tempfile::tempdir().unwrap();
+        let s = crate::session::create(t.path().to_str().unwrap(), "V", "long enough pw", vault_core::KdfParams::TEST_ONLY).unwrap().0;
+        let ids = (0..n).map(|_| add(&s.db(), "image", "jpg", Some("aa"))).collect();
+        (t, s, ids)
+    }
+
+    #[test]
+    fn a_crash_in_one_picture_marks_it_and_the_others_go_on() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        facescan::forget();
+        let (_t, s, ids) = vault_with(3);
+        s.db().execute("UPDATE media SET faces_state = 2, phash_state = 1", []).unwrap();
+        let caps = Caps { faces: true, ..Default::default() };
+        let tasks = select(&s.db(), caps, 10, None).unwrap();
+        assert_eq!(tasks.len(), 3);
+        for t in &tasks {
+            let rep = guarded(&s, t, caps, || {
+                if t.id == ids[1] {
+                    // Crashes while it holds the library, as a real one could.
+                    let _held = s.db();
+                    panic!("this picture crashes the decoder (expected in this test)");
+                }
+                ItemReport { id: t.id, faces: Some(store_faces(&s, t.id, &[])), ..Default::default() }
+            });
+            assert_eq!(rep.id, t.id);
+        }
+        let states: Vec<i64> = ids.iter().map(|id| s.db().query_row("SELECT faces_state FROM media WHERE id = ?", [id], |r| r.get(0)).unwrap()).collect();
+        assert_eq!(states, vec![1, -1, 1], "only that one is unreadable, and it isn't picked again");
+        assert!(select(&s.db(), caps, 10, None).unwrap().is_empty());
+        facescan::forget();
+    }
+
+    #[test]
+    fn only_what_you_asked_for_while_you_are_there() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        facescan::forget();
+        focus::set(None);
+        let (_t, s, ids) = vault_with(4);
+        let c = s.db();
+        c.execute("UPDATE media SET faces_state = 2, phash_state = 1", []).unwrap();
+        let all = Caps { faces: true, asked_only: false };
+        let asked = Caps { faces: true, asked_only: true };
+        let pick = |caps: Caps| select(&c, caps, 10, None).unwrap().into_iter().map(|t| (t.id, t.work)).collect::<Vec<_>>();
+        assert_eq!(pick(all).len(), 4);
+        assert!(pick(asked).is_empty(), "nothing asked for: nothing is scanned while you are there");
+        assert_eq!(left(&c, asked).unwrap(), 0);
+        facescan::ask(&c, &faces::ScanRequest { ids: vec![ids[1]], ..Default::default() }).unwrap();
+        assert_eq!(pick(asked), vec![(ids[1], Work::Asked)]);
+        assert_eq!(left(&c, asked).unwrap(), 1);
+        // Away: everything, what you asked for first.
+        assert_eq!(pick(all)[0], (ids[1], Work::Asked));
+        assert!(pick(all)[1..].iter().all(|x| x.1 == Work::Quiet));
+        drop(c);
+        facescan::forget();
+    }
+
+    #[test]
+    fn a_pause_holds_everything_but_what_is_on_screen() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        facescan::forget();
+        focus::set(None);
+        let (_t, s, ids) = vault_with(2);
+        s.db().execute("UPDATE media SET thumb_object_id = NULL WHERE id = ?", [ids[0]]).unwrap();
+        focus::set(Some(focus::Focus { folder: None, in_folder: false, ids: vec![ids[0]] }));
+        let tasks = select(&s.db(), Caps::default(), 10, None).unwrap();
+        assert_eq!(tasks.iter().map(|t| (t.id, t.work)).collect::<Vec<_>>(), vec![(ids[0], Work::OnScreen), (ids[1], Work::Quiet)]);
+        userbusy::set(userbusy::Using { paused: true, ..Default::default() });
+        let stop = AtomicBool::new(false);
+        let reps = std::thread::scope(|sc| {
+            let h = sc.spawn(|| process(&s, &tasks, Caps::default(), &stop, &|_| {}, &|| {}));
+            std::thread::sleep(Duration::from_millis(400));
+            assert!(!h.is_finished(), "the other one waits for as long as the pause lasts");
+            // Something else comes on screen: the round ends, to look at that first.
+            focus::set(None);
+            h.join().unwrap()
+        });
+        userbusy::set(userbusy::Using::default());
+        assert_eq!(reps.iter().map(|r| r.id).collect::<Vec<_>>(), vec![ids[0]]);
+        forget_not_here();
+    }
+
+    #[test]
+    fn a_small_old_thumbnail_is_not_enough_to_say_nobody_is_there() {
+        let rgb = |w: usize, h: usize| {
+            let img = image::RgbImage::from_pixel(w as u32, h as u32, image::Rgb([9, 9, 9]));
+            let mut png = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgb8(img).write_to(&mut png, image::ImageFormat::Png).unwrap();
+            picture::decode(&png.into_inner()).unwrap()
+        };
+        assert!(full_size(&rgb(640, 427)) && full_size(&rgb(300, 640)));
+        assert!(!full_size(&rgb(400, 300)));
     }
 
     #[test]

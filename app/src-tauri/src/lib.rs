@@ -50,6 +50,7 @@ mod focus;
 // Native face recognition (optional pack: tools/faces): InsightFace buffalo_l.
 mod faceid;
 mod faceid_math;
+mod facescan; // the face scan as you see it: what you asked for first, one progress line, what it found
 mod facegraph;
 // Poor faces: too small, blurry or turned to be trusted (judged from Settings → Faces).
 mod poorfaces;
@@ -632,6 +633,7 @@ pub fn run() {
             userbusy::set_user_busy,
             gpuroom::models_log,
             gpuroom::models_fit,
+            gpuroom::models_rest,
             diaglog::diag_note,
             cmd_library::library_folders,
             cmd_library::library_page,
@@ -728,6 +730,7 @@ pub fn run() {
             cmd_misc::engine_retry,
             cmd_faces::set_person_folder,
             cmd_faces::faces_queue,
+            cmd_faces::faces_unreadable,
             cmd_faces::faces_needed,
             cmd_faces::faces_left,
             cmd_faces::faces_save,
@@ -753,11 +756,16 @@ pub fn run() {
             cmd_faces::faces_find_owner,
             cmd_faces::faces_hide,
             cmd_faces::faces_merge_people,
+            cmd_faces::faces_part_people,
+            cmd_faces::faces_named_elsewhere,
+            cmd_faces::faces_said,
+            cmd_faces::faces_put_back,
             cmd_faces::faces_not_same,
             cmd_faces::faces_after_import,
             cmd_faces::faces_sort_offers,
             cmd_faces::faces_sort_all,
             faceid::faces_detect,
+            faceid::faces_engine_check,
             faceid::faces_points,
             // a person's faces cut out (facecrops.rs)
             facecrops::face_crops_list,
