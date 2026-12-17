@@ -190,10 +190,10 @@ fn key_mark(h: &VaultHeader) -> String {
 
 /// Why this vault can't have a second copy now (None: it can).
 fn not_possible(s: &Session) -> Option<String> {
-    let v = s.vault();
     if s.waits_for_yes() {
         return Some("The library was upgraded, but nothing is saved until you answer the question about that. Come back after it.".into());
     }
+    let v = s.vault();
     if v.conversion().is_some() {
         return Some("The vault's encryption is being changed. Come back when that is done.".into());
     }
@@ -594,10 +594,12 @@ impl Job<'_> {
             let v = s.vault();
             (v.second_source().map_err(friendly)?, key_mark(v.header()))
         };
+        // (On its own line: the vault must not be held while the copy is made, or locking would wait for it.)
+        let older = s.vault().packs().is_older();
         let t0 = Instant::now();
         let out = second::update(&src, &self.dir, &self.st.copy_id, &How {
             token: self.st.token.as_deref(),
-            older: s.vault().packs().is_older(),
+            older,
             answer: answered.map(|a| &a.about),
             start_over,
             ..self.how()
@@ -1526,6 +1528,26 @@ mod tests {
         assert!(matches!(h.job(|j| j.update(Some(&id), false)).unwrap(), End::Done(_)));
         let st = load(&h.s).unwrap();
         assert!(st.ask.is_none() && st.items == 5 && due(&st, now, false, &st.key));
+    }
+
+    #[test]
+    fn the_vault_can_be_locked_while_the_copy_is_made() {
+        let h = home();
+        add(&h.s, 1, 3000);
+        h.set();
+        let st = load(&h.s).unwrap();
+        let dir = find(&st).unwrap();
+        let held = AtomicBool::new(false);
+        let stop = || {
+            if h.s.vault_is_held() {
+                held.store(true, Ordering::SeqCst);
+            }
+            false
+        };
+        let j = Job { s: &h.s, st, dir, stop: &stop, between: &|| {}, progress: &|_, _| {} };
+        assert!(matches!(j.update(None, false).unwrap(), End::Done(_)));
+        assert!(matches!(j.check().unwrap(), End::Done(_)));
+        assert!(!held.load(Ordering::SeqCst));
     }
 
     #[test]

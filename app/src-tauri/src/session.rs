@@ -396,6 +396,12 @@ impl Session {
         self.vault.read().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Someone has the vault right now (locking would have to wait).
+    #[cfg(test)]
+    pub fn vault_is_held(&self) -> bool {
+        self.vault.try_write().is_err()
+    }
+
     pub fn vault_mut(&self) -> RwLockWriteGuard<'_, Vault> {
         self.vault.write().unwrap_or_else(|e| e.into_inner())
     }
