@@ -356,7 +356,8 @@ fn guarded(s: &Session, t: &Task, caps: Caps, f: impl FnOnce() -> ItemReport) ->
         ));
         if t.make_thumb {
             not_here(t.id); // the window tries, and marks it when it can't either
-        } else if t.faces && caps.faces {
+        } else if t.faces && caps.faces && faces::waiting(&s.db(), &[t.id]).is_ok_and(|w| !w.is_empty()) {
+            // (Its faces may be stored already, and something after that crashed.)
             faces_unreadable(s, t.id);
         }
         if t.print {
@@ -1157,6 +1158,25 @@ mod tests {
         let states: Vec<i64> = ids.iter().map(|id| s.db().query_row("SELECT faces_state FROM media WHERE id = ?", [id], |r| r.get(0)).unwrap()).collect();
         assert_eq!(states, vec![1, -1, 1], "only that one is unreadable, and it isn't picked again");
         assert!(select(&s.db(), caps, 10, None).unwrap().is_empty());
+        facescan::forget();
+    }
+
+    #[test]
+    fn a_crash_after_the_faces_were_stored_doesnt_lose_them() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        facescan::forget();
+        let (_t, s, ids) = vault_with(1);
+        s.db().execute("UPDATE media SET faces_state = 2", []).unwrap();
+        let caps = Caps { faces: true, ..Default::default() };
+        let t = select(&s.db(), caps, 10, None).unwrap().remove(0);
+        guarded(&s, &t, caps, || {
+            store_faces(&s, t.id, &[]);
+            panic!("the fingerprint step crashes (expected in this test)");
+        });
+        let state: i64 = s.db().query_row("SELECT faces_state FROM media WHERE id = ?", [ids[0]], |r| r.get(0)).unwrap();
+        assert_eq!(state, 1, "scanned, not unreadable");
+        let done = facescan::ended(&s).unwrap().expect("done");
+        assert_eq!((done.items, done.failed), (1, 0), "counted once");
         facescan::forget();
     }
 
