@@ -123,11 +123,20 @@ fn bounded(most: Duration, what: &str, f: impl FnOnce() + Send + 'static) -> mps
 fn save_last(s: &Session, waits: &[Duration]) -> Result<(), String> {
     if s.waits_for_yes() && !s.has_user_changes() {
         let _ = s.save();
-        return Ok(());
+        // (The copy may be there by now, or a change of yours was just being
+        // saved: then it goes on like any other.)
+        if s.waits_for_yes() && !s.has_user_changes() {
+            return Ok(());
+        }
     }
     let mut tries = waits.iter();
     let mut good = 0;
     while s.is_dirty() && good < 2 {
+        if s.is_saving() {
+            // One is being written: when it is done, it is asked again.
+            drop(s.hold_saves());
+            continue;
+        }
         match s.save() {
             Ok(()) => good += 1,
             Err(e) => match tries.next() {
@@ -688,9 +697,27 @@ mod tests {
         s.close();
         let_go(None, &cfg, s);
         assert_eq!(unsaved(&cfg), None);
+        // Nor is what the app does by itself after unlocking (this library noted nothing yet).
+        let s = open();
+        s.db().execute("DELETE FROM settings WHERE key = 'packs:known'", []).unwrap();
+        crate::strays::after_unlock(&s);
+        assert!(s.is_dirty());
+        s.close();
+        let_go(None, &cfg, s);
+        assert_eq!(unsaved(&cfg), None);
         // Something changed by hand is told.
         let s = open();
         folder(&s, "New");
+        s.close();
+        let_go(None, &cfg, s);
+        assert!(unsaved(&cfg).is_some());
+        forget_unsaved(&cfg);
+        // The copy can be made in the last moment, the save fails: no reason to say nothing.
+        let s = open();
+        assert!(s.waits_for_yes());
+        std::fs::remove_file(&backups).unwrap();
+        std::fs::create_dir(root.join("meta.db.enc.tmp")).unwrap();
+        s.mark_dirty_bg();
         s.close();
         let_go(None, &cfg, s);
         assert!(unsaved(&cfg).is_some());

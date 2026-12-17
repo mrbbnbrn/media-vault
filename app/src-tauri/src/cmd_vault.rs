@@ -9,11 +9,12 @@ use std::time::Instant;
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
+use vault_core::Vault;
 
 use crate::activity::Activity;
 use crate::config::AppConfig;
-use crate::session::{SessionInfo, VaultEntry};
-use crate::{Shared, begin_task, blocking, install_session, read_db, sess, with_session};
+use crate::session::{Session, SessionInfo, VaultEntry};
+use crate::{Inner, Shared, begin_task, blocking, install_session, read_db, sess, with_session};
 use crate::{access, closing, config, growth, headercopy, integrity, library, nocapture, poorfaces, session, storage, strays, throttle};
 
 #[derive(Serialize)]
@@ -214,6 +215,18 @@ pub(crate) async fn unlock_with_recovery(
     .await
 }
 
+/// Change vault.json. What may not have reached the drive is written again
+/// with the next save, which is asked for then.
+fn change_header<T>(inner: &Inner, s: &Session, f: impl FnOnce(&mut Vault) -> vault_core::Result<T>) -> Result<T, String> {
+    let r = f(&mut s.vault_mut());
+    if s.vault().header_is_behind() {
+        s.mark_dirty();
+    }
+    let r = r.map_err(session::friendly)?;
+    headercopy::keep(&inner.config_dir, s);
+    Ok(r)
+}
+
 /// After unlocking with the recovery key: set a new password (no old one needed).
 #[tauri::command]
 pub(crate) async fn set_new_password(
@@ -227,11 +240,8 @@ pub(crate) async fn set_new_password(
             if !s.needs_new_password() {
                 return Err("Use “Change password” in Settings instead.".into());
             }
-            s.vault_mut()
-                .change_password(&password)
-                .map_err(session::friendly)?;
+            change_header(&inner, s, |v| v.change_password(&password))?;
             s.set_needs_new_password(false);
-            headercopy::keep(&inner.config_dir, s);
             Ok(s.info())
         })
     })
@@ -250,9 +260,7 @@ pub(crate) async fn change_password(
         let root = with_session(&inner, |s| Ok(s.vault().root().to_path_buf()))?;
         session::verify_password(&root, &current)?;
         with_session(&inner, |s| {
-            s.vault_mut().change_password(&password).map_err(session::friendly)?;
-            headercopy::keep(&inner.config_dir, s);
-            Ok(())
+            change_header(&inner, s, |v| v.change_password(&password))
         })
     })
     .await
@@ -272,9 +280,8 @@ pub(crate) async fn turn_password_off(state: State<'_, Shared>, current: String)
         })?;
         session::verify_password(&root, &current)?;
         with_session(&inner, |s| {
-            s.vault_mut().turn_password_off().map_err(session::friendly)?;
+            change_header(&inner, s, |v| v.turn_password_off())?;
             s.set_needs_new_password(false);
-            headercopy::keep(&inner.config_dir, s);
             Ok(s.info())
         })
     })
@@ -291,8 +298,7 @@ pub(crate) async fn set_password(state: State<'_, Shared>, password: String) -> 
             if s.has_password() {
                 return Err("This vault already has a password. Use “Change password” instead.".into());
             }
-            s.vault_mut().change_password(&password).map_err(session::friendly)?;
-            headercopy::keep(&inner.config_dir, s);
+            change_header(&inner, s, |v| v.change_password(&password))?;
             // Idle time counts from now, not from when the vault was opened.
             *inner.activity.lock().unwrap_or_else(|e| e.into_inner()) = Activity::new(Instant::now());
             Ok(s.info())
@@ -301,8 +307,17 @@ pub(crate) async fn set_password(state: State<'_, Shared>, password: String) -> 
     .await
 }
 
+/// New recovery words, to be shown once. Not `sure`: the drive stopped
+/// answering while they were being saved, so the old ones may still count.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct NewWords {
+    words: Vec<String>,
+    sure: bool,
+}
+
 #[tauri::command]
-pub(crate) async fn reset_recovery(state: State<'_, Shared>, current: String) -> Result<Vec<String>, String> {
+pub(crate) async fn reset_recovery(state: State<'_, Shared>, current: String) -> Result<NewWords, String> {
     let inner = state.inner().clone();
     blocking(move || {
         let (root, has_password) =
@@ -312,9 +327,8 @@ pub(crate) async fn reset_recovery(state: State<'_, Shared>, current: String) ->
             session::verify_password(&root, &current)?;
         }
         with_session(&inner, |s| {
-            let phrase = s.vault_mut().reset_recovery().map_err(session::friendly)?;
-            headercopy::keep(&inner.config_dir, s);
-            Ok(phrase.words().iter().map(|w| w.to_string()).collect())
+            let phrase = change_header(&inner, s, |v| v.reset_recovery())?;
+            Ok(NewWords { words: phrase.words().iter().map(|w| w.to_string()).collect(), sure: !s.vault().header_is_behind() })
         })
     })
     .await

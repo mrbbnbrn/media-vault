@@ -16,7 +16,7 @@
 //! the newest pack; deleted ones leave unused space until "reclaim space"
 //! copies the live entries into fresh packs.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -238,6 +238,9 @@ pub struct PackStore {
     seen: Mutex<Option<KnownPacks>>,
     /// Objects of the index that are in none of the packs (looked for).
     lost: Mutex<HashSet<ObjectId>>,
+    /// Packs (kind, number) that can't be looked through to the end, and may
+    /// hold files behind the damage that nothing lists: never deleted.
+    doubtful: Mutex<BTreeSet<(u8, u32)>>,
     /// The index doesn't fit the packs (yet): see [`PackStore::mend`].
     unchecked: AtomicBool,
     /// The library is older than the packs (see [`IndexCheck::older`]).
@@ -248,7 +251,7 @@ pub struct PackStore {
     /// database that points into them is saved).
     unsynced: Mutex<HashSet<PathBuf>>,
     /// Built on demand by scanning every pack, when the index misses.
-    scanned: Mutex<Option<HashMap<ObjectId, Location>>>,
+    scanned: Mutex<Option<Scanned>>,
     /// Someone reads whole packs (a second copy is being made): none is deleted meanwhile.
     pins: AtomicUsize,
     /// A pack would have been deleted while pinned (see [`PackStore::take_held_back`]).
@@ -337,14 +340,28 @@ fn scan_pack_from(path: &Path, from: u64) -> Result<PackScan> {
 
 const KINDS: [ObjectKind; 2] = [ObjectKind::Media, ObjectKind::Thumbnail];
 
-/// A pack's entries, and where the last one ended if an unfinished write follows it.
-type Part = (Vec<(ObjectId, Location)>, Option<u64>);
+/// What was found in a pack (or in its last part).
+#[derive(Default)]
+struct Part {
+    entries: Vec<(ObjectId, Location)>,
+    /// Where the last entry ended, if an unfinished write follows it.
+    cut: Option<u64>,
+    /// It is damaged from somewhere on: there may be more behind that.
+    damaged: bool,
+}
+
+/// What every pack holds.
+struct Scanned {
+    places: HashMap<ObjectId, Location>,
+    /// Packs of originals that couldn't be looked through to the end.
+    damaged: Vec<u32>,
+}
 
 /// The size of every pack on disk, by kind and number.
 pub type PackSizes = HashMap<(u8, u32), u64>;
 
 /// The place lies inside a pack that exists.
-fn fits(sizes: &PackSizes, l: &Location) -> bool {
+pub fn fits(sizes: &PackSizes, l: &Location) -> bool {
     sizes
         .get(&(l.kind as u8, l.pack))
         .is_some_and(|size| l.offset.checked_add(l.len).is_some_and(|end| end <= *size))
@@ -405,6 +422,7 @@ impl PackStore {
             ends: Mutex::new(None),
             seen: Mutex::new(None),
             lost: Mutex::new(HashSet::new()),
+            doubtful: Mutex::new(BTreeSet::new()),
             unchecked: AtomicBool::new(false),
             older: AtomicBool::new(false),
             notes: Mutex::new(Vec::new()),
@@ -539,6 +557,99 @@ impl PackStore {
         }
     }
 
+    /// The library was saved without these objects: they leave the index too,
+    /// and nothing about them is left to save.
+    pub fn forget_saved(&self, gone: &HashSet<ObjectId>) {
+        let mut idx = locked(&self.index);
+        for id in gone {
+            if idx.remove(id).is_some() {
+                locked(&self.removed).insert(*id);
+            }
+            locked(&self.lost).remove(id);
+        }
+        // (One that was copied to another pack meanwhile would be listed again.)
+        locked(&self.changes).retain(|c| match c {
+            IndexChange::Put(id, _) | IndexChange::Remove(id) => !gone.contains(id),
+        });
+    }
+
+    // ---- a library is put back ------------------------------------------------------
+
+    /// Where these objects are in the packs, for a library that lists them and
+    /// is put back: what was deleted since may still be there. First where the
+    /// index has them, then at `hints` (where that library says they are),
+    /// and originals anywhere in the packs. Only entry headers are read, and
+    /// the index isn't changed.
+    pub fn look_for(&self, wanted: &[(ObjectKind, ObjectId)], hints: &HashMap<ObjectId, Location>, stop: &dyn Fn() -> bool) -> Result<HashMap<ObjectId, Location>> {
+        let sizes = self.sizes()?;
+        let mut found = HashMap::new();
+        let mut missing: HashSet<ObjectId> = HashSet::new();
+        for (kind, id) in wanted {
+            if let Some(l) = self.location(id)
+                && fits(&sizes, &l)
+            {
+                found.insert(*id, l);
+            } else if let Some(l) = hints.get(id)
+                && l.kind == *kind
+                && fits(&sizes, l)
+                && self.open_at(id, l)?.is_some()
+            {
+                found.insert(*id, *l);
+            } else if *kind == ObjectKind::Media {
+                missing.insert(*id); // (the app makes the rest again)
+            }
+        }
+        let mut damaged = Vec::new();
+        for n in self.packs_on_disk(ObjectKind::Media)?.into_iter().rev() {
+            if missing.is_empty() {
+                break;
+            }
+            if stop() {
+                return Err(Error::Invalid("stopped".into()));
+            }
+            let part = self.scan_part(ObjectKind::Media, n, 0)?;
+            found.extend(part.entries.into_iter().filter(|(id, _)| missing.contains(id)));
+            missing.retain(|id| !found.contains_key(id));
+            if part.damaged {
+                damaged.push(n);
+            }
+        }
+        // Only the entry header in front of it is damaged?
+        for id in missing.iter().copied().collect::<Vec<_>>() {
+            if let Some(l) = hints.get(&id)
+                && l.kind == ObjectKind::Media
+                && self.open_past_header(l)?.is_some()
+            {
+                found.insert(id, *l);
+                missing.remove(&id);
+            }
+        }
+        if !missing.is_empty() {
+            damaged.into_iter().for_each(|n| self.doubt(ObjectKind::Media, n));
+        }
+        Ok(found)
+    }
+
+    /// The library that lists `wanted` was put back: none of them counts as
+    /// deleted any more, and those that were found are in the index again.
+    pub fn take_back(&self, wanted: &[(ObjectKind, ObjectId)], found: &HashMap<ObjectId, Location>) {
+        {
+            let mut removed = locked(&self.removed);
+            for (_, id) in wanted {
+                removed.remove(id);
+            }
+        }
+        let sizes = self.sizes().unwrap_or_default();
+        for (_, id) in wanted {
+            if let Some(l) = found.get(id)
+                && !self.in_place(id, &sizes)
+            {
+                self.record(IndexChange::Put(*id, *l));
+            }
+        }
+        *locked(&self.scanned) = None;
+    }
+
     // ---- how the library and the packs fit together -------------------------------
 
     /// The size of every pack on disk.
@@ -578,11 +689,25 @@ impl PackStore {
             }
         }
         let broken = self.out_of_place(&sizes);
-        let grown = seen.is_some_and(|s| KINDS.into_iter().any(|k| ends.beyond(&s, k)));
-        let older = doubtful || broken.len() > seen.map_or(0, |s| s.lost);
+        let grown = seen.as_ref().is_some_and(|s| KINDS.into_iter().any(|k| ends.beyond(s, k)));
+        let older = doubtful || broken.len() > seen.as_ref().map_or(0, |s| s.lost);
         let needs_mending = older || grown;
-        *locked(&self.ends) = Some(ends);
-        // A library from a build that noted nothing is trusted when all it lists is there.
+        *locked(&self.doubtful) = seen.iter().flat_map(|s| s.doubtful.iter().copied()).filter(|(k, _)| *k == ObjectKind::Media as u8).collect();
+        // A library from a build that noted nothing is trusted when all it
+        // lists is there. A write that never ended is no place it knows: the
+        // next file goes over it.
+        if seen.is_none() && !needs_mending {
+            for kind in KINDS {
+                let (n, size) = ends.of(kind);
+                let from = self.last_listed_end(kind, n);
+                if from < size
+                    && let Ok(Part { cut: Some(end), .. }) = self.scan_part(kind, n, from)
+                {
+                    ends.set(kind, (n, end));
+                }
+            }
+        }
+        *locked(&self.ends) = Some(ends.clone());
         *locked(&self.seen) = if needs_mending { seen } else { Some(ends) };
         self.older.store(older, Ordering::SeqCst);
         self.unchecked.store(needs_mending, Ordering::SeqCst);
@@ -594,6 +719,23 @@ impl PackStore {
     /// Objects the index places in a pack that isn't there, or past its end.
     fn out_of_place(&self, sizes: &PackSizes) -> HashSet<ObjectId> {
         locked(&self.index).iter().filter(|(_, l)| !fits(sizes, l)).map(|(id, _)| *id).collect()
+    }
+
+    /// The end of the last object the index has in this pack (0: none).
+    fn last_listed_end(&self, kind: ObjectKind, n: u32) -> u64 {
+        locked(&self.index).values().filter(|l| l.kind == kind && l.pack == n).map(|l| l.offset.saturating_add(l.len)).max().unwrap_or(0)
+    }
+
+    /// This pack is never deleted from now on (see `doubtful`). Originals
+    /// only: what is in a pack of thumbnails is made again.
+    fn doubt(&self, kind: ObjectKind, n: u32) {
+        if kind == ObjectKind::Media && locked(&self.doubtful).insert((kind as u8, n)) {
+            self.note(format!("{} is damaged part way, and there may be files behind that: it is never deleted", pack_file_name(kind, n)));
+        }
+    }
+
+    fn is_doubtful(&self, kind: ObjectKind, n: u32) -> bool {
+        locked(&self.doubtful).contains(&(kind as u8, n))
     }
 
     /// The library is older than the packs: reclaiming space is left to the user.
@@ -614,9 +756,10 @@ impl PackStore {
         if self.needs_mending() {
             return None;
         }
-        let ends = *locked(&self.ends);
+        let ends = locked(&self.ends).clone();
         let lost = locked(&self.lost).len();
-        ends.map(|e| KnownPacks { lost, ..e })
+        let doubtful = locked(&self.doubtful).iter().copied().collect();
+        ends.map(|e| KnownPacks { lost, doubtful, ..e })
     }
 
     fn note_end(&self, kind: ObjectKind, n: u32, end: u64) {
@@ -628,21 +771,40 @@ impl PackStore {
     }
 
     /// What is in a pack from `from` on. A pack that isn't one is noted and passed over.
-    fn scan_part(&self, kind: ObjectKind, n: u32, from: u64) -> Result<Part> {
+    fn scan_part(&self, kind: ObjectKind, n: u32, mut from: u64) -> Result<Part> {
         let path = self.path(kind, n);
-        match scan_pack_from(&path, from) {
-            Ok((_, _, entries, end)) => {
-                let mut f = File::open(&path)?;
-                let size = f.metadata()?.len();
-                let cut = end < size && unfinished(&mut f, end, size)?;
-                Ok((entries, cut.then_some(end)))
+        let mut out = Part::default();
+        let mut stuck = None;
+        loop {
+            let entries = match scan_pack_from(&path, from) {
+                Ok((_, _, entries, end)) => {
+                    from = end;
+                    entries
+                }
+                Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Ok(Part::default()),
+                Err(Error::Io(e)) => return Err(Error::Io(e)),
+                Err(_) => {
+                    self.note(format!("{} can't be looked through (its first bytes are damaged)", pack_file_name(kind, n)));
+                    out.damaged = true;
+                    return Ok(out);
+                }
+            };
+            out.entries.extend(entries);
+            let mut f = File::open(&path)?;
+            let size = f.metadata()?.len();
+            if from >= size {
+                return Ok(out);
             }
-            Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok((Vec::new(), None)),
-            Err(Error::Io(e)) => Err(Error::Io(e)),
-            Err(_) => {
-                self.note(format!("{} can't be looked through (its first bytes are damaged)", pack_file_name(kind, n)));
-                Ok((Vec::new(), None))
+            if unfinished(&mut f, from, size)? {
+                out.cut = Some(from);
+                return Ok(out);
             }
+            // Damaged, or just written by someone else: looked at once more.
+            if stuck == Some(from) {
+                out.damaged = true;
+                return Ok(out);
+            }
+            stuck = Some(from);
         }
     }
 
@@ -656,7 +818,7 @@ impl PackStore {
             return Ok(None);
         }
         let stopped = || Error::Invalid("stopped".into());
-        let seen = *locked(&self.seen);
+        let seen = locked(&self.seen).clone();
         let sizes = self.sizes()?;
         let mut ends = KnownPacks::default();
         let mut found: HashMap<ObjectId, Location> = HashMap::new();
@@ -664,7 +826,7 @@ impl PackStore {
         let mut rest: Vec<(ObjectKind, u32)> = Vec::new();
         let mut thumb_bytes = 0u64;
         for kind in KINDS {
-            let (last, end) = seen.map_or((0, 0), |s| s.of(kind));
+            let (last, end) = seen.as_ref().map_or((0, 0), |s| s.of(kind));
             for n in self.packs_on_disk(kind)? {
                 if stop() {
                     return Err(stopped());
@@ -681,9 +843,12 @@ impl PackStore {
                 if kind == ObjectKind::Thumbnail {
                     thumb_bytes += size.saturating_sub(from);
                 }
-                let (entries, cut) = self.scan_part(kind, n, from)?;
-                found.extend(entries);
-                if let Some(end) = cut {
+                let part = self.scan_part(kind, n, from)?;
+                found.extend(part.entries);
+                if part.damaged {
+                    self.doubt(kind, n); // what is behind that, this library will never know
+                }
+                if let Some(end) = part.cut {
                     // The next write goes over the unfinished one: its place isn't a known one.
                     ends.set(kind, (n, end));
                     if let Some(e) = locked(&self.ends).as_mut()
@@ -696,15 +861,23 @@ impl PackStore {
         }
         let broken = self.out_of_place(&sizes);
         if broken.iter().any(|id| !found.contains_key(id)) {
+            let mut damaged = Vec::new();
             for (kind, n) in rest {
                 if stop() {
                     return Err(stopped());
                 }
-                for (id, loc) in self.scan_part(kind, n, 0)?.0 {
+                let part = self.scan_part(kind, n, 0)?;
+                for (id, loc) in part.entries {
                     if broken.contains(&id) {
                         found.entry(id).or_insert(loc);
                     }
                 }
+                if part.damaged {
+                    damaged.push((kind, n));
+                }
+            }
+            if broken.iter().any(|id| !found.contains_key(id)) {
+                damaged.into_iter().for_each(|(kind, n)| self.doubt(kind, n)); // they may be behind that
             }
         }
         if thumb_bytes > CRASH_THUMBS {
@@ -750,23 +923,27 @@ impl PackStore {
     /// Those are put into the index, and the pack stays. A pack the library
     /// had seen whole needs no look: what isn't listed was deleted.
     fn still_needed(&self, kind: ObjectKind, n: u32) -> Result<bool> {
-        let seen = *locked(&self.seen);
+        if self.is_doubtful(kind, n) {
+            return Ok(true);
+        }
+        let seen = locked(&self.seen).clone();
         let path = self.path(kind, n);
         let size = match fs::metadata(&path) {
             Ok(m) => m.len(),
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(e) => return Err(e.into()),
         };
-        if seen.is_some_and(|s| (n, size) <= s.of(kind)) {
+        if seen.as_ref().is_some_and(|s| (n, size) <= s.of(kind)) {
             return Ok(false);
         }
         let Ok((_, _, entries, end)) = scan_pack(&path) else { return Ok(true) };
-        if end < size && !unfinished(&mut File::open(&path)?, end, size)? {
-            return Ok(true); // damaged part way: what comes after can't be told
+        if kind == ObjectKind::Media && end < size && !unfinished(&mut File::open(&path)?, end, size)? {
+            self.doubt(kind, n); // what comes after can't be told
+            return Ok(true);
         }
         let mut unknown = 0;
         for (id, loc) in entries {
-            if seen.is_some_and(|s| s.covers(&loc)) {
+            if seen.as_ref().is_some_and(|s| s.covers(&loc)) {
                 continue;
             }
             match self.location(&id) {
@@ -823,12 +1000,7 @@ impl PackStore {
         let mut file = OpenOptions::new().read(true).write(true).open(&path)?;
         let size = file.metadata()?.len();
         // The end of the last object the library knows in this pack.
-        let known = locked(&self.index)
-            .values()
-            .filter(|l| l.kind == kind && l.pack == n)
-            .map(|l| l.offset.saturating_add(l.len))
-            .max()
-            .unwrap_or(0);
+        let known = self.last_listed_end(kind, n);
         if size < PACK_HEADER_LEN {
             if known > 0 {
                 return Ok(None);
@@ -1154,9 +1326,13 @@ impl PackStore {
         // Index missing or stale (e.g. an older database backup): look in every pack.
         let mut scanned = locked(&self.scanned);
         if scanned.is_none() {
-            *scanned = Some(self.scan_all()?);
+            *scanned = Some(self.scan_packs()?);
         }
-        let found = scanned.as_ref().and_then(|m| m.get(id).copied());
+        let found = scanned.as_ref().and_then(|m| m.places.get(id).copied());
+        if found.is_none() && loc.is_none() && kind == ObjectKind::Media {
+            // Listed nowhere: it may be behind the damage in one of these.
+            scanned.iter().flat_map(|m| &m.damaged).for_each(|n| self.doubt(kind, *n));
+        }
         drop(scanned);
         if let Some(loc) = found
             && loc.kind == kind
@@ -1177,15 +1353,22 @@ impl PackStore {
 
     /// Every object in every pack (later copies win).
     pub fn scan_all(&self) -> Result<HashMap<ObjectId, Location>> {
-        let mut map = HashMap::new();
+        self.scan_packs().map(|s| s.places)
+    }
+
+    fn scan_packs(&self) -> Result<Scanned> {
+        let mut out = Scanned { places: HashMap::new(), damaged: Vec::new() };
         for kind in KINDS {
             for n in self.packs_on_disk(kind)? {
-                if let Ok((_, _, entries, _)) = scan_pack(&self.path(kind, n)) {
-                    map.extend(entries);
+                // (One that can't be read right now is an error: nothing may count as gone for that.)
+                let part = self.scan_part(kind, n, 0)?;
+                out.places.extend(part.entries);
+                if part.damaged && kind == ObjectKind::Media {
+                    out.damaged.push(n);
                 }
             }
         }
-        Ok(map)
+        Ok(out)
     }
 
     pub fn remove(&self, id: &ObjectId) {
@@ -1305,7 +1488,7 @@ impl PackStore {
                     0.0
                 }
             };
-            let mut todo: Vec<PackUsage> = self
+            let (mut todo, doubtful): (Vec<PackUsage>, Vec<PackUsage>) = self
                 .usage()?
                 .into_iter()
                 .filter(|u| {
@@ -1314,7 +1497,8 @@ impl PackStore {
                         && u.size.saturating_sub(u.live_bytes) > 0
                         && ratio_of(u) >= min_waste
                 })
-                .collect();
+                .partition(|u| !self.is_doubtful(kind, u.pack));
+            plan.unreadable += doubtful.len();
             // Most waste first: a pack nothing uses is just deleted.
             todo.sort_by(|a, b| ratio_of(b).total_cmp(&ratio_of(a)).then(a.pack.cmp(&b.pack)));
             let mut stopped = false;
@@ -1466,6 +1650,16 @@ pub struct CompactPlan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_packs_of_originals_are_kept_for_ever() {
+        let t = tempfile::tempdir().unwrap();
+        let set = PackStore::new(t.path(), true);
+        set.doubt(ObjectKind::Thumbnail, 1);
+        set.doubt(ObjectKind::Media, 1);
+        assert!(!set.is_doubtful(ObjectKind::Thumbnail, 1));
+        assert!(set.is_doubtful(ObjectKind::Media, 1));
+    }
 
     #[test]
     fn sync_flushes_every_pack_and_keeps_the_ones_that_failed() {

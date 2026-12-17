@@ -113,7 +113,7 @@ fn setting(conn: &Connection, key: &str) -> Option<i64> {
 }
 
 /// The originals in the vault no item points to (not the ones that are on
-/// their way in or out right now).
+/// their way in or out right now, nor those that are only left in its list).
 pub fn unused(s: &Session) -> Result<Vec<ObjectId>, String> {
     // The files first: one stored after this line has no row yet, and isn't in this list.
     let all = s.vault().list_objects(ObjectKind::Media).map_err(|x| x.to_string())?;
@@ -129,12 +129,19 @@ pub fn unused(s: &Session) -> Result<Vec<ObjectId>, String> {
             .map_err(e)?
             .collect::<rusqlite::Result<_>>()
             .map_err(e)?;
-        // Kept for undoing a rotation: the app removes these itself.
-        used.extend(rotate::retired(&db)?.media);
+        // Kept for undoing a rotation: the app removes these itself, when it can tell that they aren't needed.
+        let kept = rotate::retired(&db)?.media;
+        if !kept.is_empty() && !rotate::may_be_needed(s, &db)? {
+            used.extend(kept);
+        }
         used
     };
     let v = s.vault();
-    Ok(all.into_iter().filter(|id| !used.contains(&id.to_hex()) && !v.is_stored_now(id) && !s.is_retired(id)).collect())
+    let sizes = v.packs().sizes().map_err(|x| x.to_string())?;
+    Ok(all
+        .into_iter()
+        .filter(|id| !used.contains(&id.to_hex()) && !v.is_stored_now(id) && !s.is_retired(id) && v.has_original(id, &sizes))
+        .collect())
 }
 
 /// Count them (and the items whose original is gone).
@@ -157,11 +164,23 @@ pub fn after_unlock(s: &Arc<Session>) {
     let older = s.index.older || s.restored_from_backup.is_some();
     if older {
         hold_trash(&s.db());
-        s.mark_dirty();
+        s.mark_dirty_own();
+    }
+    if vault_core::known::load(&s.db()).is_none() {
+        // A library from before this was noted: noted with a save soon, so a
+        // crash while the first files are added leaves nothing unnoticed.
+        s.mark_dirty_own();
     }
     match storage::mend(s) {
         Ok(m) => {
-            if older || m.is_some_and(|m| m.strangers > 0) {
+            let strangers = m.is_some_and(|m| m.strangers > 0);
+            if strangers && !older {
+                // A crash, or an older library nothing else gives away: to be on
+                // the safe side, what is in its trash stays for now as well.
+                hold_trash(&s.db());
+                s.mark_dirty_own();
+            }
+            if older || strangers {
                 tell(s);
             }
         }
@@ -411,6 +430,122 @@ mod tests {
         drop(s);
         let s = session::unlock(root.to_str().unwrap(), "long enough pw").unwrap();
         assert!(!s.index.needs_mending, "{:?}", s.index);
+    }
+
+    fn open(root: &std::path::Path) -> Arc<Session> {
+        let s = Arc::new(session::unlock(root.to_str().unwrap(), "long enough pw").unwrap());
+        after_unlock(&s);
+        s
+    }
+
+    /// The app dies right after something was deleted for good, or the save
+    /// of that fails at first: it is gone all the same, and not offered again.
+    #[test]
+    fn what_was_deleted_for_good_is_not_offered_after_a_crash() {
+        let t = tempfile::tempdir().unwrap();
+        let (s, _) = session::create(t.path().to_str().unwrap(), "V", "long enough pw", KdfParams::TEST_ONLY).unwrap();
+        let root = s.vault().root().to_path_buf();
+        for i in 0..4u8 {
+            import::add_bytes(&s, None, &format!("{i}.jpg"), &[i + 1; 9000]).unwrap();
+        }
+        s.save().unwrap();
+        let delete = |s: &Session, name: &str| {
+            let id: i64 = s.db().query_row("SELECT id FROM media WHERE original_name = ?", [name], |r| r.get(0)).unwrap();
+            library::trash_items(&s.db(), &[id]).unwrap();
+            crate::cmd_library::delete_for_good(s, |c| library::delete_forever(c, &[id]))
+        };
+        delete(&s, "0.jpg").unwrap();
+        drop(s); // the app died
+
+        let s = open(&root);
+        assert_eq!(s.vault().list_objects(ObjectKind::Media).unwrap().len(), 3);
+        assert_eq!(look(&s).unwrap().count, 0);
+        let in_the_way = root.join("meta.db.enc.tmp");
+        std::fs::create_dir(&in_the_way).unwrap();
+        assert!(delete(&s, "1.jpg").is_err());
+        assert_eq!(s.vault().list_objects(ObjectKind::Media).unwrap().len(), 3, "the library on the drive still lists it");
+        assert_eq!(look(&s).unwrap().count, 0);
+        std::fs::remove_dir(&in_the_way).unwrap();
+        s.save().unwrap();
+        drop(s);
+
+        let s = open(&root);
+        assert_eq!(s.vault().list_objects(ObjectKind::Media).unwrap().len(), 2);
+        assert_eq!(look(&s).unwrap().count, 0);
+    }
+
+    #[test]
+    fn a_crash_during_the_first_import_of_a_new_vault_is_noticed() {
+        let t = tempfile::tempdir().unwrap();
+        let (s, _) = session::create(t.path().to_str().unwrap(), "V", "long enough pw", KdfParams::TEST_ONLY).unwrap();
+        let root = s.vault().root().to_path_buf();
+        import::add_bytes(&s, None, "a.jpg", &[1; 9000]).unwrap();
+        drop(s); // the app died before the first save
+        assert_eq!(look(&open(&root)).unwrap().count, 1);
+    }
+
+    /// The library knows a place for a file that isn't there any more, and
+    /// no item: there is nothing to offer.
+    #[test]
+    fn what_is_not_in_the_vault_any_more_is_not_offered() {
+        let t = tempfile::tempdir().unwrap();
+        let (s, _) = session::create(t.path().to_str().unwrap(), "V", "long enough pw", KdfParams::TEST_ONLY).unwrap();
+        let root = s.vault().root().to_path_buf();
+        let ms = s.vault().back_up_now().unwrap();
+        import::add_bytes(&s, None, "a.jpg", &[1; 9000]).unwrap();
+        s.save().unwrap();
+        drop(s);
+        for f in std::fs::read_dir(root.join("packs")).unwrap().flatten() {
+            std::fs::remove_file(f.path()).unwrap();
+        }
+        let s = open(&root);
+        assert_eq!(look(&s).unwrap().missing, 1);
+        // The library from before it was added.
+        let name = crate::restore::list(&s).unwrap().into_iter().find(|b| b.at_ms == ms).unwrap().name;
+        crate::restore::restore(&s, &name).unwrap();
+        let found = look(&s).unwrap();
+        assert_eq!((found.count, found.missing), (0, 0));
+    }
+
+    /// A library that hasn't seen all of the packs may be an older one, also
+    /// when nothing else says so: nothing leaves its trash by itself.
+    #[test]
+    fn a_library_that_is_behind_the_packs_keeps_its_trash() {
+        let t = tempfile::tempdir().unwrap();
+        let (s, _) = session::create(t.path().to_str().unwrap(), "V", "long enough pw", KdfParams::TEST_ONLY).unwrap();
+        let root = s.vault().root().to_path_buf();
+        let id = import::add_bytes(&s, None, "a.jpg", &[1; 9000]).unwrap();
+        library::trash_items(&s.db(), &[id]).unwrap();
+        s.db().execute("UPDATE media SET deleted_at = 1000", []).unwrap();
+        s.save().unwrap();
+        let old = std::fs::read(root.join("meta.db.enc")).unwrap();
+        library::restore_items(&s.db(), &[id]).unwrap();
+        import::add_bytes(&s, None, "b.jpg", &[2; 9000]).unwrap();
+        s.save().unwrap();
+        drop(s);
+        // Put back by something that gives it today's date.
+        std::fs::write(root.join("meta.db.enc"), old).unwrap();
+        let s = open(&root);
+        assert!(!s.index.older);
+        assert!(!crate::cmd_library::purge_old_trash(&s).unwrap());
+        assert_eq!(s.vault().list_objects(ObjectKind::Media).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_library_from_before_packs_were_noted_is_saved_soon() {
+        let t = tempfile::tempdir().unwrap();
+        let (s, _) = session::create(t.path().to_str().unwrap(), "V", "long enough pw", KdfParams::TEST_ONLY).unwrap();
+        let root = s.vault().root().to_path_buf();
+        s.save().unwrap();
+        s.db().execute("DELETE FROM settings WHERE key = 'packs:known'", []).unwrap();
+        let bytes = vault_core::db::serialize(&s.db()).unwrap();
+        s.vault().save_db(&bytes).unwrap();
+        drop(s);
+        let s = open(&root);
+        assert!(s.has_user_changes());
+        s.save().unwrap();
+        drop(s);
+        assert!(!open(&root).is_dirty());
     }
 
     #[test]

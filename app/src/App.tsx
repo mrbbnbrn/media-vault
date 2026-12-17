@@ -25,7 +25,7 @@ import { tellUpdateNews } from './update';
 import { clearFolderSamples } from './components/CoverImg';
 import { Start } from './screens/Start';
 import { CreateVault } from './screens/CreateVault';
-import { RecoveryWords } from './screens/RecoveryWords';
+import { RecoveryWords, type WordsContext } from './screens/RecoveryWords';
 import { Recover } from './screens/Recover';
 import { NewPassword } from './screens/NewPassword';
 import type { LibView } from './screens/Library';
@@ -70,7 +70,7 @@ export type Screen =
   | { name: 'create' }
   | { name: 'recover'; path: string; takeOver?: boolean }
   | { name: 'newPassword' }
-  | { name: 'words'; words: string[]; context: 'create' | 'reset' | 'encrypt' }
+  | { name: 'words'; words: string[]; context: WordsContext }
   | { name: 'library' }
   | { name: 'settings'; page?: SettingsPage; at?: string }
   | ViewerRoute

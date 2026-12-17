@@ -7,9 +7,7 @@ use std::path::Path;
 /// it can't be told (then nothing is refused because of it).
 pub fn free_bytes(path: &Path) -> Option<u64> {
     #[cfg(test)]
-    if let Some((under, v)) = TEST_FREE.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
-        && path.starts_with(under)
-    {
+    if let Some((_, v)) = TEST_FREE.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(under, _)| path.starts_with(under)) {
         return Some(*v);
     }
     platform_free(path)
@@ -56,12 +54,14 @@ pub fn size_text(n: u64) -> String {
 }
 
 #[cfg(test)]
-static TEST_FREE: std::sync::Mutex<Option<(std::path::PathBuf, u64)>> = std::sync::Mutex::new(None);
+static TEST_FREE: std::sync::Mutex<Vec<(std::path::PathBuf, u64)>> = std::sync::Mutex::new(Vec::new());
 
 /// Tests: pretend the drive holding `under` has this much free space (None = ask the system).
 #[cfg(test)]
 pub fn set_test_free(under: &Path, v: Option<u64>) {
-    *TEST_FREE.lock().unwrap_or_else(|e| e.into_inner()) = v.map(|v| (under.to_path_buf(), v));
+    let mut all = TEST_FREE.lock().unwrap_or_else(|e| e.into_inner());
+    all.retain(|(u, _)| u != under);
+    all.extend(v.map(|v| (under.to_path_buf(), v)));
 }
 
 /// Tests that pretend a full drive take turns.

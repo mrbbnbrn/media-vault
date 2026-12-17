@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::Serialize;
-use vault_core::pack::{Mended, PackSizes};
+use vault_core::pack::{CompactPlan, Mended, PackSizes};
 use vault_core::vault::{backup_ms, is_before_upgrade};
 use vault_core::{Error, ObjectId, ObjectKind, Vault};
 
@@ -136,13 +136,11 @@ pub fn delete_cache(s: &Session, thumbs: bool) -> Result<String, String> {
     if thumbs {
         crate::thumbpages::delete_all(s);
     }
-    s.mark_dirty();
-    s.save().map_err(|e| e.to_string())?;
-    let v = s.vault();
     for (_, o) in &ids {
-        let _ = v.delete_object(ObjectKind::Thumbnail, o);
+        s.delete_after_save(ObjectKind::Thumbnail, *o);
     }
-    drop(v);
+    s.mark_dirty();
+    s.save()?;
     let freed = reclaim(s).map(|r| r.reclaimed_bytes).unwrap_or(0);
     Ok(format!(
         "Deleted {} {}; {:.1} MB freed.{}",
@@ -187,18 +185,12 @@ pub fn delete_folder_previews(s: &Session, folders: &[i64]) -> Result<(usize, us
     if videos == 0 {
         return Ok((0, 0));
     }
-    // The library first, so nothing points at a deleted file if saving fails.
+    // They go with the save of the library that doesn't point at them.
+    for o in &gone {
+        s.delete_after_save(ObjectKind::Thumbnail, *o);
+    }
     s.mark_dirty();
     s.save()?;
-    let v = s.vault();
-    for o in &gone {
-        let _ = v.delete_object(ObjectKind::Thumbnail, o);
-    }
-    drop(v);
-    // The pack index changed: saved with the next save (also on lock and exit).
-    if !gone.is_empty() {
-        s.mark_dirty_bg();
-    }
     Ok((videos, gone.len()))
 }
 
@@ -358,7 +350,7 @@ pub fn mend(s: &Session) -> Result<Option<Mended>, String> {
             m.strangers,
             m.thumbs
         ));
-        s.mark_dirty();
+        s.mark_dirty_own();
     }
     Ok(out)
 }
@@ -379,6 +371,13 @@ fn is_there(v: &Vault, sizes: &PackSizes, kind: ObjectKind, hex: &str) -> Result
         // It is there, but damaged: "Check for damage" tells about it.
         Err(_) => Ok(true),
     }
+}
+
+/// Whether this original is in the vault.
+pub(crate) fn original_is_there(s: &Session, object: &str) -> Result<bool, String> {
+    let v = s.vault();
+    let sizes = v.packs().sizes().map_err(|e| e.to_string())?;
+    is_there(&v, &sizes, ObjectKind::Media, object)
 }
 
 /// Items (not in the trash) whose original isn't in the vault any more: id and name.
@@ -438,10 +437,42 @@ fn forget_missing_made(s: &Session, stop: &dyn Fn() -> bool) -> Result<usize, St
     Ok(gone)
 }
 
+/// Whether any original the library lists (also in the trash) isn't where it
+/// says it is. Cheap: nothing is read.
+pub fn misses_originals(s: &Session, db: &rusqlite::Connection) -> Result<bool, String> {
+    let e = |x: rusqlite::Error| x.to_string();
+    let sizes = s.vault().packs().sizes().map_err(|e| e.to_string())?;
+    let mut st = db.prepare("SELECT DISTINCT object_id FROM media").map_err(e)?;
+    let mut rows = st.query([]).map_err(e)?;
+    while let Some(r) = rows.next().map_err(e)? {
+        if let Ok(id) = ObjectId::from_hex(&r.get::<_, String>(0).map_err(e)?)
+            && !s.vault().has_original(&id, &sizes)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Before any pack is rewritten: every original the library lists has to be
 /// there. One that isn't means library and pack files don't belong together.
+/// What is in the trash is looked up as well, so it counts as used for as
+/// long as it can be brought back (there, one that is gone stops nothing).
 fn check_all_present(s: &Session) -> Result<(), String> {
     let stop = || s.is_closed();
+    let trash: Vec<String> = {
+        let e = |x: rusqlite::Error| x.to_string();
+        let db = s.db();
+        let mut st = db.prepare("SELECT DISTINCT object_id FROM media WHERE deleted_at IS NOT NULL").map_err(e)?;
+        st.query_map([], |r| r.get(0)).map_err(e)?.collect::<rusqlite::Result<_>>().map_err(e)?
+    };
+    let sizes = s.vault().packs().sizes().map_err(|e| e.to_string())?;
+    for object in &trash {
+        if stop() {
+            return Err("Stopped.".into());
+        }
+        is_there(&s.vault(), &sizes, ObjectKind::Media, object)?;
+    }
     let missing = missing_originals(s, &stop)?;
     if !missing.is_empty() {
         let names: Vec<&str> = missing.iter().take(3).map(|m| m.1.as_str()).collect();
@@ -649,7 +680,8 @@ fn reclaim_rounds(s: &Session, min_waste: f64, cancel: &AtomicBool, how: Manners
     let waiting = || how.waiting.is_some_and(|w| w());
     // The packs themselves, not the vault: nothing else waits for a long copy.
     let packs = s.vault().packs();
-    let mut checked = false;
+    // (Once for each library: a backup may be put back between two rounds.)
+    let mut checked = None;
     loop {
         // An import goes first (it may have ended the round before).
         while waiting() && !stop() {
@@ -659,11 +691,12 @@ fn reclaim_rounds(s: &Session, min_waste: f64, cancel: &AtomicBool, how: Manners
             break;
         }
         let _turn = how.gate.map(|g| g.lock().unwrap_or_else(|e| e.into_inner()));
-        if !checked {
+        if checked != Some(s.times_replaced()) {
+            let this = s.times_replaced();
             s.save()?;
             mend(s)?;
             check_all_present(s)?;
-            checked = true;
+            checked = Some(this);
         }
         let root = s.vault().root().to_path_buf();
         let room = match crate::diskspace::free_bytes(&root) {
@@ -690,7 +723,7 @@ fn reclaim_rounds(s: &Session, min_waste: f64, cancel: &AtomicBool, how: Manners
         s.mark_dirty();
         // The new locations must be saved before the old packs are deleted.
         s.save()?;
-        let left = packs.delete_retired(&plan).map_err(|e| e.to_string())?;
+        let left = delete_emptied(s, &plan)?;
         if packs.has_changes() {
             s.mark_dirty(); // files nobody knew were found in a pack: it stays, and they are listed
         }
@@ -707,6 +740,19 @@ fn reclaim_rounds(s: &Session, min_waste: f64, cancel: &AtomicBool, how: Manners
     }
     Ok(())
 }
+
+/// Delete the packs a reclaim emptied. Not while a library backup is being
+/// put back: what it lists may be in one of them, and is in the index again after that.
+pub(crate) fn delete_emptied(s: &Session, plan: &CompactPlan) -> Result<Vec<std::path::PathBuf>, String> {
+    let _saves = s.hold_saves();
+    // (The vault itself isn't held: a pack another program holds is waited for.)
+    let packs = s.vault().packs();
+    packs.delete_retired(plan).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+#[path = "storage_walk_tests.rs"]
+mod walk;
 
 #[cfg(test)]
 mod tests {
@@ -878,7 +924,7 @@ mod tests {
         library::trash_items(&s.db(), &[one]).unwrap();
         let o = library::delete_forever(&s.db(), &[one]).unwrap();
         s.save().unwrap();
-        import::remove_objects(&s, &o);
+        import::remove_objects(&s, &o).unwrap();
         assert!(info(&s).unwrap().reclaimable_bytes >= 100_000);
         assert_eq!(reclaim(&s).unwrap().reclaimed_bytes, 0, "the button's rule leaves it");
         let rep = reclaim_all_deleted(&s).unwrap();
@@ -910,7 +956,7 @@ mod tests {
             library::trash_items(&s.db(), &ids).unwrap();
             let o = library::delete_forever(&s.db(), &ids).unwrap();
             s.save().unwrap();
-            import::remove_objects(&s, &o);
+            import::remove_objects(&s, &o).unwrap();
         };
         // One of 20 (5%): the automatic reclaim leaves it.
         delete(&["00.jpg"]);
@@ -949,7 +995,7 @@ mod tests {
         library::trash_items(&s.db(), &[id]).unwrap();
         let o = library::delete_forever(&s.db(), &[id]).unwrap();
         s.save().unwrap();
-        import::remove_objects(s, &o);
+        import::remove_objects(s, &o).unwrap();
     }
 
     #[test]
@@ -1059,7 +1105,7 @@ mod tests {
         library::trash_items(&s.db(), &gone_ids).unwrap();
         let o = library::delete_forever(&s.db(), &gone_ids).unwrap();
         s.save().unwrap();
-        import::remove_objects(&s, &o);
+        import::remove_objects(&s, &o).unwrap();
         assert!(info(&s).unwrap().reclaimable_bytes > 1_500_000);
 
         // Stopped straight away: nothing rewritten, nothing lost.

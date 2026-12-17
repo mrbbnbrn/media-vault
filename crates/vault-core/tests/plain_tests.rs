@@ -152,6 +152,11 @@ fn encrypted_to_plain_and_back_again() {
     // A file put in a folder by the app.
     v.set_media_file(ids[0], Some(PlainFile { path: "A/one.jpg".into(), prev: None }));
     v.move_media_file(&ids[0], "A/one.jpg").unwrap();
+    // A library that was damaged once and put aside: anyone can read it here.
+    let aside = ["meta.db.enc.damaged", "meta.db.enc.damaged-2"].map(|n| root.join(n));
+    for p in &aside {
+        fs::copy(root.join("meta.db.enc"), p).unwrap();
+    }
 
     // ---- and back to encrypted (with a password)
     let phrase = v.begin_encrypted(Some("another long password")).unwrap();
@@ -159,6 +164,7 @@ fn encrypted_to_plain_and_back_again() {
     convert_all(&mut v, &conn);
     assert!(!v.header().plain && v.header().has_password());
     assert!(!root.join("Files").exists(), "the ordinary files are gone");
+    assert!(aside.iter().all(|p| !p.exists()), "so are the libraries put aside");
     let everything = all_bytes(&root);
     assert!(!contains(&everything, b"secret folder name"));
     assert!(!contains(&everything, &marker));

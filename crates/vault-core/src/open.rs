@@ -9,6 +9,7 @@ use zeroize::Zeroizing;
 
 use crate::db::{self, Connection, SCHEMA_VERSION};
 use crate::error::{Error, Result};
+use crate::known;
 use crate::pack::IndexCheck;
 use crate::vault::{BackupMade, Refused, Vault};
 
@@ -92,6 +93,8 @@ pub fn open_library(v: &Vault) -> Result<OpenLibrary> {
 pub fn open_library_with(v: &Vault, upgrading: &dyn Fn(usize)) -> Result<OpenLibrary> {
     let found = v.load_db_with(|b| open_copy(b, upgrading))?;
     let (conn, bytes, upgraded_from) = found.value;
+    // (A new backup may push out old ones: not the ones this library says to keep.)
+    v.hold_backups(known::held_backups(&conn));
     let kept = if upgraded_from.is_some() { v.keep_before_upgrade(found.backup.as_deref(), db::size(&conn)) } else { v.back_up_checked() };
     let index = v.adopt_library(&conn, false)?;
     Ok(OpenLibrary { conn, bytes, upgraded_from, backup: found.backup, why: found.why, kept, index })

@@ -58,7 +58,7 @@ impl Vault {
         if kind == ObjectKind::Database {
             return Err(Error::Invalid("the database is not stored in packs".into()));
         }
-        let id = ObjectId::random();
+        let id = self.new_id();
         let dir = self.root.join(INCOMING_DIR);
         let path = dir.join(format!("{}.{PART_EXT}", id.to_hex()));
         let mut tries = 0;

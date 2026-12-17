@@ -10,12 +10,13 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use vault_core::db;
 use vault_core::open::open_library_with;
-use vault_core::pack::IndexCheck;
+use vault_core::pack::{IndexChange, IndexCheck};
 use vault_core::vault::{BackupKeep, BackupMade, HeaderKey, VaultHeader};
 use vault_core::{Access, Error, KdfParams, Vault, known};
 
 use crate::dbguard::{DbGuard, Library};
 use crate::diaglog::{self, Few, mb};
+use crate::library::{self, Orphans};
 
 pub const MIN_PASSWORD_CHARS: usize = 8;
 
@@ -47,6 +48,8 @@ pub struct Session {
     /// The vault was let go: this session can't save any more.
     released: AtomicBool,
     dirty: AtomicBool,
+    /// A save is being written: what it holds isn't on the drive yet.
+    saving: AtomicBool,
     /// Unsaved changes made only by background work, all of which can be
     /// made again (thumbnails, fingerprints, sketches,
     /// dates taken, face scans): saved at most every `BACKGROUND_SAVE_EVERY`,
@@ -76,11 +79,15 @@ pub struct Session {
     save_lock: Mutex<()>,
     /// Counts changes (so work that follows changes can tell when there were none).
     changes: std::sync::atomic::AtomicU64,
-    /// Stored files replaced by new ones, removed once the library no longer
-    /// pointing at them is saved (a crash before then leaves them, not a
-    /// library pointing at nothing).
-    retired: Mutex<Vec<(vault_core::ObjectKind, vault_core::ObjectId)>>,
+    /// Stored files that go with the next save (deleted for good, or replaced
+    /// by new ones), unless something uses them by then. A crash or a failed
+    /// save before that leaves library and files as they were.
+    retired: Mutex<Vec<Stored>>,
+    /// How many times the library was replaced by a backup of it.
+    replaced: std::sync::atomic::AtomicU64,
 }
+
+type Stored = (vault_core::ObjectKind, vault_core::ObjectId);
 
 /// Saving the library doesn't work at the moment; the changes are only in memory.
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -371,6 +378,7 @@ fn open_session(mut vault: Vault, needs_new_password: bool) -> Result<Session, S
         closed: AtomicBool::new(false),
         released: AtomicBool::new(false),
         dirty: AtomicBool::new(false),
+        saving: AtomicBool::new(false),
         dirty_bg: AtomicBool::new(false),
         first_unsaved_bg: Mutex::new(None),
         last_change: Mutex::new(Instant::now()),
@@ -378,6 +386,7 @@ fn open_session(mut vault: Vault, needs_new_password: bool) -> Result<Session, S
         save_pending: AtomicBool::new(false),
         save_lock: Mutex::new(()),
         retired: Mutex::new(Vec::new()),
+        replaced: Default::default(),
         // Starts somewhere new for every opening (work that remembers a count from another vault never matches).
         changes: std::sync::atomic::AtomicU64::new(
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1) | 1,
@@ -455,6 +464,14 @@ impl Session {
         self.dirty.store(true, Ordering::SeqCst);
     }
 
+    /// Record a change the app made by itself after unlocking, worth saving as
+    /// soon as your own edits. While the library from before an upgrade isn't
+    /// kept, it doesn't count as yours: it is made again the next time, and
+    /// locking has nothing to ask about.
+    pub fn mark_dirty_own(&self) {
+        if self.waits_for_yes() { self.mark_dirty_bg() } else { self.mark_dirty() }
+    }
+
     /// Record a change made by background work that can always be made
     /// again (see `dirty_bg`). Saved with the next save of your own edits, or
     /// within `BACKGROUND_SAVE_EVERY`.
@@ -495,14 +512,23 @@ impl Session {
         )
     }
 
-    /// Stored files waiting to be removed after the next save.
+    /// Stored files waiting to be removed with the next save.
     pub fn is_retired(&self, id: &vault_core::ObjectId) -> bool {
         self.retired.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(_, o)| o == id)
     }
 
-    /// Remove this stored file after the next save (see `retired`).
+    /// Remove this stored file with the next save (see `retired`).
     pub fn delete_after_save(&self, kind: vault_core::ObjectKind, id: vault_core::ObjectId) {
         self.retired.lock().unwrap_or_else(|e| e.into_inner()).push((kind, id));
+    }
+
+    /// These stay after all (a library that lists them is being put back).
+    /// Returns those that were waiting to go.
+    pub fn keep_waiting(&self, listed: &std::collections::HashSet<vault_core::ObjectId>) -> Vec<(vault_core::ObjectKind, vault_core::ObjectId)> {
+        let mut waiting = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+        let (stay, go) = waiting.drain(..).partition(|(_, id)| listed.contains(id));
+        *waiting = go;
+        stay
     }
 
     /// Save right away in the background (changes made while it runs are
@@ -520,10 +546,29 @@ impl Session {
         });
     }
 
-    /// Holds back every other save while it is kept (putting a library backup
-    /// back: no save of the old library may land after it).
+    /// Holds back every other save while it is kept. Stored files only go with
+    /// a save, and packs are only deleted while this is held, so whoever holds
+    /// it (putting a library backup back) finds the vault's files unchanged.
     pub fn hold_saves(&self) -> MutexGuard<'_, ()> {
         self.save_lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Save, and go on holding the library exactly as it was saved.
+    pub fn save_and_hold(&self, _saves: &MutexGuard<'_, ()>) -> Result<DbGuard<'_>, String> {
+        match self.save_lib(true) {
+            Ok(Some(db)) => Ok(db),
+            Ok(None) => Ok(self.db()),
+            Err(e) => Err(e.text),
+        }
+    }
+
+    /// The library was replaced by a backup of it (work that checked the one before checks again).
+    pub fn library_replaced(&self) {
+        self.replaced.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn times_replaced(&self) -> u64 {
+        self.replaced.load(Ordering::SeqCst)
     }
 
     /// How many changes there have been (grows with every change).
@@ -531,9 +576,18 @@ impl Session {
         self.changes.load(Ordering::SeqCst)
     }
 
-    /// Anything unsaved at all (your edits, background work, what was looked at).
+    /// Anything unsaved at all (your edits, background work, what was looked
+    /// at, files that go with the next save, what is being written right now).
     pub fn is_dirty(&self) -> bool {
-        self.dirty.load(Ordering::SeqCst) || self.dirty_bg.load(Ordering::SeqCst) || self.soft.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+        self.dirty.load(Ordering::SeqCst)
+            || self.dirty_bg.load(Ordering::SeqCst)
+            || self.is_saving()
+            || self.soft.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+            || !self.retired.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    pub fn is_saving(&self) -> bool {
+        self.saving.load(Ordering::SeqCst)
     }
 
     /// Unsaved edits of your own (saved within seconds).
@@ -596,30 +650,63 @@ impl Session {
     }
 
     fn save_now(&self) -> Result<(), SaveError> {
+        self.save_lib(false).map(|_| ())
+    }
+
+    /// Of the stored files waiting for this save: those nothing uses. Their
+    /// places leave the library that is about to be saved; with them comes
+    /// what puts those back, should the save fail.
+    fn let_go(&self, db: &rusqlite::Connection, waiting: &[Stored]) -> Result<(Vec<Stored>, Vec<IndexChange>), Error> {
+        use vault_core::{ObjectId, ObjectKind};
+        if waiting.is_empty() {
+            return Ok(Default::default());
+        }
+        let hex = |kind: ObjectKind| -> Vec<String> { waiting.iter().filter(|(k, _)| *k == kind).map(|(_, id)| id.to_hex()).collect() };
+        let unused = library::unused_only(db, Orphans { media: hex(ObjectKind::Media), thumbs: hex(ObjectKind::Thumbnail) }).map_err(Error::Invalid)?;
+        let ids = |kind: ObjectKind, list: Vec<String>| list.into_iter().filter_map(move |x| ObjectId::from_hex(&x).ok().map(|id| (kind, id)));
+        let gone: Vec<Stored> = ids(ObjectKind::Media, unused.media).chain(ids(ObjectKind::Thumbnail, unused.thumbs)).collect();
+        let packs = self.vault().packs();
+        let back = gone.iter().filter_map(|(_, id)| packs.location(id).map(|l| IndexChange::Put(*id, l))).collect();
+        db::apply_index_changes(db, &gone.iter().map(|(_, id)| IndexChange::Remove(*id)).collect::<Vec<_>>())?;
+        Ok((gone, back))
+    }
+
+    /// `hold`: the library stays held when this is done (and is returned).
+    fn save_lib(&self, hold: bool) -> Result<Option<DbGuard<'_>>, SaveError> {
         static SLOW_LINES: Few = Few::per_minute(6);
         let t0 = Instant::now();
-        // Before the library is copied for nothing (asked again by every save, see `SaveTrouble::ask`).
+        // Before the library is copied for nothing, and before anything that is
+        // unsaved counts as being saved (asked again by every save, see `SaveTrouble::ask`).
         if self.vault().misses_way_back() {
             let size = db::size(&self.db());
-            if let BackupMade::Failed(why) = self.vault().try_way_back(size) {
-                return Err(SaveError::new(Error::NoWayBack(why)));
+            let ready = self.vault().ready_to_save(size);
+            ready.map_err(SaveError::new)?;
+        }
+        // Unsaved until it is on the drive (when it fails, `dirty` is set again first).
+        struct Saving<'a>(&'a AtomicBool);
+        impl Drop for Saving<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
             }
         }
+        self.saving.store(true, Ordering::SeqCst);
+        let _saving = Saving(&self.saving);
         // Taken now: changes made while this save runs make the next one.
         let user = self.dirty.swap(false, Ordering::SeqCst);
         let bg = self.dirty_bg.swap(false, Ordering::SeqCst);
         let first = self.first_unsaved.lock().unwrap_or_else(|e| e.into_inner()).take();
         let first_bg = self.first_unsaved_bg.lock().unwrap_or_else(|e| e.into_inner()).take();
         let soft = self.soft.lock().unwrap_or_else(|e| e.into_inner()).take();
-        // A failed save: everything it held is unsaved again.
+        // A failed save: everything it held is unsaved again. It is tried
+        // again soon, also when only background work made the changes.
         let restore_first = || {
-            if user {
+            if user || bg {
                 self.dirty.store(true, Ordering::SeqCst);
             }
             if bg {
                 self.dirty_bg.store(true, Ordering::SeqCst);
             }
-            if let Some(f) = first {
+            if let Some(f) = first.or(first_bg) {
                 self.first_unsaved.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(f);
             }
             if let Some(f) = first_bg {
@@ -629,17 +716,9 @@ impl Session {
                 self.soft.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(f);
             }
         };
-        // Files retired before this point go once this save is done.
-        let retired: Vec<_> = std::mem::take(&mut *self.retired.lock().unwrap_or_else(|e| e.into_inner()));
-        let restore_retired = |r: Vec<_>| {
-            let mut g = self.retired.lock().unwrap_or_else(|e| e.into_inner());
-            let newer = std::mem::replace(&mut *g, r);
-            g.extend(newer);
-        };
-        let restore_first = || {
-            restore_first();
-            restore_retired(retired.clone());
-        };
+        // Files retired before this point go once this save is done (until
+        // then they stay on the list, so nobody takes them for lost ones).
+        let retired: Vec<Stored> = self.retired.lock().unwrap_or_else(|e| e.into_inner()).clone();
         // Where new encrypted files landed in the packs goes into the database
         // too, and how far the packs went just before (in this order).
         let known = self.vault().known_packs();
@@ -647,7 +726,7 @@ impl Session {
         // The library is held only while it is copied into memory; encrypting
         // and writing the copy happen after it is let go, so the window and
         // background work carry on meanwhile.
-        let bytes = {
+        let (bytes, gone, back, held) = {
             let db = self.db();
             if let Err(e) = db::apply_index_changes(&db, &changes) {
                 self.vault().restore_index_changes(changes);
@@ -658,15 +737,29 @@ impl Session {
                 // (Not being able to note it only means the packs are looked through once more.)
                 let _ = crate::util::quietly(&db, |c| known::store(c, &k));
             }
-            match db::serialize(&db) {
-                Ok(b) => b,
+            let (gone, back) = match self.let_go(&db, &retired) {
+                Ok((gone, back)) => (Some(gone), back),
                 Err(e) => {
+                    // (It can't be told whether they are used: next time.)
+                    diaglog::note(&format!("save: files to delete are kept for now: {}", log_error(&e)));
+                    (None, Vec::new())
+                }
+            };
+            let bytes = db::serialize(&db);
+            match bytes {
+                Ok(b) => (b, gone, back, hold.then_some(db)),
+                Err(e) => {
+                    self.vault().restore_index_changes(back);
                     restore_first();
                     return Err(SaveError { log: log_error(&e), text: friendly(e), ask: false });
                 }
             }
         };
         let copied = t0.elapsed();
+        let restore_first = || {
+            self.vault().restore_index_changes(back.clone());
+            restore_first();
+        };
         // A full drive: say so plainly (the library stays in memory, nothing is lost yet).
         let root = self.vault().root().to_path_buf();
         let need = bytes.len() as u64;
@@ -685,7 +778,10 @@ impl Session {
         // none while space is short (the save itself comes first).
         let room = crate::diskspace::has_room(&root, need * 2, 64 << 20);
         self.vault().set_backup_keep(backups_to_keep(crate::diskspace::free_bytes(&root)));
-        let made = self.vault().save_db_with(&bytes, room.then_some(BACKUP_EVERY)).map_err(|e| {
+        // (On a line of its own: `restore_first` asks for the vault again, and that
+        // would wait for ever behind someone who waits to change it.)
+        let made = self.vault().save_db_with(&bytes, room.then_some(BACKUP_EVERY));
+        let made = made.map_err(|e| {
             restore_first();
             SaveError::new(e)
         })?;
@@ -704,16 +800,12 @@ impl Session {
         if took >= Duration::from_millis(300) && SLOW_LINES.allow(Instant::now()) {
             diaglog::note(&format!("save: {} in {} ms (of it {} ms holding the library)", mb(need), took.as_millis(), copied.as_millis()));
         }
-        if !retired.is_empty() {
-            // Taking them out of the pack index is itself a change, saved next time.
-            let v = self.vault();
-            for (kind, id) in &retired {
-                let _ = v.delete_object(*kind, id);
-            }
-            drop(v);
-            self.mark_dirty_bg();
+        if let Some(gone) = gone.filter(|_| !retired.is_empty()) {
+            // (The library that was just saved has no place for them any more.)
+            self.vault().forget_saved(&gone);
+            self.retired.lock().unwrap_or_else(|e| e.into_inner()).drain(..retired.len());
         }
-        Ok(())
+        Ok(held)
     }
 
     /// What became of the library's backup copy: kept for Settings, noted once in the log.
@@ -1165,7 +1257,8 @@ mod tests {
         s.save().unwrap_err();
         s.mark_dirty();
         s.save().unwrap_err();
-        assert!(s.is_dirty() && s.save_trouble().is_some_and(|t| t.ask));
+        assert!(!s.is_saving(), "nothing is being written");
+        assert!(s.is_dirty() && s.has_user_changes() && s.save_trouble().is_some_and(|t| t.ask));
         assert_eq!(std::fs::read(&file).unwrap(), old);
         // The person says to go on without it.
         s.save_without_way_back().unwrap();
@@ -1191,6 +1284,80 @@ mod tests {
         assert!(s.save_trouble().is_none());
         let kept = s.vault().db_backups().unwrap();
         assert_eq!(kept.iter().filter(|p| vault_core::vault::is_before_upgrade(p)).count(), 1);
+    }
+
+    /// A drive that fails while something waits to change the vault (locking does).
+    #[test]
+    fn a_failed_save_does_not_wait_for_itself() {
+        let t = tempfile::tempdir().unwrap();
+        let (s, _) = create(t.path().to_str().unwrap(), "V", "long enough pw", KdfParams::TEST_ONLY).unwrap();
+        std::fs::create_dir(s.vault().root().join("meta.db.enc.tmp")).unwrap();
+        fails_without_waiting(s);
+        // The same while the library from before an upgrade can't be kept.
+        let (s, _) = create(t.path().to_str().unwrap(), "W", "long enough pw", KDF).unwrap();
+        let backups = s.vault().root().join("meta-backups");
+        std::fs::remove_dir_all(&backups).unwrap();
+        std::fs::write(&backups, b"in the way").unwrap();
+        s.vault().keep_before_upgrade(None, 0);
+        assert!(s.waits_for_yes());
+        fails_without_waiting(s);
+    }
+
+    fn fails_without_waiting(s: Session) {
+        let s = std::sync::Arc::new(s);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (s2, over) = (s.clone(), std::sync::Arc::new(AtomicBool::new(false)));
+        let over2 = over.clone();
+        std::thread::spawn(move || {
+            while !over2.load(Ordering::SeqCst) {
+                drop(s2.vault_mut());
+            }
+        });
+        std::thread::spawn(move || {
+            for _ in 0..300 {
+                s.mark_dirty();
+                assert!(s.save().is_err());
+            }
+            let _ = tx.send(());
+        });
+        let done = rx.recv_timeout(Duration::from_secs(60));
+        over.store(true, Ordering::SeqCst);
+        assert!(done.is_ok(), "the save and the one that waits stand still");
+    }
+
+    #[test]
+    fn what_is_being_written_counts_as_unsaved() {
+        let t = tempfile::tempdir().unwrap();
+        let (s, _) = create(t.path().to_str().unwrap(), "V", "long enough pw", KdfParams::TEST_ONLY).unwrap();
+        s.mark_dirty();
+        std::thread::scope(|x| {
+            let held = s.vault_mut();
+            let job = x.spawn(|| s.save());
+            while s.has_user_changes() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let unsaved = s.is_dirty();
+            drop(held);
+            job.join().unwrap().unwrap();
+            assert!(unsaved);
+        });
+        assert!(!s.is_dirty());
+    }
+
+    /// Files from the phone are saved as background work; when that fails,
+    /// the next try comes as soon as after an edit of your own.
+    #[test]
+    fn a_failed_save_of_background_work_is_tried_again_soon() {
+        let t = tempfile::tempdir().unwrap();
+        let (s, _) = create(t.path().to_str().unwrap(), "V", "long enough pw", KDF).unwrap();
+        s.save().unwrap();
+        s.mark_dirty_bg();
+        let in_the_way = s.vault().root().join("meta.db.enc.tmp");
+        std::fs::create_dir(&in_the_way).unwrap();
+        assert!(s.save().is_err());
+        std::fs::remove_dir(&in_the_way).unwrap();
+        s.save_if_settled(Duration::ZERO, Duration::ZERO, Duration::from_secs(3600)).unwrap();
+        assert!(!s.is_dirty(), "saved, long before background work usually is");
     }
 
     #[test]

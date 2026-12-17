@@ -883,12 +883,12 @@ mod tests {
         // Deleted for good: its rows and its objects go.
         let o = library::delete_forever(&s.db(), &[a]).unwrap();
         assert_eq!(o.thumbs.len(), 2, "{o:?}");
-        crate::import::remove_objects(&s, &o);
+        crate::import::remove_objects(&s, &o).unwrap();
         assert_eq!((stats(&s.db()).unwrap().depth_count, thumbs(&s)), (2, 4));
         assert!(get(&s, a, "depth", "v2-small").unwrap().is_none());
         // Emptying the trash: the same.
         let o = library::empty_trash(&s.db()).unwrap();
-        crate::import::remove_objects(&s, &o);
+        crate::import::remove_objects(&s, &o).unwrap();
         assert_eq!((stats(&s.db()).unwrap().depth_count, thumbs(&s)), (1, 2));
         assert!(get(&s, c, "outline", "birefnet").unwrap().is_some(), "the item not deleted keeps its maps");
     }
