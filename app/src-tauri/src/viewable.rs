@@ -27,6 +27,8 @@ use crate::{Shared, import, videotool};
 
 /// The job's name (its Stop button, its events).
 const TASK: &str = "viewable";
+/// Free space that has to be left on the vault's drive to make another copy.
+const SPARE: u64 = 200 << 20;
 /// Settings key: the items still to get a copy (a JSON list of ids).
 const PENDING: &str = "viewable:pending";
 
@@ -114,6 +116,12 @@ fn run(s: &Arc<Session>, cancel: &AtomicBool, progress: &mut dyn FnMut(&Progress
         }
         let list = pending(&s.db());
         let Some(&id) = list.first() else { break };
+        // A full drive: said once, instead of trying every one of them. They stay on the list.
+        let root = s.vault().root().to_path_buf();
+        if !crate::diskspace::has_room(&root, 0, SPARE) {
+            d.error = Some("The vault's drive is full, so the viewable copies stopped. The originals are kept; the rest is made after the next unlock.".into());
+            break;
+        }
         let total = done + list.len();
         let made = d.made;
         let mut tell = |part: f64| progress(&Progress { done, total, fraction: (done as f64 + part) / total as f64, made });
@@ -383,6 +391,18 @@ mod tests {
         let d = run(&s, &AtomicBool::new(false), &mut |p| seen.push((p.done, p.total)));
         assert_eq!((d, seen), (Done::default(), vec![(0, 2), (1, 2)]));
         assert!(pending(&s.db()).is_empty());
+        // The drive is full: it stops at once and says so, and nothing is forgotten.
+        add_pending(&s.db(), &[png]).unwrap();
+        {
+            let _turn = crate::diskspace::TEST_TURN.lock().unwrap_or_else(|x| x.into_inner());
+            let root = s.vault().root().to_path_buf();
+            crate::diskspace::set_test_free(&root, Some(1 << 20));
+            let d = run(&s, &AtomicBool::new(false), &mut |_| {});
+            crate::diskspace::set_test_free(&root, None);
+            assert!(d.error.unwrap().contains("full"));
+        }
+        assert_eq!(pending(&s.db()), vec![png]);
+        set_pending(&s.db(), &[]).unwrap();
         // Stop.
         let heic = playable::add_original(&s, None, "b.heic", b"heic").unwrap();
         add_pending(&s.db(), &[heic]).unwrap();

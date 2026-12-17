@@ -1134,7 +1134,7 @@ mod tests {
         c.execute("INSERT INTO faces(media_id, x, y, w, h, score, descriptor) VALUES (1, 0, 0, 1, 1, 1, x'00')", []).unwrap();
         // Back to how a v9 library looked, then upgrade again.
         c.execute_batch(
-            "DROP INDEX faces_model; ALTER TABLE faces DROP COLUMN model; ALTER TABLE faces DROP COLUMN auto; \
+            "DROP INDEX faces_model; DROP INDEX faces_named; ALTER TABLE faces DROP COLUMN model; ALTER TABLE faces DROP COLUMN auto; \
              ALTER TABLE faces DROP COLUMN named_at; ALTER TABLE faces DROP COLUMN hidden; ALTER TABLE media DROP COLUMN faces_model; \
              DROP TABLE face_not_same; PRAGMA user_version = 9;",
         )

@@ -431,7 +431,7 @@ export function MultiScreen({ nav, onBack, vault }: { nav: Nav; onBack: () => vo
   const pickLocal = async (idx: number | 'wall', directory: boolean) => {
     if (!inTauri) return;
     const r = await open({ directory, multiple: true, title: directory ? 'Play a folder' : 'Play files',
-      filters: directory ? undefined : [{ name: 'Media', extensions: ['mp4', 'm4v', 'webm', 'gif', 'webp', 'png', 'jpg', 'jpeg', 'pdf', 'txt'] }] });
+      filters: directory ? undefined : [{ name: 'Media', extensions: ['mp4', 'm4v', 'webm', 'gif', 'webp', 'png', 'apng', 'jpg', 'jpeg', 'jpe', 'jfif', 'avif', 'bmp', 'pdf', 'txt'] }] });
     const paths = Array.isArray(r) ? r : r ? [r] : [];
     if (paths.length) assign(idx, { t: 'local', paths, title: 'Files' });
   };

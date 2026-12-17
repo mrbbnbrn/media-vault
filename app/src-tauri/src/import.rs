@@ -1863,7 +1863,7 @@ mod tests {
             let r = import.join().unwrap();
             assert!(r.cancelled && r.imported < 60, "{r:?}");
             // It can be opened again at once, with what was added until then.
-            let again = session::unlock(t.path().to_str().unwrap(), "long enough pw").unwrap();
+            let again = session::unlock(&s.info().path, "long enough pw").unwrap();
             let n: i64 = again.db().query_row("SELECT COUNT(*) FROM media", [], |r| r.get(0)).unwrap();
             assert!((3..=r.imported as i64).contains(&n), "{n} of {}", r.imported);
         });
