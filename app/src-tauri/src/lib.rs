@@ -666,7 +666,6 @@ pub fn run() {
             cmd_library::set_banner,
             cmd_faces::river_faces,
             cmd_library::all_tags,
-            cmd_library::item_tags,
             cmd_library::tags_of_items,
             cmd_library::tag_items,
             cmd_library::untag_items,

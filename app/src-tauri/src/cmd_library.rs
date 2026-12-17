@@ -387,11 +387,6 @@ pub(crate) async fn all_tags(state: State<'_, Shared>) -> Result<Vec<library::Ta
     read_db(state.inner(), library::all_tags).await
 }
 
-#[tauri::command]
-pub(crate) async fn item_tags(state: State<'_, Shared>, id: i64) -> Result<library::ItemTags, String> {
-    read_db(state.inner(), move |c| library::item_tags(c, id)).await
-}
-
 /// The tags of several items: which, and on how many of them.
 #[tauri::command]
 pub(crate) async fn tags_of_items(state: State<'_, Shared>, ids: Vec<i64>) -> Result<library::TagsOn, String> {

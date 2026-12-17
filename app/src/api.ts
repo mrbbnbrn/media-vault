@@ -202,7 +202,6 @@ export const api = {
   continueWatching: () => call<Item[]>('continue_watching'),
   suggestFolders: (item: number) => call<{ folder: number; reason: 'face'; score: number }[]>('suggest_folders', { item }),
   exactGroups: (folder: number | null) => call<Item[][]>('exact_groups', { folder }),
-  itemTags: (id: number) => call<{ own: string[]; inherited: [string, string][] }>('item_tags', { id }),
   /** The tags of several items: which, and on how many of them. */
   tagsOfItems: (ids: number[]) => call<TagsOn>('tags_of_items', { ids }),
   /** Returns, per tag, the items that newly got it. */

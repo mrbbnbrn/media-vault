@@ -52,7 +52,8 @@ export async function recentTags(): Promise<string[]> {
   }
 }
 let saving: Promise<unknown> = Promise.resolve();
-function used(tags: string[]) {
+/** These were put on or taken off: on top of "Used last" in the tag window. */
+export function tagsUsed(tags: string[]) {
   saving = saving.then(async () => {
     const now = new Set(tags.map((t) => t.toLowerCase()));
     const next = [...tags, ...(await recentTags()).filter((t) => !now.has(t.toLowerCase()))].slice(0, 16);
@@ -72,7 +73,7 @@ export async function putTags(ids: number[], tags: string[], did: Did) {
       for (const [t, on] of added) await api.tagItems(on, [t]);
     });
   }
-  await used(tags);
+  await tagsUsed(tags);
 }
 
 const colorNow = async (tag: string) => (await api.tagList().catch(() => [])).find((t) => t.name.toLowerCase() === tag.toLowerCase())?.color ?? null;
@@ -87,7 +88,7 @@ export async function dropTag(ids: number[], tag: string, color: string | null |
       if (color) await api.setTagColor(tag, color);
     }, () => api.untagItems(had, tag));
   }
-  await used([tag]);
+  await tagsUsed([tag]);
 }
 
 /** Tags on a folder (everything inside counts as tagged). */
@@ -100,7 +101,7 @@ export async function putFolderTags(f: FolderCard, tags: string[], did: Did) {
       for (const t of fresh) await api.untagFolder(f.id, t);
     }, () => api.tagFolder(f.id, fresh));
   }
-  await used(tags);
+  await tagsUsed(tags);
 }
 
 export async function dropFolderTag(f: FolderCard, tag: string, color: string | null | undefined, did: Did) {
@@ -110,5 +111,5 @@ export async function dropFolderTag(f: FolderCard, tag: string, color: string | 
     await api.tagFolder(f.id, [tag]);
     if (color) await api.setTagColor(tag, color);
   }, () => api.untagFolder(f.id, tag));
-  await used([tag]);
+  await tagsUsed([tag]);
 }

@@ -4,6 +4,7 @@
 // of a recognised face) are one click away. "#tag" tags instead.
 
 import { count, errText, fold } from '../text';
+import { tagsUsed } from '../tagactions';
 import { NO_FOLDER } from '../words';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onlyShown } from '../kinds';
@@ -194,6 +195,7 @@ export function QuickSort(props: {
       note1({ kind: 'tag', item, index, label: name });
       changed.current = true;
     }
+    void tagsUsed([name]);
     setNote(real ? `Tagged #${name}` : `Already tagged #${name}`);
     setText('');
   });

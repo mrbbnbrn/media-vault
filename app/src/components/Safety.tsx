@@ -135,8 +135,9 @@ export function TaskCards(props: { paused?: boolean }) {
   const [showReport, setShowReport] = useState(false);
   const damage = !!t.checkResult && 'report' in t.checkResult && t.checkResult.report.damaged.length > 0;
   useAutoDismiss(t.checkResult, dismissCheck, damage ? PROBLEM_MS * 3 : RESULT_MS, !!props.paused || showReport);
-  useAutoDismiss(t.exportDone, dismissExport, t.exportDone?.error ? PROBLEM_MS : RESULT_MS, !!props.paused);
-  useAutoDismiss(t.shareDone, dismissShare, t.shareDone?.error ? PROBLEM_MS : RESULT_MS, !!props.paused);
+  // (As long as a problem: there is a button to press.)
+  useAutoDismiss(t.exportDone, dismissExport, PROBLEM_MS, !!props.paused);
+  useAutoDismiss(t.shareDone, dismissShare, PROBLEM_MS, !!props.paused);
   return (
     <>
       {t.checkResult && (

@@ -226,10 +226,6 @@ export function demoCall(cmd: string, a: Record<string, unknown>): unknown {
       const names = [...new Set(items.flatMap((i) => i.tags).concat(folders.flatMap((f) => f.tags)))];
       return names.map((n) => ({ name: n, items: items.filter((i) => i.tags.includes(n)).length, folders: folders.filter((f) => f.tags.includes(n)).length }));
     }
-    case 'item_tags': {
-      const it = items.find((i) => i.id === a.id)!;
-      return { own: it.tags, inherited: chain(it.folderId).flatMap((c) => c.tags.map((t) => [t, c.name])) };
-    }
     case 'items_by_ids':
       return (a.ids as number[]).map((id) => items.find((i) => i.id === id)).filter((i) => i && i.deletedAt == null);
     case 'tags_of_items': {
