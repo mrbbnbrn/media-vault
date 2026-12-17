@@ -247,30 +247,42 @@ pub fn measure_round(s: &crate::session::Session, here: &str) -> usize {
         if s.is_closed() || crate::userbusy::now().paused {
             break;
         }
-        let pic = ObjectId::from_hex(&object)
-            .map_err(|x| x.to_string())
-            .and_then(|o| s.vault().read_object(ObjectKind::Media, &o).map_err(|x| x.to_string()))
-            .and_then(|b| picture::decode(&b));
-        let r = match pic {
-            Err(_) => store_measures(&s.db(), id, None, &[]),
-            Ok(pic) => {
-                let (rgba, w, h) = picture::faces_input(&pic);
-                drop(pic);
-                let found = match crate::faceid::detections(&rgba, w, h) {
-                    Ok(f) => f,
-                    // The face finder stopped working: try again later.
-                    Err(_) if !crate::faceid::info().available => return done,
-                    Err(_) => Vec::new(),
-                };
-                store_measures(&s.db(), id, Some((&rgba, w, h)), &found)
+        let measured = guarded(s, id, || {
+            let pic = ObjectId::from_hex(&object)
+                .map_err(|x| x.to_string())
+                .and_then(|o| s.vault().read_object(ObjectKind::Media, &o).map_err(|x| x.to_string()))
+                .and_then(|b| picture::decode(&b));
+            let Ok(pic) = pic else { return Some(store_measures(&s.db(), id, None, &[])) };
+            let (rgba, w, h) = picture::faces_input(&pic);
+            drop(pic);
+            let found = match crate::faceid::detections(&rgba, w, h) {
+                Ok(f) => f,
+                // The face finder stopped working: try again later.
+                Err(_) if !crate::faceid::info().available => return None,
+                Err(_) => Vec::new(),
+            };
+            Some(store_measures(&s.db(), id, Some((&rgba, w, h)), &found))
+        });
+        match measured {
+            None => break,
+            Some(Ok(_)) => {
+                s.mark_dirty_bg();
+                done += 1;
             }
-        };
-        if r.is_ok() {
-            s.mark_dirty_bg();
+            // (Couldn't be stored: not counted, so the pass rests before it tries again.)
+            Some(Err(_)) => {}
         }
-        done += 1;
     }
     done
+}
+
+/// A picture that makes the app's code crash counts as not measurable: it
+/// would come first again every time, and end the whole pass each time.
+fn guarded(s: &crate::session::Session, id: i64, f: impl FnOnce() -> Option<R<usize>>) -> Option<R<usize>> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| {
+        crate::diaglog::note("analysis: measuring the faces of one picture crashed (they count as not measurable)");
+        Some(store_measures(&s.db(), id, None, &[]))
+    })
 }
 
 #[cfg(test)]
@@ -324,6 +336,30 @@ mod tests {
             assert!((sharpness_score(blur_to_sharpness(t)) - t).abs() < 1e-6);
         }
         assert_eq!(blur_to_sharpness(0.0), 0.0);
+    }
+
+    #[test]
+    fn a_picture_that_crashes_is_not_measured_again_and_again() {
+        let t = tempfile::tempdir().unwrap();
+        let s = crate::session::create(t.path().to_str().unwrap(), "V", "long enough pw", vault_core::KdfParams::TEST_ONLY).unwrap().0;
+        {
+            let c = s.db();
+            c.execute_batch(
+                "INSERT INTO media(id, object_id, kind, original_name, ext, size, sha256, imported_at, faces_state) \
+                 VALUES (1, 'a', 'image', 'p.jpg', 'jpg', 1, 'h', 0, 1), (2, 'b', 'image', 'q.jpg', 'jpg', 1, 'i', 0, 1); \
+                 INSERT INTO faces(media_id, frame_ms, x, y, w, h, score, descriptor, model) \
+                 VALUES (1, 0, 0.1, 0.1, 0.2, 0.2, 0.9, x'00', 1), (2, 0, 0.1, 0.1, 0.2, 0.2, 0.9, x'00', 1);",
+            )
+            .unwrap();
+        }
+        let todo = || measure_needed(&s.db(), "1", 4).unwrap().into_iter().map(|x| x.0).collect::<Vec<_>>();
+        assert_eq!(todo(), vec![2, 1]);
+        let r = guarded(&s, 2, || {
+            let _held = s.db();
+            panic!("this picture crashes the decoder (expected in this test)");
+        });
+        assert!(matches!(r, Some(Ok(1))));
+        assert_eq!(todo(), vec![1], "the next one comes");
     }
 
     #[test]

@@ -591,8 +591,8 @@ static TOLD: Mutex<Option<facescan::State>> = Mutex::new(None);
 /// The window's part of the scan reports through here too, about once a second.
 static OFTEN: Mutex<Option<Instant>> = Mutex::new(None);
 
-/// The window stored an item's faces: say how far it is now.
-pub fn tell_soon(app: &AppHandle, s: &Session) {
+/// An item is done: say how far it is now.
+fn tell_soon(app: &AppHandle, s: &Session) {
     {
         let mut last = OFTEN.lock().unwrap_or_else(|x| x.into_inner());
         if last.is_some_and(|t| t.elapsed() < Duration::from_millis(900)) {
@@ -600,9 +600,20 @@ pub fn tell_soon(app: &AppHandle, s: &Session) {
         }
         *last = Some(Instant::now());
     }
-    if running() {
-        tell(app, s, false);
+    tell(app, s, false);
+}
+
+/// The window stored an item's faces. This pass says when the scan is done;
+/// if it isn't there any more (it kept crashing), the window does all of the
+/// work, and it is said here.
+pub fn window_did_one(app: &AppHandle, s: &Session) {
+    if s.is_closed() {
+        return;
     }
+    if !running() {
+        finish_scan(app, s, &mut Naming::new());
+    }
+    tell_soon(app, s);
 }
 
 /// The scan (or the part you asked for) is done: name who is sure, write one
@@ -640,6 +651,8 @@ fn run_loop(app: &AppHandle, s: &Session, stop: &AtomicBool) {
         // at a time when there's nothing else to do (names are kept).
         if tasks.is_empty() && c.faces && !c.asked_only && crate::poorfaces::measure_round(s, &here_sql()) > 0 {
             naming.wanted = true; // auto-names of faces now known to be poor are taken back
+            // (The window may have scanned the last one meanwhile: that is said now, not after all this.)
+            finish_scan(app, s, &mut naming);
             continue;
         }
         if tasks.is_empty() {
@@ -694,6 +707,13 @@ fn run(app: AppHandle, s: Arc<Session>, stop: Arc<AtomicBool>) {
     }
     stop.store(true, Ordering::SeqCst);
     BUSY.store(false, Ordering::SeqCst);
+    // The window hears that it is alone now, and that the scan is done if it just was.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if !s.is_closed() {
+            finish_scan(&app, &s, &mut Naming::new());
+            tell(&app, &s, true);
+        }
+    }));
 }
 
 /// Stop the pass (the vault locked): it ends after the item it is on.

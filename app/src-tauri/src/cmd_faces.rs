@@ -102,7 +102,7 @@ async fn scanned(app: AppHandle, inner: &Shared, found: Option<usize>) {
     facescan::note(found);
     if let Ok(s) = sess(inner) {
         let _ = blocking(move || {
-            analyse::tell_soon(&app, &s);
+            analyse::window_did_one(&app, &s);
             Ok(())
         })
         .await;
