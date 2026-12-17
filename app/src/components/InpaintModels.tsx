@@ -5,7 +5,7 @@
 
 import { errText } from '../text';
 import { useEffect, useState } from 'react';
-import { FitWarning, useModelFit } from './ModelFit';
+import { FitTime, FitWarning, useModelFit } from './ModelFit';
 import { api, type InpaintModel, type ViewerSettings } from '../api';
 import { speedText } from '../depth';
 import { INPAINT_ZIPS, inpaintChoice, inpaintPack, lastInpaintSpeed, testInpaintSpeed } from '../inpaint';
@@ -78,7 +78,8 @@ export function InpaintModelChoice(props: { value?: ViewerSettings; onChange?: (
                 ) : m.problem ? (
                   <span className="depth-model-problem">{m.problem}</span>
                 ) : null}
-                {ok && <FitWarning fit={fit} model={m.id} show={choice === m.id} />}
+                {ok && <FitTime fit={fit} model={m.id} />}
+                {ok && <FitWarning fit={fit} model={m.id} show={choice === m.id} models={models} onPick={(id) => save({ inpaintModel: id as 'migan' | 'lama' })} />}
                 {props.speedTests && ok && (speed || err[m.id]) && (
                   <span className={err[m.id] ? 'depth-model-problem' : 'depth-model-speed'}>{err[m.id] || (speed && speedText(speed))}</span>
                 )}

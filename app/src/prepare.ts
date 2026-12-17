@@ -221,6 +221,10 @@ async function allPasses(): Promise<Pass[]> {
   const detail = depthChoice(p).detail;
   const edges = edgesSetting(p.depthEdges);
   const [dms, sms] = await Promise.all([api.depthModels().catch(() => []), api.subjectModels().catch(() => [])]);
+  // A half-precision model saves its maps under the full one's name: it does the work when both are there.
+  const halfFirst = (a: { gpuOnly?: boolean }, b: { gpuOnly?: boolean }) => Number(!!b.gpuOnly) - Number(!!a.gpuOnly);
+  dms.sort(halfFirst);
+  sms.sort(halfFirst);
   const out: Pass[] = [];
   for (const m of dms.filter((x) => x.installed && !x.problem)) {
     const setup = setupOf(await api.depthInfo(m.id, detail).catch(() => null), edges);
@@ -451,4 +455,7 @@ async function runOne(r: PrepareRequest): Promise<void> {
 }
 
 // Locking the vault stops it (nothing can be read or saved any more).
-void onLocked(() => stopRebuild()).catch(() => {});
+void onLocked(() => {
+  stopRebuild();
+  prepared.clear();
+}).catch(() => {});
