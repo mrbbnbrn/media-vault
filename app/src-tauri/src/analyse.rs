@@ -684,7 +684,11 @@ fn run_loop(app: &AppHandle, s: &Session, stop: &AtomicBool) {
             facescan::recount();
             tell(app, s, true);
         }
-        process(s, &tasks, c, stop, &emit, &|| tell_soon(app, s));
+        process(s, &tasks, c, stop, &emit, &|| {
+            if running() {
+                tell_soon(app, s);
+            }
+        });
         send(true);
         tell(app, s, false);
         finish_scan(app, s, &mut naming);
