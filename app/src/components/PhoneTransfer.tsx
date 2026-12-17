@@ -10,7 +10,8 @@ import { PhoneIcon } from './Icons';
 import { say } from '../messages';
 import { errText } from '../text';
 import { refreshTransfer, useTransfer } from '../transfer';
-import { countdown, formatCode, pairedOn, progressText } from '../transferlogic';
+import { PHONE_HINT } from '../kinds';
+import { countdown, formatCode, pairedOn, progressText, waitingShort } from '../transferlogic';
 import '../phonetransfer.css';
 
 const NOTE_KEY = 'mv.phoneTransferNoteSeen';
@@ -53,7 +54,10 @@ export function PhoneTransferSection() {
   }
   const peers = status.peers;
   const pairing = status.pairing;
-  const line = status.connected
+  const waiting = status.connected ? 0 : status.waiting ?? 0;
+  const line = waiting
+    ? `${waitingShort(waiting)}: ${waiting === 1 ? 'it goes' : 'they go'} as soon as it connects, until you lock this vault`
+    : status.connected
     ? progress ? `Connected to ${status.connected} · ${progressText(progress)}` : `Connected to ${status.connected}`
     : status.listening ? 'Waiting for your phone' : peers.length ? 'Not listening (unlock the vault to receive)' : null;
 
@@ -71,6 +75,9 @@ export function PhoneTransferSection() {
           {line}
           {status.connected && status.busy && (
             <button type="button" className="btn btn-sm" onClick={() => run(api.transferCancel())}>Stop</button>
+          )}
+          {waiting > 0 && (
+            <button type="button" className="btn btn-sm" onClick={() => run(api.transferCancel())}>Don’t send</button>
           )}
         </div>
       )}
@@ -99,9 +106,10 @@ export function PhoneTransferSection() {
             </div>
           ))}
           <p className="faint" style={{ margin: 0, fontSize: 12 }}>
-            To send, choose “Send to phone” in an item’s or folder’s menu while the phone is connected: unlock the hidden vault
-            in Baro Alarm on your phone (older Baro Alarm: open Aktarım). Only pictures, GIFs and videos go (the phone’s vault
-            takes nothing else); music and other files stay here. What the phone sends goes into the folder “Received from phone”.
+            To send, choose “Send to phone” in an item’s or folder’s menu. If the phone isn’t connected, they wait and go as soon
+            as it is, also when the Wi-Fi breaks off half way. To connect: {PHONE_HINT[0].toLowerCase()}{PHONE_HINT.slice(1)}. Only
+            pictures, GIFs and videos go (the phone’s vault takes nothing else); music and other files stay here. What the phone
+            sends goes into the folder “Received from phone”.
           </p>
         </div>
       )}
@@ -109,7 +117,8 @@ export function PhoneTransferSection() {
       {showNote || !peers.length ? (
         <div className="info pt-note">
           <p>
-            The first time, Windows may ask whether Media Vault may use the network. Choose <b>Private networks</b>.
+            The first time, Windows may ask whether Media Vault may use the network. Allow it for the kind of network your
+            home Wi-Fi is in Windows: <b>Private</b> or <b>Public</b>. If you aren’t sure, tick both.
           </p>
           <p>
             If the phone can’t find this PC, check that both are on the same Wi-Fi and that the router isn’t keeping
@@ -121,8 +130,10 @@ export function PhoneTransferSection() {
         <details className="pt-help">
           <summary className="faint">The phone can’t find this PC?</summary>
           <p className="muted">
-            Check that both are on the same Wi-Fi, that Windows lets Media Vault use <b>Private networks</b> (Windows
-            Security → Firewall → Allow an app), and that the router isn’t keeping Wi-Fi devices apart (“AP isolation”).
+            Check that both are on the same Wi-Fi, and that the router isn’t keeping Wi-Fi devices apart (“AP isolation”).
+            Then the firewall: in Windows Security → Firewall → Allow an app, Media Vault must be ticked for the kind of network
+            your home network is, <b>Private</b> or <b>Public</b> (Windows Settings → Network &amp; internet shows which; ticking
+            both works too).
           </p>
         </details>
       )}

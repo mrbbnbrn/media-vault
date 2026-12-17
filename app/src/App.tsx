@@ -1,5 +1,6 @@
 import { MessageStack } from './components/Messages';
-import { say } from './messages';
+import { TransferFailures } from './components/TransferFailures';
+import { dropVaultMessages, say } from './messages';
 import { watchWindowErrors } from './diagwatch';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -38,6 +39,7 @@ import { startThumbnailer } from './media';
 import { resetGrid, whenGridShown } from './firstgrid';
 import { followFaceScanPause, startFaceScanner } from './ml/facescan';
 import { setSettingsOpener, type SettingsPage } from './settingslink';
+import { setFolderOpener } from './folderlink';
 import { startNativeAnalyser } from './ml/native';
 import { setPreviewStopper, startPreviewMaker } from './previews';
 import { startFingerprinter } from './fingerprint';
@@ -266,6 +268,7 @@ export function App() {
       clearJobs();
       clearTasks();
       clearTransfer();
+      dropVaultMessages();
       setToast(reason === 'manual' && !hadPassword.current ? 'Vault closed.' : LOCK_MESSAGES[reason] ?? 'Vault locked.');
       refresh().catch(() => {});
     });
@@ -332,6 +335,14 @@ export function App() {
   };
   // "More 3D settings…" in the viewer and the like open Settings on one page.
   setSettingsOpener((page, at) => go({ name: 'settings', page, at }));
+  // "Open folder" in a message: the library on that folder, whatever shows now.
+  setFolderOpener((id, item) => {
+    if (!app.session) return;
+    setMini(null);
+    goView({ kind: 'folder', id });
+    showItem(item);
+    setScreen({ name: 'library' });
+  });
   const libraryShown = !!app.session && tabs.ready
     && (screen.name === 'library' || (screen.name === 'viewer' && !!screen.overLibrary));
   const nav: Nav = {
@@ -447,6 +458,7 @@ export function App() {
           {lockAsk.join(', ')} {lockAsk.length === 1 ? 'is' : 'are'} still running and will stop when the vault locks.
         </ConfirmDialog>
       )}
+      <TransferFailures />
       <MessageStack />
     </div>
     </>

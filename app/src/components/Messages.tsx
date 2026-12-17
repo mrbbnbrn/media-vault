@@ -5,7 +5,7 @@
 
 import { useState } from 'react';
 import { NOTE_MS, PROBLEM_MS, RESULT_MS, useAutoDismiss } from '../autodismiss';
-import { dismiss, shownOrder, useMessages, type Message } from '../messages';
+import { act, dismiss, shownOrder, useMessages, type Message } from '../messages';
 import { CloseIcon } from './Icons';
 
 /** Where the library's cards go (createPortal). */
@@ -27,6 +27,7 @@ function MessageCard({ m, paused }: { m: Message; paused: boolean }) {
   return (
     <div className={`undo-toast msg msg-${m.kind}`} role={m.kind === 'problem' ? 'alert' : 'status'}>
       <span className="msg-text">{m.text}</span>
+      {m.action && <button type="button" className="btn btn-sm" onClick={() => act(m)}>{m.action.label}</button>}
       <button type="button" className="link" aria-label="Dismiss" onClick={() => dismiss(m.id)}><CloseIcon size={12} /></button>
     </div>
   );

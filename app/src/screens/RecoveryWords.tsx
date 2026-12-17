@@ -2,10 +2,12 @@ import { useState } from 'react';
 import type { Nav } from '../App';
 import { TopBar } from '../components/Chrome';
 import { WarnIcon } from '../components/Icons';
+import { useHiddenFromCapture } from '../secretscreen';
 
 /** Shows the 24 recovery words exactly once. */
 export function RecoveryWords({ nav, words, context }: { nav: Nav; words: string[]; context: 'create' | 'reset' | 'encrypt' }) {
   const [confirmed, setConfirmed] = useState(false);
+  useHiddenFromCapture();
   const vaultName = nav.app.session?.name ?? '';
 
   return (
@@ -36,7 +38,7 @@ export function RecoveryWords({ nav, words, context }: { nav: Nav; words: string
             <WarnIcon />
             <span>
               Keep it on paper, somewhere safe and away from this PC. Anyone with these words can open the vault. Don’t
-              photograph it or store it in a cloud note.
+              photograph it or store it in a cloud note. Screenshots and screen sharing don’t see this window while the words show.
             </span>
           </div>
 

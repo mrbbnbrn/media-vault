@@ -177,6 +177,7 @@ New random ephemeral key pairs and 32-byte nonces for every connection.
 Mixing `pair_key` into the session keys means even a broken signature check still wouldn't give an outsider the keys.
 
 **Timeouts:** whole handshake 10 s. After that, if nothing has been sent for 15 s, send PING; the other answers PONG. Nothing received for 45 s → close. While a transfer runs, DATA frames count as traffic.
+  *Clarified 2026-12 (no wire change):* each side counts what **it** sent. A side that only receives sends nothing for as long as one big file streams in, so it has to send its PINGs then too, independent of its reading.
 
 **Connection lifetime:** up to Baro Alarm 0.53 the phone opens it when the Aktarım page opens (or Gönder is pressed) and closes it (BYE 2) when the page closes. **From Baro Alarm 0.54 (2026-11-27, no wire change):** the phone opens it as soon as the hidden vault is unlocked (Aktarım need not be open) and keeps it while the vault stays unlocked; it sends LOCKED and closes when the vault locks. While unlocked and not connected, the phone quietly tries again (discovery as in §6) every 15 s, and at once when Wi-Fi comes back; "PC bulunamadı" is shown only on the Aktarım page. A PC send therefore works whenever the phone's vault is unlocked. One connection at a time per paired phone; a new one from the same phone replaces the old.
 
@@ -265,7 +266,9 @@ ITEM_END ref sha256  ───────▶  check: total == size, sha == ITEM
 - The receiver adds an item to its index only after the hash check. Thumbnails/previews are made afterwards from its own vault copy.
 - The sender moves on to the next item only after ITEM_OK or ITEM_FAILED.
 - **CANCEL ref** (either side): stop that item; the receiver discards it and replies ITEM_FAILED 4. `FFFFFFFF` cancels all items in both directions on this connection; the connection stays open.
+  *Clarified 2026-12 (no wire change):* after `FFFFFFFF` nothing is owed for the cancelled items. The side that sent it has forgotten them and may say nothing more about them; the other side must not wait for an ITEM_OK / ITEM_FAILED, may still send ITEM_FAILED 4 for them, and drops frames of them that were already on their way without answering. Either side may send its next OFFER right away.
 - **Resuming:** an interrupted item starts again from 0 next time. Finished items are skipped through `have` (same target folder, §9.2).
+  *Media Vault, 2026-12 (no wire change):* when the connection breaks off during a send, the PC keeps the unsent rest in memory and offers it again, in a new OFFER, when the same phone is back (gone when the PC's vault locks or someone presses Stop). A send made while the phone is away waits the same way.
 
 ## 12. Locking and errors
 

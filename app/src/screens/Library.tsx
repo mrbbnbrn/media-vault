@@ -3,7 +3,7 @@
 // actions with undo, and importing by drag and drop.
 
 import { canMakeViewable, isPhoneOriginal, viewableText } from '../phoneoriginal';
-import { IMPORT_FILTERS, onlyShown, opensAsInfo, PHONE_HINT, phoneSkippedText, storedOnly, viewerList } from '../kinds';
+import { IMPORT_FILTERS, onlyShown, opensAsInfo, storedOnly, viewerList } from '../kinds';
 import { FileInfoDialog } from '../components/StoredItems';
 import { SORTS, minimapLabel, KINDS, PREVIEWS, viewTitle, NO_SEARCH, foldName, searchTitle, groupBy, saveColsLater, findAnchor } from './library/helpers';
 import { FolderCover } from './library/FolderCover';
@@ -12,7 +12,7 @@ import { SearchBar } from './library/SearchBars';
 import { errText } from '../text';
 import { MESSAGE_SLOT } from '../components/Messages';
 import { say } from '../messages';
-import { onTransferArrived, useTransfer } from '../transfer';
+import { onTransferArrived, sendHint, sendTitle, sendToPhone, usePhoneLink } from '../transfer';
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { StatsGo } from '../components/StatsView';
 import { createPortal } from 'react-dom';
@@ -347,8 +347,8 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
   const [note, setNote] = useState<{ text: string; at: number } | null>(null);
   const [login, setLogin] = useState<LoginInfo | null>(() => takeLogin());
   const [lookTick, setLookTick] = useState(0);
-  // Wi-Fi transfer: "Send to phone" in the menus (transfer.ts).
-  const phone = useTransfer();
+  // Wi-Fi transfer: "Send to phone" in the menus (transfer.ts). Only whether the phone is there: progress doesn't redraw the library.
+  const phone = usePhoneLink();
   // Cut / copy inside the library (Ctrl+X / Ctrl+C, then Ctrl+V).
   const [clipboard, setClipboard] = useState<{ mode: 'cut' | 'copy'; ids: number[]; folders: number[] } | null>(null);
   // How often each folder was a destination: "Move to" submenu and quick sort.
@@ -1509,13 +1509,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
     group('Share and export', [
       { label: 'Share as encrypted .7z…', onSelect: () => setDialog({ t: 'share', ids: [], folders: [f.id], what: `“${f.name}”` }) },
       { label: 'Export decrypted…', onSelect: () => setDialog({ t: 'export', request: { folder: f.id }, what: `“${f.name}”` }) },
-      !!phone.status?.peers.length && { label: 'Send to phone', hint: phone.status.connected ?? PHONE_HINT, disabled: !phone.status.connected,
-        onSelect: () => {
-          api.transferSend([], [f.id]).then((r) => {
-            if (!r.items) say('There is nothing in there to send.', 'note');
-            else if (r.skipped) say(phoneSkippedText(r.skipped), 'note');
-          }).catch((e) => say(errText(e), 'problem'));
-        } },
+      phone.paired && { label: 'Send to phone', hint: sendHint(phone), onSelect: () => void sendToPhone([], [f.id]) },
     ]),
     { label: 'New folder inside…', sepBefore: true, onSelect: () => setDialog({ t: 'newFolder', parent: f.id }) },
     { label: 'Rename…', hint: 'F2', onSelect: () => renameFolderAsk(f) },
@@ -2275,14 +2269,9 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
       { id: 'export', group: 'Share and export', label: 'Export decrypted…', barLabel: 'Export…', icon: <ExportIcon />, title: 'Write unencrypted copies to a folder', bar: true,
         run: oneFolder ? () => setDialog({ t: 'export', request: { folder: oneFolder.id }, what })
           : itemsOnly ? () => setDialog({ t: 'export', request: { ids }, what }) : onAll((list) => setDialog({ t: 'export', request: { ids: list.map((i) => i.id) }, what })) },
-      // Wi-Fi transfer: only once a phone is paired; greyed out until it is connected.
-      !!phone.status?.peers.length && { id: 'phone', group: 'Share and export', label: 'Send to phone', bar: true, barLabel: 'Send to phone',
-        icon: <PhoneIcon size={14} />, disabled: !phone.status.connected, hint: phone.status.connected ? phone.status.connected : PHONE_HINT,
-        title: phone.status.connected ? `Send to ${phone.status.connected} over Wi-Fi (pictures, GIFs and videos)` : PHONE_HINT,
-        run: () => failed(api.transferSend(ids, fs.map((f) => f.id)).then((r) => {
-          if (!r.items) say('There is nothing in there to send.', 'note');
-          else if (r.skipped) say(phoneSkippedText(r.skipped), 'note');
-        }).catch((e) => say(errText(e), 'problem'))) },
+      // Wi-Fi transfer: only once a phone is paired. While it is away, they wait for it.
+      phone.paired && { id: 'phone', group: 'Share and export', label: 'Send to phone', bar: true, barLabel: 'Send to phone',
+        icon: <PhoneIcon size={14} />, hint: sendHint(phone), title: sendTitle(phone), run: () => void sendToPhone(ids, fs.map((f) => f.id)) },
       { id: 'delete', label: itemsOnly ? 'Move to trash' : 'Move to trash…', hint: 'Delete', barLabel: 'Move to trash', icon: <TrashIcon />,
         danger: true, sepBefore: true, bar: 'pinned', title: 'Moves to the trash (Delete key · Ctrl+Z to undo)',
         run: itemsOnly ? () => failed(trashItems(ids)) : () => askFolderTrash({ t: 'deleteMany', folders: fs, items: ids }) },

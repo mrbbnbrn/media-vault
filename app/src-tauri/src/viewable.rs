@@ -126,7 +126,7 @@ fn run(s: &Arc<Session>, cancel: &AtomicBool, progress: &mut dyn FnMut(&Progress
         let made = d.made;
         let mut tell = |part: f64| progress(&Progress { done, total, fraction: (done as f64 + part) / total as f64, made });
         tell(0.0);
-        let (n, failed) = playable::make_copies_with(s, &[id], cancel, &mut tell);
+        let (n, failed) = playable::make_copies_telling(s, &[id], cancel, &mut |_, _, part| tell(part));
         if cancel.load(Ordering::SeqCst) || s.is_closed() {
             d.made += n;
             continue; // stopped in the middle of it: see above

@@ -15,6 +15,11 @@ use crate::stream::{
     DEFAULT_CHUNK_LOG2, ObjectId, ObjectKind, ObjectReader, ObjectWriter, WrittenObject,
 };
 
+// Big files that arrive slowly (a part of this module: it seals them with the vault's key).
+#[path = "incoming.rs"]
+mod incoming;
+pub use incoming::{INCOMING_DIR, Incoming};
+
 pub const FORMAT_NAME: &str = "media-vault";
 /// The newest format this program reads.
 /// 1 = one file per object (media/, thumbs/); 2 = pack files (packs/);
@@ -530,6 +535,7 @@ impl Vault {
         };
         if access == Access::ReadWrite {
             v.acquire_lock()?;
+            incoming::clear_leftovers(root);
         }
         Ok(v)
     }

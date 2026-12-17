@@ -228,8 +228,9 @@ fn install_session(inner: &Shared, s: Session) -> SessionInfo {
     // Nothing decrypted from another vault stays in memory.
     protocol::forget_cache();
     library::forget_cache();
-    start_background(inner.clone(), s.clone());
-    transfer::start(inner, s);
+    // Before the background work: it reads the paired phones, and nothing holds the library yet.
+    transfer::start(inner, s.clone());
+    start_background(inner.clone(), s);
     if !selftest::enabled() {
         // The throwaway self-test vault is never remembered.
         let mut cfg = inner.config.lock().unwrap_or_else(|e| e.into_inner());
@@ -529,6 +530,9 @@ pub fn run() {
         // screenshots and screen sharing when the setting is on.
         .on_page_load(|webview, _| {
             let app = webview.app_handle();
+            if webview.label() == "main" {
+                nocapture::release();
+            }
             nocapture::apply(&webview.window(), nocapture::enabled(app));
         })
         .register_asynchronous_uri_scheme_protocol("vault", |ctx, req, responder| {
@@ -612,6 +616,8 @@ pub fn run() {
             transfer::transfer_forget,
             transfer::transfer_send,
             transfer::transfer_cancel,
+            transfer::transfer_copies_stop,
+            nocapture::capture_hold,
             cmd_vault::get_state,
             cmd_vault::vault_sizes,
             cmd_vault::save_config,

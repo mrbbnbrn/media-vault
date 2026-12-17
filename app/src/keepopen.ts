@@ -1,5 +1,6 @@
-// Long jobs you started (import, export, sharing, encrypting, checking, storage
-// work, preparing 3D data, copying out) keep the vault open: the idle auto-lock
+// Long jobs you started (import, export, sharing, sending to and receiving from
+// the phone, encrypting, checking, storage work, preparing 3D data, copying out)
+// keep the vault open: the idle auto-lock
 // only counted the mouse and keyboard, so walking away from a big import locked
 // the vault halfway and stopped it. While one runs, the app tells the backend
 // it is in use. Locking by hand while one runs asks first (requestLock).
@@ -8,7 +9,7 @@ import { api } from './api';
 import { jobList } from './jobs';
 
 /** The jobs that keep the vault open (by their id in jobs.ts). Background analysis doesn't. */
-const KEEPS_OPEN = /^(import-|export|share|check|storage|prepare-3d|encryption|copy)/;
+const KEEPS_OPEN = /^(import-|export|share|transfer-|check|storage|prepare-3d|encryption|copy)/;
 
 /** What is running now that locking would stop (labels, for "Lock anyway?"). */
 export function longWork(): string[] {

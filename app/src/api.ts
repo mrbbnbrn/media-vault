@@ -14,7 +14,7 @@ import { lockListeners, mockListeners, mockUpscaleListeners } from './mockbus';
 let mockLoad: Promise<typeof import('./apimock')> | null = null;
 const demo = () => (mockLoad ??= import('./apimock'));
 import type {
-  AppConfig, VaultEntry, SessionInfo, LoginInfo, ExportRequest, ShareRequest, EngineInfo, ScanRequest, ScanStatus, FaceIn, FaceBox, PersonFace, FaceMeasure, FaceEngineStatus, FaceReview, ReviewRequest, OwnerProposal, SortOffers, AnalyseStatus, AnalyseReport, AppState, Kind, Item, FolderCard, FolderBanner, FolderView, ItemFilter, Extracted, TrashView, Stats, Bookmark, TagCount, Named, DropSummary, LocalSet, StorageInfo, CacheInfo, DataInfo, LibraryBackup, StorageTask, LockReason, TransferStatus,
+  AppConfig, VaultEntry, SessionInfo, LoginInfo, ExportRequest, ShareRequest, EngineInfo, ScanRequest, ScanStatus, FaceIn, FaceBox, PersonFace, FaceMeasure, FaceEngineStatus, FaceReview, ReviewRequest, OwnerProposal, SortOffers, AnalyseStatus, AnalyseReport, AppState, Kind, Item, FolderCard, FolderBanner, FolderView, ItemFilter, Extracted, TrashView, Stats, Bookmark, TagCount, Named, DropSummary, LocalSet, StorageInfo, CacheInfo, DataInfo, LibraryBackup, StorageTask, LockReason, TransferStatus, TransferQueued,
 } from './apitypes';
 
 let lastLogin: LoginInfo | null = null;
@@ -46,6 +46,8 @@ export const api = {
   /** The 3D models' last runs: device, waiting, loading and running times (gpuroom.rs; the timing panel's report). */
   modelsLog: () => call<import('./perf').ModelRun[]>('models_log'),
   /** A step into diagnostics.log on this PC (steps and sizes only, never names; diaglog.rs). */
+  /** Secrets (the recovery words) show: the window is left out of screenshots whatever the setting says. */
+  captureHold: (on: boolean): Promise<void> => (inTauri ? call<void>('capture_hold', { on }).catch(() => {}) : Promise.resolve()),
   diagNote: (text: string): Promise<void> => (inTauri ? call<void>('diag_note', { text }).catch(() => {}) : Promise.resolve()),
   /** How much of the graphics card each 3D model took when it ran on this PC (gpuroom.rs). Preview: Best outlines too big. */
   modelsFit: (): Promise<ModelFit[]> =>
@@ -265,11 +267,12 @@ export const api = {
   transferPairCancel: () => call<void>('transfer_pair_cancel'),
   /** Forget a paired phone. */
   transferForget: (id: string) => call<void>('transfer_forget', { id }),
-  /** Send items and folders (everything inside) to the connected phone; fails with a message when none is connected. */
-  /** `skipped`: left out, the phone's vault takes only pictures, GIFs and videos. */
-  transferSend: (media: number[], folders: number[]) => call<{ items: number; skipped?: number }>('transfer_send', { media, folders }),
-  /** Stop what is being sent or received (the connection stays). */
+  /** Send items and folders (everything inside) to the phone: now, or when it connects (`waiting`). transfer.ts `sendToPhone` says what happens. */
+  transferSend: (media: number[], folders: number[]) => call<TransferQueued>('transfer_send', { media, folders }),
+  /** Stop what is being sent or received, and what waits for the phone (the connection stays). */
   transferCancel: () => call<void>('transfer_cancel'),
+  /** Stop making viewable copies of received files. */
+  transferCopiesStop: () => call<void>('transfer_copies_stop'),
   exportStart: (request: ExportRequest) => call<void>('export_start', { request }),
   // share as encrypted .7z: "share-progress" (ShareProgress), then "share-done" (ShareDone)
   share7zStart: (request: ShareRequest) => call<void>('share_7z_start', { request }),

@@ -938,6 +938,8 @@ export interface TransferStatus {
   pairing: TransferPairing | null;
   /** A transfer is running in either direction. */
   busy: boolean;
+  /** Items that go by themselves when the phone connects (0: none wait). */
+  waiting?: number;
 }
 
 /** Payload of 'transfer-progress' (a few times a second while sending or receiving). */
@@ -964,8 +966,35 @@ export interface TransferDone {
   failed: [string, string][];
   /** Why it was cut short, if it was. */
   stopped: string | null;
-  /** Where received items landed ("Received from phone"). */
+  /** …because someone pressed Stop, here or on the phone. */
+  cancelled?: boolean;
+  /** Sending broke off: this many go by themselves when the phone is back. */
+  waiting?: number;
+  /** The vault locked meanwhile. */
+  locked?: boolean;
+  /** Where the received items are: their folder when it is one, else "Received from phone". */
   folder: number | null;
-  /** Playable copies made (receive only). */
-  playable: number;
+}
+
+/** Payload of 'transfer-copies' (viewable copies of received HEIC, MOV… files are being made). */
+export interface TransferCopies {
+  done: number;
+  total: number;
+}
+
+/** Payload of 'transfer-copies-done'. */
+export interface TransferCopiesDone {
+  made: number;
+  /** (name, why) */
+  failed: [string, string][];
+  stopped: boolean;
+}
+
+/** What became of "Send to phone". */
+export interface TransferQueued {
+  items: number;
+  /** Left out: the phone's vault takes only pictures, GIFs and videos. */
+  skipped?: number;
+  /** The phone isn't here: they go when it connects. */
+  waiting?: boolean;
 }

@@ -4,8 +4,8 @@
 
 use std::io::Write;
 use std::net::{TcpStream, UdpSocket};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use vault_core::{ObjectId, ObjectKind};
 
 use super::mvtp::{self, KeyPair, Sealer, ty};
-use super::server::{self, Hooks, PlayableFn, Ports};
+use super::server::{self, Hooks, PlayableFn, Ports, Queued};
 use crate::session::{self, Session};
 
 /// The transfer state is global: one test at a time.
@@ -22,7 +22,7 @@ static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 type Events = Arc<Mutex<Vec<(String, Value)>>>;
 
 fn vault() -> (tempfile::TempDir, Arc<Session>, Events) {
-    vault_with(Box::new(|_, _| (0, vec![])))
+    vault_with(Box::new(|_, _, _, _| (0, vec![])))
 }
 
 fn vault_with(playable: PlayableFn) -> (tempfile::TempDir, Arc<Session>, Events) {
@@ -49,6 +49,20 @@ fn wait_for(what: &str, mut f: impl FnMut() -> bool) {
         assert!(Instant::now() < until, "timed out waiting for {what}");
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// The data of every event with this name so far.
+fn events(ev: &Events, name: &str) -> Vec<Value> {
+    ev.lock().unwrap().iter().filter(|(n, _)| n == name).map(|(_, v)| v.clone()).collect()
+}
+
+/// Run `f` on a thread of its own; it must be done within `secs` (a hang fails the test instead of stopping it).
+fn within<T: Send + 'static>(secs: u64, what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(Duration::from_secs(secs)).unwrap_or_else(|_| panic!("{what} took longer than {secs} s"))
 }
 
 fn done_events(ev: &Events, dir: &str) -> Vec<Value> {
@@ -179,12 +193,18 @@ impl Phone {
         self.s.write_all(&f).unwrap();
     }
 
+    /// The next frame, whatever it is.
+    fn recv_any(&mut self) -> (u8, Vec<u8>) {
+        let (l, body) = mvtp::read_body(&mut self.s).unwrap();
+        let (t, p) = self.rx.open(l, &body).unwrap();
+        (t, p.to_vec())
+    }
+
     fn recv(&mut self) -> (u8, Vec<u8>) {
         loop {
-            let (l, body) = mvtp::read_body(&mut self.s).unwrap();
-            let (t, p) = self.rx.open(l, &body).unwrap();
+            let (t, p) = self.recv_any();
             if t != ty::PING && t != ty::PONG {
-                return (t, p.to_vec());
+                return (t, p);
             }
         }
     }
@@ -193,6 +213,37 @@ impl Phone {
         let (t, p) = self.recv();
         assert_eq!(t, want, "message type");
         serde_json::from_slice(&p).unwrap()
+    }
+
+    /// The PC's next offer: its number, and (ref, name) of every item.
+    fn recv_offer(&mut self) -> (u64, Vec<(u32, String)>) {
+        let off = self.recv_json(ty::OFFER);
+        let its = off["items"].as_array().unwrap().iter();
+        (off["offer"].as_u64().unwrap(), its.map(|i| (i["i"].as_u64().unwrap() as u32, i["name"].as_str().unwrap().to_string())).collect())
+    }
+
+    /// Answer an offer of the PC: the same for every item.
+    fn answer(&mut self, (offer, its): &(u64, Vec<(u32, String)>), what: &str) {
+        let a: Vec<Value> = its.iter().map(|(i, _)| serde_json::json!({"i": i, "a": what})).collect();
+        self.send(ty::ANSWER, &serde_json::to_vec(&serde_json::json!({"offer": offer, "answers": a})).unwrap());
+    }
+
+    /// Take one whole file from the PC (ITEM_START … ITEM_END) and confirm it.
+    fn take_file(&mut self, r: u32) -> Vec<u8> {
+        let (t, p) = self.recv();
+        assert_eq!((t, mvtp::ref_of(&p)), (ty::ITEM_START, Some(r)));
+        let mut got = Vec::new();
+        loop {
+            let (t, p) = self.recv();
+            assert_eq!(mvtp::ref_of(&p), Some(r));
+            match t {
+                ty::DATA => got.extend_from_slice(&p[4..]),
+                ty::ITEM_END => break,
+                other => panic!("unexpected {other:#x}"),
+            }
+        }
+        self.send(ty::ITEM_OK, &r.to_be_bytes());
+        got
     }
 
     /// Send one file in DATA frames of `piece` bytes.
@@ -307,8 +358,7 @@ fn pair_find_connect_and_transfer_both_ways() {
     let c = bytes(150_000, 3);
     let top = crate::library::get_or_create_folder(&s.db(), None, "Trips").unwrap();
     let new_id = crate::import::add_bytes(&s, Some(top), "c.jpg", &c).unwrap();
-    let (n, skipped) = server::send(&[got_id, new_id], &[]).unwrap();
-    assert_eq!((n, skipped), (2, 0));
+    assert_eq!(server::send(&[got_id, new_id], &[]).unwrap(), Queued { items: 2, skipped: 0, waiting: false });
     let off = ph.recv_json(ty::OFFER);
     assert_eq!(off["last"], true);
     let items = off["items"].as_array().unwrap();
@@ -364,14 +414,16 @@ fn pair_find_connect_and_transfer_both_ways() {
     assert!(stored(&s, "big.mov").is_none());
     assert!(!server::status().listening);
     wait_for("the cut-short receive to report", || {
-        done_events(&ev, "receive").iter().any(|d| d["stopped"].as_str() == Some("This vault locked."))
+        done_events(&ev, "receive").iter().any(|d| d["stopped"].as_str() == Some("This vault locked.") && d["locked"] == true)
     });
+    // What the window hears last names nobody.
+    wait_for("the last status", || events(&ev, "transfer-status").last().unwrap()["peers"].as_array().unwrap().is_empty());
 }
 
 #[test]
 fn strangers_and_refusals() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let (_t, _s, _ev) = vault();
+    let (_t, s, _ev) = vault();
     // The user says no on the PC: nothing saved.
     assert!(pair(true, false).is_err());
     assert!(server::status().peers.is_empty());
@@ -390,26 +442,31 @@ fn strangers_and_refusals() {
     // Pairing packets get no reply outside pairing mode.
     assert!(udp_ask(udp.unwrap(), &mvtp::pair_discover(&mvtp::random())).is_none());
     // A HELLO1 with a hint for no known phone: closed without a word.
-    let mut s = TcpStream::connect(("127.0.0.1", tcp)).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut tcp1 = TcpStream::connect(("127.0.0.1", tcp)).unwrap();
+    tcp1.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let eph = KeyPair::generate();
     let np: [u8; 32] = mvtp::random();
-    mvtp::write_plain(&mut s, ty::HELLO1, &[&[1u8][..], &eph.public, &np, &[0u8; 8]].concat()).unwrap();
-    assert!(mvtp::read_body(&mut s).is_err());
+    mvtp::write_plain(&mut tcp1, ty::HELLO1, &[&[1u8][..], &eph.public, &np, &[0u8; 8]].concat()).unwrap();
+    assert!(mvtp::read_body(&mut tcp1).is_err());
     // The right phone, but a forged HELLO3: closed.
-    let mut s = TcpStream::connect(("127.0.0.1", tcp)).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut tcp2 = TcpStream::connect(("127.0.0.1", tcp)).unwrap();
+    tcp2.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let hello1 = [&[1u8][..], &eph.public, &np, &mvtp::hint(&dk, &np)].concat();
-    mvtp::write_plain(&mut s, ty::HELLO1, &hello1).unwrap();
-    mvtp::read_plain(&mut s, ty::HELLO2).unwrap();
-    mvtp::write_plain(&mut s, ty::HELLO3, &KeyPair::generate().sign(b"nonsense")).unwrap();
+    mvtp::write_plain(&mut tcp2, ty::HELLO1, &hello1).unwrap();
+    mvtp::read_plain(&mut tcp2, ty::HELLO2).unwrap();
+    mvtp::write_plain(&mut tcp2, ty::HELLO3, &KeyPair::generate().sign(b"nonsense")).unwrap();
     std::thread::sleep(Duration::from_millis(300));
     assert!(server::status().connected.is_none());
-    // Sending with no phone connected: a clear message.
-    assert!(server::send(&[1], &[]).unwrap_err().contains("Aktarım"));
-    // Forgetting the phone stops listening.
+    // Nothing to send is said at once, also while the phone is away.
+    assert!(server::send(&[999], &[]).unwrap_err().contains("nothing to send"));
+    // Forgetting the phone stops listening, and what waited for it goes.
+    let pic = crate::import::add_bytes(&s, None, "waits.jpg", b"picture").unwrap();
+    assert!(server::send(&[pic], &[]).unwrap().waiting);
+    assert_eq!(server::status().waiting, 1);
     let id = server::status().peers[0].id.clone();
     server::forget(&id).unwrap();
+    assert_eq!(server::status().waiting, 0);
+    assert!(server::send(&[pic], &[]).unwrap_err().contains("No phone is paired"));
     assert!(server::status().peers.is_empty());
     assert!(!server::status().listening);
     server::on_lock();
@@ -422,13 +479,15 @@ fn next_offer_right_after_the_last_item() {
     let running = Arc::new(AtomicUsize::new(0));
     let most = Arc::new(AtomicUsize::new(0));
     let (r2, m2) = (running.clone(), most.clone());
-    let (_t, s, ev) = vault_with(Box::new(move |_: &Arc<Session>, ids: &[i64]| {
+    let playable: PlayableFn = Box::new(move |_, ids, _, progress| {
         let now = r2.fetch_add(1, Ordering::SeqCst) + 1;
         m2.fetch_max(now, Ordering::SeqCst);
+        progress(0, ids.len());
         std::thread::sleep(Duration::from_millis(1500));
         r2.fetch_sub(1, Ordering::SeqCst);
         (ids.len(), vec![])
-    }));
+    });
+    let (_t, s, ev) = vault_with(playable);
     let pp = pair(true, true).unwrap();
     let mut ph = Phone::connect(&pp);
     wait_for("connected", || server::status().connected.as_deref() == Some("Telefon"));
@@ -445,9 +504,15 @@ fn next_offer_right_after_the_last_item() {
     ph.send_file(22, &b, 65_536, &sha(&b));
     let (t, p) = ph.recv();
     assert_eq!((t, &p[..]), (ty::ITEM_OK, &22u32.to_be_bytes()[..]));
+    // Both are reported at once; the copies are a job of their own.
     wait_for("both batches done", || done_events(&ev, "receive").len() == 2);
     let ds = done_events(&ev, "receive");
-    assert!(ds.iter().all(|d| d["done"] == 1 && d["playable"] == 1 && d["stopped"].is_null()), "{ds:?}");
+    assert!(ds.iter().all(|d| d["done"] == 1 && d["stopped"].is_null()), "{ds:?}");
+    assert!(events(&ev, "transfer-copies-done").is_empty(), "the batches don't wait for the copies");
+    wait_for("the copies", || !events(&ev, "transfer-copies-done").is_empty());
+    let c = events(&ev, "transfer-copies-done");
+    assert_eq!((c.len(), c[0]["made"].as_u64(), c[0]["stopped"].as_bool()), (1, Some(2), Some(false)), "one job for both batches");
+    assert!(events(&ev, "transfer-copies").iter().all(|p| p["total"] == 1));
     assert_eq!(most.load(Ordering::SeqCst), 1, "playable copies: one batch at a time");
     assert!(stored(&s, "first.heic").is_some() && stored(&s, "second.heic").is_some());
     assert_eq!(server::status().connected.as_deref(), Some("Telefon"));
@@ -479,10 +544,490 @@ fn stop_from_the_window_ends_a_receive() {
     assert_eq!((t, &p[..]), (ty::ITEM_FAILED, &[0, 0, 0, 31, mvtp::fail::CANCELLED][..]));
     wait_for("receive done", || !done_events(&ev, "receive").is_empty());
     assert!(stored(&s, "big.mp4").is_none());
+    // The rest of it that was already on its way: dropped without another word
+    // (each piece used to be answered as bad data).
+    for c in big[196_608..].chunks(65_536) {
+        ph.send(ty::DATA, &[&31u32.to_be_bytes()[..], c].concat());
+    }
     // The connection stays and takes the next offer.
     ph.send(ty::OFFER, &offer_json(4, &[(32, b"tiny", "t.jpg", "image", -1)]));
     assert_eq!(ph.recv_json(ty::ANSWER)["answers"][0]["a"], "want");
     server::on_lock();
+}
+
+/// Paired and connected, ready to send.
+fn connected() -> (tempfile::TempDir, Arc<Session>, Events, PhonePairing, Phone) {
+    let (t, s, ev) = vault();
+    let pp = pair(true, true).unwrap();
+    let ph = Phone::connect(&pp);
+    wait_for("connected", || server::status().connected.as_deref() == Some("Telefon"));
+    (t, s, ev, pp, ph)
+}
+
+fn add(s: &Session, name: &str, data: &[u8]) -> i64 {
+    crate::import::add_bytes(s, None, name, data).unwrap()
+}
+
+/// The phone hangs up when it hears nothing for 45 s. While a file streams in
+/// the PC's reads never time out, so its PING must not depend on that.
+#[test]
+fn pings_go_out_while_a_file_streams_in() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (_t, s, _ev, _pp, mut ph) = connected();
+    let a = bytes(50_000, 1);
+    ph.send(ty::OFFER, &offer_json(1, &[(1, &a, "slow.mp4", "video", -1)]));
+    assert_eq!(ph.recv_json(ty::ANSWER)["answers"][0]["a"], "want");
+    ph.send(ty::ITEM_START, &mvtp::item_start(1, a.len() as u64));
+    // 2.5 s without a pause long enough for the PC to notice one.
+    for c in a.chunks(1000) {
+        ph.send(ty::DATA, &[&1u32.to_be_bytes()[..], c].concat());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    ph.send(ty::ITEM_END, &mvtp::item_end(1, &sha(&a)));
+    let mut pings = 0;
+    loop {
+        match ph.recv_any() {
+            (ty::PING, _) => pings += 1,
+            (ty::ITEM_OK, _) => break,
+            (t, _) => panic!("unexpected {t:#x}"),
+        }
+    }
+    assert!(pings >= 2, "the phone heard {pings} PINGs while its file was arriving");
+    assert!(stored(&s, "slow.mp4").is_some());
+    server::on_lock();
+}
+
+/// Several files, stopped in the middle of the first one, by either side: the
+/// receive is over at once and the next offer is taken.
+#[test]
+fn stopping_a_receive_of_several_files_ends_all_of_it() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (_t, s, ev, _pp, mut ph) = connected();
+    let files: Vec<Vec<u8>> = (0..3).map(|i| bytes(300_000, 20 + i)).collect();
+    for (round, on_the_phone) in [(0u32, true), (1, false)] {
+        let r = |k: u32| 100 * (round + 1) + k;
+        let before = done_events(&ev, "receive").len();
+        let names = ["a.mp4", "b.mp4", "c.mp4"];
+        let its: Vec<(u32, &[u8], &str, &str, i64)> = (0..3).map(|k| (r(k), &files[k as usize][..], names[k as usize], "video", -1)).collect();
+        ph.send(ty::OFFER, &offer_json(10 + round, &its));
+        assert_eq!(ph.recv_json(ty::ANSWER)["answers"].as_array().unwrap().len(), 3);
+        ph.send(ty::ITEM_START, &mvtp::item_start(r(0), files[0].len() as u64));
+        let data = [&r(0).to_be_bytes()[..], &files[0][..65_536]].concat();
+        ph.send(ty::DATA, &data);
+        wait_for("busy", || server::status().busy);
+        if on_the_phone {
+            ph.send(ty::CANCEL, &mvtp::CANCEL_ALL.to_be_bytes());
+        } else {
+            server::cancel().unwrap();
+            let (t, p) = ph.recv();
+            assert_eq!((t, &p[..]), (ty::CANCEL, &mvtp::CANCEL_ALL.to_be_bytes()[..]));
+            ph.send(ty::DATA, &data); // was already on its way
+        }
+        wait_for("the receive to end", || done_events(&ev, "receive").len() == before + 1);
+        let d = done_events(&ev, "receive").pop().unwrap();
+        assert_eq!((d["done"].as_u64(), d["cancelled"].as_bool()), (Some(0), Some(true)), "{d}");
+        assert_eq!(d["failed"].as_array().unwrap().len(), 0);
+        wait_for("not busy", || !server::status().busy);
+        // Every file is answered once (cancelled), nothing as bad data.
+        let mut off: Vec<u32> = (0..3)
+            .map(|_| {
+                let (t, p) = ph.recv();
+                assert_eq!((t, p[4]), (ty::ITEM_FAILED, mvtp::fail::CANCELLED));
+                mvtp::ref_of(&p).unwrap()
+            })
+            .collect();
+        off.sort();
+        assert_eq!(off, [r(0), r(1), r(2)]);
+        // The next send of the phone is taken at once.
+        let small = bytes(500 + round as usize, 40);
+        let name = format!("next{round}.jpg");
+        ph.send(ty::OFFER, &offer_json(20 + round, &[(r(9), &small, &name, "image", -1)]));
+        assert_eq!(ph.recv_json(ty::ANSWER)["answers"][0]["a"], "want");
+        ph.send_file(r(9), &small, 65_536, &sha(&small));
+        assert_eq!(ph.recv().0, ty::ITEM_OK);
+        wait_for("the next receive", || done_events(&ev, "receive").len() == before + 2);
+        assert!(stored(&s, &name).is_some() && stored(&s, "a.mp4").is_none());
+    }
+    server::on_lock();
+}
+
+/// "Durdur" on the phone in the middle of a send: the phone forgets the file
+/// and says nothing more. The send is over at once and a new one works.
+#[test]
+fn durdur_on_the_phone_ends_a_send_at_once() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (_t, s, ev, _pp, mut ph) = connected();
+    let ids: Vec<i64> = (0..3).map(|i| add(&s, &format!("s{i}.jpg"), &bytes(200_000, 60 + i))).collect();
+    server::send(&ids, &[]).unwrap();
+    server::send(&ids[..1], &[]).unwrap(); // queued behind it: off too
+    let off = ph.recv_offer();
+    assert_eq!(off.1.len(), 3);
+    ph.answer(&off, "want");
+    assert_eq!(ph.recv().0, ty::ITEM_START);
+    assert_eq!(ph.recv().0, ty::DATA);
+    ph.send(ty::CANCEL, &mvtp::CANCEL_ALL.to_be_bytes());
+    let t0 = Instant::now();
+    wait_for("the send to end", || !done_events(&ev, "send").is_empty());
+    assert!(t0.elapsed() < Duration::from_secs(3), "at once, not after the phone's answer that never comes");
+    let d = done_events(&ev, "send").remove(0);
+    assert_eq!((d["done"].as_u64(), d["cancelled"].as_bool(), d["waiting"].as_u64()), (Some(0), Some(true), Some(0)), "{d}");
+    wait_for("not busy", || !server::status().busy);
+    // A new send goes out: past what was still on its way of the old one.
+    let again = add(&s, "again.jpg", &bytes(1000, 70));
+    server::send(&[again], &[]).unwrap();
+    let off = loop {
+        let (t, p) = ph.recv();
+        match t {
+            ty::DATA | ty::ITEM_END => {}
+            ty::OFFER => break serde_json::from_slice::<Value>(&p).unwrap(),
+            other => panic!("unexpected {other:#x}"),
+        }
+    };
+    let r = off["items"][0]["i"].as_u64().unwrap() as u32;
+    assert_eq!(off["items"][0]["name"], "again.jpg");
+    ph.answer(&(off["offer"].as_u64().unwrap(), vec![(r, String::new())]), "want");
+    assert_eq!(ph.take_file(r), bytes(1000, 70));
+    wait_for("the new send", || done_events(&ev, "send").len() == 2);
+    assert_eq!(done_events(&ev, "send")[1]["done"], 1);
+    server::on_lock();
+}
+
+/// The phone can't store a file part way (its storage is full): its reason is
+/// told, and the next file follows at once.
+#[test]
+fn a_file_the_phone_cant_store_doesnt_hold_up_the_next() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (_t, s, ev, _pp, mut ph) = connected();
+    // Bigger than what fits on the way, so the PC is still sending when it hears about it.
+    let big = add(&s, "big.mp4", &bytes(20 << 20, 80));
+    let small = add(&s, "small.jpg", &bytes(1000, 81));
+    server::send(&[big, small], &[]).unwrap();
+    let off = ph.recv_offer();
+    ph.answer(&off, "want");
+    let (rb, rs) = (off.1[0].0, off.1[1].0);
+    assert_eq!(ph.recv().0, ty::ITEM_START);
+    assert_eq!(ph.recv().0, ty::DATA);
+    ph.send(ty::ITEM_FAILED, &[&rb.to_be_bytes()[..], &[mvtp::fail::NO_SPACE]].concat());
+    let mut late = 0u64;
+    loop {
+        let (t, p) = ph.recv();
+        match t {
+            ty::DATA => late += p.len() as u64 - 4,
+            ty::ITEM_START => {
+                assert_eq!(mvtp::ref_of(&p), Some(rs), "the next file");
+                break;
+            }
+            other => panic!("unexpected {other:#x}"),
+        }
+    }
+    assert!(late < 19 << 20, "the rest of the refused file isn't sent ({late} bytes came)");
+    assert_eq!(ph.recv().0, ty::DATA);
+    assert_eq!(ph.recv().0, ty::ITEM_END);
+    ph.send(ty::ITEM_OK, &rs.to_be_bytes());
+    wait_for("send done", || !done_events(&ev, "send").is_empty());
+    let d = done_events(&ev, "send").remove(0);
+    assert_eq!((d["done"].as_u64(), d["stopped"].is_null()), (Some(1), true), "{d}");
+    assert_eq!(d["failed"], serde_json::json!([["big.mp4", "There isn't enough space on the phone."]]));
+    server::on_lock();
+}
+
+/// Stop in the window, and a new send right after it: the new one isn't stopped with the old one.
+#[test]
+fn a_send_right_after_stop_goes_out() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (_t, s, ev, _pp, mut ph) = connected();
+    let a = add(&s, "old.jpg", &bytes(100_000, 90));
+    let b = add(&s, "new.jpg", &bytes(2000, 91));
+    server::send(&[a], &[]).unwrap();
+    let off = ph.recv_offer();
+    ph.answer(&off, "want");
+    assert_eq!(ph.recv().0, ty::ITEM_START);
+    server::cancel().unwrap();
+    server::send(&[b], &[]).unwrap();
+    let mut heard_stop = false;
+    let off = loop {
+        let (t, p) = ph.recv();
+        match t {
+            ty::DATA | ty::ITEM_END => {}
+            ty::CANCEL => {
+                assert_eq!(mvtp::ref_of(&p), Some(mvtp::CANCEL_ALL));
+                heard_stop = true;
+                // As the phone does: the file it was in the middle of is over.
+                ph.send(ty::ITEM_FAILED, &[&off.1[0].0.to_be_bytes()[..], &[mvtp::fail::CANCELLED]].concat());
+            }
+            ty::OFFER => break serde_json::from_slice::<Value>(&p).unwrap(),
+            other => panic!("unexpected {other:#x}"),
+        }
+    };
+    assert!(heard_stop, "the phone hears the Stop before the new offer");
+    assert_eq!(off["items"][0]["name"], "new.jpg");
+    let r = off["items"][0]["i"].as_u64().unwrap() as u32;
+    ph.answer(&(off["offer"].as_u64().unwrap(), vec![(r, String::new())]), "want");
+    assert_eq!(ph.take_file(r), bytes(2000, 91));
+    wait_for("both sends reported", || done_events(&ev, "send").len() == 2);
+    let d = done_events(&ev, "send");
+    assert_eq!((d[0]["cancelled"].as_bool(), d[1]["cancelled"].as_bool(), d[1]["done"].as_u64()), (Some(true), Some(false), Some(1)));
+    server::on_lock();
+}
+
+/// The phone dropped off the Wi-Fi in the middle of a send: the PC is stuck
+/// writing to it. Locking (the panic key) must not wait for that.
+#[test]
+fn locking_doesnt_wait_for_a_stuck_send() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (_t, s, ev, _pp, mut ph) = connected();
+    let big = add(&s, "big.mp4", &bytes(40 << 20, 100));
+    server::send(&[big], &[]).unwrap();
+    let off = ph.recv_offer();
+    ph.answer(&off, "want");
+    assert_eq!(ph.recv().0, ty::ITEM_START);
+    // The phone reads nothing more. Wait until nothing moves any more.
+    let sent = || events(&ev, "transfer-progress").last().and_then(|p| p["bytes"].as_u64()).unwrap_or(0);
+    let mut last = (sent(), Instant::now());
+    wait_for("the send to be stuck", || {
+        if sent() != last.0 {
+            last = (sent(), Instant::now());
+        }
+        last.0 > 0 && last.1.elapsed() > Duration::from_millis(1500)
+    });
+    assert!(last.0 < 40 << 20, "stuck part way");
+    assert!(server::status().busy);
+    let took = within(20, "locking", || {
+        let t0 = Instant::now();
+        server::on_lock();
+        t0.elapsed()
+    });
+    assert!(took < Duration::from_millis(1500), "locking waited {took:?} for the stuck send");
+    drop(ph);
+}
+
+/// The connection breaks off in the middle of a send: the rest waits and goes
+/// by itself when the same phone is back.
+#[test]
+fn the_rest_of_a_send_goes_when_the_phone_is_back() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (_t, s, ev, pp, mut ph) = connected();
+    let ids: Vec<i64> = (0..4).map(|i| add(&s, &format!("r{i}.jpg"), &bytes(70_000, 110 + i))).collect();
+    server::send(&ids, &[]).unwrap();
+    let off = ph.recv_offer();
+    ph.answer(&off, "want");
+    assert_eq!(ph.take_file(off.1[0].0), bytes(70_000, 110));
+    assert_eq!(ph.recv().0, ty::ITEM_START);
+    drop(ph); // out of the Wi-Fi's reach in the middle of the second
+    wait_for("the cut to be reported", || !done_events(&ev, "send").is_empty());
+    let d = done_events(&ev, "send").remove(0);
+    assert_eq!((d["done"].as_u64(), d["waiting"].as_u64(), d["cancelled"].as_bool()), (Some(1), Some(3), Some(false)), "{d}");
+    assert_eq!(server::status().waiting, 3);
+    assert!(server::status().connected.is_none());
+    // One of them is deleted meanwhile: it simply doesn't go.
+    crate::library::trash_items(&s.db(), &[ids[3]]).unwrap();
+    let mut ph = Phone::connect(&pp);
+    let off = ph.recv_offer();
+    assert_eq!(off.1.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["r1.jpg", "r2.jpg"]);
+    ph.answer(&off, "want");
+    for (k, (r, _)) in off.1.iter().enumerate() {
+        assert_eq!(ph.take_file(*r), bytes(70_000, 111 + k as u8));
+    }
+    wait_for("the rest", || done_events(&ev, "send").len() == 2);
+    assert_eq!((done_events(&ev, "send")[1]["done"].as_u64(), server::status().waiting), (Some(2), 0));
+
+    // Cut again, then Stop: nothing waits any more. And nothing outlives a lock.
+    server::send(&ids[..2], &[]).unwrap();
+    ph.recv_offer();
+    drop(ph);
+    wait_for("waiting again", || server::status().waiting == 2);
+    server::cancel().unwrap();
+    assert_eq!(server::status().waiting, 0);
+    server::send(&ids[..2], &[]).unwrap();
+    assert_eq!(server::status().waiting, 2);
+    server::on_lock();
+    assert_eq!(server::status().waiting, 0);
+}
+
+/// "Send to phone" while the phone is away: it goes when the phone connects.
+#[test]
+fn a_send_waits_for_a_phone_that_is_away() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (_t, s, ev) = vault();
+    let a = add(&s, "a.jpg", &bytes(3000, 120));
+    assert!(server::send(&[a], &[]).unwrap_err().contains("No phone is paired"));
+    let pp = pair(true, true).unwrap();
+    let b = add(&s, "b.jpg", &bytes(4000, 121));
+    assert_eq!(server::send(&[a], &[]).unwrap(), Queued { items: 1, skipped: 0, waiting: true });
+    assert_eq!(server::send(&[b], &[]).unwrap(), Queued { items: 1, skipped: 0, waiting: true });
+    assert_eq!(server::status().waiting, 2);
+    let mut ph = Phone::connect(&pp);
+    for (name, data) in [("a.jpg", bytes(3000, 120)), ("b.jpg", bytes(4000, 121))] {
+        let off = ph.recv_offer();
+        assert_eq!(off.1[0].1, name);
+        ph.answer(&off, "want");
+        assert_eq!(ph.take_file(off.1[0].0), data);
+    }
+    wait_for("both sent", || done_events(&ev, "send").len() == 2);
+    assert_eq!(server::status().waiting, 0);
+    server::on_lock();
+}
+
+/// A file during which the connection breaks off every time is left out after
+/// the third time, so what is behind it arrives.
+#[test]
+fn one_file_cant_block_the_rest_for_ever() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (_t, s, ev, pp, mut ph) = connected();
+    let bad = add(&s, "bad.mp4", &bytes(50_000, 130));
+    let good = add(&s, "good.jpg", &bytes(1000, 131));
+    server::send(&[bad, good], &[]).unwrap();
+    for round in 1..=3 {
+        let off = ph.recv_offer();
+        assert_eq!(off.1.len(), 2, "round {round}");
+        ph.answer(&off, "want");
+        assert_eq!(ph.recv().0, ty::ITEM_START);
+        drop(ph);
+        wait_for("the cut", || done_events(&ev, "send").len() == round);
+        ph = Phone::connect(&pp);
+    }
+    let d = done_events(&ev, "send").pop().unwrap();
+    assert_eq!((d["failed"][0][0].as_str(), d["waiting"].as_u64()), (Some("bad.mp4"), Some(1)), "{d}");
+    let off = ph.recv_offer();
+    assert_eq!((off.1.len(), off.1[0].1.as_str()), (1, "good.jpg"));
+    ph.answer(&off, "want");
+    assert_eq!(ph.take_file(off.1[0].0), bytes(1000, 131));
+    server::on_lock();
+}
+
+/// While a file is still arriving, small or big, everything else that stores
+/// files goes on, and so does whatever needs the vault for itself (a new password).
+#[test]
+fn others_store_files_while_one_arrives() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (_t, s, _ev, _pp, mut ph) = connected();
+    let root = s.vault().root().to_path_buf();
+    let part = root.join(vault_core::vault::INCOMING_DIR);
+    for (n, len) in [(1u32, 200_000usize), (2, 3_500_000)] {
+        let a = bytes(len, 140 + n as u8);
+        let name = format!("big{n}.mp4");
+        ph.send(ty::OFFER, &offer_json(n, &[(n, &a, &name, "video", -1)]));
+        assert_eq!(ph.recv_json(ty::ANSWER)["answers"][0]["a"], "want");
+        ph.send(ty::ITEM_START, &mvtp::item_start(n, a.len() as u64));
+        let half = len / 2;
+        for c in a[..half].chunks(65_536) {
+            ph.send(ty::DATA, &[&n.to_be_bytes()[..], c].concat());
+        }
+        std::thread::sleep(Duration::from_millis(400)); // it has begun
+        assert_eq!(part.exists(), n == 2, "only the big one waits in a file of its own");
+        let s2 = s.clone();
+        let other = within(10, "storing another file", move || {
+            let id = crate::import::add_bytes(&s2, None, &format!("edit{n}.jpg"), &bytes(5000, 150)).unwrap();
+            drop(s2.vault_mut());
+            s2.save().unwrap();
+            id
+        });
+        assert!(other > 0);
+        for c in a[half..].chunks(65_536) {
+            ph.send(ty::DATA, &[&n.to_be_bytes()[..], c].concat());
+        }
+        ph.send(ty::ITEM_END, &mvtp::item_end(n, &sha(&a)));
+        assert_eq!(ph.recv().0, ty::ITEM_OK);
+        assert!(stored(&s, &name).unwrap().1 == a, "the same bytes");
+        assert!(!part.exists(), "nothing left over");
+    }
+    // A big one that is damaged, and one the phone takes back: not a byte stays.
+    let packs = || std::fs::read_dir(root.join("packs")).unwrap().flatten().map(|e| e.metadata().unwrap().len()).sum::<u64>();
+    let before = packs();
+    let a = bytes(2_000_000, 160);
+    // (Refs as the phone picks them: a CANCEL tells by the number whose item it means.)
+    let [r1, r2, r3] = [0x4000_0001u32, 0x4000_0002, 0x4000_0003];
+    ph.send(ty::OFFER, &offer_json(5, &[(r1, &a, "damaged.mp4", "video", -1), (r2, &a[1..], "gone.mp4", "video", -1), (r3, b"fine", "fine.jpg", "image", -1)]));
+    assert_eq!(ph.recv_json(ty::ANSWER)["answers"].as_array().unwrap().len(), 3);
+    let failed = |r: u32, why: u8| (ty::ITEM_FAILED, [&r.to_be_bytes()[..], &[why]].concat());
+    ph.send_file(r1, &a, 65_536, &sha(b"something else"));
+    assert_eq!(ph.recv(), failed(r1, mvtp::fail::HASH_MISMATCH));
+    ph.send(ty::ITEM_START, &mvtp::item_start(r2, a.len() as u64 - 1));
+    ph.send(ty::DATA, &[&r2.to_be_bytes()[..], &a[1..50_000]].concat());
+    ph.send(ty::CANCEL, &r2.to_be_bytes());
+    assert_eq!(ph.recv(), failed(r2, mvtp::fail::CANCELLED));
+    assert_eq!(packs(), before);
+    ph.send_file(r3, b"fine", 64, &sha(b"fine"));
+    assert_eq!(ph.recv().0, ty::ITEM_OK);
+    assert!(stored(&s, "damaged.mp4").is_none() && stored(&s, "gone.mp4").is_none() && stored(&s, "fine.jpg").is_some());
+    assert!(!part.exists());
+    server::on_lock();
+}
+
+/// The window hears about files as they arrive, not only at the end of the batch.
+#[test]
+fn files_show_up_while_the_batch_still_runs() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (_t, s, ev, _pp, mut ph) = connected();
+    let (a, b) = (bytes(2000, 170), bytes(2000, 171));
+    ph.send(ty::OFFER, &offer_json(1, &[(1, &a, "one.jpg", "image", 1), (2, &b, "two.jpg", "image", 1)]));
+    assert_eq!(ph.recv_json(ty::ANSWER)["answers"][1]["a"], "want");
+    ph.send_file(1, &a, 65_536, &sha(&a));
+    assert_eq!(ph.recv().0, ty::ITEM_OK);
+    wait_for("the first to be told", || !events(&ev, "transfer-arrived").is_empty());
+    assert_eq!(events(&ev, "transfer-arrived"), [serde_json::json!({"items": 1})]);
+    assert!(done_events(&ev, "receive").is_empty(), "the batch still runs");
+    ph.send_file(2, &b, 65_536, &sha(&b));
+    assert_eq!(ph.recv().0, ty::ITEM_OK);
+    wait_for("receive done", || !done_events(&ev, "receive").is_empty());
+    assert_eq!(events(&ev, "transfer-arrived").last().unwrap()["items"], 2);
+    // "Open folder" leads to where they are.
+    let folder = stored(&s, "two.jpg").unwrap().2;
+    assert_eq!(done_events(&ev, "receive")[0]["folder"], folder);
+    server::on_lock();
+}
+
+/// Finding the PC, the handshake and the window's status don't wait for the
+/// library (something can hold it for half a minute).
+#[test]
+fn a_busy_library_doesnt_hide_the_pc_from_the_phone() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (_t, s, _ev) = vault();
+    let pp = pair(true, true).unwrap();
+    let held = s.db();
+    let ph = within(10, "connecting", move || {
+        let ph = Phone::connect(&pp);
+        wait_for("connected", || server::status().connected.as_deref() == Some("Telefon"));
+        ph
+    });
+    assert_eq!(server::status().peers.len(), 1);
+    drop(held);
+    drop(ph);
+    server::on_lock();
+}
+
+/// Stop ends the playable copies too, and locking doesn't wait for them.
+#[test]
+fn copies_can_be_stopped() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let playable: PlayableFn = Box::new(|_, ids, cancel: &AtomicBool, progress| {
+        for n in 0..1000 {
+            progress(n, 1000);
+            if cancel.load(Ordering::SeqCst) {
+                return (n, vec![]);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        (ids.len(), vec![])
+    });
+    let (_t, _s, ev) = vault_with(playable);
+    let pp = pair(true, true).unwrap();
+    let mut ph = Phone::connect(&pp);
+    for (n, name) in [(1u32, "a.heic"), (2, "b.heic")] {
+        let a = bytes(1000, 180 + n as u8);
+        ph.send(ty::OFFER, &offer_json(n, &[(n, &a, name, "image", -1)]));
+        assert_eq!(ph.recv_json(ty::ANSWER)["answers"][0]["a"], "want");
+        ph.send_file(n, &a, 65_536, &sha(&a));
+        assert_eq!(ph.recv().0, ty::ITEM_OK);
+        let had = events(&ev, "transfer-copies").len();
+        wait_for("copies to start", || events(&ev, "transfer-copies").len() > had);
+        if n == 1 {
+            server::cancel_copies().unwrap();
+            wait_for("copies to stop", || events(&ev, "transfer-copies-done").len() == 1);
+            assert_eq!(events(&ev, "transfer-copies-done")[0]["stopped"], true);
+        }
+    }
+    within(5, "locking", server::on_lock);
 }
 
 #[test]
