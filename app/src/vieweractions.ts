@@ -39,14 +39,13 @@ export async function favouriteWithUndo(it: PlayItem, on: boolean): Promise<void
   pushUndo(on ? `Added “${it.name}” to favourites` : `Removed “${it.name}” from favourites`, () => set(!on), () => set(on));
 }
 
-/** The note of an item (null: none). */
-export async function noteWithUndo(id: number, name: string, note: string | null): Promise<void> {
+/** The note of an item was changed from `was` (null: none) to `note`: Ctrl+Z puts the old one back. */
+export function noteChanged(id: number, name: string, was: string | null, note: string | null) {
   const set = async (to: string | null) => {
-    const was = await api.setNote(false, id, to);
+    await api.setNote(false, id, to);
     noteItemsChanged();
-    return was;
   };
-  const was = await set(note);
+  noteItemsChanged();
   pushUndo(note ? `Saved the note on “${name}”` : `Removed the note on “${name}”`, () => set(was), () => set(note));
 }
 

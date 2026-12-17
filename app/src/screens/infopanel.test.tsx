@@ -86,6 +86,39 @@ describe('the info panel', () => {
     await until(() => noteOf(11) === 'the new pier');
   });
 
+  it('a note is saved shortly after you stop typing, and is one step for Ctrl+Z', async () => {
+    await open();
+    write(note(), 'the new');
+    await until(() => noteOf(11) === 'the new');
+    expect(undo.peekUndo()).toBeNull();
+    write(note(), 'the new pier ');
+    await until(() => noteOf(11) === 'the new pier');
+    expect(note().value).toBe('the new pier '); // (nothing changes under your hands)
+    note().dispatchEvent(event('focusout'));
+    await until(() => undo.peekUndo());
+    await undo.undoLast();
+    expect([noteOf(11), undo.peekUndo()]).toEqual(['the old pier', null]);
+  });
+
+  it('the vault locks while a note is being typed: kept when the window locks it, and the lock screen never names the item', async () => {
+    const { lockVault } = await import('../locking');
+    const { dropVaultMessages, messagesNow } = await import('../messages');
+    const { forgetVault } = await import('../vaultclosed');
+    await open();
+    write(note(), 'half a sentence');
+    void lockVault().catch(() => {});
+    await until(() => noteOf(11) === 'half a sentence');
+    write(note(), 'half a sentence more');
+    // (What App does when it hears of a lock.)
+    world.fails.set_note = 'The vault is locked.';
+    dropVaultMessages();
+    forgetVault();
+    root!.unmount();
+    root = null;
+    await new Promise((r) => setTimeout(r, 1200));
+    expect(messagesNow().map((m) => m.text)).toEqual([]);
+  });
+
   it('tags: × takes one off, Enter adds the marked one, Ctrl+Z in the empty box undoes it with its colour', async () => {
     await open();
     await click($$('button').find((b) => b.getAttribute('aria-label') === 'Take “sea” off'));
