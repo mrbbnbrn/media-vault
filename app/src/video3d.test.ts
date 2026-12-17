@@ -3,8 +3,8 @@ import {
   alignTo, BG_FRESH, blendAhead, calmDepth, calmMask, cleanMask, GATE, lumaGrid, motionBetween, motionDamp, newBgMemory, packTiles, readTile, rememberBackground,
   roundInfo, smoothInfo, tileRect, tileSize, type FrameInfo,
 } from './video3dmath';
-import { cleanChoices, covers, frameStep, needsOutline, packIndex, packSegment, parseIndex, parseSegment, parseTrackTag, segmentFor, trackLook, trackTag, type TrackIndex } from './trackformat';
-import { composePlate, plateHole } from './platemath';
+import { allPrepared, cleanChoices, covers, frameStep, needsOutline, packIndex, packSegment, parseIndex, parseSegment, parseTrackTag, segmentFor, trackLook, trackTag, type TrackIndex } from './trackformat';
+import { composePlate, holeParts } from './platemath';
 import { mapLabel } from './derived';
 
 /** A w × h RGBA frame, grey `v`, with a w2 × h2 block of grey `b` at (x0, y0). */
@@ -164,7 +164,7 @@ describe('prepared 3D: background seen before fills in behind the subject', () =
     expect(at(15)).toBe(200);
     expect(plate[(10 * w + 15) * 4 + 1]).toBe(200);
     // A moving camera forgets it all.
-    rememberBackground(mem, wall, plateHole(mask, w, h), { ...still, moving: 0.9 });
+    rememberBackground(mem, wall, holeParts(mask, w, h).sized, { ...still, moving: 0.9 });
     expect(mem.age[0]).toBe(65535);
   });
 });
@@ -238,6 +238,22 @@ describe('prepared 3D: saved format', () => {
     const l = mapLabel('track', tag, new Map([['da3-mono-large', 'Best'], ['birefnet', 'BiRefNet']]));
     expect(l.name).toBe('Best');
     expect(l.detail).toBe('outline BiRefNet · sharper edges · LaMa fill · 768 px · every 2nd frame');
+  });
+});
+
+describe('prepared 3D: saved as complete, but cut off', () => {
+  const seg = (t1: number) => ({ n: 0, t0: 0, t1, frames: 48, bytes: 1 });
+  const index = (o: Partial<TrackIndex>) => ({ v: 1, kind: 'video', complete: true, duration: 600, segs: [seg(599.9)], ...o }) as TrackIndex;
+  it('sees that the last piece ends long before the video', () => {
+    expect(allPrepared(index({}))).toBe(true);
+    expect(allPrepared(index({ segs: [seg(598.7)] }))).toBe(true); // the sound is a little longer
+    expect(allPrepared(index({ segs: [seg(80)] }))).toBe(false);
+    expect(allPrepared(index({ complete: false }))).toBe(false);
+    // Looked twice: the length is wrong, there is no more.
+    expect(allPrepared(index({ segs: [seg(80)], short: true }))).toBe(true);
+    // No length known, or a GIF (its times are frame numbers).
+    expect(allPrepared(index({ segs: [seg(80)], duration: 0 }))).toBe(true);
+    expect(allPrepared(index({ kind: 'gif', segs: [seg(80)] }))).toBe(true);
   });
 });
 

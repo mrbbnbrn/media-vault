@@ -3,6 +3,9 @@
 // picture can be tagged, moved or shared the same way wherever it shows.
 
 import type { MenuItem } from './components/Dialogs';
+import { api } from './api';
+import { noteItemsChanged } from './media';
+import { pushUndo } from './undo';
 
 type Provider = (id: number, leaveOut: string[]) => Promise<MenuItem[]>;
 let provider: Provider | null = null;
@@ -17,15 +20,30 @@ export function libraryItemMenu(id: number, leaveOut: string[] = []): Promise<Me
   return provider ? provider(id, leaveOut).catch(() => []) : Promise.resolve([]);
 }
 
-type Trasher = (id: number) => Promise<boolean>;
+/** `going` is called as soon as it is sure that it goes (nothing to ask, or asked and answered), before it has gone. */
+type Trasher = (id: number, going: () => void) => Promise<boolean>;
 let trasher: Trasher | null = null;
 
-/** Set by the library: move one item to the trash (true when it went; false when it asked first or failed). */
+/** Set by the library: move one item to the trash (true when it went; false when you chose not to; throws when it failed). */
 export function setItemTrasher(t: Trasher | null) {
   trasher = t;
 }
 
-/** The viewer's Delete key: the library does it, the same way as its own Delete (undoable). */
-export function trashFromViewer(id: number): Promise<boolean> {
-  return trasher ? trasher(id).catch(() => false) : Promise.resolve(false);
+/**
+ * The viewer's Delete key: the library does it, the same way as its own Delete (undoable).
+ * Where no library is there (multi-screen), it is done here; an original with free copies
+ * needs the library's question first, so it stays and the reason is thrown.
+ */
+export async function trashFromViewer(id: number, going: () => void = () => {}): Promise<boolean> {
+  if (trasher) return trasher(id, going);
+  const copies = await api.freeCopiesOf([id]);
+  if (copies.some(([, list]) => list.length > 0)) throw new Error('it has free copies. Delete it in the library, which asks what to do with them.');
+  going();
+  await api.deleteItems([id]);
+  noteItemsChanged();
+  pushUndo('Moved 1 item to the trash', async () => {
+    await api.restoreItems([id]);
+    noteItemsChanged();
+  });
+  return true;
 }

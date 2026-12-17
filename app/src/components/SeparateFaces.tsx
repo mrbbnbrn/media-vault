@@ -9,9 +9,11 @@
 import { errText } from '../text';
 import { useEffect, useMemo, useState } from 'react';
 import { api, thumbUrl, type FaceSplit, type FolderCard, type Item } from '../api';
+import { onFaceProgress } from '../ml/facescan';
 import { plural } from '../undo';
 import { ErrorBox } from './Chrome';
 import { Modal } from './Dialogs';
+import './people.css';
 
 export type SeparateTarget = { newName: string } | { id: number | null };
 
@@ -38,6 +40,7 @@ export function SeparateFaces(props: {
   const [split, setSplit] = useState<FaceSplit | null>(null);
   const [left, setLeft] = useState<Set<number>>(new Set());
   const [scanning, setScanning] = useState(false);
+  const [showFailed, setShowFailed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
@@ -51,7 +54,7 @@ export function SeparateFaces(props: {
         const kinds = moving ? ['image', 'gif', 'video'] : ['image'];
         const list = props.items ? props.items.filter((i) => kinds.includes(i.kind))
           : await api.queryItems({ folder: props.folder.id, recursive: subfolders, kinds: kinds as Item['kind'][] });
-        const sp = list.length ? await api.facesSplit(list.map((i) => i.id)) : { withFaces: [], noFaces: [], onlyPoor: [], unscanned: [] };
+        const sp = list.length ? await api.facesSplit(list.map((i) => i.id)) : { withFaces: [], noFaces: [], onlyPoor: [], unscanned: [], failed: [] };
         if (!live) return;
         setItems(list);
         setSplit(sp);
@@ -67,14 +70,46 @@ export function SeparateFaces(props: {
   // While scanning: the counts follow.
   useEffect(() => {
     if (!scanning || !items) return;
-    const t = setInterval(() => {
+    let live = true;
+    let asking = false;
+    let t: ReturnType<typeof setTimeout> | null = null;
+    const look = () => {
+      t = null;
+      if (asking) return;
+      asking = true;
       void api.facesSplit(items.map((i) => i.id)).then((sp) => {
+        if (!live) return;
         setSplit(sp);
+        // Nothing waits any more (what couldn't be read isn't waited for).
         if (!sp.unscanned.length) setScanning(false);
-      }).catch(() => {});
-    }, 3000);
-    return () => clearInterval(t);
+      }).catch(() => {}).finally(() => {
+        asking = false;
+      });
+    };
+    const soon = (ms: number) => {
+      t ??= setTimeout(look, ms);
+    };
+    const off = onFaceProgress(() => soon(1500));
+    // Also without news (another window's scan, a missed message).
+    const every = setInterval(() => soon(0), 10_000);
+    return () => {
+      live = false;
+      off();
+      clearInterval(every);
+      if (t) clearTimeout(t);
+    };
   }, [scanning, items]);
+  const failed = split?.failed ?? [];
+  const scan = async (ids: number[]) => {
+    setErr(null);
+    setScanning(true);
+    try {
+      await props.onScan(ids);
+    } catch (e) {
+      setErr(errText(e));
+      setScanning(false);
+    }
+  };
 
   useEffect(() => {
     setNewName((n) => (n === 'No faces' || n === 'With faces' ? (which === 'without' ? 'No faces' : 'With faces') : n));
@@ -107,11 +142,24 @@ export function SeparateFaces(props: {
           {plural(split.withFaces.length, 'with faces', 'with faces')} · {plural(split.noFaces.length, 'without faces', 'without faces')} · {plural(split.onlyPoor.length, 'with only poor faces', 'with only poor faces')}
           {split.unscanned.length > 0 && <> · {plural(split.unscanned.length, 'not scanned yet', 'not scanned yet')} (left where they are) </>}
           {split.unscanned.length > 0 && (
-            <button type="button" className="link" disabled={scanning} onClick={async () => { setScanning(true); await props.onScan(split.unscanned); }}>
+            <button type="button" className="link" disabled={scanning} onClick={() => void scan(split.unscanned)}>
               {scanning ? 'Scanning…' : 'Scan them now'}
             </button>
           )}
+          {failed.length > 0 && (
+            <>
+              {' '}· {failed.length.toLocaleString()} couldn't be read (left where {failed.length === 1 ? 'it is' : 'they are'}):{' '}
+              <button type="button" className="link" aria-expanded={showFailed} onClick={() => setShowFailed((x) => !x)}>{showFailed ? 'Hide' : 'Show'}</button>
+              {' · '}
+              <button type="button" className="link" disabled={scanning} onClick={() => void scan(failed)}>Try again</button>
+            </>
+          )}
         </div>
+      )}
+      {showFailed && items && failed.length > 0 && (
+        <ul className="unread-list" style={{ maxHeight: 120 }}>
+          {items.filter((i) => failed.includes(i.id)).slice(0, 60).map((i) => <li key={i.id}><img src={thumbUrl(i.id)} alt="" loading="lazy" draggable={false} /><span className="ellipsis" title={i.name}>{i.name}</span></li>)}
+        </ul>
       )}
       <div role="radiogroup" aria-label="Which ones" className="row" style={{ gap: 18 }}>
         <label className="check"><input type="radio" name="sep-which" checked={which === 'without'} onChange={() => { setWhich('without'); setLeft(new Set()); }} /> Move the ones without faces</label>
@@ -137,7 +185,7 @@ export function SeparateFaces(props: {
       <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
         <label className="check">
           <input type="radio" name="sep-dest" checked={dest === 'new'} onChange={() => setDest('new')} /> Into a new folder inside “{props.folder.name}”:
-          <input className="input" style={{ width: 220, flex: "none", marginLeft: 8 }} value={newName} onChange={(e) => { setNewName(e.target.value); setDest('new'); }} aria-label="New folder name" />
+          <input autoComplete="off" className="input" style={{ width: 220, flex: "none", marginLeft: 8 }} value={newName} onChange={(e) => { setNewName(e.target.value); setDest('new'); }} aria-label="New folder name" />
         </label>
         <label className="check">
           <input type="radio" name="sep-dest" checked={dest === 'pick'} onChange={() => setDest('pick')} /> Into

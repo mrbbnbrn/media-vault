@@ -9,7 +9,7 @@ import { useSyncExternalStore } from 'react';
 import {
   api, inTauri, onEvent,
   type AnimationDone, type ConvertDone, type DamageReport, type ExportDone, type ExportProgress, type ImportProgress,
-  type ImportReport, type ShareDone, type StorageDone, type StorageProgress, type VideoToolProgress,
+  type ImportReport, type ShareDone, type StorageDone, type StorageProgress, type VideoToolProgress, type ViewableDone, type ViewableProgress,
 } from './api';
 
 export interface Job {
@@ -32,6 +32,12 @@ export interface Job {
   quiet?: boolean;
   cancel?: () => void;
   cancelLabel?: string;
+  /** Seconds left when the job knows better than the bar (null = can't be said yet). */
+  left?: number | null;
+  /** It doesn't go on by itself now ("paused · 928 left"): said instead of the count; the ring and the taskbar leave it out. */
+  held?: string | null;
+  /** A second button beside Stop (Pause / Carry on). */
+  act?: { label: string; icon: 'pause' | 'play'; run: () => void };
   /** Finished: kept a few seconds so the ring can fade out. */
   endedAt?: number;
   failed?: boolean;
@@ -88,7 +94,7 @@ export function beginJob(j: Omit<Job, 'startedAt' | 'done' | 'total' | 'unit'> &
 }
 
 /** Progress of a running job (starts it with `init` if it isn't there yet). */
-export function updateJob(id: string, p: Partial<Pick<Job, 'done' | 'total' | 'fraction' | 'detail' | 'label'>>, init?: Omit<Job, 'id' | 'startedAt' | 'done' | 'total' | 'unit'> & { unit?: string }) {
+export function updateJob(id: string, p: Partial<Pick<Job, 'done' | 'total' | 'fraction' | 'detail' | 'label' | 'left' | 'held' | 'act'>>, init?: Omit<Job, 'id' | 'startedAt' | 'done' | 'total' | 'unit'> & { unit?: string }) {
   const j = jobs.find((x) => x.id === id && !x.endedAt);
   if (!j) {
     if (init) beginJob({ id, ...init, ...p });
@@ -112,6 +118,8 @@ export function endJob(id: string, r: { failed?: boolean; summary?: string } = {
     j.fraction = 1;
   }
   j.cancel = undefined;
+  j.act = undefined;
+  j.held = undefined;
   // Housekeeping (thumbnails…) only when it went wrong.
   if (!j.quiet || j.failed) {
     recent = [{ id: j.id, label: j.label, summary: r.summary ?? (j.failed ? `${j.label}: stopped` : `${j.label}: done`), failed: j.failed, at: j.endedAt }, ...recent].slice(0, 8);
@@ -154,6 +162,7 @@ export function overall(list: Job[]): number {
 
 /** Seconds left, once it has run long enough to say. */
 export function secondsLeft(j: Job, now: number): number | null {
+  if (j.left !== undefined) return j.left;
   const f = jobFraction(j);
   const ran = (now - j.startedAt) / 1000;
   if (f == null || f <= 0.02 || f >= 1 || ran < 4) return null;
@@ -216,7 +225,7 @@ function flashError() {
 /** The taskbar button: overall progress of the long jobs, red for a moment after a failure. */
 function taskbar() {
   if (!inTauri) return;
-  const live = jobs.filter((j) => j.long && !j.endedAt);
+  const live = jobs.filter((j) => j.long && !j.endedAt && !j.held);
   const err = Date.now() < errorUntil;
   let state: { status: 'none' | 'normal' | 'indeterminate' | 'error'; progress?: number };
   if (live.length) {
@@ -241,6 +250,22 @@ function taskbar() {
 // ---- jobs the backend runs (events) ----------------------------------------------------------
 
 let listening = false;
+/** Imports that finished (a quick one can be done before anyone heard that it started). */
+const importsDone = new Set<number>();
+
+/**
+ * An import was asked for: it shows at once. The library takes one big job at a time, so it can have to
+ * wait for a damage check or for storage work; without this, dropping files then looked like nothing had happened.
+ */
+export function importAsked(job: number) {
+  const id = `import-${job}`;
+  if (importsDone.has(job) || jobs.some((j) => j.id === id)) return;
+  const first = jobs.find((j) => !j.endedAt && (j.id === 'check' || j.id === 'storage' || j.id.startsWith('import-')));
+  beginJob({
+    id, label: 'Importing', unit: 'files', long: true, detail: first ? `Waiting for: ${first.label}` : 'Starting…',
+    cancel: () => api.cancelImport(job).catch(() => {}),
+  });
+}
 
 /** Listen to the backend's progress events (once; the ring calls this). */
 export function listenForJobs() {
@@ -252,12 +277,13 @@ export function listenForJobs() {
       label: 'Importing', unit: 'files', long: true, cancel: () => api.cancelImport(p.job).catch(() => {}),
     }),
   );
-  onEvent<ImportReport>('import-done', (r) =>
+  onEvent<ImportReport>('import-done', (r) => {
+    importsDone.add(r.job);
     endJob(`import-${r.job}`, {
       summary: r.cancelled ? `Import stopped: ${many(r.imported, 'item')} added` : `Import finished: ${many(r.imported, 'item')}`,
       failed: !r.cancelled && r.imported === 0 && r.failed.length > 0,
-    }),
-  );
+    });
+  });
 
   onEvent<{ done: number; total: number }>('check-progress', (p) =>
     updateJob('check', { done: p.done, total: p.total }, { label: 'Checking for damage', long: true, cancel: () => api.cancelTask('check').catch(() => {}), cancelLabel: 'Stop' }),
@@ -265,8 +291,8 @@ export function listenForJobs() {
   onEvent<{ Ok?: DamageReport; Err?: string }>('check-done', (r) => {
     const n = r.Ok?.damaged.length ?? 0;
     endJob('check', {
-      failed: !r.Ok || n > 0,
-      summary: !r.Ok ? 'The damage check stopped' : n ? `Damage check finished: ${many(n, 'damaged item')} found` : 'Damage check finished: no damage found',
+      failed: !r.Ok || n > 0 || !!r.Ok.drive,
+      summary: !r.Ok ? 'The damage check stopped' : r.Ok.drive ? 'The damage check ended early: the drive stopped answering' : n ? `Damage check finished: ${many(n, 'damaged item')} found` : 'Damage check finished: no damage found',
     });
   });
 
@@ -306,11 +332,23 @@ export function listenForJobs() {
       summary: d.error ? 'Conversion failed' : d.cancelled ? 'Conversion stopped' : `Conversion finished: ${many(d.converted, 'item')}`,
     }),
   );
+  // Viewable copies of MOV, HEIC… files, after an import or asked for in the menu.
+  onEvent<ViewableProgress>('viewable-progress', (p) =>
+    updateJob('viewable', { done: p.done, total: p.total, fraction: p.fraction }, {
+      label: 'Making viewable copies', unit: 'files', long: true, cancel: () => api.cancelTask('viewable').catch(() => {}), cancelLabel: 'Stop',
+    }),
+  );
+  onEvent<ViewableDone>('viewable-done', (d) =>
+    endJob('viewable', {
+      failed: !!d.error,
+      summary: d.error ? 'Viewable copies stopped' : `${d.cancelled ? 'Viewable copies stopped' : 'Viewable copies finished'}: ${many(d.made, 'copy', 'copies')}`,
+    }),
+  );
   onEvent<AnimationDone>('animation-done', (d) =>
     endJob('animation', { failed: !!d.error, summary: d.error ? 'The animation was not made' : d.cancelled ? 'Animation cancelled' : 'Your animation is ready' }),
   );
 
-  const storageLabel = (t: string) => (t === 'convert' ? 'Packing files' : t === 'reclaim' ? 'Reclaiming space' : 'Freeing space');
+  const storageLabel = (t: string) => (t === 'convert' ? 'Packing files' : t === 'reclaim' ? 'Reclaiming space' : t === 'recover' ? 'Putting files in “Recovered”' : t === 'missingToTrash' ? 'Moving items to the trash' : 'Freeing space');
   onEvent<StorageProgress>('storage-progress', (p) => updateJob('storage', { done: p.done, total: p.total }, { label: storageLabel(p.task), long: true }));
   onEvent<StorageDone>('storage-done', (d) => endJob('storage', { failed: !d.ok, summary: d.ok ? `${storageLabel(d.task)}: done` : `${storageLabel(d.task)} stopped` }));
 

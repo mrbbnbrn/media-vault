@@ -64,7 +64,8 @@ export const IMPORT_FILTERS = [
   { name: 'All files', extensions: ['*'] },
   {
     name: 'Pictures, videos, music, documents and .7z archives',
-    extensions: ['jpg', 'jpeg', 'png', 'webp', 'gif', 'mp4', 'm4v', 'webm', 'mp3', 'm4a', 'aac', 'flac', 'wav', 'ogg', 'oga', 'opus', 'weba',
+    extensions: ['jpg', 'jpeg', 'jpe', 'jfif', 'png', 'apng', 'webp', 'avif', 'bmp', 'gif', 'heic', 'heif', 'tif', 'tiff',
+      'mp4', 'm4v', 'webm', 'mov', 'mkv', 'avi', 'wmv', 'flv', 'mpg', 'mpeg', '3gp', 'mts', 'm2ts', 'mp3', 'm4a', 'aac', 'flac', 'wav', 'ogg', 'oga', 'opus', 'weba',
       'pdf', 'txt', 'md', 'log', 'csv', 'json', 'xml', 'srt', '7z', '001'],
   },
 ];
@@ -77,8 +78,8 @@ export function phoneSkippedText(n: number): string {
   return `${n === 1 ? '1 file was' : `${n} files were`} skipped: the phone's vault takes only pictures, GIFs and videos.`;
 }
 
-/** The hint shown while no phone is connected. */
-export const PHONE_HINT = 'Unlock the hidden vault in Baro Alarm on your phone (older Baro Alarm: open Aktarım)';
+/** How to get the phone connected (shown while it is away). */
+export const PHONE_HINT = 'Unlock the hidden vault in Baro Alarm on your phone, on the same Wi-Fi (older Baro Alarm: open Aktarım)';
 
 /** Music volume in the viewer's music player (0–1), remembered in this window only. */
 const VOLUME_KEY = 'mv-audio-volume';

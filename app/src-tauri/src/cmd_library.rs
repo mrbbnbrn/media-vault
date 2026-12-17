@@ -6,13 +6,15 @@
 //! good is reclaimed here too (reclaim_soon).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 
-use crate::{Shared, blocking, edit_db, edit_db_bg, read_db, sess};
-use crate::{analyse, banner, extras, import, library, organize, session, storage, throttle};
+use vault_core::{ObjectId, ObjectKind};
+
+use crate::util::whole;
+use crate::{Shared, blocking, edit_db, note_db, read_db, sess, timed_db};
+use crate::{analyse, banner, extras, import, library, organize, session, storage, strays, throttle, thumbpages};
 
 #[tauri::command]
 pub(crate) async fn library_folders(state: State<'_, Shared>) -> Result<Vec<library::FolderCard>, String> {
@@ -76,33 +78,16 @@ pub(crate) async fn move_folders(state: State<'_, Shared>, moves: Vec<(i64, Opti
     .await
 }
 
-/// Several folders to the trash at once, one save. Returns how many items went with them.
+/// Several folders to the trash at once (all or none), one save. Returns how many items went with them.
 #[tauri::command]
 pub(crate) async fn delete_folders(state: State<'_, Shared>, ids: Vec<i64>) -> Result<i64, String> {
-    edit_db(state.inner(), move |c| {
-        let mut n = 0;
-        for id in ids {
-            // (trash_folder gives the stamp, not a count: the items with that stamp are counted.)
-            let stamp = library::trash_folder(c, id)?;
-            n += c
-                .query_row("SELECT COUNT(*) FROM media WHERE deleted_at = ?", [stamp], |r| r.get::<_, i64>(0))
-                .map_err(|x| x.to_string())?;
-        }
-        Ok(n)
-    })
-    .await
+    edit_db(state.inner(), move |c| library::trash_folders(c, &ids)).await
 }
 
-/// Several folders back from the trash at once, one save.
+/// Several folders back from the trash at once (all or none), one save.
 #[tauri::command]
 pub(crate) async fn restore_folders(state: State<'_, Shared>, ids: Vec<i64>) -> Result<(), String> {
-    edit_db(state.inner(), move |c| {
-        for id in ids {
-            library::restore_folder(c, id)?;
-        }
-        Ok(())
-    })
-    .await
+    edit_db(state.inner(), move |c| whole(c, |c| ids.iter().try_for_each(|id| library::restore_folder(c, *id)))).await
 }
 
 #[tauri::command]
@@ -162,7 +147,7 @@ async fn delete_and_clean(
     let s = sess(inner)?;
     let s2 = s.clone();
     let n = blocking(move || {
-        let orphans = f(&s.db())?;
+        let orphans = timed_db(&s, f)?;
         s.mark_dirty();
         s.save()?;
         import::remove_objects(&s, &orphans);
@@ -175,32 +160,45 @@ async fn delete_and_clean(
     Ok(n.0)
 }
 
-/// A reclaim is waiting to run (several deletions in a row share one).
-static RECLAIM_PENDING: AtomicBool = AtomicBool::new(false);
-
-/// With "Reclaim space automatically" on: a few seconds after deleting for
-/// good (and after unlocking), packs that are mostly unused space are
-/// rewritten in the background (never during an import); every pack holding
-/// anything deleted with "Remove deleted files' bytes right away" on.
-pub(crate) fn reclaim_soon(inner: Shared, s: Arc<session::Session>) {
-    let (auto, all) = {
-        let c = inner.config.lock().unwrap_or_else(|e| e.into_inner());
-        (c.auto_reclaim, c.reclaim_all)
-    };
-    if !auto || RECLAIM_PENDING.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_secs(4));
-        let _turn = inner.import_gate.lock().unwrap_or_else(|e| e.into_inner());
-        RECLAIM_PENDING.store(false, Ordering::SeqCst);
-        if !s.is_closed()
-            && let Err(err) = storage::reclaim_auto(&s, all)
-        {
-            // Also written to diagnostics.log by reclaim_auto.
-            eprintln!("Reclaiming space didn't finish: {err}");
+/// Things put in the trash over 30 days ago go for good (after each unlock).
+/// A small part at a time with the library let go in between, so the window
+/// comes first; their stored files are removed once the library without them
+/// is saved. Returns whether anything went.
+pub(crate) fn purge_old_trash(s: &session::Session) -> Result<bool, String> {
+    /// Items deleted for good in one go.
+    const PART: usize = 100;
+    let cutoff = library::purge_cutoff();
+    let mut any = false;
+    while !s.is_closed() {
+        // (After an older library was used, its trash isn't emptied for a while: strays.rs.)
+        if strays::trash_is_held(&s.db()) {
+            break;
         }
-    });
+        let Some(gone) = timed_db(s, |c| library::purge_some(c, cutoff, PART))? else { break };
+        any = true;
+        let ids = |v: &[String]| v.iter().filter_map(|x| ObjectId::from_hex(x).ok()).collect::<Vec<_>>();
+        let thumbs = ids(&gone.thumbs);
+        // Thumbnail pages holding a copy of one of these thumbnails go too.
+        thumbpages::drop_pages_holding(s, &thumbs);
+        for id in ids(&gone.media) {
+            s.delete_after_save(ObjectKind::Media, id);
+        }
+        for id in thumbs {
+            s.delete_after_save(ObjectKind::Thumbnail, id);
+        }
+        s.mark_dirty_bg();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    if any && !s.is_closed() {
+        s.save()?;
+    }
+    Ok(any)
+}
+
+/// A few seconds after deleting for good, the space is reclaimed in the
+/// background (see `storage::reclaim_soon`).
+pub(crate) fn reclaim_soon(inner: Shared, s: Arc<session::Session>) {
+    storage::reclaim_soon(inner, s, std::time::Duration::from_secs(4));
 }
 
 /// "Delete" puts things in the trash; they can be restored for 30 days.
@@ -272,7 +270,7 @@ pub(crate) async fn library_stats(state: State<'_, Shared>) -> Result<extras::St
 
 #[tauri::command]
 pub(crate) async fn mark_viewed(state: State<'_, Shared>, id: i64) -> Result<(), String> {
-    edit_db_bg(state.inner(), move |c| extras::mark_viewed(c, id)).await
+    note_db(state.inner(), move |c| extras::mark_viewed(c, id)).await
 }
 
 #[tauri::command]
@@ -454,12 +452,7 @@ pub(crate) async fn unextract_folder(state: State<'_, Shared>, id: i64, extracte
 /// Where a video was left off (None = from the start). Background save.
 #[tauri::command]
 pub(crate) async fn set_resume(state: State<'_, Shared>, id: i64, ms: Option<i64>) -> Result<(), String> {
-    edit_db_bg(state.inner(), move |c| {
-        c.execute("UPDATE media SET resume_ms = ?1 WHERE id = ?2", rusqlite::params![ms.filter(|m| *m > 0), id])
-            .map_err(|e| e.to_string())?;
-        Ok(())
-    })
-    .await
+    note_db(state.inner(), move |c| library::set_resume(c, id, ms)).await
 }
 
 // ---- organising: free copies, real copies, merging, order, tags, notes ---------------------
@@ -519,12 +512,13 @@ pub(crate) async fn merge_plan(state: State<'_, Shared>, target: i64, sources: V
 
 #[tauri::command]
 pub(crate) async fn merge_folders(state: State<'_, Shared>, target: i64, sources: Vec<i64>, trash: Vec<i64>) -> Result<organize::Merged, String> {
-    edit_db(state.inner(), move |c| organize::merge(c, target, &sources, &trash)).await
+    // If one part of it fails, all of it is undone.
+    edit_db(state.inner(), move |c| whole(c, |c| organize::merge(c, target, &sources, &trash))).await
 }
 
 #[tauri::command]
 pub(crate) async fn unmerge_folders(state: State<'_, Shared>, merged: organize::Merged) -> Result<(), String> {
-    edit_db(state.inner(), move |c| organize::unmerge(c, &merged)).await
+    edit_db(state.inner(), move |c| whole(c, |c| organize::unmerge(c, &merged))).await
 }
 
 #[tauri::command]
@@ -580,4 +574,41 @@ pub(crate) async fn continue_watching(state: State<'_, Shared>) -> Result<Vec<li
 #[tauri::command]
 pub(crate) async fn suggest_folders(state: State<'_, Shared>, item: i64) -> Result<Vec<organize::Suggestion>, String> {
     read_db(state.inner(), move |c| organize::suggest(c, item)).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_trash_goes_with_its_stored_files_but_never_a_shared_one() {
+        let t = tempfile::tempdir().unwrap();
+        let (s, _) = session::create(t.path().to_str().unwrap(), "V", "long enough pw", vault_core::KdfParams::TEST_ONLY).unwrap();
+        let add = |name: &str| import::add_bytes(&s, None, name, name.as_bytes()).unwrap();
+        let old: Vec<i64> = (0..250).map(|i| add(&format!("old{i}.jpg"))).collect();
+        let (shared, fresh, live) = (add("shared.jpg"), add("fresh.jpg"), add("live.jpg"));
+        let copy = organize::free_copy(&s.db(), &[shared], None).unwrap()[0];
+        library::trash_items(&s.db(), &old).unwrap();
+        library::trash_items(&s.db(), &[shared]).unwrap();
+        s.db().execute("UPDATE media SET deleted_at = 1000 WHERE deleted_at IS NOT NULL", []).unwrap();
+        library::trash_items(&s.db(), &[fresh]).unwrap();
+        let count = || s.vault().list_objects(ObjectKind::Media).unwrap().len();
+        assert_eq!(count(), 253);
+        assert_eq!(purge_old_trash(&s), Ok(true));
+        assert_eq!(count(), 3, "the shared file, the fresh one and the live one");
+        for id in [copy, fresh, live] {
+            let oid: String = s.db().query_row("SELECT object_id FROM media WHERE id = ?", [id], |r| r.get(0)).unwrap();
+            s.vault().read_object(ObjectKind::Media, &ObjectId::from_hex(&oid).unwrap()).unwrap();
+        }
+        assert_eq!(purge_old_trash(&s), Ok(false));
+        // Saved: opening it again shows the same.
+        if s.is_dirty() {
+            s.save().unwrap();
+        }
+        let path = s.info().path;
+        drop(s);
+        let s = session::unlock(&path, "long enough pw").unwrap();
+        let n: i64 = s.db().query_row("SELECT COUNT(*) FROM media", [], |r| r.get(0)).unwrap();
+        assert_eq!((n, s.vault().list_objects(ObjectKind::Media).unwrap().len()), (3, 3));
+    }
 }

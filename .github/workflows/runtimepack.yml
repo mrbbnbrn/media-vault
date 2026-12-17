@@ -1,0 +1,97 @@
+name: model runtime
+
+# One copy of ONNX Runtime + DirectML for every model pack (faces, upscaler,
+# 3D models) as its own small download, MediaVault-runtime-windows.zip,
+# unzipping to MediaVault\tools\runtime\. The app looks there first; packs that
+# bring their own copy keep working, and packs made without one ("runtime" off
+# in their workflows) need this one or any other pack that has it.
+# Run by hand (Actions → model runtime → Run workflow); never on a push.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (default runtime-<today>)
+        required: false
+
+permissions:
+  contents: write
+
+env:
+  # Keep in step with depthpack.yml, depthmodels.yml, depthhalf.yml, subjectmodels.yml, inpaintmodels.yml, upscaler.yml and facepack.yml.
+  ORT_DML_VERSION: 1.24.4
+  DIRECTML_VERSION: 1.15.4
+
+jobs:
+  pack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: ONNX Runtime with DirectML (official NuGet packages, checked against nuget.org)
+        run: |
+          set -euo pipefail
+          mkdir -p pack
+          mkdir -p nuget && cd nuget
+          get() {
+            local id="$1" ver="$2" lid
+            lid=$(echo "$id" | tr 'A-Z' 'a-z')
+            curl -fsSL --retry 4 -o "$lid.nupkg" "https://api.nuget.org/v3-flatcontainer/$lid/$ver/$lid.$ver.nupkg"
+            local leaf entry want got
+            leaf=$(curl -fsSL "https://api.nuget.org/v3/registration5-semver1/$lid/$ver.json")
+            entry=$(echo "$leaf" | jq -r '.catalogEntry')
+            want=$(curl -fsSL "$entry" | jq -r 'select(.packageHashAlgorithm == "SHA512") | .packageHash')
+            got=$(openssl dgst -sha512 -binary "$lid.nupkg" | base64 -w0)
+            [ -n "$want" ] && [ "$want" = "$got" ] || { echo "$id $ver: hash does not match nuget.org"; exit 1; }
+            echo "$id $ver: SHA-512 matches nuget.org"
+            mkdir -p "$lid" && (cd "$lid" && unzip -q ../"$lid.nupkg")
+          }
+          get Microsoft.ML.OnnxRuntime.DirectML "$ORT_DML_VERSION"
+          get Microsoft.AI.DirectML "$DIRECTML_VERSION"
+          cp microsoft.ml.onnxruntime.directml/runtimes/win-x64/native/onnxruntime.dll ../pack/
+          cp microsoft.ai.directml/bin/x64-win/DirectML.dll ../pack/
+
+      - name: Licences, readme, checksums
+        run: |
+          set -euo pipefail
+          O=nuget/microsoft.ml.onnxruntime.directml
+          D=nuget/microsoft.ai.directml
+          lic() { find "$1" -maxdepth 1 -iname "$2" | head -1; }
+          {
+            echo "MEDIA VAULT — MODEL RUNTIME: LICENCES"
+            echo "====================================="
+            echo
+            echo "onnxruntime.dll   ONNX Runtime $ORT_DML_VERSION with DirectML (Microsoft, MIT licence)."
+            echo "DirectML.dll      DirectML $DIRECTML_VERSION (Microsoft); redistributed under its licence below."
+            echo
+            for f in "$(lic $O 'LICENSE*')" "$(lic $O 'ThirdPartyNotices*')" "$(lic $D 'LICENSE*')" "$(lic $D 'ThirdPartyNotices*')"; do
+              [ -n "$f" ] && [ -f "$f" ] || continue
+              echo; echo "==== $(basename "$f") ===="; echo
+              cat "$f"
+            done
+          } > pack/LICENSES.txt
+          printf '%s\r\n' \
+            "Media Vault model runtime (ONNX Runtime + DirectML)" \
+            "" \
+            "Unzip into the same place as the app: this adds MediaVault\\tools\\runtime." \
+            "Every model download (faces, upscaler, 3D models) uses it. It does nothing on its own." > pack/README.txt
+          tag="${{ github.event.inputs.tag }}"
+          [ -n "$tag" ] || tag="runtime-$(date -u +%Y-%m-%d)"
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+          printf '%s\n' "$tag" "onnxruntime-directml $ORT_DML_VERSION" "directml $DIRECTML_VERSION" > pack/VERSION.txt
+          (cd pack && sha256sum *.dll > SHA256SUMS.txt && cat SHA256SUMS.txt)
+
+      - name: Zip and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p z/MediaVault/tools/runtime
+          cp pack/* z/MediaVault/tools/runtime/
+          zip_name="MediaVault-runtime-windows.zip"
+          (cd z && zip -qr -6 "../$zip_name" MediaVault)
+          ls -la "$zip_name"
+          notes="ONNX Runtime + DirectML once for every model download (faces, upscaler, 3D models). Unzip into the same place as the app."
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$zip_name" --clobber -R "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" "$zip_name" --prerelease --title "Model runtime $TAG (download once)" --notes "$notes" -R "$GITHUB_REPOSITORY"
+          fi

@@ -7,14 +7,14 @@ import { noteCall, noteEvent } from './perf';
 import { open, save } from '@tauri-apps/plugin-dialog';
 export * from './apitypes';
 import type { CoverPos } from './coverframe';
-import type { FoldersProtected, KeptTrash } from './apitypes';
+import type { Copied, FoldersProtected, KeptTrash, ViewableAsked } from './apitypes';
 import type { RiverFace } from './riverplay';
 import { lockListeners, mockListeners, mockUpscaleListeners } from './mockbus';
 // The browser preview's stand-in for the backend: loaded only outside the app.
 let mockLoad: Promise<typeof import('./apimock')> | null = null;
 const demo = () => (mockLoad ??= import('./apimock'));
 import type {
-  AppConfig, VaultEntry, SessionInfo, LoginInfo, ExportRequest, ShareRequest, EngineInfo, ScanRequest, ScanStatus, FaceIn, FaceBox, PersonFace, FaceMeasure, FaceEngineStatus, FaceReview, ReviewRequest, OwnerProposal, SortOffers, AnalyseStatus, AnalyseReport, AppState, Kind, Item, FolderCard, FolderBanner, FolderView, ItemFilter, Extracted, TrashView, Stats, Bookmark, TagCount, Named, DropSummary, LocalSet, StorageInfo, CacheInfo, DataInfo, LibraryBackup, StorageTask, LockReason, TransferStatus, UpdateInfo, UpdateStatus,
+  AppConfig, VaultEntry, SessionInfo, LoginInfo, ExportRequest, ShareRequest, EngineInfo, ScanRequest, ScanStatus, FaceIn, FaceBox, PersonFace, FaceMeasure, FaceEngineStatus, FaceEngineCheck, FaceReview, FaceWas, PeopleMerge, ReviewRequest, OwnerProposal, SortOffers, AnalyseStatus, AnalyseReport, AppState, Kind, Item, FolderCard, FolderBanner, FolderView, ItemFilter, Extracted, TrashView, Stats, Bookmark, TagCount, Named, DropSummary, LocalSet, StorageInfo, CacheInfo, DataInfo, LibraryBackup, StorageTask, LockReason, TransferStatus, TransferQueued, Strays, LastCheck, UpdateInfo, UpdateStatus,
 } from './apitypes';
 
 let lastLogin: LoginInfo | null = null;
@@ -32,12 +32,16 @@ export function takeLogin(): LoginInfo | null {
 /** Kinds of named settings: player presets, saved multi-screen layouts, free-form layouts from the layout editor. */
 export type NamedKind = 'preset' | 'layout' | 'freeLayout';
 
-/** One 3D model's room on the graphics card (MB). */
+/** One 3D model's room on the graphics card (MB) and its usual time per picture here (ms; null = not measured yet). */
 export interface ModelFit {
   model: string;
+  /** The most it takes while it runs (0 = not measured yet), and what it keeps between runs. */
   needMb: number;
+  heldMb?: number;
   cardMb: number;
   fits: boolean;
+  ms?: number | null;
+  cpuMs?: number | null;
 }
 
 export const inTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -46,12 +50,20 @@ export const api = {
   /** The 3D models' last runs: device, waiting, loading and running times (gpuroom.rs; the timing panel's report). */
   modelsLog: () => call<import('./perf').ModelRun[]>('models_log'),
   /** A step into diagnostics.log on this PC (steps and sizes only, never names; diaglog.rs). */
+  /** Secrets (the recovery words) show: the window is left out of screenshots whatever the setting says. */
+  captureHold: (on: boolean): Promise<void> => (inTauri ? call<void>('capture_hold', { on }).catch(() => {}) : Promise.resolve()),
   diagNote: (text: string): Promise<void> => (inTauri ? call<void>('diag_note', { text }).catch(() => {}) : Promise.resolve()),
   /** How much of the graphics card each 3D model took when it ran on this PC (gpuroom.rs). Preview: Best outlines too big. */
   modelsFit: (): Promise<ModelFit[]> =>
-    inTauri ? call<ModelFit[]>('models_fit') : Promise.resolve([{ model: 'birefnet', needMb: 10650, cardMb: 6860, fits: false }, { model: 'da3-mono-large', needMb: 2460, cardMb: 6860, fits: true }]),
-  /** The user is using the window (or a video plays): the backend's background loops wait between items (bgpace.ts). */
-  setUserBusy: (busy: boolean, video: boolean) => call<void>('set_user_busy', { busy, video }),
+    inTauri ? call<ModelFit[]>('models_fit') : Promise.resolve([
+      { model: 'birefnet', needMb: 10650, heldMb: 900, cardMb: 6860, fits: false, ms: null, cpuMs: 8200 },
+      { model: 'birefnet-fp16', needMb: 5300, heldMb: 480, cardMb: 6860, fits: true, ms: 410, cpuMs: null },
+      { model: 'da3-mono-large', needMb: 2460, heldMb: 1400, cardMb: 6860, fits: true, ms: 190, cpuMs: 5200 },
+    ]),
+  /** The viewer closed (`rest`) or opened: models that keep much of the card are freed a few seconds after it closed (gpuroom.rs). */
+  modelsRest: (rest: boolean): Promise<void> => call<void>('models_rest', { rest }),
+  /** How the window is used now: the backend's background loops wait or go slower (bgpace.ts, userbusy.rs). */
+  setUserBusy: (u: { busy: boolean; video: boolean; paused: boolean; showing: boolean }) => call<void>('set_user_busy', u),
   /** The vault list comes without sizes the first time (adding them up takes a while): they come here. */
   getState: () => call<AppState>('get_state'),
   vaultSizes: () => call<{ path: string; sizeBytes: number | null }[]>('vault_sizes'),
@@ -83,7 +95,11 @@ export const api = {
   setNewPassword: (password: string) => call<SessionInfo>('set_new_password', { password }),
   changePassword: (current: string, password: string) => call<void>('change_password', { current, password }),
   resetRecovery: (current: string) => call<string[]>('reset_recovery', { current }),
-  lock: () => call<void>('lock_vault'),
+  /** Locks. A reason comes back (and nothing is locked) when the last changes can't be saved, unless `force`. Use lockVault (locking.ts). */
+  lock: (force = false) => call<string | null | undefined>('lock_vault', { force }),
+  unsavedSeen: () => call<void>('unsaved_seen'),
+  closeQuestionShown: () => call<void>('close_question_shown'),
+  closeAnswer: (anyway: boolean) => call<void>('close_answer', { anyway }),
   reportActivity: (kind: 'input' | 'playing') => call<void>('report_activity', { kind }),
 
   // library
@@ -147,8 +163,8 @@ export const api = {
   /** Save a file made in the app (frame, GIF) into a folder; returns the new item id. */
   addFileBytes: (folder: number | null, name: string, data: Uint8Array) =>
     callRaw<number>('add_file_bytes', { folder, name }, data),
-  /** Save a picture made from item `from` (the picture editor's copy) next to it, with its date and tags. */
-  addCopyBytes: (from: number, name: string, data: Uint8Array, width: number, height: number) =>
+  /** Save something made from item `from` (an edited copy, a frame, a cut-out, a GIF) next to it, with its date and tags. */
+  addCopyBytes: (from: number, name: string, data: Uint8Array, width: number | null = null, height: number | null = null) =>
     callRaw<SavedCopy>('add_copy_bytes', { from, name, width, height }, data),
   moveItems: (ids: number[], folder: number | null) => call<number>('move_items', { ids, folder }),
   setFavourite: (ids: number[], on: boolean) => call<void>('set_favourite', { ids, on }),
@@ -169,7 +185,7 @@ export const api = {
   promoteCopy: (old: number, next: number) => call<CopyLinks>('promote_copy', { old, new: next }),
   restoreLinks: (links: CopyLinks) => call<void>('restore_links', { links }),
   /** Real copies; 'copy-progress' [done, total] while it works. */
-  copyInto: (ids: number[], folders: number[], target: number | null) => call<{ items: number[]; folders: number[] }>('copy_into', { ids, folders, target }),
+  copyInto: (ids: number[], folders: number[], target: number | null) => call<Copied>('copy_into', { ids, folders, target }),
   mergePlan: (target: number, sources: number[]) => call<Item[][]>('merge_plan', { target, sources }),
   mergeFolders: (target: number, sources: number[], trash: number[]) => call<Merged>('merge_folders', { target, sources, trash }),
   unmergeFolders: (merged: Merged) => call<void>('unmerge_folders', { merged }),
@@ -205,10 +221,16 @@ export const api = {
   /** Older JPEG thumbnails to make again as WebP; `next` = looked at everything up to this id. */
   thumbsToWebp: (after: number, upto: number, limit: number) => call<{ tasks: { id: number; kind: Kind }[]; next: number }>('thumbs_to_webp', { after, upto, limit }),
   countToSharpen: (after: number, upto: number) => call<number>('count_to_sharpen', { after, upto }),
-  /** No thumbnail (couldn't be made, or music: `durationMs` = its length when found). */
-  thumbFailed: (id: number, durationMs: number | null = null) => call<void>('thumb_failed', { id, durationMs }),
+  /** No thumbnail (couldn't be made: `reason`, for the log; or music: `durationMs` = its length when found). */
+  thumbFailed: (id: number, durationMs: number | null = null, reason: string | null = null) => call<void>('thumb_failed', { id, durationMs, reason }),
+  /** Make the thumbnail with the video tool (for files the window can't read); false = no video tool installed. */
+  makeThumbWithTool: (id: number) => call<boolean>('make_thumb_with_tool', { id }),
+  /** "Make the thumbnail again": these go and the background work makes them new. Returns how many that is. */
+  thumbsAgain: (ids: number[]) => call<number>('thumbs_again', { ids }),
   /** The playable copy (JPEG / MP4) of an original received from the phone; null: none (any more). */
   playableCopy: (id: number) => call<number | null>('playable_copy', { id }),
+  /** "Make a viewable copy": of MOV, HEIC… items (a job: "viewable-progress", "viewable-done"; stop it with task "viewable"). */
+  makeViewable: (ids: number[]) => call<ViewableAsked>('make_viewable', { ids }),
 
   // import
   inspectDrop: (paths: string[]) => call<DropSummary>('inspect_drop', { paths }),
@@ -231,6 +253,9 @@ export const api = {
   libraryBackups: () => call<LibraryBackup[]>('library_backups'),
   /** Put a library backup back (the library now is kept as a backup first). */
   restoreLibraryBackup: (name: string) => call<void>('restore_library_backup', { name }),
+  /** Files in the vault no item points to, and items whose file is gone. */
+  straysInfo: () => call<Strays>('strays_info'),
+  straysLeave: () => call<void>('strays_leave'),
   /** Ctrl+S: write everything to disk now. */
   saveNow: () => call<void>('save_now'),
   /** Small remembered UI state for this vault (JSON text). */
@@ -241,19 +266,20 @@ export const api = {
   previewsNeeded: (limit: number, prefer: number[]) =>
     call<{ id: number; durationMs: number | null; needStrip: boolean; needTiny: boolean }[]>('previews_needed', { limit, prefer }),
   savePreview: (id: number, data: Bytes) => callRaw<void>('save_preview', { id }, data),
-  previewFailed: (id: number) => call<void>('preview_failed', { id }),
+  previewFailed: (id: number, reason: string | null = null) => call<void>('preview_failed', { id, reason }),
   /** A tiny preview video made by the window (WebM or MP4 bytes). */
   saveTiny: (id: number, data: Bytes) => callRaw<void>('save_tiny', { id }, data),
   tinyFailed: (id: number) => call<void>('tiny_failed', { id }),
-  /** Make the tiny clip with the video tool; false = no video tool installed. */
-  makeTinyWithTool: (id: number, starts: number[], piece: number) => call<boolean>('make_tiny_with_tool', { id, starts, piece }),
+  /** Make the strip and / or the tiny clip with the video tool, in one go; null = no video tool installed. */
+  makePreviewsWithTool: (id: number, plan: PreviewPlan) => call<{ strip: boolean; tiny: boolean } | null>('make_previews_with_tool', { id, plan }),
 
   // outside-vault player
   scanLocal: (paths: string[]) => call<LocalSet>('scan_local', { paths }),
 
   // safety
   checkDamage: () => call<void>('check_damage'),
-  cancelTask: (task: 'check' | 'export' | 'share' | 'convert' | 'animation' | 'update') => call<void>('cancel_task', { task }),
+  lastCheck: () => call<LastCheck | null>('last_check'),
+  cancelTask: (task: 'check' | 'export' | 'share' | 'convert' | 'animation' | 'viewable' | 'update') => call<void>('cancel_task', { task }),
   /** Wi-Fi transfer with the phone (transfer.ts keeps the shared state; events: transfer-status / -progress / -done). */
   transferStatus: () => call<TransferStatus>('transfer_status'),
   /** Pairing mode on for 2 minutes (starts listening if needed). */
@@ -263,16 +289,18 @@ export const api = {
   transferPairCancel: () => call<void>('transfer_pair_cancel'),
   /** Forget a paired phone. */
   transferForget: (id: string) => call<void>('transfer_forget', { id }),
-  /** Send items and folders (everything inside) to the connected phone; fails with a message when none is connected. */
-  /** `skipped`: left out, the phone's vault takes only pictures, GIFs and videos. */
-  transferSend: (media: number[], folders: number[]) => call<{ items: number; skipped?: number }>('transfer_send', { media, folders }),
-  /** Stop what is being sent or received (the connection stays). */
+  /** Send items and folders (everything inside) to the phone: now, or when it connects (`waiting`). transfer.ts `sendToPhone` says what happens. */
+  transferSend: (media: number[], folders: number[]) => call<TransferQueued>('transfer_send', { media, folders }),
+  /** Stop what is being sent or received, and what waits for the phone (the connection stays). */
   transferCancel: () => call<void>('transfer_cancel'),
+  /** Stop making viewable copies of received files. */
+  transferCopiesStop: () => call<void>('transfer_copies_stop'),
   exportStart: (request: ExportRequest) => call<void>('export_start', { request }),
   // share as encrypted .7z: "share-progress" (ShareProgress), then "share-done" (ShareDone)
   share7zStart: (request: ShareRequest) => call<void>('share_7z_start', { request }),
   engineInfo: () => call<EngineInfo>('engine_info'),
-  engineStarted: () => call<void>('engine_started'),
+  /** The page is up; returns a message to show first, if there is one (the window had failed). */
+  engineStarted: () => call<string | null>('engine_started'),
   engineRetry: () => call<void>('engine_retry'),
   // updates from a downloaded zip (update.ts)
   updateStatus: () => call<UpdateStatus>('update_status'),
@@ -289,6 +317,10 @@ export const api = {
   facesNeeded: (limit: number) => call<{ id: number; kind: Kind; durationMs: number | null }[]>('faces_needed', { limit }),
   /** model 1 = InsightFace (512 numbers; the faces pack). */
   facesSave: (media: number, faces: FaceIn[], model = 1) => call<number>('faces_save', { media, faces, model }),
+  /** Which of these still wait to be scanned. */
+  facesWaiting: (ids: number[]) => call<number[]>('faces_waiting', { ids }),
+  /** Items the scan couldn't read (one folder with its subfolders, or everywhere). */
+  facesUnreadable: (folder: number | null = null) => call<number[]>('faces_unreadable', { folder }),
   facesFailed: (media: number, model = 1) => call<void>('faces_failed', { media, model }),
   facesStatus: () => call<ScanStatus>('faces_status'),
   /** How many items the window's face scan still has (what facesNeeded would list, counted). */
@@ -297,6 +329,8 @@ export const api = {
   /** Names sure faces automatically; returns how many changed. */
   facesAuto: () => call<number>('faces_auto'),
   facesEngine: () => call<FaceEngineStatus>('faces_engine'),
+  /** Both face models on the processor and the graphics card, with times (a few seconds). */
+  facesEngineCheck: () => call<FaceEngineCheck>('faces_engine_check'),
   /** Scan everything again with the new model (once). */
   facesUpgrade: () => call<number>('faces_upgrade'),
   /** Faces in one picture (RGBA), found natively; throws when the faces pack isn't there. */
@@ -305,12 +339,19 @@ export const api = {
   facesPoints: (request: { width: number; height: number }, rgba: Uint8Array) => facesPoints(request, rgba),
   // a person's faces cut out (facecrops.rs)
   faceCropsList: (person: number) => call<PersonFace[]>('face_crops_list', { person }),
-  /** Measures faces (remembered for the session); progress comes as "face-measure-progress" { job, done, total }. */
+  /** Measures faces (remembered for the session); progress comes as "face-measure-progress" { job, done, total, measured }. */
   faceCropsMeasure: (job: string, ids: number[]) => call<FaceMeasure[]>('face_crops_measure', { job, ids }),
   faceCropsStop: (job: string) => call<void>('face_crops_stop', { job }),
   facesFindOwner: (person: number) => call<OwnerProposal | null>('faces_find_owner', { person }),
   facesHide: (faceIds: number[], hidden: boolean) => call<number>('faces_hide', { faceIds, hidden }),
-  facesMergePeople: (keep: number, other: number) => call<number>('faces_merge_people', { keep, other }),
+  /** Joins two people; the answer undoes it (`facesPartPeople`). */
+  facesMergePeople: (keep: number, other: number) => call<PeopleMerge>('faces_merge_people', { keep, other }),
+  facesPartPeople: (merged: PeopleMerge) => call<void>('faces_part_people', { merged }),
+  /** What is said about these faces now, and putting it back (undo of naming, rejecting, hiding). */
+  facesSaid: (faceIds: number[]) => call<FaceWas[]>('faces_said', { faceIds }),
+  facesPutBack: (was: FaceWas[]) => call<number>('faces_put_back', { was }),
+  /** How many photos elsewhere are named after these folders (they lose the name when the folders are deleted for good). */
+  facesNamedElsewhere: (folders: number[]) => call<number>('faces_named_elsewhere', { folders }),
   facesNotSame: (a: number, b: number) => call<void>('faces_not_same', { a, b }),
   /** After an import (seconds): queues the new pictures for scanning; returns them. */
   facesAfterImport: (since: number) => call<number[]>('faces_after_import', { since }),
@@ -347,7 +388,7 @@ export const api = {
   facesUnsure: (person: number) => call<Item[]>('faces_unsure', { person }),
 
   // the native analysis pass: thumbnails, fingerprints and faces from one decode
-  analyseStart: (options: { facesPaused: boolean }) => call<AnalyseStatus>('analyse_start', { options }),
+  analyseStart: (options: { facesPaused: boolean; facesAway: boolean }) => call<AnalyseStatus>('analyse_start', { options }),
   analyseStatus: () => call<AnalyseStatus>('analyse_status'),
   analyseKick: () => call<void>('analyse_kick'),
   /** Remake one thumbnail natively; false when the window has to. */
@@ -464,11 +505,24 @@ export const api = {
   rotatePicture: (item: number, quarter: number) => call<Turned>('rotate_picture', { item, quarter }),
   /** PNG, WebP or GIF turned by the window: replaces the stored file. */
   rotateReplace: (request: { itemId: number; quarter: number; lossless: boolean }, file: Uint8Array) => rotateReplace(request, file),
-  /** A video: only its rotation changes (needs the video tool). */
+  /** A video: only its rotation changes (an unusual file needs the video tool). */
   rotateVideo: (item: number, quarter: number) => call<Turned>('rotate_video', { item, quarter }),
   /** Ctrl+Z: the file from before comes back. */
   rotateUndo: (turned: Turned) => call<void>('rotate_undo', { turned }),
 };
+
+/** What the video tool makes of a video for the grid (previews.ts previewPlan). */
+export interface PreviewPlan {
+  /** Where each piece starts (seconds). */
+  starts: number[];
+  /** The tiny clip: this much of each piece (seconds). */
+  piece: number;
+  /** The frame strip: `per` frames from each piece, one every `step` seconds. */
+  step: number;
+  per: number;
+  strip: boolean;
+  tiny: boolean;
+}
 
 /** What "Save rotation" changed (handed back to undo it). */
 export interface Turned {
@@ -478,6 +532,8 @@ export interface Turned {
   copies: number;
   /** Nothing was re-encoded. */
   lossless: boolean;
+  /** The old file, as an item in the trash (when encoding it again lost something). */
+  kept?: number | null;
   oldObject: string;
   newObject: string;
   oldThumb: string | null;
@@ -800,7 +856,7 @@ export interface ClipboardContent {
 
 export const winshell = {
   /** Start a real Windows drag of these items/folders (the mouse button must still be held). */
-  dragOut: (ids: number[], folders: number[]) => call<'copied' | 'cancelled'>('drag_out', { ids, folders }),
+  dragOut: (ids: number[], folders: number[]) => call<'copied' | 'copying' | 'cancelled'>('drag_out', { ids, folders }),
   /** Ctrl+C: offer these items/folders to Explorer. Explorer asks before copying. Returns the file count. */
   clipboardPutFiles: (ids: number[], folders: number[]) => call<number>('clipboard_put_files', { ids, folders }),
   /** Take our items off the clipboard, if they are still on it. */
@@ -813,7 +869,17 @@ export const winshell = {
 
 // ---- organising -------------------------------------------------------------------------
 export interface CopyLinks { items: [number, number | null][] }
-export interface Merged { items: [number, number | null][]; folders: [number, number | null][]; emptied: number[]; trashed: number[] }
+export interface Merged {
+  items: [number, number | null][];
+  folders: [number, number | null][];
+  emptied: number[];
+  trashed: number[];
+  /** Person folders that were joined, and those left (empty) because the target isn't one person. */
+  people?: PeopleMerge[];
+  keptPeople?: number[];
+  itemTags?: [number, number][];
+  folderTags?: [number, number][];
+}
 export interface TagInfo { name: string; color: string | null; items: number; folders: number }
 export interface TagUse { name: string; color: string | null; items: number[]; folders: number[] }
 
@@ -864,6 +930,8 @@ export interface UpscalerInfo {
   /** 'gpu' or 'cpu' (a guess until it has run once: see deviceKnown). */
   device: 'gpu' | 'cpu' | null;
   deviceKnown: boolean;
+  /** Why the graphics card isn't used (it refused; it is tried again later). */
+  cardProblem?: string | null;
 }
 
 export interface UpscaleRequest {
@@ -893,6 +961,8 @@ export interface UpscaleDone {
   factor: number;
   faces: number;
   device: 'gpu' | 'cpu' | null;
+  /** It ran on the processor because the graphics card refused: why. */
+  cardProblem?: string | null;
   cancelled: boolean;
   error: string | null;
 }
@@ -955,6 +1025,8 @@ export interface DepthInfo {
   /** The model in use: the chosen one, or the best installed when that isn't there. */
   model?: string | null;
   modelName?: string | null;
+  /** The name its saved maps are kept under (a half-precision model shares them with the full one). */
+  savedAs?: string | null;
   /** Pictures are sent at this size (square). */
   inputSide?: number;
   /** The detail actually used ('standard' for fixed-size models). */
@@ -983,6 +1055,8 @@ export interface DepthModel {
   dynamic: boolean;
   /** The download it comes in. */
   zip?: string | null;
+  /** Half precision: only for a graphics card. */
+  gpuOnly?: boolean;
   standardSide?: number;
   highSide?: number;
   licence?: string | null;
@@ -1103,6 +1177,8 @@ export interface SubjectInfo {
   /** The model in use: the chosen one, or the best installed when that isn't there. */
   model?: string | null;
   modelName?: string | null;
+  /** The name its saved outlines are kept under (a half-precision model shares them with the full one). */
+  savedAs?: string | null;
   /** Pictures are sent at this size (square). */
   inputSide?: number;
 }
@@ -1119,6 +1195,8 @@ export interface SubjectModel {
   zip?: string | null;
   inputSide?: number;
   licence?: string | null;
+  /** Half precision: only for a graphics card. */
+  gpuOnly?: boolean;
 }
 
 export interface SubjectBenchmark {
@@ -1283,6 +1361,8 @@ export interface FaceSplit {
   onlyPoor: number[];
   /** Not scanned for faces yet (never counted as faceless). */
   unscanned: number[];
+  /** Couldn't be read (nothing to wait for; never counted as faceless). */
+  failed?: number[];
 }
 
 export interface DerivedStats {

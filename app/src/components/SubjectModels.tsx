@@ -5,7 +5,7 @@
 
 import { errText } from '../text';
 import { useEffect, useState } from 'react';
-import { FitWarning, useModelFit } from './ModelFit';
+import { FitTime, FitWarning, useModelFit } from './ModelFit';
 import { api, type SubjectInfo, type SubjectModel, type ViewerSettings } from '../api';
 import { speedText } from '../depth';
 import { lastSubjectSpeed, SUBJECT_ZIPS, subjectChoice, subjectPack, testSubjectSpeed } from '../subject';
@@ -19,6 +19,8 @@ function sizeText(b: number): string {
 const ABOUT: Record<string, string> = {
   'birefnet-lite': 'quicker, fine on most PCs',
   birefnet: 'the cleanest outlines (hair, fingers), needs a good graphics card',
+  'birefnet-lite-fp16': 'the same outlines as Fast in about half the memory, on the graphics card only',
+  'birefnet-fp16': 'the same outlines as Best in about half the memory, on the graphics card only',
 };
 
 /** `value` / `onChange`: the settings to show and change (Settings passes its own copy); `speedTests` adds "Test speed". */
@@ -95,7 +97,9 @@ export function SubjectModelChoice(props: { value?: ViewerSettings; onChange?: (
                 ) : m.problem ? (
                   <span className="depth-model-problem">{m.problem}</span>
                 ) : null}
-                {ok && <FitWarning fit={fit} model={m.id} show={choice === m.id || (choice === '' && inUse?.model === m.id)} />}
+                {ok && <FitTime fit={fit} model={m.id} />}
+                {ok && <FitWarning fit={fit} model={m.id} show={choice === m.id || (choice === '' && inUse?.model === m.id)}
+                  models={models} onPick={(id) => save({ subjectModel: id })} />}
                 {fellBack && <span className="depth-model-problem">Can't be used right now, so {current?.name ?? 'another model'} is used instead.</span>}
                 {speedTests && ok && (speed || speedErr[m.id]) && (
                   <span className={speedErr[m.id] ? 'depth-model-problem' : 'depth-model-speed'}>{speedErr[m.id] || (speed && speedText(speed))}</span>

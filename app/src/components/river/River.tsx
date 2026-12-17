@@ -2,8 +2,8 @@
 // drifting past in layers of depth. Hover one to bring it closer; click to
 // open it; hold and move one around and flick it (it carries on with the
 // mouse's speed); right-click while holding to freeze it there; middle-click
-// for the mini player; wheel or ←/→ for a faster or slower current; Space
-// pauses; Esc leaves. Speed, flow amount and layers: the bar that appears at
+// for the mini player; F makes the one under the mouse a favourite; wheel or
+// ←/→ for a faster or slower current; Space pauses; Esc leaves. Speed, flow amount and layers: the bar that appears at
 // the bottom when the mouse is there. The drawing is engine.ts, the maths river.ts.
 //
 // The bar also switches to the faces river: round bubbles of the faces of
@@ -12,8 +12,9 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { DEFAULT_LAYERS, flowText, flowToSlider, MAX_DENSITY, MAX_LAYERS, MIN_DENSITY, MIN_LAYERS, normalizeDir, sliderToFlow, type RiverDir } from '../../river';
-import { bigEnough, FACE_MIN_MAX, faceCountText, peopleText, type RiverFace, type RiverMode } from '../../riverplay';
+import { bigEnough, FACE_MIN_MAX, faceCountText, ofKind, peopleText, riverKinds, type RiverFace, type RiverKinds, type RiverMode } from '../../riverplay';
 import { api, type FolderCard } from '../../api';
+import { knownFolders } from '../../folderstore';
 import { saveViewerPrefs, viewerPrefs } from '../../prefs';
 import { CloseIcon } from '../Icons';
 import { RoundCover } from '../RoundCover';
@@ -34,9 +35,14 @@ export default function River(props: {
   sources: Sources;
   /** The viewer is open on top. */
   covered: boolean;
-  onOpen: (index: number) => void;
+  onOpen: (id: number) => void;
   /** Middle-click: open this item in the mini player. */
-  onMini?: (index: number) => void;
+  onMini?: (id: number) => void;
+  /** F: favourite (or not any more); gives back what to say. */
+  onFavourite?: (id: number) => Promise<string>;
+  /** Items that left the vault, and ones with another picture now (both changed in the viewer on top). */
+  gone?: ReadonlySet<number>;
+  changed?: ReadonlySet<number>;
   /** Faces river: a face was clicked (its photo `media`; `all`: the photos behind every face drifting). */
   onOpenPhoto?: (media: number, all: number[]) => void;
   onMiniPhoto?: (media: number, all: number[]) => void;
@@ -60,6 +66,7 @@ export default function River(props: {
   const [bar, setBar] = useState(false);
   // Pictures or faces, whose faces, and the smallest face (remembered too).
   const [mode, setMode] = useState<RiverMode>(saved.riverMode === 'faces' ? 'faces' : 'pictures');
+  const [kinds, setKinds] = useState<RiverKinds>(riverKinds(saved.riverKinds));
   const [people, setPeople] = useState<number[]>(saved.riverPeople ?? []);
   const [faceMin, setFaceMin] = useState(saved.riverFaceMin ?? 0);
   /** The smallest face the river uses (follows the slider once it rests, as the river starts over). */
@@ -98,7 +105,7 @@ export default function River(props: {
   useEffect(() => {
     if (mode !== 'faces' && !picker) return;
     let live = true;
-    api.folders().then((fs) => {
+    knownFolders().then((fs) => {
       if (!live) return;
       const ps = fs.filter((f) => f.person);
       setPersons(ps);
@@ -136,7 +143,8 @@ export default function River(props: {
   })), [faces, faceMinUsed, names]);
   const shownCount = useMemo(() => (faces ? bigEnough(faces, faceMin).length : 0), [faces, faceMin]);
   // What drifts now (the engine starts over when it changes).
-  const drifting = mode === 'faces' ? faceItems : props.items;
+  const pictures = useMemo(() => (kinds === 'both' ? props.items : props.items.filter((i) => ofKind(i.kind, kinds))), [props.items, kinds]);
+  const drifting = mode === 'faces' ? faceItems : pictures;
   const list = useRef(drifting);
   list.current = drifting;
   const photos = () => [...new Set(list.current.map((it) => it.face?.media ?? it.id))];
@@ -146,9 +154,9 @@ export default function River(props: {
     const start = viewerPrefs();
     const e = new RiverEngine(root.current, stage.current, canvas.current, list.current, props.sources, {
       onOpen: (i) => {
-        const f = list.current[i]?.face;
-        if (f) p.current.onOpenPhoto?.(f.media, photos());
-        else p.current.onOpen(i);
+        const it = list.current[i];
+        if (it?.face) p.current.onOpenPhoto?.(it.face.media, photos());
+        else if (it) p.current.onOpen(it.id);
       },
       onFlow: (text, f) => {
         setNote({ text, at: Date.now() });
@@ -160,6 +168,7 @@ export default function River(props: {
       onLeave: () => p.current.onClose(),
     }, REDUCED, { flow: start.riverFlow ?? 1, density: start.riverDensity ?? 1, layers: start.riverLayers ?? DEFAULT_LAYERS, dir: normalizeDir(start.riverDir) });
     engine.current = e;
+    if (p.current.gone?.size) e.setGone(p.current.gone);
     e.start();
     return () => {
       e.destroy();
@@ -171,10 +180,27 @@ export default function River(props: {
     engine.current?.setCovered(props.covered);
   }, [props.covered]);
 
-  // Pictures <-> faces, other people, another smallest face: the river starts over with them.
+  // Pictures <-> faces, only pictures or videos, other people, another smallest face: the river starts over with them.
   useEffect(() => {
     engine.current?.setItems(drifting);
   }, [drifting]); // eslint-disable-line react-hooks/exhaustive-deps
+  // Deleted or turned in the viewer on top.
+  useEffect(() => {
+    if (props.gone) engine.current?.setGone(props.gone);
+  }, [props.gone]);
+  useEffect(() => {
+    if (props.changed?.size) engine.current?.refresh(props.changed);
+  }, [props.changed]);
+
+  /** F: the item under the mouse becomes a favourite (or not any more). */
+  const favourite = () => {
+    const i = engine.current?.pointed();
+    const it = i != null ? list.current[i] : undefined;
+    if (!it) return setNote({ text: 'Point at a picture first, then F makes it a favourite', at: Date.now() });
+    void p.current.onFavourite?.(it.face?.media ?? it.id).then((text) => setNote({ text, at: Date.now() }));
+  };
+  const favouriteRef = useRef(favourite);
+  favouriteRef.current = favourite;
 
   // The flow note fades after a moment; the hint after a while.
   useEffect(() => {
@@ -199,6 +225,7 @@ export default function River(props: {
       const k = e.key;
       if (k === 'Escape' && pickerRef.current) setPicker(false);
       else if (k === 'Escape' || k === 'Backspace') p.current.onClose();
+      else if ((k === 'f' || k === 'F') && !e.ctrlKey && !e.altKey && !e.metaKey && !e.repeat) favouriteRef.current();
       else if (k === ' ') en.togglePause();
       else if (k === 'ArrowRight' || k === 'ArrowUp') en.faster(1);
       else if (k === 'ArrowLeft' || k === 'ArrowDown') en.faster(-1);
@@ -252,9 +279,9 @@ export default function River(props: {
           // Middle-click: the mini player (no auto-scroll circle).
           e.preventDefault();
           const i = en.itemAt(q.x, q.y);
-          const f = i != null ? list.current[i]?.face : undefined;
-          if (f) p.current.onMiniPhoto?.(f.media, photos());
-          else if (i != null) p.current.onMini?.(i);
+          const it = i != null ? list.current[i] : undefined;
+          if (it?.face) p.current.onMiniPhoto?.(it.face.media, photos());
+          else if (it) p.current.onMini?.(it.id);
           return;
         }
         if (e.button !== 0) return;
@@ -297,8 +324,11 @@ export default function River(props: {
             : 'No named faces yet. Name people on the People page and their faces float by here.'}
         </div>
       )}
+      {mode === 'pictures' && !pictures.length && (
+        <div className="rv-empty" role="status">There are no {kinds === 'videos' ? 'videos' : 'pictures'} here. Choose Both at the bottom to see everything.</div>
+      )}
       <div className={`rv-hint${hint && !bar ? ' on' : ''}`}>
-        Click to open · hold and flick · right-click while holding freezes · middle-click: mini player · settings at the bottom · Esc leaves
+        Click to open · F: favourite · hold and flick · right-click while holding freezes · middle-click: mini player · settings at the bottom · Esc leaves
       </div>
       <div className={`rv-bar${bar ? ' on' : ''}`} role="group" aria-label="River settings"
         onPointerEnter={() => {
@@ -326,6 +356,22 @@ export default function River(props: {
             ))}
           </div>
         </div>
+        {mode === 'pictures' && (
+          <div className="rv-set rv-modes">
+            <span>Kinds</span>
+            <div className="rv-seg" role="radiogroup" aria-label="Pictures, videos or both">
+              {([['pictures', 'Pictures', 'Only pictures and GIFs float by'], ['videos', 'Videos', 'Only videos float by'], ['both', 'Both', 'Pictures and videos float by together']] as const).map(([k, text, title]) => (
+                <button key={k} type="button" role="radio" aria-checked={kinds === k} className={kinds === k ? 'on' : ''} title={title}
+                  onClick={() => {
+                    setKinds(k);
+                    rememberSoon({ riverKinds: k });
+                  }}>
+                  {text}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
         <div className="rv-set rv-modes">
           <span>Direction</span>
           <div className="rv-seg" role="radiogroup" aria-label="Where the river comes from">

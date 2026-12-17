@@ -15,11 +15,12 @@ import {
   cardSize, Deck, fill, flowText, unit, hitTest, LAYERS, MAX_FLOW, MIN_FLOW, Momentum, NEAREST, placed, riverSize, screenAspect, setDensity, setLayerCount, step, stepFlow, toRiver, wheelFlow,
   type Drifter, type RiverDir, type Spawner, type View,
 } from '../../river';
-import { riverPreviews, type RiverCardWant } from '../../riverplay';
+import { pointedAt, riverPreviews, STAY_MS, type RiverCardWant } from '../../riverplay';
 import { Budget, type Layer } from '../../previewplan';
 import { PlayerPool } from '../../videopool';
 import { CLIP_FPS, FRAMES, frameTimes, framePosition, tinyToSource } from '../../previews';
 import { coverFit } from '../../facealign';
+import { bitmapToFit } from '../../fitpicture';
 import { isWindowResting, onWindowResting } from '../../previewgate';
 import { makePlayer } from '../VideoPreview';
 
@@ -76,6 +77,10 @@ interface Card {
   shownOpacity: number;
   lift: number;
   full: boolean;
+  /** The sharper picture is on its way. */
+  loading: boolean;
+  /** The sharper picture, drawn over the thumbnail at the size it's shown (made when first needed, kept with the card). */
+  sharp: HTMLCanvasElement | null;
   /** What this video card shows now (riverplay.ts). */
   want: Layer;
   /** The flip-book (made when first needed, kept with the card). */
@@ -86,6 +91,8 @@ interface Card {
 }
 
 const IDLE_MS = 2600;
+/** The sharper picture of a card is at most this big (longest side, px). */
+const SHARP_MAX = 4096;
 /** How often the river looks again at which cards play what (s). */
 const PLAN_EVERY = 0.5;
 /** How often it looks at how smoothly the real videos play (ms). */
@@ -118,6 +125,10 @@ export class RiverEngine {
   private readonly onResize = () => this.resize();
   private aspects = new Map<number, number>();
   private videoTimer = 0;
+  /** Where the pointer was last seen (screen): the same place again is no movement. */
+  private at: { x: number; y: number } | null = null;
+  /** Items that left the vault meanwhile: they don't come by any more. */
+  private gone: ReadonlySet<number> = new Set();
   /** The hovered video, once the mouse has stayed on it a moment: it plays the real video. */
   private hoverPlays: Drifter | null = null;
   // The title stays a little longer at the start.
@@ -170,11 +181,16 @@ export class RiverEngine {
     this.spawner = {
       rand: Math.random,
       pick: () => {
-        const i = this.deck.next(showing());
-        if (i < 0) return null;
-        const it = this.items[i];
-        if (it.face) return { item: i, aspect: 1 };
-        return { item: i, aspect: this.aspects.get(it.id) ?? it.aspect ?? 4 / 3 };
+        const now = showing();
+        for (let tries = 0; tries <= this.items.length; tries++) {
+          const i = this.deck.next(now);
+          if (i < 0) return null;
+          const it = this.items[i];
+          if (this.gone.has(picOf(it))) continue;
+          if (it.face) return { item: i, aspect: 1 };
+          return { item: i, aspect: this.aspects.get(it.id) ?? it.aspect ?? 4 / 3 };
+        }
+        return null;
       },
     };
     this.ctx = canvas.getContext('2d');
@@ -211,6 +227,7 @@ export class RiverEngine {
     if (on) {
       this.stop();
       this.mouse = null;
+      this.at = null;
       this.setHover(null);
     } else this.start();
     this.rest();
@@ -222,6 +239,39 @@ export class RiverEngine {
     if (r === this.players.isPaused) return;
     if (r) this.players.pauseAll();
     else this.players.resumeAll();
+  }
+
+  /** These left the vault (deleted in the viewer on top): their cards go and they don't come by again. */
+  setGone(ids: ReadonlySet<number>) {
+    this.gone = ids;
+    const leaving = this.drifters.filter((d) => ids.has(picOf(this.items[d.item])));
+    if (!leaving.length) return;
+    if (this.grab && leaving.includes(this.grab.d)) {
+      this.grab = null;
+      this.root.classList.remove('rv-holding');
+    }
+    if (this.hovered && leaving.includes(this.hovered)) this.setHover(null);
+    for (const d of leaving) this.detach(d);
+    this.drifters = this.drifters.filter((d) => !leaving.includes(d));
+    this.plan();
+  }
+
+  /** These have another picture now (turned in the viewer on top): loaded again, with their new shape. */
+  refresh(ids: ReadonlySet<number>) {
+    for (const d of this.drifters) {
+      const it = this.items[d.item];
+      if (!ids.has(picOf(it))) continue;
+      this.aspects.delete(it.id);
+      if (this.hovered === d) this.setHover(null);
+      this.detach(d);
+      this.attach(d);
+    }
+    this.plan();
+  }
+
+  /** The item held up under the mouse (index into the items), if any. */
+  pointed(): number | null {
+    return this.hovered?.item ?? null;
   }
 
   /** Other things to drift (pictures or faces, other people): the river starts over with them. */
@@ -309,6 +359,9 @@ export class RiverEngine {
   }
 
   pointer(sx: number | null, sy = 0) {
+    // The same place again isn't a movement (the browser says so when things move under a resting mouse).
+    if (sx != null && this.at?.x === sx && this.at.y === sy) return;
+    this.at = sx == null ? null : { x: sx, y: sy };
     // Screen to the river's own space (falling: x and y change places).
     const q = sx == null ? null : toRiver(sx, sy, this.view);
     const x = q?.x ?? null;
@@ -340,6 +393,7 @@ export class RiverEngine {
     d.frozen = false;
     d.vx = 0;
     d.vy = 0;
+    this.lastMove = performance.now();
     this.grab = { d, dx: d.x - x, dy: d.y - y, sx: x, sy: y, moved: false };
     this.momentum.clear();
     this.momentum.add(x, y, performance.now());
@@ -357,6 +411,7 @@ export class RiverEngine {
   release() {
     const g = this.grab;
     if (!g) return;
+    this.lastMove = performance.now();
     this.grab = null;
     this.root.classList.remove('rv-holding');
     g.d.held = false;
@@ -470,7 +525,9 @@ export class RiverEngine {
     this.dt = dt;
     const goal = this.paused ? 0 : this.target;
     this.flow += (goal - this.flow) * (1 - Math.exp(-dt * (this.paused ? 3 : 2)));
-    const hit = this.grab ? this.grab.d : this.mouse ? hitTest(this.drifters, this.mouse.x, this.mouse.y, this.t, this.view, this.hovered?.key ?? null) : null;
+    const under = this.mouse && !this.grab ? hitTest(this.drifters, this.mouse.x, this.mouse.y, this.t, this.view, this.hovered?.key ?? null) : null;
+    // A mouse left lying there holds nothing (and its pointer goes: draw).
+    const hit = this.grab ? this.grab.d : pointedAt(under?.key ?? null, this.hovered?.key ?? null, performance.now() - this.lastMove) != null ? under : null;
     if (hit !== this.hovered) this.setHover(hit);
     const { gone, added } = step(this.drifters, dt, this.flow, this.view, this.spawner, this.hovered?.key ?? null);
     for (const d of gone) this.detach(d);
@@ -534,6 +591,8 @@ export class RiverEngine {
     c.shownOpacity = 0;
     c.lift = -1;
     c.full = false;
+    c.loading = false;
+    this.dropSharp(c);
     c.want = 'thumb';
     // Shown once its picture is in (no empty boxes while loading).
     c.el.classList.add('rv-wait');
@@ -608,7 +667,48 @@ export class RiverEngine {
     if (c.flip && c.flip.style.display !== 'none') this.sizeFlip(c, d, it);
   }
 
+  /** The sharp picture: decoded at the size it's shown, in a worker, and drawn over the thumbnail. */
   private upgrade(c: Card, key: number, it: RiverItem) {
+    if (c.full || c.loading) return;
+    c.loading = true;
+    // GIFs move, so the picture itself has to be the file.
+    if (it.kind === 'gif' && !it.face) return this.upgradeWhole(c, key, it);
+    // As big as it gets: in the front row, held up, with a little to spare.
+    const front = cardSize(NEAREST, c.el.offsetWidth / Math.max(1, c.el.offsetHeight), { ...this.view, down: false, w: this.root.clientWidth || 1280, h: this.root.clientHeight || 720 });
+    let side = Math.max(front.w, front.h, c.el.offsetWidth, c.el.offsetHeight) * 1.25;
+    if (it.face && c.img.naturalHeight) {
+      const f = coverFit(c.img.naturalWidth / c.img.naturalHeight, it.face, true);
+      side *= Math.max(f.w, f.h);
+    }
+    void bitmapToFit(this.src.full(picOf(it)), Math.min(SHARP_MAX, Math.ceil(side * this.dpr))).then((got) => {
+      if (c.key !== key) return got?.bmp.close();
+      if (!got) return this.upgradeWhole(c, key, it);
+      const s = (c.sharp ??= document.createElement('canvas'));
+      s.className = 'rv-img rv-sharp';
+      s.width = got.bmp.width;
+      s.height = got.bmp.height;
+      const ctx = s.getContext('bitmaprenderer');
+      if (ctx) ctx.transferFromImageBitmap(got.bmp);
+      else got.bmp.close();
+      if (!ctx) return this.upgradeWhole(c, key, it);
+      // A face cut-out: placed as the thumbnail is.
+      if (it.face) s.setAttribute('style', c.img.getAttribute('style') ?? '');
+      c.img.after(s);
+      c.full = true;
+      c.loading = false;
+      c.el.classList.remove('rv-wait');
+    });
+  }
+
+  /** The sharp picture goes from a card (its memory too). */
+  private dropSharp(c: Card) {
+    if (!c.sharp) return;
+    c.sharp.remove();
+    c.sharp.width = c.sharp.height = 0;
+    c.sharp = null;
+  }
+
+  private upgradeWhole(c: Card, key: number, it: RiverItem) {
     const full = new Image();
     full.decoding = 'async';
     full.src = this.src.full(picOf(it));
@@ -618,11 +718,13 @@ export class RiverEngine {
       c.img.onerror = null;
       c.img.src = full.src;
       c.full = true;
+      c.loading = false;
       c.el.classList.remove('rv-wait');
       // The whole picture has the thumbnail's shape, so a face cut-out stays where it was.
     };
     full.decode().then(swap, () => {
-      /* stays a thumbnail */
+      // Stays a thumbnail.
+      if (c.key === key) c.loading = false;
     });
   }
 
@@ -653,7 +755,7 @@ export class RiverEngine {
     const name = document.createElement('div');
     name.className = 'rv-name';
     el.append(glow, card, name);
-    return { el, card, img, glow, name, layer, key: 0, shownOpacity: 0, lift: 0, full: false, want: 'thumb', flip: null, player: null, next: null };
+    return { el, card, img, glow, name, layer, key: 0, shownOpacity: 0, lift: 0, full: false, loading: false, sharp: null, want: 'thumb', flip: null, player: null, next: null };
   }
 
   private detach(d: Drifter) {
@@ -663,6 +765,7 @@ export class RiverEngine {
     // Its players go back to the pool for the next cards.
     this.stopVideo(c);
     this.setFlip(c, d, null);
+    this.dropSharp(c);
     c.want = 'thumb';
     c.img.onload = null;
     c.img.onerror = null;
@@ -693,14 +796,13 @@ export class RiverEngine {
     c.el.classList.add('rv-lifted');
     c.el.style.zIndex = d.held ? '210' : '200';
     const it = this.items[d.item];
-    // A video plays the real thing once the mouse stays a moment (passing over doesn't start players).
-    if (isVideo(it)) {
-      this.videoTimer = window.setTimeout(() => {
+    // A video plays the real thing, and a picture gets sharp, once the mouse stays a moment (passing over starts nothing).
+    this.videoTimer = window.setTimeout(() => {
+      if (isVideo(it)) {
         this.hoverPlays = d;
         this.plan();
-      }, d.held ? 0 : 220);
-    }
-    else if (!c.full) this.upgrade(c, d.key, it);
+      } else if (c.key === d.key) this.upgrade(c, d.key, it);
+    }, d.held ? 0 : STAY_MS);
   }
 
   // ---- videos ------------------------------------------------------------------------------

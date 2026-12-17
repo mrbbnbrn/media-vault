@@ -45,21 +45,20 @@ pub fn start(inner: &Shared, s: Arc<Session>) {
                     inner.activity.lock().unwrap_or_else(|e| e.into_inner()).playing(Instant::now());
                 }
             }),
-            playable: Box::new(playable_copies),
+            playable: Box::new(playable::make_copies_with),
         },
         server::Ports::default(),
     );
 }
 
-/// Playable copies of received formats this app can't show (the original
-/// stays). Returns how many were made and what failed.
-fn playable_copies(s: &Arc<Session>, ids: &[i64]) -> (usize, Vec<(String, String)>) {
-    playable::make_copies(s, ids, &std::sync::atomic::AtomicBool::new(false))
-}
-
-/// The vault is locking.
+/// The vault is locking. Returns at once, also when a send to the phone is stuck.
 pub fn stop() {
     server::on_lock();
+}
+
+/// A library backup was put back: the paired phones are read again.
+pub fn library_replaced() {
+    server::reload();
 }
 
 // ---- commands ---------------------------------------------------------------------
@@ -92,16 +91,10 @@ pub(crate) async fn transfer_forget(id: String) -> Result<(), String> {
         .map_err(|e| e.to_string())?
 }
 
-#[derive(serde::Serialize)]
-pub(crate) struct Queued {
-    items: usize,
-    /// Left out: the phone's vault takes only pictures, GIFs and videos.
-    skipped: usize,
-}
-
+/// Send items and folders: now, or when the phone connects (`waiting`).
 #[tauri::command]
-pub(crate) async fn transfer_send(media: Vec<i64>, folders: Vec<i64>) -> Result<Queued, String> {
-    tauri::async_runtime::spawn_blocking(move || server::send(&media, &folders).map(|(items, skipped)| Queued { items, skipped }))
+pub(crate) async fn transfer_send(media: Vec<i64>, folders: Vec<i64>) -> Result<server::Queued, String> {
+    tauri::async_runtime::spawn_blocking(move || server::send(&media, &folders))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -110,4 +103,10 @@ pub(crate) async fn transfer_send(media: Vec<i64>, folders: Vec<i64>) -> Result<
 #[tauri::command]
 pub(crate) async fn transfer_cancel() -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(server::cancel).await.map_err(|e| e.to_string())?
+}
+
+/// Stop making playable copies of received files.
+#[tauri::command]
+pub(crate) fn transfer_copies_stop() -> Result<(), String> {
+    server::cancel_copies()
 }

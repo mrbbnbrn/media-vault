@@ -4,7 +4,8 @@
 // fully random, and weighted random (an item with weight 5 comes up about
 // five times as often as one with weight 1; weight 0 never comes up).
 
-export type Order = 'nameAsc' | 'nameDesc' | 'newest' | 'oldest' | 'added' | 'largest' | 'shuffle' | 'random' | 'weighted';
+/** `listed`: the order the list came in (Continue watching, Find similar, the timeline: pages with an order of their own). */
+export type Order = 'nameAsc' | 'nameDesc' | 'newest' | 'oldest' | 'added' | 'largest' | 'listed' | 'shuffle' | 'random' | 'weighted';
 export type Repeat = 'off' | 'all' | 'one';
 
 export const ORDERS: { id: Order; label: string; hint?: string }[] = [
@@ -14,6 +15,7 @@ export const ORDERS: { id: Order; label: string; hint?: string }[] = [
   { id: 'oldest', label: 'Date, oldest' },
   { id: 'added', label: 'Recently added' },
   { id: 'largest', label: 'Size, largest' },
+  { id: 'listed', label: 'As listed', hint: 'like the page it came from' },
   { id: 'shuffle', label: 'Shuffle', hint: 'each once' },
   { id: 'random', label: 'Fully random', hint: 'repeats allowed' },
   { id: 'weighted', label: 'Weighted random', hint: 'by weight' },
@@ -94,6 +96,9 @@ export function weightedPick(weights: number[], rng: Rng, avoid = -1): number {
 
 const isRandomish = (o: Order) => o === 'random' || o === 'weighted';
 
+/** The same number twice in a row only once (what was between them is gone). */
+const oncePerRun = (l: number[]) => l.filter((p, k) => k === 0 || l[k - 1] !== p);
+
 export class Playlist<T extends Entry = Entry> {
   private seq: T[] = [];
   private pos = -1;
@@ -161,15 +166,87 @@ export class Playlist<T extends Entry = Entry> {
     this.rebuild(key);
   }
 
-  setItems(items: T[], keepKey?: string) {
+  /**
+   * Take an item out (deleted while it shows, or an undo took it away): everything else
+   * stays as it is — the round of a shuffle, what was shown before, the next ones already
+   * chosen. If it was the current one, the next one takes its place (at the end: the one before).
+   */
+  remove(key: string): T | null {
+    const i = this.items.findIndex((x) => x.key === key);
+    if (i < 0) return this.current();
+    this.items = this.items.filter((x) => x.key !== key);
+    if (isRandomish(this.order)) {
+      this.seq = this.items;
+      const was = this.pos === i;
+      const without = (l: number[]) => oncePerRun(l.filter((p) => p !== i).map((p) => (p > i ? p - 1 : p)));
+      this.history = without(this.history);
+      this.ahead = without(this.ahead);
+      if (!was) {
+        if (this.pos > i) this.pos -= 1;
+        return this.current();
+      }
+      const last = this.history[this.history.length - 1] ?? -1;
+      const next = this.ahead.length ? this.ahead.shift()! : this.pick(last);
+      this.pos = next >= 0 ? next : last;
+      if (this.pos >= 0 && this.pos !== last) this.history.push(this.pos);
+      return this.current();
+    }
+    const at = this.seq.findIndex((x) => x.key === key);
+    this.seq = this.seq.filter((x) => x.key !== key);
+    if (at < this.pos) this.pos -= 1;
+    this.pos = Math.min(this.pos, this.seq.length - 1);
+    return this.current();
+  }
+
+  /**
+   * An item came back (undo of a delete) and shows again; the one that was showing comes
+   * next (sorted orders: both at their own places). `items` = the whole list with it in;
+   * `show` false: it goes back in, but what shows now stays.
+   */
+  insert(key: string, items: T[], show = true): T | null {
+    const item = items.find((x) => x.key === key);
+    if (!item) return this.current();
+    if (!show && this.pos >= 0) {
+      const stay = this.current()!.key;
+      const history = this.history.map((p) => this.seq[p]?.key);
+      const ahead = this.ahead.map((p) => this.seq[p]?.key);
+      this.insert(key, items);
+      // (A shuffle has it just before the one on screen: Previous goes to it.)
+      const place = new Map(this.seq.map((x, i) => [x.key, i]));
+      this.pos = place.get(stay)!;
+      if (isRandomish(this.order)) {
+        this.history = history.map((k) => place.get(k)!);
+        this.ahead = ahead.map((k) => place.get(k)!);
+      }
+      return this.current();
+    }
+    if (isRandomish(this.order)) {
+      const place = new Map(items.map((x, i) => [x.key, i]));
+      const moved = (l: number[]) => l.map((p) => place.get(this.seq[p].key) ?? -1).filter((p) => p >= 0);
+      this.history = moved(this.history);
+      this.ahead = moved(this.pos >= 0 ? [this.pos, ...this.ahead] : this.ahead);
+      this.items = items;
+      this.seq = items;
+      this.pos = place.get(key)!;
+      this.history.push(this.pos);
+      return this.current();
+    }
     this.items = items;
-    this.rebuild(keepKey ?? this.current()?.key);
+    if (this.order === 'shuffle') {
+      const at = Math.max(0, this.pos);
+      this.seq = [...this.seq.slice(0, at), item, ...this.seq.slice(at)];
+      this.pos = at;
+    } else {
+      this.seq = sorted(items, this.order);
+      this.pos = this.seq.findIndex((x) => x.key === key);
+    }
+    return this.current();
   }
 
   /**
    * Move forward. `auto` = the slideshow advancing by itself (repeat-one
    * replays the same item); a manual skip always moves on.
-   * Returns null when the end is reached with repeat off.
+   * Returns null when the end is reached with repeat off (nothing changes).
    */
   next(auto = false): T | null {
     if (this.pos < 0) return null;
@@ -186,8 +263,7 @@ export class Playlist<T extends Entry = Entry> {
       this.pos += 1;
       return this.current();
     }
-    if (this.repeat === 'off' && auto) return null;
-    if (this.repeat === 'off') return this.current();
+    if (this.repeat === 'off') return null;
     // Start again from the beginning; a shuffle gets a fresh order, without
     // repeating the last item first.
     if (this.order === 'shuffle' && this.seq.length > 1) {
@@ -200,18 +276,19 @@ export class Playlist<T extends Entry = Entry> {
     return this.current();
   }
 
+  /** Move back; null when there is nothing before this one (nothing changes). */
   prev(): T | null {
     if (this.pos < 0) return null;
     if (isRandomish(this.order)) {
+      if (this.history.length < 2) return null;
       this.ahead = [];
-      if (this.history.length > 1) {
-        this.history.pop();
-        this.pos = this.history[this.history.length - 1];
-      }
+      this.history.pop();
+      this.pos = this.history[this.history.length - 1];
       return this.current();
     }
     if (this.pos > 0) this.pos -= 1;
     else if (this.repeat === 'all') this.pos = this.seq.length - 1;
+    else return null;
     return this.current();
   }
 
@@ -271,6 +348,15 @@ export class Playlist<T extends Entry = Entry> {
       else if (this.repeat === 'all') out.push(this.seq[i + this.seq.length]);
     }
     return out;
+  }
+
+  /**
+   * Everything from the next one onwards, e.g. to prepare it while idle. In random modes the
+   * list as it is: choosing thousands ahead would freeze the window (each weighted pick looks
+   * at the whole list) and fix what comes next for good.
+   */
+  upcoming(): T[] {
+    return isRandomish(this.order) ? this.items : this.peek(this.seq.length);
   }
 
   /** Position for "34 of 214"; -1 in random modes. */

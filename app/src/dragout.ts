@@ -28,6 +28,8 @@ export type DragOutResult =
   | 'stayed'
   /** Explorer/desktop took copies. */
   | 'copied'
+  /** Explorer is copying them now, in its own time (it shows the progress). */
+  | 'copying'
   /** Dropped somewhere that didn't take them, Esc, or the button was already up. */
   | 'cancelled'
   /** First time: the user said yes; they drag again to copy. */

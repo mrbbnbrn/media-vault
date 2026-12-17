@@ -8,6 +8,8 @@ import { decodeText, fetchBytes, pdfThumbCanvas, textThumbCanvas } from './docs'
 import { canvasPicture, THUMB_JPEG_QUALITY, THUMB_WEBP_QUALITY } from './canvaspic';
 import { giveWay } from './bgpace';
 import { storedOnly } from './kinds';
+import { mediaError, passing, Retries } from './retries';
+import { errText } from './text';
 
 /** Something a player can show: from the vault or from a dropped folder. */
 export interface PlayItem extends Entry {
@@ -223,7 +225,7 @@ async function videoThumb(id: number) {
     await withTimeout(
       new Promise<void>((res, rej) => {
         v.onloadeddata = () => res();
-        v.onerror = () => rej(new Error('unsupported'));
+        v.onerror = () => rej(mediaError(v));
       }),
       30_000,
     );
@@ -468,6 +470,7 @@ export function startThumbnailer(): () => void {
         r();
       };
     });
+  const retries = new Retries();
   const work = async (t: { id: number; kind: Kind }) => {
     if (storedOnly(t.kind)) {
       // Music and other files: no thumbnail, ever (asked once, then never again); music's length is kept.
@@ -480,9 +483,26 @@ export function startThumbnailer(): () => void {
       const r = await makeThumb(t.id, t.kind);
       if (stopped) return;
       await api.saveThumb(t.id, r.bytes, r.w, r.h, r.ms);
+      retries.forget(t.id);
       listeners.forEach((l) => l(t.id));
-    } catch {
-      if (!stopped) await api.thumbFailed(t.id).catch(() => {});
+    } catch (e) {
+      if (stopped) return;
+      // Second try: one frame by the video tool, which reads more kinds of files than the window.
+      let why = errText(e);
+      if (t.kind === 'image' || t.kind === 'gif' || t.kind === 'video') {
+        const made = await api.makeThumbWithTool(t.id).catch((x) => {
+          why += `; video tool: ${errText(x)}`;
+          return false;
+        });
+        if (made) {
+          retries.forget(t.id);
+          listeners.forEach((l) => l(t.id));
+          return;
+        }
+      }
+      if (stopped || (passing(e) && retries.again(t.id))) return;
+      retries.forget(t.id);
+      await api.thumbFailed(t.id, null, why).catch(() => {});
       listeners.forEach((l) => l(t.id));
     }
   };
@@ -491,7 +511,8 @@ export function startThumbnailer(): () => void {
     while (!stopped) {
       let tasks: { id: number; kind: Kind }[] = [];
       try {
-        tasks = await api.thumbsNeeded(8);
+        // (Those that failed a moment ago rest a little: others are done meanwhile.)
+        tasks = (await api.thumbsNeeded(8 + retries.size)).filter((t) => !retries.resting(t.id)).slice(0, 8);
       } catch {
         break; // locked
       }

@@ -6,7 +6,8 @@ import type { Nav } from '../App';
 import { Busy, ErrorBox, PasswordPair, TopBar, passwordsOk } from '../components/Chrome';
 import { BackIcon, ExportIcon, ShieldIcon, WarnIcon } from '../components/Icons';
 import { autoLocks, NO_PASSWORD_WARNING } from '../vaultpick';
-import { DamageReportView, ExportDialog } from '../components/Safety';
+import { DamageReportView, ExportDialog, LastCheckLine } from '../components/Safety';
+import { StraysRow } from '../components/SaveGuard';
 import { UpscalerSection } from '../components/Upscale';
 import { DepthSection } from '../components/Depth3D';
 import { FaceSection } from '../components/FaceEngine';
@@ -24,7 +25,7 @@ import { setFaceBoxes, useFaceBoxes, useAppConfig, saveAppConfig } from '../pref
 import { useLayer } from '../keylayers';
 import type { SettingsPage } from '../settingslink';
 import { cleanSideWidth, SIDE_DEFAULT } from '../sidebarwidth';
-import { faceScanPaused, onFaceScanPaused, setFaceScanPaused } from '../ml/facescan';
+import { setFaceScanWhen, useFaceScanWhen, type ScanWhen } from '../ml/facescan';
 
 type Section = SettingsPage;
 
@@ -344,7 +345,7 @@ export function Settings({ nav, page, at }: { nav: Nav; page?: SettingsPage; at?
           {section === 'about' && (
             <>
               <section className="section">
-                <h2>Media Vault 0.1.0</h2>
+                <AboutTitle />
                 <p className="muted" style={{ margin: 0, lineHeight: 1.6 }}>
                   Works fully offline. Vaults use AES-256-GCM encryption with an Argon2id-protected password. Each vault folder
                   contains FORMAT.md, a plain description of how it’s stored, and the app folder includes vault-export.exe,
@@ -676,6 +677,7 @@ function StorageSection({ cfg }: { cfg: AppConfig }) {
         </div>
         <button type="button" className="btn" disabled={!!job || !info?.reclaimableBytes} onClick={() => run('reclaim')}>Reclaim</button>
       </div>
+      <StraysRow disabled={!!job} />
       <h2 style={{ marginTop: 18 }}>Thumbnails and preview clips</h2>
       <p className="muted" style={{ margin: 0, lineHeight: 1.6 }}>
         Made by the app from your files and kept encrypted in the vault. Deleting them never touches your files.
@@ -708,7 +710,7 @@ function StorageSection({ cfg }: { cfg: AppConfig }) {
       {data && (
         <div className="stats" style={{ flexWrap: 'wrap' }}>
           <div className="stat"><span className="faint" style={{ fontSize: 12 }}>Face recognition</span><b>{data.faces.toLocaleString()} faces · {formatBytes(data.faceBytes)}</b></div>
-          <div className="stat"><span className="faint" style={{ fontSize: 12 }}>Library backups</span><b>{data.backups} of 5 · {formatBytes(data.backupBytes)}</b></div>
+          <div className="stat"><span className="faint" style={{ fontSize: 12 }}>Library backups</span><b>{data.backups} · {formatBytes(data.backupBytes)}</b></div>
           <div className="stat"><span className="faint" style={{ fontSize: 12 }}>Library</span><b>{formatBytes(data.libraryBytes)}</b></div>
         </div>
       )}
@@ -731,9 +733,11 @@ function StorageSection({ cfg }: { cfg: AppConfig }) {
       {dataMsg && <div className="info">{dataMsg}</div>}
       <h2 style={{ marginTop: 18 }}>Library backups</h2>
       <p className="muted" style={{ margin: 0, lineHeight: 1.6 }}>
-        The vault keeps up to 5 earlier copies of the library (your folders, tags, people… not your files), at most one
-        every 10 minutes, in case the main copy gets damaged. You can go back to one of them. They stay encrypted.
+        The vault keeps earlier copies of the library (your folders, tags, people… not your files) in case the main copy gets
+        damaged: the newest three, the first one of each of the last 7 days, and one for each of the last 4 weeks (fewer when the
+        drive is nearly full). You can go back to one of them. They stay encrypted.
       </p>
+      {data?.backupTrouble && <div className="notice">The last backup of the library couldn't be made: {data.backupTrouble} The library itself is saved.</div>}
       {backups.length > 0 ? (
         <div className="backup-list">
           {backups.map((b) => (
@@ -803,7 +807,7 @@ function StorageSection({ cfg }: { cfg: AppConfig }) {
       )}
       {job && (
         <div className="info">
-          {job.task === 'convert' ? 'Packing' : job.task === 'reclaim' ? 'Reclaiming space' : 'Deleting and freeing space'}… {job.total ? `${job.done.toLocaleString()} / ${job.total.toLocaleString()}` : ''}
+          {job.task === 'convert' ? 'Packing' : job.task === 'reclaim' ? 'Reclaiming space' : job.task === 'recover' ? 'Putting files in “Recovered”' : job.task === 'missingToTrash' ? 'Moving items to the trash' : 'Deleting and freeing space'}… {job.total ? `${job.done.toLocaleString()} / ${job.total.toLocaleString()}` : ''}
         </div>
       )}
       {done && <div className={done.ok ? 'info' : 'error'}>{done.message}</div>}
@@ -833,9 +837,10 @@ function CheckAndExportSection() {
       <section className="section">
         <h2>Check for damage</h2>
         <p className="muted" style={{ margin: 0, lineHeight: 1.6 }}>
-          Reads every item, thumbnail and library backup in full and checks it against its encryption seal, so even a single
-          changed byte on the disk is found. Takes a while for big vaults; you can keep using the app.
+          Reads every item, thumbnail, preview clip and library backup in full and checks it against its encryption seal, so even
+          a single changed byte on the disk is found. Takes a while for big vaults; you can keep using the app.
         </p>
+        <LastCheckLine />
         <div>
           <button type="button" className="btn btn-primary" disabled={!!t.check} onClick={() => startCheck()}>
             <ShieldIcon /> {t.check ? `Checking… ${t.check.total ? `${t.check.done.toLocaleString()} / ${t.check.total.toLocaleString()}` : ''}` : 'Check now'}
@@ -869,6 +874,16 @@ function CheckAndExportSection() {
       </section>
     </>
   );
+}
+
+/** "Media Vault · build 117": the number of the release this is. */
+function AboutTitle() {
+  const [build, setBuild] = useState<string | null>(null);
+  useEffect(() => {
+    api.engineInfo().then((e) => setBuild(e.build ?? null)).catch(() => {});
+  }, []);
+  const n = !build ? '' : /^\d+$/.test(build) ? ` · build ${build}` : ' · test build';
+  return <h2>Media Vault{n}</h2>;
 }
 
 function EngineSection({ cfg, update }: { cfg: AppConfig; update: (c: AppConfig) => Promise<void> }) {
@@ -906,35 +921,32 @@ function EngineSection({ cfg, update }: { cfg: AppConfig; update: (c: AppConfig)
   );
 }
 
+/** When pictures nobody asked about are scanned for faces. */
+const SCAN_WHEN: { id: ScanWhen; title: string; desc: string }[] = [
+  { id: 'always', title: 'Always', desc: 'While the app is open. It rests while you use the window and goes slower while a video plays.' },
+  { id: 'away', title: "Only when I'm away", desc: 'Starts when nobody has touched the keyboard or mouse for two minutes, and stops when you are back. Nothing is slowed down while you work, but it takes longer until new faces are found.' },
+  { id: 'paused', title: 'Paused', desc: 'No faces are looked for, also after a restart, until you choose something else, press Carry on in People, or use “Scan for faces”. Faces found so far stay.' },
+];
+
 /** Things the app does by itself in the background: pause them, or turn them off. */
 function BackgroundSection({ cfg, update }: { cfg: AppConfig; update: (c: AppConfig) => Promise<void> }) {
   // The face scan's Pause: the same one as on the People page (and remembered after a restart).
-  const [facesPaused, setFacesPaused] = useState(faceScanPaused());
-  useEffect(() => {
-    const off = onFaceScanPaused(setFacesPaused);
-    return () => void off();
-  }, []);
+  const when = useFaceScanWhen();
   return (
     <>
       <section className="section">
-        <h2>Analysing</h2>
+        <h2>Face scan</h2>
         <p className="muted" style={{ margin: 0, lineHeight: 1.6 }}>
-          New pictures and videos are looked at in the background to find faces. Paused stays paused,
-          also after the app restarts, until you resume.
+          New pictures and videos are looked at in the background to find faces. What you ask for with “Scan for faces” always starts
+          at once and comes first; this is about everything else.
         </p>
-        <div className="setting">
-          <div className="text">
-            <span className="title">{facesPaused ? 'Face scan: paused' : 'Face scan: scanning new pictures'}</span>
-            <span className="desc">
-              {facesPaused
-                ? 'No faces are looked for until you resume. Faces found so far stay.'
-                : 'Faces are looked for in the background (the People page has Pause too).'}
-            </span>
-          </div>
-          <button type="button" className={facesPaused ? 'btn btn-primary' : 'btn'}
-            onClick={() => setFaceScanPaused(!facesPaused)}>
-            {facesPaused ? 'Resume' : 'Pause'}
-          </button>
+        <div role="radiogroup" aria-label="When to scan for faces" className="depth-model-list">
+          {SCAN_WHEN.map((w) => (
+            <label key={w.id} className={`depth-model${when === w.id ? ' on' : ''}`}>
+              <input type="radio" name="scan-when" checked={when === w.id} onChange={() => setFaceScanWhen(w.id)} />
+              <span className="depth-model-text"><b>{w.title}</b><span className="faint">{w.desc}</span></span>
+            </label>
+          ))}
         </div>
       </section>
 
@@ -944,6 +956,8 @@ function BackgroundSection({ cfg, update }: { cfg: AppConfig; update: (c: AppCon
         <h2>Other background work</h2>
         <Toggle title="Make preview clips" on={cfg.makePreviews !== false} set={(v) => update({ ...cfg, makePreviews: v })}
           desc="A few seconds of small, silent video and a strip of little frames for each video, made once in the background. Grid tiles play them straight away and switch to the real video when your PC keeps up." />
+        <Toggle title="Make viewable copies of MOV, HEIC and similar files" on={cfg.viewableCopies !== false} set={(v) => update({ ...cfg, viewableCopies: v })}
+          desc="Some pictures and videos can't be shown here as they are (HEIC, TIFF, MOV, MKV, AVI and a few more). When you add one, the original is kept untouched and a JPG or MP4 copy is made next to it, in the background. It uses the video tool and some extra space. Off: only the original is kept; right-click it for “Make a viewable copy”." />
         <Toggle title="Reclaim space automatically" on={cfg.autoReclaim !== false} set={(v) => update({ ...cfg, autoReclaim: v })}
           desc="After deleting for good (from the trash, emptying it, or after 30 days) and after each unlock, pack files that are at least a quarter unused space are rewritten in the background, a few GB at a time, and the old ones deleted. Space left by replaced thumbnails, previews and 3D data is freed too. Details in diagnostics.log." />
         <Toggle title="Remove deleted files' bytes right away" on={cfg.reclaimAll === true} set={(v) => update({ ...cfg, reclaimAll: v })}

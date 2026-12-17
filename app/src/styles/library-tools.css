@@ -66,7 +66,7 @@
 .sheet h1 { margin: 0; font-size: var(--fs-2xl); font-weight: 600; }
 .sheet header span { font-family: var(--mono); font-size: var(--fs-sm); color: #6a6c70; }
 .sheet-grid { display: grid; gap: 14px 12px; }
-.sheet figure { margin: 0; display: flex; flex-direction: column; gap: 4px; min-width: 0; cursor: default; }
+.sheet figure { margin: 0; display: flex; flex-direction: column; gap: 4px; min-width: 0; cursor: default; content-visibility: auto; contain-intrinsic-size: auto 160px; }
 .sheet-thumb { position: relative; aspect-ratio: 1; background: #e2dfd8; display: flex; align-items: center; justify-content: center; overflow: hidden; border-radius: 2px; }
 .sheet-thumb img { width: 100%; height: 100%; object-fit: contain; display: block; }
 .sheet-thumb.doc img { object-position: top; }
@@ -100,3 +100,7 @@
 .most-viewed { display: grid; grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); gap: 8px; }
 .mv-tile { position: relative; aspect-ratio: 4 / 3; border-radius: 8px; overflow: hidden; border: none; padding: 0; background: #1a1d22; cursor: pointer; }
 .mv-tile img { width: 100%; height: 100%; object-fit: cover; display: block; }
+
+/* The way back to the river or the museum after "Show in its folder". */
+.way-back { position: fixed; left: 50%; bottom: 84px; transform: translateX(-50%); z-index: var(--z-notes); display: flex; align-items: center; gap: 4px; padding: 6px; border-radius: 999px; background: var(--raised); border: 1px solid var(--line-2); box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5); }
+.way-back .btn { border-radius: 999px; }

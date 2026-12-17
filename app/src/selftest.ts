@@ -4,11 +4,11 @@
 
 import { errText } from './text';
 import { invoke } from '@tauri-apps/api/core';
-import { makePreviewStrip, tinyPieces } from './previews';
+import { makePreviewStrip, previewPlan } from './previews';
 import { makeVideoPreviews } from './tinyclip';
 import { api, inTauri, localUrl, mediaUrl, onEvent, previewUrl, thumbUrl, tinyUrl, type DamageReport, type ExportDone, type Kind, type LocalItem } from './api';
 import { animationMs, makeThumb } from './media';
-import { decodeText, fetchBytes, openPdf, renderPage } from './docs';
+import { decodeText, fetchBytes, openPdf, drawPage } from './docs';
 import { captureVideoFrame, makeGif } from './clips';
 import { checkFaceEngine, faceBackend, scanItem } from './ml/facescan';
 
@@ -93,7 +93,7 @@ async function checkPdf(src: string): Promise<string> {
   const doc = await openPdf(await fetchBytes(src));
   try {
     const c = document.createElement('canvas');
-    await renderPage(doc, 1, c, 300);
+    await drawPage(doc, 1, c, 300).done;
     if (!c.width || !c.height) throw new Error('page did not render');
     return `${doc.numPages} pages, page 1 drawn at ${c.width}×${c.height}`;
   } finally {
@@ -233,9 +233,10 @@ export async function runSelfTestIfRequested(): Promise<boolean> {
     await step('tiny preview clip (grid previews)', async () => {
       const t = performance.now();
       const item = await api.getItem(vid.id);
-      const plan = tinyPieces((item.durationMs ?? 0) / 1000);
-      let how = 'video tool';
-      if (!(await api.makeTinyWithTool(vid.id, plan.starts, plan.piece).catch(() => false))) {
+      let how = 'video tool, strip and clip in one go';
+      const tool = await api.makePreviewsWithTool(vid.id, previewPlan((item.durationMs ?? 0) / 1000, true, true)).catch(() => null);
+      if (tool?.strip) await checkImage(previewUrl(vid.id));
+      if (!tool?.tiny) {
         how = 'window';
         const m = await makeVideoPreviews(mediaUrl(vid.id), { strip: false, tiny: true });
         if (!m.tiny) throw new Error('this window has no video encoder (VP9/VP8)');
@@ -308,6 +309,12 @@ export async function runSelfTestIfRequested(): Promise<boolean> {
   if (people) {
     const engine = await checkFaceEngine();
     if (engine?.native.available) {
+      // A 4:3 picture with three faces on each device: the sizes a real scan sends.
+      await step('face recognition (processor and graphics card)', async () => {
+        const c = await timeout(api.facesEngineCheck(), 240_000, 'face check');
+        if (c.gpuRunError) throw new Error(`the graphics card loaded the models but refused a picture: ${c.gpuRunError}`);
+        return `processor ${Math.round(c.cpuMs)} ms, graphics card ${c.gpuMs != null ? `${Math.round(c.gpuMs)} ms` : c.gpuLoadError ? `couldn't load them (${c.gpuLoadError})` : 'none'}`;
+      });
       await step('face recognition (native pass)', async () => {
         await api.facesQueue({ ids: [people.id] });
         const t = performance.now();

@@ -4,8 +4,9 @@
 
 import { useSyncExternalStore } from 'react';
 import { api, onEvent, type ImportReport, type SortOffers } from './api';
-import { kickFaceScanner, onFaceProgress } from './ml/facescan';
+import { kickFaceScanner, onFaceProgress, onFaceScanDone } from './ml/facescan';
 import { calmly } from './calm';
+import { onVaultClosed } from './vaultclosed';
 
 export type Offer = SortOffers['offers'][number];
 
@@ -15,6 +16,13 @@ const MIN_IMPORT = 3;
 let pending: number[] = [];
 let offers: Offer[] = [];
 const subs = new Set<() => void>();
+// Nothing from this vault is offered in the next one.
+onVaultClosed(() => {
+  pending = [];
+  offers = [];
+  openSortAll(false);
+  emit();
+});
 const emit = () => {
   offers = [...offers];
   subs.forEach((s) => s());
@@ -67,16 +75,24 @@ export function watchImports(): () => void {
     kickFaceScanner();
   });
   let t: ReturnType<typeof setTimeout> | null = null;
-  const offProgress = onFaceProgress(() => {
+  // Asked now and then while the scan goes on, and when it is done.
+  const look = (ms: number) => {
     if (!pending.length || t) return;
     t = setTimeout(() => {
       t = null;
       calmly('face-sort-offer', () => void check());
-    }, 1500);
+    }, ms);
+  };
+  const offProgress = onFaceProgress(() => look(15_000));
+  const offDone = onFaceScanDone(() => {
+    if (t) clearTimeout(t);
+    t = null;
+    look(500);
   });
   return () => {
     off.then((u) => u());
     offProgress();
+    offDone();
     if (t) clearTimeout(t);
     pending = [];
     offers = [];
@@ -118,6 +134,32 @@ export function useSortScope(): SortScope | null {
       return () => sortSubs.delete(cb);
     },
     () => sortScope,
+  );
+}
+
+// "Show what couldn't be read": the items a face scan couldn't open
+// (components/FaceUnreadable.tsx), for one folder or everywhere.
+
+export interface UnreadableScope {
+  /** One folder with its subfolders; null = everywhere. */
+  folder: number | null;
+  /** Only of these items. */
+  ids?: number[];
+  label: string;
+}
+let unreadable: UnreadableScope | null = null;
+const unreadableSubs = new Set<() => void>();
+export function openUnreadable(scope: UnreadableScope | null) {
+  unreadable = scope;
+  unreadableSubs.forEach((s) => s());
+}
+export function useUnreadable(): UnreadableScope | null {
+  return useSyncExternalStore(
+    (cb) => {
+      unreadableSubs.add(cb);
+      return () => unreadableSubs.delete(cb);
+    },
+    () => unreadable,
   );
 }
 

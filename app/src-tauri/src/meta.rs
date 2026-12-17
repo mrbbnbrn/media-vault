@@ -182,6 +182,24 @@ pub fn image_date(head: &[u8]) -> Option<i64> {
     None
 }
 
+/// EXIF date of a HEIC / HEIF / AVIF picture: its EXIF block is one of the
+/// file's items, "Exif\0\0" and then the TIFF data, near the start in what
+/// phones and cameras write (found by looking for it, not through the item list).
+fn heif_date(head: &[u8]) -> Option<i64> {
+    if head.get(4..8)? != b"ftyp" {
+        return None;
+    }
+    let mut from = 0;
+    while let Some(at) = head.get(from..)?.windows(6).position(|w| w == b"Exif\0\0") {
+        let tiff = from + at + 6;
+        if let Some(d) = tiff_date(head.get(tiff..)?) {
+            return Some(d);
+        }
+        from = tiff;
+    }
+    None
+}
+
 /// Creation time from an MP4/M4V movie header, walking boxes with seeks so
 /// a header at the end of a large file is found without reading the rest.
 pub fn mp4_date<R: Read + Seek>(r: &mut R) -> Option<i64> {
@@ -248,6 +266,7 @@ pub fn media_date<R: Read + Seek>(ext: &str, head: &[u8], full: Option<&mut R>) 
             mp4_date(&mut c).or_else(|| full.and_then(|r| mp4_date(r)))
         }
         "webm" => None,
+        "heic" | "heif" | "hif" | "avif" => heif_date(head),
         _ => image_date(head),
     }
 }
@@ -367,6 +386,15 @@ mod tests {
         webp.extend_from_slice(&tiff);
         assert_eq!(image_date(&webp), Some(1_689_358_925));
         assert_eq!(image_date(b"GIF89a"), None);
+
+        // HEIC: the same block somewhere after the header (the first "Exif" here is only the item's type).
+        let mut heic = b"\0\0\0\x18ftypheic\0\0\0\0mif1heicinfeExif\0\0junk".to_vec();
+        heic.extend_from_slice(&[7; 300]);
+        assert_eq!(media_date::<std::io::Cursor<&[u8]>>("heic", &heic, None), None);
+        heic.extend_from_slice(b"\0\0\0\x06Exif\0\0");
+        heic.extend_from_slice(&tiff);
+        assert_eq!(media_date::<std::io::Cursor<&[u8]>>("heic", &heic, None), Some(1_689_358_925));
+        assert_eq!(media_date::<std::io::Cursor<&[u8]>>("heic", b"", None), None);
     }
 
     #[test]

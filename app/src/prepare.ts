@@ -1,9 +1,13 @@
-// Working out depth maps and outlines before they're needed (pictures only,
-// never GIFs or videos), so 3D photos and the subject effects start at once:
+// Working out depth maps, outlines, layers and borders before they're needed
+// (pictures only, never GIFs or videos), so 3D photos and the subject effects
+// start at once:
 //
 // - while idle: with a 3D or subject effect on and no keyboard or mouse for
-//   IDLE_MS, the pictures being viewed are worked out (and saved) one at a
-//   time, stopping as soon as there's input;
+//   IDLE_MS, the pictures being viewed are worked out (and saved), a block at
+//   a time, one model after another (idlePlan), stopping as soon as there's
+//   input, and waiting while something plays or background work is paused;
+// - while looking: the layers and the border of the next pictures
+//   (layersAhead), once the one on screen has its own;
 // - in the background, on request: the pictures missing a saved map (whole
 //   vault, Settings → AI & 3D), every picture again (saved ones
 //   cleared first), or the pictures of one folder or person folder (its
@@ -13,85 +17,214 @@
 //   at the detail and edge settings in use. One job at a time, the rest wait their turn; progress
 //   shows in Settings and in the background-jobs ring, with Stop.
 //
-// Both go through the same one-at-a-time queues as the viewer (depth.ts,
-// subject.ts), behind whatever the viewer needs right now.
+// The maps go through the same one-at-a-time queues as the viewer (depth.ts,
+// subject.ts), behind whatever the viewer needs right now. Layers and borders
+// are made only as the viewer draws them with the settings in use now.
 
 import { errText } from './text';
-import { api, mediaUrl, onLocked, type Item, type ItemFilter } from './api';
+import { api, mediaUrl, onLocked, type DepthMap, type DerivedKind, type Item, type ItemFilter, type ViewerSettings } from './api';
 import { viewerPrefs } from './prefs';
 import { beginJob, endJob, updateJob } from './jobs';
-import { notePictures } from './derived';
-import { depthChoice, depthOf, depthPack, depthSetup, depthTag, edgesSetting, forgetDepth, knownDepth, setupOf, type DepthSetup } from './depth';
-import { flatDepth, forgetSubjects, knownSubject, subjectOf, subjectPack, subjectSetup, subjectSetupOf, subjectTag, type SubjectSetup } from './subject';
-import { giveWay } from './bgpace';
-import { foreFor, forgetLayers, layerTags, plateFor, refinedDepth } from './plate';
-import { borderFor, borderTag, forgetLooks } from './looklayers';
+import { notePictures, savedId } from './derived';
+import { depthChoice, depthOf, depthPack, depthSetup, depthTag, edgesSetting, forgetDepth, knownDepth, lastSpeed, setupOf, type DepthSetup } from './depth';
+import { flatDepth, forgetSubjects, knownSubject, lastSubjectSpeed, maskStats, subjectOf, subjectPack, subjectSetup, subjectSetupOf, subjectTag, type SubjectSetup } from './subject';
+import { backgroundPaused, giveWay } from './bgpace';
+import { onForget3d } from './forget3d';
+import { foreFor, forgetLayers, layerKey, layersSettled, layerTags, mapKey, plateFor, refinedDepth } from './plate';
+import { borderFor, borderTag, bordersSettled, forgetLooks } from './looklayers';
 import { edgesStrength } from './layers';
 import { inpaintChoice, inpaintPack } from './inpaint';
-import { bitmapOffThread } from './picturecache';
+import { pictureSize } from './layerpixels';
+import { knownMs, stillSpeed } from './speeds3d';
 
 /** No keyboard or mouse for this long counts as idle (ms). */
 export const IDLE_MS = 20000;
 
 // ---- while idle ---------------------------------------------------------------------------------
 
-/** Pictures already prepared this session (per model), so they aren't asked about again. */
-const prepared = new Set<string>();
+/** Pictures worked through together, one model after another (two models that don't fit on the graphics card together are loaded twice per block, not per picture). */
+export const IDLE_BLOCK = 20;
+/** The layers and the border (the slow part) are made ahead for this many pictures. */
+export const IDLE_LAYERS = 10;
+/** One that keeps failing is left alone after this many tries. */
+const IDLE_TRIES = 3;
+
+export type IdleKind = 'depth' | 'outline' | 'layers' | 'border';
+export interface IdleStep {
+  kind: IdleKind;
+  src: string;
+}
 
 /**
- * Prepares `list()` (picture addresses, in order) while the app is idle, one
- * at a time, stopping as soon as there's input. `want`: which maps. Returns
- * the function that stops it.
+ * What to work out while idle, in order: the next pictures' depth, then their outlines, then the layers and
+ * borders of the first few, then the next block's maps. `todo`: false for what's there already.
  */
-export function startIdlePrepare(list: () => string[], want: { depth: boolean; subject: boolean }): () => void {
+export function idlePlan(srcs: string[], kinds: IdleKind[], todo: (kind: IdleKind, src: string) => boolean): IdleStep[] {
+  const out: IdleStep[] = [];
+  const add = (kind: IdleKind, list: string[]) => {
+    if (kinds.includes(kind)) for (const src of list) if (todo(kind, src)) out.push({ kind, src });
+  };
+  for (let i = 0; i < srcs.length; i += IDLE_BLOCK) {
+    const block = srcs.slice(i, i + IDLE_BLOCK);
+    add('depth', block);
+    add('outline', block);
+    if (i === 0) {
+      add('layers', block.slice(0, IDLE_LAYERS));
+      add('border', block.slice(0, IDLE_LAYERS));
+    }
+  }
+  return out;
+}
+
+/** Pictures already prepared this session (per kind and model), and how often one failed. */
+const prepared = new Set<string>();
+const tries = new Map<string, number>();
+/** Pictures without a clear subject (per outline model): no layers to make. */
+const noSubject = new Set<string>();
+onForget3d(() => {
+  prepared.clear();
+  tries.clear();
+  noSubject.clear();
+});
+
+/**
+ * Prepares `list()` (picture addresses, in order) while the app is idle,
+ * stopping as soon as there's input. `want`: which maps; the layers and border
+ * the settings draw come with them. `playing`: something plays (it waits).
+ * Returns the function that stops it.
+ */
+export function startIdlePrepare(list: () => string[], want: { depth: boolean; subject: boolean }, playing: () => boolean = () => false): () => void {
   let last = performance.now();
   let busy = false;
   let stopped = false;
+  /** Nothing left to do: looked again after this (ms, performance.now()). */
+  let nextLook = 0;
+  /** Which items have which map saved, asked once. */
+  const have = new Map<string, Promise<Set<number>>>();
+  const offForget = onForget3d(() => have.clear());
   const poke = () => {
     last = performance.now();
+    nextLook = 0;
   };
-  const idle = () => !stopped && performance.now() - last >= IDLE_MS;
+  const idle = () => !stopped && performance.now() - last >= IDLE_MS && !playing() && !backgroundPaused() && !state.running;
   const events = ['keydown', 'pointermove', 'pointerdown', 'wheel', 'touchstart'] as const;
   for (const e of events) window.addEventListener(e, poke, { capture: true, passive: true });
   const timer = window.setInterval(() => {
-    if (busy || !idle()) return;
+    if (busy || performance.now() < nextLook || !idle()) return;
     busy = true;
-    void (async () => {
-      try {
-        if (want.depth && !depthSetup()) await depthPack();
-        if (want.subject && !subjectSetup()) await subjectPack();
-        const d = want.depth ? depthSetup() : null;
-        const s = want.subject ? subjectSetup() : null;
-        for (const src of list()) {
-          if (!idle()) break;
-          if (d) {
-            const k = `d|${depthTag(d)}|${src}`;
-            if (!prepared.has(k)) {
-              if (knownDepth(src) === undefined) await depthOf(src);
-              prepared.add(k);
-            }
-          }
-          if (!idle()) break;
-          if (s) {
-            const k = `s|${subjectTag(s)}|${src}`;
-            if (!prepared.has(k)) {
-              if (knownSubject(src) === undefined) await subjectOf(src);
-              prepared.add(k);
-            }
-          }
-        }
-      } catch {
+    void idleRun(list(), want, idle, have)
+      .then((left) => {
+        if (!left) nextLook = performance.now() + 60_000;
+      })
+      .catch(() => {
         /* tried again when next idle */
-      } finally {
+      })
+      .finally(() => {
         busy = false;
-      }
-    })();
+      });
   }, 1000);
   return () => {
     stopped = true;
+    offForget();
     window.clearInterval(timer);
     for (const e of events) window.removeEventListener(e, poke, { capture: true });
   };
+}
+
+/** One idle stretch: works through the plan until there's input. Returns whether something was still to do. */
+async function idleRun(srcs: string[], want: { depth: boolean; subject: boolean }, idle: () => boolean, have: Map<string, Promise<Set<number>>>): Promise<boolean> {
+  if (want.depth && !depthSetup()) await depthPack();
+  if (want.subject && !subjectSetup()) await subjectPack();
+  const d = want.depth ? depthSetup() : null;
+  const s = want.subject ? subjectSetup() : null;
+  const layers = s ? await layerPlan() : null;
+  const border = d ? await looksPlan() : null;
+  const saved = (kind: DerivedKind, tag: string) => {
+    const k = `${kind}|${tag}`;
+    let p = have.get(k);
+    if (!p) have.set(k, (p = api.derivedHave(kind, tag).then((ids) => new Set(ids)).catch(() => new Set<number>())));
+    return p;
+  };
+  const tagOf: Record<IdleKind, string> = {
+    depth: d ? depthTag(d) : '', outline: s ? subjectTag(s) : '', layers: layers ? `${layers.tags.fore}|${layers.tags.plate}` : '', border: border?.tag ?? '',
+  };
+  // Saved ones are only looked up, never read (reading them pushed the neighbours' maps out of memory).
+  const sets: Record<IdleKind, Set<number>[]> = {
+    depth: d ? [await saved('depth', depthTag(d))] : [],
+    outline: s ? [await saved('outline', subjectTag(s))] : [],
+    layers: layers ? [await saved('fore', layers.tags.fore), ...(layers.fillOk ? [await saved('plate', layers.tags.plate)] : [])] : [],
+    border: border ? [await saved('plate', border.tag)] : [],
+  };
+  const keyOf = (x: IdleStep) => `${x.kind}|${tagOf[x.kind]}|${x.src}`;
+  const near = new Set(srcs.slice(0, IDLE_LAYERS));
+  const todo = (kind: IdleKind, src: string): boolean => {
+    const key = keyOf({ kind, src });
+    if (prepared.has(key) || (tries.get(key) ?? 0) >= IDLE_TRIES) return false;
+    const id = savedId(src);
+    // Not in a vault: only kept in memory, so only worth it for the next few (and no layers: those are big).
+    if (id == null) {
+      if (!near.has(src) || kind === 'layers' || kind === 'border') return false;
+      return (kind === 'depth' ? knownDepth(src) : knownSubject(src)) === undefined;
+    }
+    if (kind === 'layers' && noSubject.has(`${subjectTag(s!)}|${src}`)) return false;
+    return !sets[kind].every((x) => x.has(id));
+  };
+  const kinds: IdleKind[] = [...(d ? ['depth' as const] : []), ...(s ? ['outline' as const] : []), ...(layers ? ['layers' as const] : []), ...(border?.fillOk ? ['border' as const] : [])];
+  const plan = idlePlan(srcs, kinds, todo);
+  for (const step of plan) {
+    if (!idle()) return true;
+    const x = { src: step.src, itemId: savedId(step.src) };
+    let ok = false;
+    if (step.kind === 'depth') ok = !!(await depthOf(x.src));
+    else if (step.kind === 'outline') ok = !!(await subjectOf(x.src));
+    else if (step.kind === 'layers') ok = (await makeLayers(x, layers!, true).catch(() => 'failed')) !== 'failed';
+    else ok = await makeBorder(x, border!, true).catch(() => false);
+    const key = keyOf(step);
+    if (ok) prepared.add(key);
+    // (Input came, or the vault locked under it: that doesn't count as a failure.)
+    else if (idle()) tries.set(key, (tries.get(key) ?? 0) + 1);
+  }
+  return plan.length > 0;
+}
+
+// ---- while looking: the next pictures' layers --------------------------------------------------------
+
+/** Stayed on a picture this long (flicking through never starts it). */
+const AHEAD_MS = 1200;
+let aheadRun = 0;
+onForget3d(() => {
+  aheadRun += 1;
+});
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+/**
+ * The layers and the border of the `next` pictures (as the viewer will draw them), once the one on screen
+ * (`current`) has its own, so they don't start only when you get there. Each call replaces the last one.
+ */
+export function layersAhead(current: string | null, next: string[]) {
+  const mine = ++aheadRun;
+  const gone = () => mine !== aheadRun || backgroundPaused();
+  void (async () => {
+    await sleep(AHEAD_MS);
+    if (gone()) return;
+    const layers = await layerPlan();
+    const border = await looksPlan();
+    if (!layers && !border) return;
+    if (current) {
+      // The one on screen goes first: its maps, then whatever the drawing asked for with them.
+      if (layers) await subjectOf(current);
+      if (layers?.depth || border) await depthOf(current);
+      await sleep(200);
+      await Promise.all([layersSettled(), bordersSettled()]);
+    }
+    for (const src of next) {
+      const x = { src, itemId: savedId(src) };
+      if (gone()) return;
+      if (layers) await makeLayers(x, layers, false).catch(() => 'failed');
+      if (gone()) return;
+      if (border) await makeBorder(x, border, false).catch(() => false);
+    }
+  })().catch(() => {});
 }
 
 // ---- in the background, on request -------------------------------------------------------------
@@ -221,14 +354,59 @@ async function allPasses(): Promise<Pass[]> {
   const detail = depthChoice(p).detail;
   const edges = edgesSetting(p.depthEdges);
   const [dms, sms] = await Promise.all([api.depthModels().catch(() => []), api.subjectModels().catch(() => [])]);
+  // A half-precision model saves its maps under the full one's name: it does the work when both are there.
+  const halfFirst = (a: { gpuOnly?: boolean }, b: { gpuOnly?: boolean }) => Number(!!b.gpuOnly) - Number(!!a.gpuOnly);
+  dms.sort(halfFirst);
+  sms.sort(halfFirst);
   const out: Pass[] = [];
-  for (const m of dms.filter((x) => x.installed && !x.problem)) {
+  // (Not the ones made for videos: the viewer never uses them for pictures, and they are the slowest by far.)
+  for (const m of dms.filter((x) => x.installed && !x.problem && !x.video)) {
     const setup = setupOf(await api.depthInfo(m.id, detail).catch(() => null), edges);
     if (setup && !out.some((o) => o.tag === depthTag(setup))) out.push({ kind: 'depth', setup, tag: depthTag(setup), name: m.name });
   }
   for (const m of sms.filter((x) => x.installed && !x.problem)) {
     const setup = subjectSetupOf(await api.subjectInfo(m.id).catch(() => null));
     if (setup && !out.some((o) => o.kind === 'outline' && o.tag === subjectTag(setup))) out.push({ kind: 'outline', setup, tag: subjectTag(setup), name: m.name });
+  }
+  return out;
+}
+
+/** About how long one picture takes one model here (ms), and whether that was measured. */
+function passMs(p: Pass): { ms: number; measured: boolean } {
+  const known = knownMs(p.kind === 'depth' ? stillSpeed.depth(p.setup) : stillSpeed.outline(p.setup));
+  if (known != null) return { ms: known, measured: true };
+  // The speed test doesn't count reading and decoding the picture.
+  const test = p.kind === 'depth' ? lastSpeed(p.setup.model, p.setup.detail) : lastSubjectSpeed(p.setup.model);
+  if (test) return { ms: test.ms + 100, measured: true };
+  return { ms: p.kind === 'depth' ? (/large|base/.test(p.setup.model) ? 550 : 220) : /lite/.test(p.setup.model) ? 700 : 1600, measured: false };
+}
+
+export interface AllModelsPlan {
+  models: string[];
+  pictures: number;
+  /** Maps not saved yet. */
+  maps: number;
+  seconds: number;
+  /** Every model's time was measured on this computer (else partly a guess). */
+  measured: boolean;
+}
+
+/** What "every installed model" would mean for this request: asked about before it starts. */
+export async function allModelsPlan(r: PrepareRequest): Promise<AllModelsPlan> {
+  const passes = await allPasses();
+  let ids = await pictureIds(r.filters, r.ids);
+  if (r.onlyFaces && ids.length) {
+    const keep = new Set((await api.facesSplit(ids)).withFaces);
+    ids = ids.filter((id) => keep.has(id));
+  }
+  const out: AllModelsPlan = { models: passes.map((p) => p.name), pictures: ids.length, maps: 0, seconds: 0, measured: true };
+  for (const p of passes) {
+    const have = r.again ? new Set<number>() : new Set(await api.derivedHave(p.kind, p.tag).catch(() => [] as number[]));
+    const missing = ids.reduce((n, id) => n + (have.has(id) ? 0 : 1), 0);
+    const t = passMs(p);
+    out.maps += missing;
+    out.seconds += (missing * t.ms) / 1000;
+    if (missing) out.measured &&= t.measured;
   }
   return out;
 }
@@ -247,69 +425,88 @@ async function passesInUse(): Promise<Pass[]> {
 
 // ---- the 3D layers (Lift-off, Layered 3D, 3D only on the subject) -----------------------------------
 
+type LayerPrefs = Pick<ViewerSettings, 'depthLift' | 'depthLayered' | 'depthSubjectOnly' | 'depthAuto' | 'depthMouse' | 'depthWiggle' | 'depthEdges3d' | 'depthEdgesStrength' | 'inpaintModel'>;
+
 /**
- * What the viewer will draw with the settings in use now: its depth model, its outline model,
- * sharper edges or not, and the background plate for Lift-off (Simple) and for Layered 3D (the
- * chosen fill). Prepared with these, the layers are saved under the tags the viewer looks for
- * (plate.ts layerTags), so the three options show at once. Null: no depth or outline model.
+ * The layers the viewer draws with these settings (Player.tsx, Depth3D.tsx): only this one set is made ahead.
+ * Null: nothing that draws the subject as its own layer is on. `flat`: Lift-off on a still picture (no depth).
  */
+export function layersInUse(p: LayerPrefs): { flat: boolean; edges: number; fill: string } | null {
+  const lift = !!p.depthLift;
+  if (!lift && !p.depthLayered && !p.depthSubjectOnly) return null;
+  return {
+    flat: lift && !p.depthAuto && !p.depthMouse && !p.depthWiggle,
+    edges: p.depthEdges3d ? edgesStrength(p.depthEdgesStrength) : 0,
+    // Lift-off and 3D only on the subject fill the background with Simple; only Layered 3D uses the chosen fill.
+    fill: p.depthLayered ? inpaintChoice(p) : '',
+  };
+}
+
+/** Something that uses the outline is on (as the viewer decides it). */
+function outlineInUse(p: ViewerSettings): boolean {
+  return !!p.depthLift || !!p.depthEdges3d || !!p.depthSubjectOnly || !!p.depthLayered || (!!p.depthFocus && (p.depthFocusOn ?? 'subject') === 'subject');
+}
+
+/** The layers in use now, with the models they are made with and the tags they are saved under (plate.ts layerTags). */
 interface LayerPlan {
   subject: SubjectSetup;
+  /** Null: on a flat picture. */
+  depth: DepthSetup | null;
   edges: number;
-  fills: string[];
-  /** With the depth model's map (3D motion or the 3D mouse on), and on a flat one (the subject effects alone). */
-  variants: { depth: DepthSetup | null; fore: string; plates: string[] }[];
+  fill: string;
+  /** The fill is there (else Simple stands in, and that isn't saved under the fill's name). */
+  fillOk: boolean;
+  tags: { fore: string; plate: string };
 }
+
+const fillThere = async (model: string) => !model || !!(await inpaintPack(model).catch(() => null))?.available;
 
 async function layerPlan(): Promise<LayerPlan | null> {
-  if (!depthSetup()) await depthPack().catch(() => null);
+  const use = layersInUse(viewerPrefs());
+  if (!use) return null;
+  if (!use.flat && !depthSetup()) await depthPack().catch(() => null);
   if (!subjectSetup()) await subjectPack().catch(() => null);
-  const depth = depthSetup();
+  const depth = use.flat ? null : depthSetup();
   const subject = subjectSetup();
   if (!subject) return null;
-  const p = viewerPrefs();
-  const edges = p.depthEdges3d ? edgesStrength(p.depthEdgesStrength) : 0;
-  const chosen = inpaintChoice(p);
-  // A fill model that isn't installed would be Simple anyway (and asked for again every time).
-  const usable = chosen ? !!(await inpaintPack(chosen).catch(() => null))?.available : false;
-  const fills = usable ? ['', chosen] : [''];
-  const variants = [...(depth ? [depth] : []), null].map((d) => {
-    const tags = fills.map((f) => layerTags(d ? depthTag(d) : 'flat', subjectTag(subject), edges, f));
-    return { depth: d, fore: tags[0].fore, plates: tags.map((t) => t.plate) };
-  });
-  return { subject, edges, fills, variants };
+  return { subject, depth, edges: use.edges, fill: use.fill, fillOk: await fillThere(use.fill), tags: layerTags(depth ? depthTag(depth) : 'flat', subjectTag(subject), use.edges, use.fill) };
 }
 
-/** All the tags a picture's layers are saved under (to see which pictures still need them). */
-function planTags(plan: LayerPlan): { kind: 'fore' | 'plate'; tag: string }[] {
-  return plan.variants.flatMap((v) => [{ kind: 'fore' as const, tag: v.fore }, ...v.plates.map((tag) => ({ kind: 'plate' as const, tag }))]);
-}
-
-/** One picture's layers, made (or found saved) and saved. */
-async function prepareLayers(x: { src: string; itemId: number }, plan: LayerPlan): Promise<void> {
+/**
+ * One picture's layers, made (or found saved) and saved. `wait`: the saving too (preparing in the background;
+ * the plate is then skipped when it couldn't be saved anyway). 'none': no clear subject, so there are none.
+ */
+async function makeLayers(x: { src: string; itemId: number | null }, plan: LayerPlan, wait: boolean): Promise<'made' | 'none' | 'failed'> {
   const mask = await subjectOf(x.src, false, plan.subject);
-  if (!mask) return;
-  const bmp = await bitmapOffThread(x.src, 0, 0);
-  if (!bmp) return;
-  const size = { w: bmp.width, h: bmp.height };
-  bmp.close();
-  for (const v of plan.variants) {
-    const depth = v.depth ? await depthOf(x.src, false, v.depth) : flatDepth();
-    if (!depth) continue;
-    // The same keys the viewer uses for its sharper edges, so the same map comes out.
-    const base = `prep|${x.src}|${v.depth ? depthTag(v.depth) : 'flat'}|${subjectTag(plan.subject)}`;
-    const d = plan.edges > 0 ? refinedDepth(base, depth, mask, plan.edges) : depth;
-    await foreFor(`${base}|${plan.edges}|fore`, { src: x.src, ...size, mask, depth: d, save: { id: x.itemId, tag: v.fore, wait: true } });
-    for (let i = 0; i < plan.fills.length; i++) {
-      await plateFor(`${base}|${plan.edges}|${plan.fills[i]}`, { src: x.src, ...size, mask, depth: d, model: plan.fills[i], save: { id: x.itemId, tag: v.plates[i], wait: true } });
-    }
+  if (!mask) return 'failed';
+  if (!maskStats(mask)) {
+    noSubject.add(`${subjectTag(plan.subject)}|${x.src}`);
+    return 'none';
   }
+  const depth = plan.depth ? await depthOf(x.src, false, plan.depth) : flatDepth();
+  if (!depth) return 'failed';
+  const size = await pictureSize(x.src);
+  if (!size) return 'failed';
+  // The same names the viewer uses, so what's made here is there when the picture comes.
+  const name = plan.depth ? depthTag(plan.depth) : 'flat';
+  const subject = subjectTag(plan.subject);
+  const d = plan.edges > 0 ? refinedDepth(mapKey(x.src, name, subject), depth, mask, plan.edges) : depth;
+  const layers = layerKey(x.src, name, subject, plan.edges);
+  const save = (tag: string) => (x.itemId != null ? { id: x.itemId, tag, wait } : undefined);
+  const fore = await foreFor(layers, { src: x.src, ...size, mask, depth: d, save: save(plan.tags.fore) });
+  if (wait && !plan.fillOk) return fore ? 'made' : 'failed';
+  const plate = await plateFor(layers, { src: x.src, ...size, mask, depth: d, model: plan.fill, save: save(plan.tags.plate) });
+  return fore && plate && !plate.failed ? 'made' : 'failed';
 }
 
 /** Border fill as the viewer would draw it now (null: off, or no depth model). */
 interface LooksPlan {
   depth: DepthSetup;
+  /** Sharper edges: the depth follows this model's outline first. */
+  edges: number;
+  subject: SubjectSetup | null;
   fill: string;
+  fillOk: boolean;
   size: number;
   tag: string;
 }
@@ -320,21 +517,36 @@ async function looksPlan(): Promise<LooksPlan | null> {
   if (!depthSetup()) await depthPack().catch(() => null);
   const depth = depthSetup();
   if (!depth) return null;
+  const outline = outlineInUse(p);
+  if (outline && !subjectSetup()) await subjectPack().catch(() => null);
   const fill = inpaintChoice(p);
   const size = p.depthBorderSize ?? 0.08;
-  return { depth, fill, size, tag: borderTag(depthTag(depth), size, fill) };
+  return {
+    depth, edges: p.depthEdges3d ? edgesStrength(p.depthEdgesStrength) : 0, subject: outline ? subjectSetup() : null,
+    fill, fillOk: await fillThere(fill), size, tag: borderTag(depthTag(depth), size, fill),
+  };
 }
 
-/** One picture's border, made (or found saved) and saved, made as the viewer makes it. */
-async function prepareLooks(x: { src: string; itemId: number }, plan: LooksPlan): Promise<void> {
-  const depth = await depthOf(x.src, false, plan.depth);
-  if (!depth) return;
-  const bmp = await bitmapOffThread(x.src, 0, 0);
-  if (!bmp) return;
-  const natural = { w: bmp.width, h: bmp.height };
-  bmp.close();
-  const key = `prep|${x.src}|${depthTag(plan.depth)}`;
-  await borderFor(`${key}|b${plan.size}|${plan.fill}`, { src: x.src, natural, size: plan.size, depth, model: plan.fill, save: { id: x.itemId, tag: plan.tag, wait: true } });
+/** One picture's border, made (or found saved) and saved, as the viewer makes it. False: it didn't work out. */
+async function makeBorder(x: { src: string; itemId: number | null }, plan: LooksPlan, wait: boolean): Promise<boolean> {
+  let depth: DepthMap | null = await depthOf(x.src, false, plan.depth);
+  if (!depth) return false;
+  const name = depthTag(plan.depth);
+  const subject = plan.subject ? subjectTag(plan.subject) : '';
+  let edges = 0;
+  if (plan.edges > 0 && plan.subject) {
+    const mask = await subjectOf(x.src, false, plan.subject);
+    if (mask && maskStats(mask)) {
+      edges = plan.edges;
+      depth = refinedDepth(mapKey(x.src, name, subject), depth, mask, edges);
+    }
+  }
+  const natural = await pictureSize(x.src);
+  if (!natural) return false;
+  const b = await borderFor(layerKey(x.src, name, subject, edges), {
+    src: x.src, natural, size: plan.size, depth, model: plan.fill, save: x.itemId != null ? { id: x.itemId, tag: plan.tag, wait } : undefined,
+  });
+  return !!b && !b.failed;
 }
 
 /** The request being worked on. */
@@ -346,6 +558,7 @@ async function runOne(r: PrepareRequest): Promise<void> {
   set({ running: true, done: 0, total: 0, what: r.what, waiting: queue.length, note: r.again ? 'Clearing the saved ones…' : 'Finding the pictures…' });
   beginJob({ id: JOB, label: 'Preparing 3D data', detail: `${r.what}${r.onlyFaces ? ', pictures with faces' : ''}${r.inUse ? ', models in use' : ''}`, long: true, unit: 'maps', cancel: stopRebuild, cancelLabel: 'Stop' });
   let ok = true;
+  let failedMaps = 0;
   try {
     if (r.again) {
       await api.derivedClear('pictures');
@@ -379,9 +592,9 @@ async function runOne(r: PrepareRequest): Promise<void> {
     const plan = await layerPlan();
     let layerTodo: typeof pics = [];
     if (plan) {
-      const haves = await Promise.all(planTags(plan).map((t) => api.derivedHave(t.kind, t.tag).catch(() => [] as number[])));
-      const sets = haves.map((h) => new Set(h));
-      layerTodo = pics.filter((x) => sets.some((st) => !st.has(x.itemId)));
+      const tags: ['fore' | 'plate', string][] = [['fore', plan.tags.fore], ...(plan.fillOk ? [['plate', plan.tags.plate] as ['plate', string]] : [])];
+      const sets = (await Promise.all(tags.map(([kind, tag]) => api.derivedHave(kind, tag).catch(() => [] as number[])))).map((h) => new Set(h));
+      layerTodo = pics.filter((x) => !noSubject.has(`${subjectTag(plan.subject)}|${x.src}`) && sets.some((st) => !st.has(x.itemId)));
     }
     const total = work.reduce((n, w) => n + w.todo.length, 0) + layerTodo.length;
     const already = pics.length * passes.length - (total - layerTodo.length);
@@ -389,6 +602,8 @@ async function runOne(r: PrepareRequest): Promise<void> {
     set({ total, note: `${passes.length} ${passes.length === 1 ? 'model' : 'models'}, ${pics.length.toLocaleString()} ${pics.length === 1 ? 'picture' : 'pictures'}${r.onlyFaces ? ' with faces' : ''}${left}${already ? `, ${already.toLocaleString()} maps already saved` : ''}.` });
     updateJob(JOB, { total });
     let done = 0;
+    /** Ones that didn't work out (a picture that can't be read, the graphics card full). */
+    let missed = 0;
     for (const { p, todo } of work) {
       if (stopAsked) break;
       if (todo.length) updateJob(JOB, { detail: `${r.what} · ${p.name}` });
@@ -396,8 +611,8 @@ async function runOne(r: PrepareRequest): Promise<void> {
         // While you use the window, preparing waits between pictures (bgpace.ts).
         await giveWay(() => stopAsked);
         if (stopAsked) break;
-        if (p.kind === 'depth') await depthOf(x.src, false, p.setup);
-        else await subjectOf(x.src, false, p.setup);
+        const m = p.kind === 'depth' ? await depthOf(x.src, false, p.setup) : await subjectOf(x.src, false, p.setup);
+        if (!m && !stopAsked) missed += 1;
         done += 1;
         set({ done });
         updateJob(JOB, { done });
@@ -408,7 +623,7 @@ async function runOne(r: PrepareRequest): Promise<void> {
       for (const x of layerTodo) {
         await giveWay(() => stopAsked);
         if (stopAsked) break;
-        await prepareLayers(x, plan).catch(() => {});
+        if ((await makeLayers(x, plan, true).catch(() => 'failed')) === 'failed' && !stopAsked) missed += 1;
         done += 1;
         set({ done });
         updateJob(JOB, { done });
@@ -416,7 +631,7 @@ async function runOne(r: PrepareRequest): Promise<void> {
     }
     // Border fill, when on (with the depth model).
     const looks = await looksPlan();
-    if (looks && !stopAsked) {
+    if (looks?.fillOk && !stopAsked) {
       const have = new Set(await api.derivedHave('plate', looks.tag).catch(() => [] as number[]));
       const todo = pics.filter((x) => !have.has(x.itemId));
       if (todo.length) {
@@ -426,7 +641,7 @@ async function runOne(r: PrepareRequest): Promise<void> {
       for (const x of todo) {
         await giveWay(() => stopAsked);
         if (stopAsked) break;
-        await prepareLooks(x, looks).catch(() => {});
+        if (!(await makeBorder(x, looks, true).catch(() => false)) && !stopAsked) missed += 1;
         done += 1;
         set({ done });
         updateJob(JOB, { done });
@@ -438,17 +653,24 @@ async function runOne(r: PrepareRequest): Promise<void> {
     } else if (!total) {
       set({ note: pics.length ? `Nothing to do: every picture in ${r.what} is already saved for every model.` : `No pictures in ${r.what}.` });
     } else {
-      set({ note: `Done (${r.what}): ${done.toLocaleString()} ${done === 1 ? 'map' : 'maps'} worked out for ${passes.length} ${passes.length === 1 ? 'model' : 'models'}${already ? `, ${already.toLocaleString()} were already saved` : ''}.` });
+      const made = done - missed;
+      const bad = missed ? ` ${missed.toLocaleString()} didn't work out (a picture that can't be read, or the graphics card was full): “Work out the missing ones” tries them again.` : '';
+      set({ note: `Done (${r.what}): ${made.toLocaleString()} ${made === 1 ? 'map' : 'maps'} worked out for ${passes.length} ${passes.length === 1 ? 'model' : 'models'}${already ? `, ${already.toLocaleString()} were already saved` : ''}.${bad}` });
+      if (missed) ok = made > 0;
     }
+    failedMaps = missed;
   } catch (e) {
     ok = false;
     set({ note: `Couldn't finish (${r.what}): ${errText(e)}` });
   } finally {
-    endJob(JOB, { failed: !ok, summary: `${state.done.toLocaleString()} maps prepared for 3D` });
+    endJob(JOB, { failed: !ok, summary: `${(state.done - failedMaps).toLocaleString()} maps prepared for 3D${failedMaps ? `, ${failedMaps.toLocaleString()} didn't work out` : ''}` });
     running = null;
     set({ running: false, what: null, waiting: queue.length });
   }
 }
 
 // Locking the vault stops it (nothing can be read or saved any more).
-void onLocked(() => stopRebuild()).catch(() => {});
+void onLocked(() => {
+  stopRebuild();
+  prepared.clear();
+}).catch(() => {});

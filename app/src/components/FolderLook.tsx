@@ -46,7 +46,7 @@ export function FolderLookDialog(props: { folder: FolderCard; onClose: () => voi
       <div className="field">
         <label htmlFor="emoji-input">Emoji</label>
         <div className="row" style={{ gap: 8 }}>
-          <input id="emoji-input" className="input small" style={{ width: 90, fontSize: 18 }} value={emoji} maxLength={8}
+          <input autoComplete="off" id="emoji-input" className="input small" style={{ width: 90, fontSize: 18 }} value={emoji} maxLength={8}
             placeholder="none" onChange={(e) => setEmoji(e.target.value)} />
           <button type="button" className="link" onClick={() => setEmoji('')}>No emoji</button>
           <span className="faint" style={{ fontSize: 12 }}>Type any emoji (Windows: Win + .) or pick one:</span>

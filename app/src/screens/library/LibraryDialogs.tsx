@@ -1,7 +1,7 @@
 // Smaller dialogs and cards the library opens: tagging items, an archive's
 // password, the after-import summary, and choosing a folder cover.
 
-import { errText } from '../../text';
+import { count, errText } from '../../text';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { api, mediaUrl, thumbUrl, type DropSummary, type FolderCard, type ImportReport, type Item, type Kind, type TagCount } from '../../api';
@@ -66,7 +66,7 @@ export function TagItemsDialog(props: {
         </div>
       )}
       <form className="row" onSubmit={(e) => { e.preventDefault(); add(); }}>
-        <input className="input" style={{ flex: 1 }} list="known-tags" value={text} autoFocus aria-label="New tags"
+        <input autoComplete="off" className="input" style={{ flex: 1 }} list="known-tags" value={text} autoFocus aria-label="New tags"
           placeholder="Add tags, separated by commas" onChange={(e) => setText(e.target.value)} />
         <datalist id="known-tags">{props.all.map((t) => <option key={t.name} value={t.name} />)}</datalist>
         <button type="submit" className="btn btn-primary">Add</button>
@@ -74,10 +74,12 @@ export function TagItemsDialog(props: {
       {!single && (
         <form className="row" onSubmit={async (e) => {
           e.preventDefault();
-          const t = (new FormData(e.currentTarget).get('rm') as string).trim();
-          if (t) { await remove(t); (e.currentTarget as HTMLFormElement).reset(); }
+          // (Kept: the event has let go of it by the time the tag is off.)
+          const form = e.currentTarget;
+          const t = (new FormData(form).get('rm') as string).trim();
+          if (t) { await remove(t); form.reset(); }
         }}>
-          <input name="rm" className="input" style={{ flex: 1 }} list="known-tags" placeholder="Remove a tag from all of them" aria-label="Tag to remove" />
+          <input autoComplete="off" name="rm" className="input" style={{ flex: 1 }} list="known-tags" placeholder="Remove a tag from all of them" aria-label="Tag to remove" />
           <button type="submit" className="btn">Remove</button>
         </form>
       )}
@@ -122,7 +124,7 @@ export function ArchivePasswordDialog(props: { summary: DropSummary; onClose: ()
       }}>
         <div className="field">
           <label htmlFor="arch-pw">Password{locked.length > 1 ? ' (tried on all of them)' : ''}</label>
-          <input id="arch-pw" className="input" type="password" value={pw} autoFocus onChange={(e) => setPw(e.target.value)} />
+          <input autoComplete="off" id="arch-pw" className="input" type="password" value={pw} autoFocus onChange={(e) => setPw(e.target.value)} />
         </div>
         {err && <div className="error" role="alert">{err}</div>}
         <div className="row" style={{ justifyContent: 'flex-end' }}>
@@ -136,6 +138,8 @@ export function ArchivePasswordDialog(props: { summary: DropSummary; onClose: ()
 
 export function ImportSummary({ r, onClose }: { r: ImportReport; onClose: () => void }) {
   const [more, setMore] = useState(false);
+  const [which, setWhich] = useState(false);
+  const had = r.duplicateNames ?? [];
   return (
     <div className="icard">
       <div className="row-between">
@@ -143,10 +147,15 @@ export function ImportSummary({ r, onClose }: { r: ImportReport; onClose: () => 
         <button type="button" className="link" onClick={onClose}>Dismiss</button>
       </div>
       <div style={{ fontSize: 13, lineHeight: 1.6 }}>
-        {r.imported.toLocaleString()} imported ({formatBytes(r.bytes)} in {Math.max(1, Math.round(r.seconds))} s)
-        {r.duplicates > 0 && <> · {r.duplicates} already in that folder</>}
+        {count(r.imported)} imported ({formatBytes(r.bytes)} in {Math.max(1, Math.round(r.seconds))} s)
+        {r.duplicates > 0 && <> · {r.duplicates} already in that folder{had.length > 0 && <> (<button type="button" className="link" aria-expanded={which} onClick={() => setWhich((x) => !x)}>{which ? 'hide' : 'which?'}</button>)</>}</>}
         {r.skippedCount > 0 && <> · {r.skippedCount} system files (like Thumbs.db) skipped</>}
       </div>
+      {which && (
+        <div className="faint" style={{ fontSize: 12, lineHeight: 1.5, overflowWrap: 'anywhere' }}>
+          {had.join(', ')}{r.duplicates > had.length && ` and ${(r.duplicates - had.length).toLocaleString()} more`}
+        </div>
+      )}
       {r.failed.length > 0 && (
         <div className="error" style={{ flexDirection: 'column', gap: 4 }}>
           {(more ? r.failed : r.failed.slice(0, 3)).map(([n, why], i) => <span key={i}>{n}: {why}</span>)}
@@ -235,7 +244,7 @@ export function CoverPicker(props: { folder: FolderCard; onClose: () => void; on
         </div>
         {source === 'all' && (
           <>
-            <input className="input" style={{ flex: 1, minWidth: 160 }} placeholder="Search by name…" value={q} onChange={(e) => setQ(e.target.value)} aria-label="Search by name" />
+            <input autoComplete="off" className="input" style={{ flex: 1, minWidth: 160 }} placeholder="Search by name…" value={q} onChange={(e) => setQ(e.target.value)} aria-label="Search by name" />
             <label className="check"><input type="checkbox" checked={favs} onChange={(e) => setFavs(e.target.checked)} /> Favourites only</label>
           </>
         )}
@@ -255,7 +264,7 @@ export function CoverPicker(props: { folder: FolderCard; onClose: () => void; on
           <div className="row" style={{ gap: 8 }}>
             <button type="button" className="btn" onClick={() => setBig(null)}>← Back to the list</button>
             <button type="button" className="btn ghost" aria-label="Previous" onClick={() => setBig((i) => (i == null ? i : (i + shown.length - 1) % shown.length))}>‹</button>
-            <span className="faint" style={{ fontSize: 12 }}>{(big ?? 0) + 1} of {shown.length.toLocaleString()} · {cur.name}</span>
+            <span className="faint" style={{ fontSize: 12 }}>{(big ?? 0) + 1} of {count(shown.length)} · {cur.name}</span>
             <button type="button" className="btn ghost" aria-label="Next" onClick={() => setBig((i) => (i == null ? i : (i + 1) % shown.length))}>›</button>
             <button type="button" className="btn btn-primary" style={{ marginLeft: 'auto' }} onClick={() => pick(cur.id)}>Use as cover</button>
           </div>
@@ -282,7 +291,7 @@ export function CoverPicker(props: { folder: FolderCard; onClose: () => void; on
       <div className="row" style={{ justifyContent: 'flex-end', gap: 8 }}>
         {!cur && items && items.length > limit && (
           <button type="button" className="btn" style={{ marginRight: 'auto' }} onClick={() => setLimit((n) => n + COVER_PAGE)}>
-            Show more ({(items.length - limit).toLocaleString()} left)
+            Show more ({count(items.length - limit)} left)
           </button>
         )}
         <button type="button" className="btn" onClick={props.onClose}>Close</button>

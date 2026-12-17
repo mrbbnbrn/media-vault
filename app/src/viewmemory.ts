@@ -3,6 +3,7 @@
 // and items per row, plus where you left off.
 
 import { api, type Kind } from './api';
+import { onVaultClosed } from './vaultclosed';
 import type { FolderSort } from './foldersort';
 import type { Order } from './playlist';
 import type { LibView } from './screens/Library';
@@ -122,10 +123,16 @@ export async function lastPlace(): Promise<LastPlace | null> {
 /** Forget everything (when the vault locks). */
 export function clearViewMemory() {
   scrolls.clear();
+  anchors.clear();
   sideScroll = 0;
   selections.clear();
   selectionArmed = false;
   scope = '';
   prefs = {};
   loadedFor = null;
+  // Nothing still waiting to be saved goes into the next vault that opens.
+  if (saveTimer) clearTimeout(saveTimer);
+  if (lastTimer) clearTimeout(lastTimer);
+  saveTimer = lastTimer = null;
 }
+onVaultClosed(clearViewMemory);

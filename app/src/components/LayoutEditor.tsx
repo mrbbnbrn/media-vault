@@ -11,6 +11,9 @@ import {
   tidyZ, toBack, toFront, visibleRect, type Edges, type FreeBox, type FreeLayoutSettings, type Rect, DEFAULT_RADIUS,
 } from '../customLayouts';
 import { useLayer } from '../keylayers';
+import { say } from '../messages';
+import { errText } from '../text';
+import { pushUndo } from '../undo';
 import { ContextMenu, PromptDialog, type MenuItem } from './Dialogs';
 import { CloseIcon, PlusIcon, UndoIcon } from './Icons';
 import './layouteditor.css';
@@ -308,7 +311,19 @@ export function useFreeLayouts(vault: boolean, current: string, play: (id: strin
     if (current === freeId(dbId)) play(id);
   };
   const remove = async (dbId: number) => {
-    await api.deleteNamed('freeLayout', dbId);
+    const e = freeEntry(freeId(dbId));
+    try {
+      await api.deleteNamed('freeLayout', dbId);
+    } catch (err) {
+      say(`Couldn't delete the layout: ${errText(err)}`, 'problem');
+      return;
+    }
+    if (e) {
+      pushUndo(`Deleted the layout “${e.name}”`, async () => {
+        await save(e.name, e.boxes, null);
+      });
+      say(`Deleted the layout “${e.name}” · Ctrl+Z brings it back`, 'done');
+    }
     await reload();
     if (current === freeId(dbId)) play('4');
   };

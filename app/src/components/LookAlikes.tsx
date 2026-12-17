@@ -3,10 +3,12 @@
 // finder. The best one of each group is kept (★); the others start out
 // marked, and the bar at the bottom moves the marked ones to the trash.
 
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { api, thumbUrl, type Item, type SimilarLevel } from '../api';
 import { onFingerprintProgress } from '../fingerprint';
+import { noteMark, onlyVisible, startMarks, stillThere } from '../lookmarks';
 import { formatBytes } from '../theme';
+import { count } from '../text';
 import { plural } from '../undo';
 
 const LEVELS: { id: SimilarLevel | 'exact'; label: string; hint: string }[] = [
@@ -26,8 +28,10 @@ export function LookAlikes(props: {
   /** Only look-alikes among these items (a selection), with what to call them. */
   only?: number[];
   onlyLabel?: string;
-  /** Changes when the library changed (e.g. after moving marked ones to the trash). */
+  /** Changes when the groups have to be worked out again (the page opened, an undo, "Reset marks"). */
   tick: number;
+  /** Everything of the groups that is still in the library (what went to the trash leaves its group at once). */
+  here: Item[];
   marked: Set<number>;
   setMarked: (s: Set<number>) => void;
   onGroups: (groups: Item[][]) => void;
@@ -36,7 +40,13 @@ export function LookAlikes(props: {
 }) {
   const [level, setLevelState] = useState<SimilarLevel | 'exact'>(lastLevel);
   const [videos, setVideos] = useState(lastVideos);
-  const [groups, setGroups] = useState<Item[][] | null>(null);
+  const [found, setGroups] = useState<Item[][] | null>(null);
+  const { here, marked, setMarked } = props;
+  const groups = useMemo(() => found && stillThere(found, new Set(here.map((i) => i.id))), [found, here]);
+  useEffect(() => {
+    const rest = groups && onlyVisible(marked, groups);
+    if (rest) setMarked(rest);
+  }, [groups, marked, setMarked]);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [fp, setFp] = useState<{ total: number; done: number } | null>(null);
@@ -72,8 +82,8 @@ export function LookAlikes(props: {
         const g = keep ? all.map((x) => x.filter((i) => keep.has(i.id))).filter((x) => x.length > 1) : all;
         setGroups(g);
         props.onGroups(g);
-        // Everything but the best of each group starts out marked.
-        props.setMarked(new Set(g.flatMap((x) => x.slice(1).map((i) => i.id))));
+        // Everything but the best of each group starts out marked (and what you unmarked stays so).
+        props.setMarked(startMarks(g));
       })
       .catch((e) => live && setErr(String(e)))
       .finally(() => live && setBusy(false));
@@ -86,6 +96,7 @@ export function LookAlikes(props: {
     const n = new Set(props.marked);
     if (n.has(id)) n.delete(id);
     else n.add(id);
+    noteMark(id, n.has(id));
     props.setMarked(n);
   };
   const markedBytes = (groups ?? []).flat().filter((i) => props.marked.has(i.id)).reduce((a, i) => a + i.size, 0);
@@ -117,7 +128,7 @@ export function LookAlikes(props: {
       </div>
 
       {pending && (
-        <div className="info">Making picture fingerprints: {fp!.done.toLocaleString()} of {fp!.total.toLocaleString()}. Groups update when it's done.</div>
+        <div className="info">Making picture fingerprints: {count(fp!.done)} of {count(fp!.total)}. Groups update when it's done.</div>
       )}
       {err && <div className="error" role="alert">{err}</div>}
 

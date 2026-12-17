@@ -4,6 +4,8 @@
 // nothing else; the keyboard cursor is always the last item picked, so it is
 // never drawn on its own.
 
+import { useMemo, useSyncExternalStore } from 'react';
+
 export interface Mods {
   ctrl?: boolean;
   shift?: boolean;
@@ -73,6 +75,27 @@ export function moveFrom(order: readonly number[], selected: ReadonlySet<number>
 }
 
 /**
+ * What gets selected when these leave the page (deleted, moved away), as in Explorer:
+ * the one after the last of them, or the one before when they were at the end.
+ */
+export function nextAfter(order: readonly number[], gone: ReadonlySet<number>): number | null {
+  let last = order.length - 1;
+  while (last >= 0 && !gone.has(order[last])) last--;
+  if (last < 0) return null;
+  if (last + 1 < order.length) return order[last + 1];
+  while (last >= 0 && gone.has(order[last])) last--;
+  return last >= 0 ? order[last] : null;
+}
+
+/** The same ids in both? (Then nothing needs to draw again.) */
+export function sameIds(a: ReadonlySet<number>, b: ReadonlySet<number>): boolean {
+  if (a === b) return true;
+  if (a.size !== b.size) return false;
+  for (const x of a) if (!b.has(x)) return false;
+  return true;
+}
+
+/**
  * Back from the viewer, which showed `last` (opened on `opened`). If you came
  * back to the item you opened and it is still selected, the selection stays as
  * it was; otherwise the item you were looking at becomes the selection.
@@ -134,4 +157,10 @@ export class MemberStore {
       if (!s.size && this.subs.get(id) === s) this.subs.delete(id);
     };
   }
+}
+
+/** Is `id` in the store's set? Redraws the caller only when that answer changes. */
+export function useMember(store: MemberStore, id: number): boolean {
+  const sub = useMemo(() => (f: () => void) => store.subscribe(id, f), [store, id]);
+  return useSyncExternalStore(sub, () => store.has(id));
 }

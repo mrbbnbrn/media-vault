@@ -6,9 +6,13 @@
 
 import { useEffect, useSyncExternalStore } from 'react';
 import { api, onEvent, type TransferDone, type TransferProgress, type TransferStatus } from './api';
+import type { TransferCopies, TransferCopiesDone } from './apitypes';
+import { openFolder } from './folderlink';
 import { endJob, updateJob } from './jobs';
+import { PHONE_HINT, phoneSkippedText } from './kinds';
 import { say } from './messages';
-import { doneMessage, progressFraction, progressLabel } from './transferlogic';
+import { errText } from './text';
+import { copiesMessage, doneMessage, failedTitle, progressFraction, progressLabel, waitingText } from './transferlogic';
 
 export interface TransferState {
   /** null until the backend answered the first time. */
@@ -17,19 +21,45 @@ export interface TransferState {
   progress: TransferProgress | null;
 }
 
+/** Only what the menus need. */
+export interface PhoneLink {
+  /** A phone is paired with this vault. */
+  paired: boolean;
+  /** The connected phone's name. */
+  connected: string | null;
+}
+
+/** Files that didn't make it, for the list window. */
+export interface TransferFailures {
+  title: string;
+  /** (name, why) */
+  files: [string, string][];
+}
+
 let state: TransferState = { status: null, progress: null };
+let link: PhoneLink = { paired: false, connected: null };
+let failures: TransferFailures | null = null;
 const subs = new Set<() => void>();
+const changed = () => subs.forEach((f) => f());
 const set = (patch: Partial<TransferState>) => {
   state = { ...state, ...patch };
-  subs.forEach((f) => f());
+  const next = { paired: !!state.status?.peers.length, connected: state.status?.connected ?? null };
+  // The same object while nothing changed, so a running transfer doesn't redraw the library.
+  if (next.paired !== link.paired || next.connected !== link.connected) link = next;
+  changed();
+};
+const subscribe = (f: () => void) => {
+  subs.add(f);
+  return () => subs.delete(f);
 };
 
 /** Who wants to hear when received items are in the library (the library reloads). */
-const arrivedListeners = new Set<(d: TransferDone) => void>();
-export function onTransferArrived(f: (d: TransferDone) => void): () => void {
+const arrivedListeners = new Set<() => void>();
+export function onTransferArrived(f: () => void): () => void {
   arrivedListeners.add(f);
   return () => arrivedListeners.delete(f);
 }
+const arrived = () => arrivedListeners.forEach((f) => f());
 
 /** The phone's name for messages: the connected one, else the only paired one. */
 function phoneName(): string | null {
@@ -37,7 +67,29 @@ function phoneName(): string | null {
   return s?.connected ?? (s?.peers.length === 1 ? s.peers[0].name : null);
 }
 
+/** The list of files that failed, behind "Show which" (null closes it). */
+export function showFailures(f: TransferFailures | null) {
+  failures = f;
+  changed();
+}
+export const useFailures = (): TransferFailures | null => useSyncExternalStore(subscribe, () => failures);
+
+function finished(d: TransferDone) {
+  set({ progress: state.progress?.dir === d.dir ? null : state.progress });
+  const m = doneMessage(d, phoneName());
+  endJob(`transfer-${d.dir}`, { failed: m.kind === 'problem', summary: m.short });
+  if (d.locked) return; // nothing about the vault shows any more
+  const folder = d.folder;
+  say(m.text, m.kind, d.dir === 'receive' && d.done > 0 && folder != null ? { label: 'Open folder', run: () => openFolder(folder) } : undefined);
+  if (d.failed.length > 1) {
+    const title = failedTitle(d.dir, d.failed.length);
+    say(title, 'problem', { label: 'Show which', run: () => showFailures({ title, files: d.failed }) });
+  }
+}
+
 let listening = false;
+/** The library was last told about new copies (they come one by one). */
+let copiesTold = 0;
 
 /** Listen to the backend's transfer events (once) and ask for the status. */
 export function listenForTransfer() {
@@ -50,12 +102,27 @@ export function listenForTransfer() {
         label: progressLabel(p.dir), unit: 'items', long: true, cancel: () => void api.transferCancel().catch(() => {}), cancelLabel: 'Stop',
       });
     });
-    onEvent<TransferDone>('transfer-done', (d) => {
-      set({ progress: state.progress?.dir === d.dir ? null : state.progress });
-      const m = doneMessage(d, phoneName());
-      endJob(`transfer-${d.dir}`, { failed: m.kind === 'problem', summary: m.text });
-      say(m.text, m.kind);
-      if (d.dir === 'receive' && d.done > 0) arrivedListeners.forEach((f) => f(d));
+    // Every few seconds while a batch runs, and once all of it is there.
+    onEvent('transfer-arrived', arrived);
+    onEvent<TransferDone>('transfer-done', finished);
+    onEvent<TransferCopies>('transfer-copies', (p) => {
+      updateJob('transfer-copies', { done: p.done, total: p.total }, {
+        label: 'Making viewable copies', unit: 'items', long: true, cancel: () => void api.transferCopiesStop().catch(() => {}), cancelLabel: 'Stop',
+      });
+      if (p.done === 0) copiesTold = Date.now();
+      else if (Date.now() - copiesTold > 10_000) {
+        copiesTold = Date.now();
+        arrived();
+      }
+    });
+    onEvent<TransferCopiesDone>('transfer-copies-done', (d) => {
+      const m = copiesMessage(d);
+      endJob('transfer-copies', { failed: d.made === 0 && d.failed.length > 0, summary: m.short });
+      if (d.made > 0) arrived();
+      if (m.problem) {
+        const title = m.problem;
+        say(title, 'problem', d.failed.length > 1 ? { label: 'Show which', run: () => showFailures({ title, files: d.failed }) } : undefined);
+      }
     });
   }
   refreshTransfer();
@@ -68,20 +135,36 @@ export function refreshTransfer() {
 
 /** Forget everything (the vault was locked: it stops listening). */
 export function clearTransfer() {
+  failures = null;
   set({ status: null, progress: null });
 }
 
-/** The shared transfer state (starts listening the first time). */
+/** The shared transfer state (starts listening the first time). Changes a few times a second while something is sent or received. */
 export function useTransfer(): TransferState {
   useEffect(() => listenForTransfer(), []);
-  return useSyncExternalStore(
-    (f) => {
-      subs.add(f);
-      return () => subs.delete(f);
-    },
-    () => state,
-  );
+  return useSyncExternalStore(subscribe, () => state);
 }
 
-/** For the menus (outside React's render of a hook): the state as it is now. */
-export const transferNow = () => state;
+/** Whether a phone is paired and here: changes only when that changes, not with every step of a transfer. */
+export const phoneLink = (): PhoneLink => link;
+export function usePhoneLink(): PhoneLink {
+  useEffect(() => listenForTransfer(), []);
+  return useSyncExternalStore(subscribe, phoneLink);
+}
+
+/** The "Send to phone" menu entries' hint and tooltip. */
+export const sendHint = (l: PhoneLink) => l.connected ?? 'goes when your phone connects';
+export const sendTitle = (l: PhoneLink) =>
+  l.connected ? `Send to ${l.connected} over Wi-Fi (pictures, GIFs and videos)` : `Your phone isn't connected: they go as soon as it is. ${PHONE_HINT}.`;
+
+/** "Send to phone": now, or as soon as the phone is there. Says what happens; never throws. */
+export async function sendToPhone(media: number[], folders: number[]): Promise<void> {
+  try {
+    const r = await api.transferSend(media, folders);
+    if (!r.items) say('There is nothing in there to send.');
+    else if (r.waiting) say(waitingText(r.items), 'note', { label: "Don't send", run: () => void api.transferCancel().catch(() => {}) });
+    if (r.skipped) say(phoneSkippedText(r.skipped));
+  } catch (e) {
+    say(errText(e), 'problem');
+  }
+}

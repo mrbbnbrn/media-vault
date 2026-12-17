@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { parseShows, resumeAt, trimShows, type ShowStore } from './slideshowmemory';
+import { DEFAULT_PLAYBACK } from './presets';
+import { folderKeeps, parseShows, resumeAt, trimShows, type ShowStore } from './slideshowmemory';
 
 describe('folder slideshow memory', () => {
   it('carries on where you stopped, in an order that goes one way', () => {
@@ -13,6 +14,13 @@ describe('folder slideshow memory', () => {
     expect(resumeAt({ at: 'b', t: 1 }, keys, 'shuffle')).toBeNull();
     expect(resumeAt({ at: 'b', t: 1 }, keys, 'weighted')).toBeNull();
     expect(resumeAt(undefined, keys, 'newest')).toBeNull();
+  });
+
+  it('a folder keeps how it looks and plays, but never the sound or the speed', () => {
+    const k = folderKeeps({ ...DEFAULT_PLAYBACK, speed: 0.5, muted: true, fit: 'cover' });
+    expect(k.fit).toBe('cover');
+    expect(k.order).toBe(DEFAULT_PLAYBACK.order);
+    expect(['speed', 'muted', 'volume'].filter((x) => x in k)).toEqual([]);
   });
 
   it('keeps the most recently used folders', () => {

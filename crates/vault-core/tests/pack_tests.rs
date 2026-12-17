@@ -13,8 +13,12 @@ fn data(i: usize, len: usize) -> Vec<u8> {
 
 /// Save the database the way the app does: index changes first.
 fn save(v: &Vault, conn: &db::Connection) {
+    let known = v.known_packs();
     let ch = v.drain_index_changes();
     db::apply_index_changes(conn, &ch).unwrap();
+    if let Some(k) = known {
+        vault_core::known::store(conn, &k).unwrap();
+    }
     v.save_db(&db::serialize(conn).unwrap()).unwrap();
 }
 
@@ -23,7 +27,7 @@ fn reopen(root: &Path, load_index: bool) -> (Vault, db::Connection) {
     let (bytes, _) = v.load_db().unwrap();
     let conn = db::deserialize(&bytes).unwrap();
     if load_index {
-        v.load_index(db::load_index(&conn).unwrap());
+        v.adopt_library(&conn, false).unwrap();
     }
     (v, conn)
 }

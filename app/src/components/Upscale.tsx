@@ -17,8 +17,8 @@ import {
   api, inTauri, onUpscale, upscaledUrl,
   type UpscaleDone, type UpscaleModel, type UpscaleProgress, type UpscalerInfo,
 } from '../api';
-import { kickThumbnails, type PlayItem } from '../media';
-import { pushUndo } from '../undo';
+import type { PlayItem } from '../media';
+import { savedNextTo } from '../vieweractions';
 import { factorText, fivePoints, MODELS, modelLabel, NO_PACK, savedModel, saveModel, upscaleFactor } from '../upscale';
 import { mockUpscaled } from '../upscalecompare';
 import { CloseIcon, SparkleIcon } from './Icons';
@@ -28,6 +28,8 @@ interface Result {
   factor: number;
   faces: number;
   device: 'gpu' | 'cpu' | null;
+  /** It ran on the processor because the graphics card refused: why. */
+  cardProblem?: string | null;
   saved?: string;
 }
 
@@ -65,6 +67,8 @@ export function useUpscale(o: {
   keys: boolean;
   /** Short messages ("Saved …"). */
   onMessage: (text: string) => void;
+  /** A result was saved (Ctrl+Z in the viewer can take it away again). */
+  onSaved?: () => void;
   /** Called when an upscale starts (the slideshow waits). */
   onStart?: () => void;
 }): UpscaleView {
@@ -106,7 +110,7 @@ export function useUpscale(o: {
     if (!c) return;
     if (d.cancelled) return setPhase({ kind: 'idle' });
     if (d.error || d.token == null) return setPhase({ kind: 'note', text: d.error ?? "Couldn't upscale this picture." });
-    const result: Result = { token: d.token, factor: d.factor, faces: d.faces, device: d.device };
+    const result: Result = { token: d.token, factor: d.factor, faces: d.faces, device: d.device, cardProblem: d.cardProblem };
     cache.current.set(`${c.key}:${c.model}`, result);
     setPhase({ kind: 'done', model: c.model, result, shown: false });
   };
@@ -229,8 +233,8 @@ export function useUpscale(o: {
       const s = await api.upscaleSave(r.token);
       r.saved = s.name;
       setPhase({ ...phase });
-      kickThumbnails();
-      pushUndo(`Saved “${s.name}”`, () => api.deleteItems([s.id]));
+      savedNextTo([s.id], `“${s.name}”`);
+      oRef.current.onSaved?.();
       oRef.current.onMessage(`Saved “${s.name}” next to the original (Ctrl+Z undoes it)`);
     } catch (e) {
       oRef.current.onMessage(`Couldn't save: ${errText(e)}`);
@@ -331,6 +335,7 @@ export function useUpscale(o: {
         <SparkleIcon size={14} />
         <b>{hidden ? 'Showing the original' : `Upscaled ${factorText(r.factor)} · ${modelLabel(done.model)}`}</b>
         {!hidden && extra && <span className="faint">{extra}</span>}
+        {!hidden && r.cardProblem && <span className="faint" title={r.cardProblem}>on the processor: the graphics card couldn't take it</span>}
         {!done.shown && <span className="faint">Opening…</span>}
         {!hidden && compare && <span className="faint up-hint">Click to hold the line · [ ] to nudge</span>}
         <button type="button" className={`btn btn-sm glass${compare ? ' accent-soft' : ''}`} aria-pressed={compare}
@@ -384,6 +389,7 @@ export function UpscalerSection() {
       {info && (info.available ? (
         <div className="info">
           Upscaler found · runs on the {info.device === 'gpu' ? 'graphics card' : 'processor'}{info.deviceKnown ? '' : info.device === 'gpu' ? ' (when it can)' : ''}.
+          {info.cardProblem && <> The graphics card couldn't take it ({info.cardProblem}); it is tried again by itself.</>}{' '}
           GFPGAN is for personal use only (its licence doesn't allow commercial use).
         </div>
       ) : (

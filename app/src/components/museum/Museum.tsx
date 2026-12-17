@@ -27,6 +27,9 @@ export interface MuseumProps {
   covered?: boolean;
   /** Back from the viewer on this item: look at it closely (if it hangs in this wing). */
   returnTo?: { id: number; n: number } | null;
+  /** Items that left the vault (their frames hang empty), and ones with another picture now. */
+  gone?: ReadonlySet<number>;
+  changed?: ReadonlySet<number>;
 }
 
 const QKEY = 'mv-museum-quality';
@@ -155,6 +158,7 @@ export default function Museum(props: MuseumProps) {
           plaqueText: (f: Frame) => [bare(f.item.name), frameInfo(f)],
         });
         engine.current = eng;
+        if (props_.current.gone?.size) eng.setGone(props_.current.gone);
         eng.setPaused(coveredRef.current);
         setCloseOn(null);
         // The browser preview's test page drives the camera from outside.
@@ -196,6 +200,14 @@ export default function Museum(props: MuseumProps) {
   useEffect(() => {
     engine.current?.setPaused(!!props.covered);
   }, [props.covered]);
+
+  // Deleted or turned in the viewer on top.
+  useEffect(() => {
+    if (props.gone) engine.current?.setGone(props.gone);
+  }, [props.gone]);
+  useEffect(() => {
+    if (props.changed?.size) engine.current?.refresh(props.changed);
+  }, [props.changed]);
 
   // Back from the viewer: look closely at the picture it ended on (if it hangs in this wing).
   const returnN = props.returnTo?.n;

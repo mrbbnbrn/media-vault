@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 pub use rusqlite::Connection;
-use rusqlite::{MAIN_DB, params_from_iter};
+use rusqlite::MAIN_DB;
 use zeroize::Zeroizing;
 
 use crate::error::{Error, Result};
@@ -82,9 +82,40 @@ CREATE TABLE settings (
 );
 "#;
 
+/// The biggest library there can be: just under 2 GB. SQLite allows a library
+/// held in memory 1 GiB unless told otherwise (then every edit fails with
+/// "database or disk is full"), and it can't load one of 2 GiB or more again,
+/// so a library must never grow past that.
+pub const MAX_LIBRARY_BYTES: i64 = 0x7fff_0000;
+
+/// `temp_store = MEMORY`: big sorts and VACUUM would otherwise write parts of
+/// the library (names, notes, even all of it) to Windows' temp folder,
+/// unencrypted. Nothing decrypted is ever written to disk.
 fn configure(conn: &Connection) -> Result<()> {
-    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+    conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY;")?;
+    let page: i64 = conn.pragma_query_value(None, "page_size", |r| r.get(0))?;
+    conn.query_row(&format!("PRAGMA max_page_count = {}", MAX_LIBRARY_BYTES / page.max(512)), [], |r| r.get::<_, i64>(0))?;
+    size_limit(conn, MAX_LIBRARY_BYTES);
     Ok(())
+}
+
+/// Set how big a library opened from its saved copy may grow (a negative
+/// `want` only asks). Returns the limit now, or None when this library has no
+/// such limit (one made new in memory: `max_page_count` holds for it).
+fn size_limit(conn: &Connection, want: i64) -> Option<i64> {
+    use rusqlite::ffi;
+    let mut v: ffi::sqlite3_int64 = want;
+    // SAFETY: the handle belongs to `conn`, which outlives the call; this
+    // file control reads and writes one 64-bit number, which `v` is.
+    let rc = unsafe {
+        ffi::sqlite3_file_control(
+            conn.handle(),
+            c"main".as_ptr(),
+            ffi::SQLITE_FCNTL_SIZE_LIMIT,
+            (&mut v as *mut ffi::sqlite3_int64).cast::<std::ffi::c_void>(),
+        )
+    };
+    (rc == ffi::SQLITE_OK).then_some(v)
 }
 
 /// A fresh, empty in-memory library.
@@ -659,6 +690,13 @@ fn migrate(conn: &Connection) -> Result<()> {
     if has_table(conn, "face_rejects")? {
         conn.execute_batch("CREATE INDEX IF NOT EXISTS face_rejects_folder ON face_rejects(folder_id);")?;
     }
+    if has_table(conn, "faces")? {
+        // The named faces without their fingerprints (2 KB each): what the
+        // person folders' covers depend on is added up from this alone.
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS faces_named ON faces(person_id, auto, hidden, media_id) WHERE person_id IS NOT NULL;",
+        )?;
+    }
     // ---- speed indexes (end) ----
     // ---- free-form layouts (begin) ----
     // Multi-screen layouts drawn in the layout editor. Not a new format: made
@@ -682,9 +720,16 @@ CREATE INDEX IF NOT EXISTS media_need_previews ON media(id)
     WHERE kind = 'video' AND (preview_object_id IS NULL OR tiny_object_id IS NULL);
 CREATE INDEX IF NOT EXISTS media_folder_items ON media(folder_id, imported_at, id);
 -- Each folder's newest and oldest item date (sorting folders by date), looked
--- up per folder instead of reading the whole library after every change.
-CREATE INDEX IF NOT EXISTS media_folder_dates ON media(folder_id, COALESCE(NULLIF(taken_at, 0), NULLIF(file_mtime, 0), imported_at))
-    WHERE deleted_at IS NULL;
+-- up per folder instead of reading the whole library after every change. Not
+-- a partial index: the one it replaces (WHERE deleted_at IS NULL) was taken
+-- for every question about the whole library too, which made those jump around
+-- it item by item instead of reading straight through.
+DROP INDEX IF EXISTS media_folder_dates;
+CREATE INDEX IF NOT EXISTS media_folder_newest
+    ON media(folder_id, deleted_at, COALESCE(NULLIF(taken_at, 0), NULLIF(file_mtime, 0), imported_at));
+-- An original's free copies (asked before deleting), without reading the
+-- whole library for every item.
+CREATE INDEX IF NOT EXISTS media_copy_of ON media(copy_of) WHERE copy_of IS NOT NULL;
 CREATE INDEX IF NOT EXISTS folders_parent ON folders(parent_id);
 CREATE INDEX IF NOT EXISTS folders_cover ON folders(cover_media_id);
 CREATE INDEX IF NOT EXISTS folders_banner ON folders(banner_media_id);
@@ -955,13 +1000,12 @@ pub fn apply_index_changes(conn: &Connection, changes: &[IndexChange]) -> Result
     for c in changes {
         match c {
             IndexChange::Put(id, l) => {
-                tx.execute(
-                    "INSERT OR REPLACE INTO objects(object_id, kind, pack, offset, length) VALUES (?1, ?2, ?3, ?4, ?5)",
-                    rusqlite::params![id.to_hex(), l.kind as u8 as i64, l.pack as i64, l.offset as i64, l.len as i64],
-                )?;
+                // (Kept prepared: a reclaim moves up to 50,000 of them in one go.)
+                tx.prepare_cached("INSERT OR REPLACE INTO objects(object_id, kind, pack, offset, length) VALUES (?1, ?2, ?3, ?4, ?5)")?
+                    .execute(rusqlite::params![id.to_hex(), l.kind as u8 as i64, l.pack as i64, l.offset as i64, l.len as i64])?;
             }
             IndexChange::Remove(id) => {
-                tx.execute("DELETE FROM objects WHERE object_id = ?", [id.to_hex()])?;
+                tx.prepare_cached("DELETE FROM objects WHERE object_id = ?")?.execute([id.to_hex()])?;
             }
         }
     }
@@ -999,44 +1043,59 @@ pub fn folder_paths(conn: &Connection) -> Result<HashMap<i64, Vec<String>>> {
     Ok(out)
 }
 
+/// Lower-case for searching: "İ", "I", "ı" and "i" all match each other, and
+/// so do "Ö" and "ö" (SQLite's own NOCASE only knows A–Z).
+pub fn fold(s: &str) -> String {
+    s.to_lowercase().replace('\u{307}', "").replace('ı', "i")
+}
+
 /// Media ids that carry *all* of `tags`, counting tags put on the item itself
-/// and tags inherited from any folder above it. Case-insensitive.
+/// and tags inherited from any folder above it. Upper and lower case match,
+/// Turkish letters too (see [`fold`]); tags that only differ in that count as one.
 pub fn search_by_tags(conn: &Connection, tags: &[&str]) -> Result<Vec<i64>> {
-    let mut tags: Vec<String> = tags
-        .iter()
-        .map(|t| t.trim().to_lowercase())
-        .filter(|t| !t.is_empty())
-        .collect();
-    tags.sort();
-    tags.dedup();
-    if tags.is_empty() {
+    let mut words: Vec<String> = tags.iter().map(|t| fold(t.trim())).filter(|t| !t.is_empty()).collect();
+    words.sort();
+    words.dedup();
+    if words.is_empty() {
         return Ok(Vec::new());
     }
-    let placeholders = vec!["?"; tags.len()].join(",");
+    // Each wanted word's tags, compared here: (tag id, which word).
+    let mut wanted: Vec<(i64, usize)> = Vec::new();
+    {
+        let mut st = conn.prepare("SELECT id, name FROM tags")?;
+        let mut rows = st.query([])?;
+        while let Some(r) = rows.next()? {
+            if let Ok(k) = words.binary_search(&fold(&r.get::<_, String>(1)?)) {
+                wanted.push((r.get(0)?, k));
+            }
+        }
+    }
+    if (0..words.len()).any(|k| !wanted.iter().any(|(_, w)| *w == k)) {
+        return Ok(Vec::new()); // a word no tag has: nothing carries them all
+    }
+    // (Only numbers go into the SQL text.)
+    let list = wanted.iter().map(|(id, k)| format!("({id}, {k})")).collect::<Vec<_>>().join(", ");
     let sql = format!(
         "WITH RECURSIVE
-            wanted(id) AS (SELECT id FROM tags WHERE name IN ({placeholders})),
-            folder_eff(folder_id, tag_id) AS (
-                SELECT folder_id, tag_id FROM folder_tags WHERE tag_id IN wanted
+            wanted(id, word) AS (VALUES {list}),
+            folder_eff(folder_id, word) AS (
+                SELECT ft.folder_id, w.word FROM wanted w JOIN folder_tags ft ON ft.tag_id = w.id
                 UNION
-                SELECT f.id, fe.tag_id FROM folders f JOIN folder_eff fe ON f.parent_id = fe.folder_id
+                SELECT f.id, fe.word FROM folders f JOIN folder_eff fe ON f.parent_id = fe.folder_id
             ),
-            media_eff(media_id, tag_id) AS (
-                SELECT media_id, tag_id FROM media_tags WHERE tag_id IN wanted
+            media_eff(media_id, word) AS (
+                SELECT mt.media_id, w.word FROM wanted w JOIN media_tags mt ON mt.tag_id = w.id
                 UNION
-                SELECT m.id, fe.tag_id FROM media m JOIN folder_eff fe ON m.folder_id = fe.folder_id
+                SELECT m.id, fe.word FROM media m JOIN folder_eff fe ON m.folder_id = fe.folder_id
             )
          SELECT media_id FROM media_eff
          GROUP BY media_id
-         HAVING COUNT(DISTINCT tag_id) = (SELECT COUNT(*) FROM wanted) AND (SELECT COUNT(*) FROM wanted) = ?
-         ORDER BY media_id"
+         HAVING COUNT(DISTINCT word) = {}
+         ORDER BY media_id",
+        words.len()
     );
     let mut stmt = conn.prepare(&sql)?;
-    let mut args: Vec<rusqlite::types::Value> = tags.iter().map(|t| t.clone().into()).collect();
-    args.push((tags.len() as i64).into());
-    let ids = stmt
-        .query_map(params_from_iter(args), |r| r.get(0))?
-        .collect::<rusqlite::Result<Vec<i64>>>()?;
+    let ids = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<i64>>>()?;
     Ok(ids)
 }
 
@@ -1074,7 +1133,7 @@ mod tests {
         c.execute("INSERT INTO faces(media_id, x, y, w, h, score, descriptor) VALUES (1, 0, 0, 1, 1, 1, x'00')", []).unwrap();
         // Back to how a v9 library looked, then upgrade again.
         c.execute_batch(
-            "DROP INDEX faces_model; ALTER TABLE faces DROP COLUMN model; ALTER TABLE faces DROP COLUMN auto; \
+            "DROP INDEX faces_model; DROP INDEX faces_named; ALTER TABLE faces DROP COLUMN model; ALTER TABLE faces DROP COLUMN auto; \
              ALTER TABLE faces DROP COLUMN named_at; ALTER TABLE faces DROP COLUMN hidden; ALTER TABLE media DROP COLUMN faces_model; \
              DROP TABLE face_not_same; PRAGMA user_version = 9;",
         )
@@ -1586,8 +1645,134 @@ mod tests {
         uses("SELECT face_id FROM face_rejects WHERE folder_id = 3", "face_rejects_folder");
         uses(
             "SELECT MAX(COALESCE(NULLIF(taken_at, 0), NULLIF(file_mtime, 0), imported_at)) FROM media WHERE folder_id = 3 AND deleted_at IS NULL",
-            "media_folder_dates",
+            "media_folder_newest",
         );
         uses("SELECT id FROM media WHERE folder_id = 3 ORDER BY imported_at, id", "media_folder_items");
+        // An item's free copies and the named faces are looked up too.
+        uses("SELECT id FROM media m WHERE EXISTS(SELECT 1 FROM media c WHERE c.copy_of = m.id AND c.deleted_at IS NULL)", "media_copy_of");
+        uses("SELECT COUNT(*), SUM(auto), SUM(hidden) FROM faces WHERE person_id IS NOT NULL", "COVERING INDEX faces_named");
+    }
+
+    #[test]
+    fn questions_about_the_whole_library_read_it_straight_through() {
+        let c = create_empty().unwrap();
+        // As an older build leaves it: the index that misled them.
+        c.execute_batch(
+            "CREATE INDEX media_folder_dates ON media(folder_id, COALESCE(NULLIF(taken_at, 0), NULLIF(file_mtime, 0), imported_at)) WHERE deleted_at IS NULL;",
+        )
+        .unwrap();
+        let sql = "SELECT m.id, m.original_name FROM media m WHERE m.deleted_at IS NULL ORDER BY m.imported_at DESC, m.id DESC";
+        assert!(plan(&c, sql).contains("media_folder_dates"), "{}", plan(&c, sql));
+        let c = deserialize(&serialize(&c).unwrap()).unwrap();
+        let p = plan(&c, sql);
+        assert!(p.contains("SCAN m") && !p.contains("INDEX"), "{p}");
+        for sql in [
+            "SELECT kind, COUNT(*), SUM(size) FROM media WHERE deleted_at IS NULL GROUP BY kind",
+            "SELECT id, object_id FROM media WHERE deleted_at IS NULL",
+        ] {
+            let p = plan(&c, sql);
+            assert!(p.contains("SCAN media") && !p.contains("INDEX"), "{sql}: {p}");
+        }
+    }
+
+    #[test]
+    fn the_library_may_grow_to_just_under_2_gb() {
+        let c = deserialize(&serialize(&create_empty().unwrap()).unwrap()).unwrap();
+        assert_eq!(size_limit(&c, -1), Some(MAX_LIBRARY_BYTES));
+        for c in [c, create_empty().unwrap()] {
+            let pages: i64 = c.query_row("PRAGMA max_page_count", [], |r| r.get(0)).unwrap();
+            assert_eq!(pages, MAX_LIBRARY_BYTES / 4096);
+        }
+    }
+
+    /// A question whose sort doesn't fit SQLite's own memory, read half way
+    /// (while a temp file would be open). Returns the temp files open then.
+    #[cfg(target_os = "linux")]
+    fn temp_files_while_sorting(c: &Connection) -> Vec<String> {
+        let mut st = c.prepare("SELECT name FROM notes ORDER BY name || id").unwrap();
+        let mut rows = st.query([]).unwrap();
+        for _ in 0..10 {
+            rows.next().unwrap().unwrap();
+        }
+        std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .flatten()
+            .filter_map(|e| std::fs::read_link(e.path()).ok())
+            .map(|p| p.to_string_lossy().into_owned())
+            .filter(|p| p.contains("etilqs_"))
+            .collect()
+    }
+
+    /// SQLite's temp files (unencrypted parts of the library) are never made.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn big_sorts_never_write_a_temp_file() {
+        let fill = |c: &Connection| {
+            c.execute_batch(
+                "CREATE TABLE notes(id INTEGER PRIMARY KEY, name TEXT); \
+                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 40000) \
+                 INSERT INTO notes SELECT i, printf('%05d some private name ', (i * 7919) % 40000) || hex(zeroblob(120)) FROM n;",
+            )
+            .unwrap();
+        };
+        for c in [create_empty().unwrap(), deserialize(&serialize(&create_empty().unwrap()).unwrap()).unwrap()] {
+            fill(&c);
+            assert_eq!(temp_files_while_sorting(&c), Vec::<String>::new());
+        }
+        // The check itself works: without the setting there is one.
+        let plain = Connection::open_in_memory().unwrap();
+        plain.execute_batch("PRAGMA temp_store = FILE;").unwrap();
+        fill(&plain);
+        assert!(!temp_files_while_sorting(&plain).is_empty());
+    }
+
+    #[test]
+    fn temp_data_stays_in_memory() {
+        for c in [create_empty().unwrap(), deserialize(&serialize(&create_empty().unwrap()).unwrap()).unwrap()] {
+            let t: i64 = c.query_row("PRAGMA temp_store", [], |r| r.get(0)).unwrap();
+            assert_eq!(t, 2, "2 = memory");
+        }
+    }
+
+    #[test]
+    fn tags_are_found_whatever_their_case_turkish_letters_too() {
+        let c = create_empty().unwrap();
+        c.execute("INSERT INTO folders(id, name, created_at) VALUES (1, 'A', 0)", []).unwrap();
+        c.execute("INSERT INTO folders(id, name, created_at, parent_id) VALUES (2, 'B', 0, 1)", []).unwrap();
+        for (m, f) in [(1, 1), (2, 2), (3, 2), (4, 2)] {
+            c.execute(
+                "INSERT INTO media(id, object_id, folder_id, kind, original_name, ext, size, sha256, imported_at) VALUES (?1, ?1, ?2, 'image', 'a', 'jpg', 1, 'h', 0)",
+                [m, f],
+            )
+            .unwrap();
+        }
+        let tag = |name: &str, media: &[i64], folder: Option<i64>| {
+            c.execute("INSERT OR IGNORE INTO tags(name) VALUES (?)", [name]).unwrap();
+            let t: i64 = c.query_row("SELECT id FROM tags WHERE name = ?", [name], |r| r.get(0)).unwrap();
+            for m in media {
+                c.execute("INSERT INTO media_tags VALUES (?, ?)", [*m, t]).unwrap();
+            }
+            if let Some(f) = folder {
+                c.execute("INSERT INTO folder_tags VALUES (?, ?)", [f, t]).unwrap();
+            }
+        };
+        for (k, name) in ["Özlem", "İstanbul", "Şile", "ÇİÇEK", "Ğ Ü", "Isparta", "Beach"].into_iter().enumerate() {
+            tag(name, &[k as i64 % 2 + 1], None);
+        }
+        for (asked, name, id) in [
+            ("Özlem", "Özlem", 1), ("özlem", "Özlem", 1), ("İstanbul", "İstanbul", 2), ("istanbul", "İstanbul", 2), ("ISTANBUL", "İstanbul", 2),
+            ("şile", "Şile", 1), ("çiçek", "ÇİÇEK", 2), (" ğ ü ", "Ğ Ü", 1), ("ısparta", "Isparta", 2), ("BEACH", "Beach", 1),
+        ] {
+            assert_eq!(search_by_tags(&c, &[asked]).unwrap(), vec![id], "{asked} finds {name}");
+        }
+        assert!(search_by_tags(&c, &["ankara"]).unwrap().is_empty());
+        // Two tags that only differ in case are one word; every word must be there, from a folder too.
+        tag("özlem", &[3], None);
+        assert_eq!(search_by_tags(&c, &["ÖZLEM"]).unwrap(), vec![1, 3]);
+        tag("Gezi", &[], Some(1));
+        assert_eq!(search_by_tags(&c, &["gezi"]).unwrap(), vec![1, 2, 3, 4]);
+        assert_eq!(search_by_tags(&c, &["GEZİ", "özlem", "Özlem"]).unwrap(), vec![1, 3]);
+        assert!(search_by_tags(&c, &["gezi", "ankara"]).unwrap().is_empty());
+        assert!(search_by_tags(&c, &["", "  "]).unwrap().is_empty());
     }
 }

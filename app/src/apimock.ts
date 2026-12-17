@@ -3,6 +3,7 @@
 // the tests). Nothing here runs inside the real app.
 
 import { noteEvent } from './perf';
+import type { Strays } from './apitypes';
 import type {
   AnalyseStatus, AppConfig, AppState, BeatStatus, DepthBenchmark, DepthDetail, DepthInfo, DepthMap, DepthModel, DerivedGroup, DerivedKind, DerivedStats, FaceSplit, Growth, GrowthMonth, InpaintBenchmark, InpaintInfo, InpaintModel, InpaintRequest, Item, LibraryBackup, Rgba, SessionInfo, SubjectBenchmark, SubjectInfo, SubjectMask, SubjectModel, UpdateInfo, UpdateStatus, UpscaleRequest, UpscaleSaved, UpscalerInfo,
 } from './api';
@@ -53,6 +54,7 @@ export const mock = {
       blockCapture: true,
       look: { sidebarRail: false, hoverInfo: true, faceCrop: false, uiScale: 1, style: 'default', tileGap: 10, tileRadius: 8, topBar: [] },
       stripMetadata: false,
+      viewableCopies: true,
       notifyDone: true,
       vaults: [{ path: 'D:\\Vaults\\Photos' }, { path: 'D:\\Vaults\\Archive' }, { path: 'F:\\Vault backup' }],
       lastVault: 'D:\\Vaults\\Photos',
@@ -76,6 +78,7 @@ export const mock = {
       ]);
       return { folders: folders ?? [], tags: tags ?? [], items };
     }
+    if (cmd === 'free_copies_of') return [];
     if (cmd === 'add_copy_bytes') return { id: 90_000 + Math.floor(Math.random() * 1000), reused: false };
     if (cmd === 'move_folders') {
       for (const [id, parent] of a.moves as [number, number | null][]) await this.call('move_folder', { id, parent });
@@ -192,6 +195,17 @@ export const mock = {
         return { stamp: Date.now(), items: 0, folders: 0, kept: 0, gone: [] };
       case 'restore_trashed':
         return;
+      case 'unsaved_seen':
+        s.unsaved = null;
+        return;
+      case 'close_question_shown':
+      case 'close_answer':
+      case 'strays_leave':
+        return;
+      case 'strays_info':
+        return { count: 0, bytes: 0, missing: 0, tell: false } satisfies Strays;
+      case 'last_check':
+        return null;
       case 'lock_vault':
         s.session = null;
         lockListeners.forEach((l) => l('manual'));
@@ -269,10 +283,10 @@ export const mock = {
       }
       case 'faces_split': {
         // Demo: every third picture has faces, every third has none, a few only poor ones, the rest unscanned.
-        const sp: FaceSplit = { withFaces: [], noFaces: [], onlyPoor: [], unscanned: [] };
+        const sp: FaceSplit = { withFaces: [], noFaces: [], onlyPoor: [], unscanned: [], failed: [] };
         for (const id of (a.items as number[]) ?? []) {
           const r = id % 6;
-          (r < 2 ? sp.withFaces : r < 4 ? sp.noFaces : r === 4 ? sp.onlyPoor : sp.unscanned).push(id);
+          (id % 29 === 0 ? sp.failed! : r < 2 ? sp.withFaces : r < 4 ? sp.noFaces : r === 4 ? sp.onlyPoor : sp.unscanned).push(id);
         }
         return sp;
       }
@@ -372,12 +386,15 @@ export const mock = {
       case 'bookmarks':
       case 'folder_samples':
       case 'faces_needed':
+      case 'faces_waiting':
+      case 'faces_unreadable':
+      case 'faces_said':
       case 'similar_needed':
       case 'faces_of':
       case 'river_faces':
         return [];
       case 'engine_info':
-        return { mode: 'system', available: false, version: null };
+        return { mode: 'system', available: false, version: null, build: 'demo' };
       case 'update_status':
         return { build: 117, previous: { build: 116, oldLibrary: false }, runsPrevious: false } satisfies UpdateStatus;
       case 'update_news':
@@ -395,8 +412,12 @@ export const mock = {
         return { queued: 0, scanned: 0, faces: 0, failed: 0 };
       case 'faces_review':
         return { people: [], unknown: [], status: { queued: 0, scanned: 0, faces: 0, failed: 0 } };
-      case 'make_tiny_with_tool':
+      case 'make_previews_with_tool':
+        return null;
+      case 'make_thumb_with_tool':
         return false;
+      case 'thumbs_again':
+        return (a.ids as number[]).length;
       case 'previews_needed':
       case 'thumbs_to_sharpen':
         return [];
@@ -405,7 +426,16 @@ export const mock = {
       case 'newest_item_id':
       case 'count_to_sharpen':
       case 'faces_left':
+      case 'faces_queue':
+      case 'faces_put_back':
+      case 'faces_named_elsewhere':
         return 0;
+      case 'faces_engine_check':
+        return { cpuMs: 212, gpuMs: 24, gpuLoadError: null, gpuRunError: null };
+      case 'faces_part_people':
+      case 'models_rest':
+      case 'set_user_busy':
+        return null;
       case 'ui_get':
         return null;
       case 'data_info':
@@ -450,6 +480,10 @@ export const mock = {
         return null;
       case 'playable_copy':
         return null;
+      case 'make_viewable':
+        return { copying: (a.ids as number[]).length, shown: 0, already: 0, noTool: false };
+      case 'copy_into':
+        return { items: a.ids, folders: a.folders, error: null };
       case 'faces_folder_off':
       case 'faces_stop':
       case 'faces_delete_folder':

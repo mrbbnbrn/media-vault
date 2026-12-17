@@ -274,20 +274,28 @@ export function refineEdges(depth: DepthMap, mask: SubjectMask, strength: number
 
 // ---- layered 3D: the background plate --------------------------------------------------------
 
-/**
- * Where the subject is filled in (0–1 per pixel, at the outline's size): the
- * outline, grown by `grow` pixels (so its soft edge is filled too) and fading
- * out over `feather` more.
- */
-export function holeMask(mask: SubjectMask, grow: number, feather: number): Float32Array {
+/** How far each pixel of an outline is from the subject (its soft edge counts as subject; in the outline's pixels). */
+export function outlineDistance(mask: SubjectMask): Float32Array {
   const n = mask.w * mask.h;
   const set = new Uint8Array(n);
   for (let i = 0; i < n; i++) set[i] = mask.data[i] >= 26 ? 1 : 0;
-  const d = distanceTo(set, mask.w, mask.h);
-  const out = new Float32Array(n);
+  return distanceTo(set, mask.w, mask.h);
+}
+
+/**
+ * Where the subject is filled in (0–1 per pixel, at the outline's size), from its distances: the
+ * outline, grown by `grow` pixels (so its soft edge is filled too) and fading out over `feather` more.
+ */
+export function holeFrom(distance: Float32Array, grow: number, feather: number): Float32Array {
+  const out = new Float32Array(distance.length);
   const f = Math.max(0.5, feather);
-  for (let i = 0; i < n; i++) out[i] = d[i] <= grow ? 1 : clamp01(1 - (d[i] - grow) / f);
+  for (let i = 0; i < out.length; i++) out[i] = distance[i] <= grow ? 1 : clamp01(1 - (distance[i] - grow) / f);
   return out;
+}
+
+/** The same straight from the outline. */
+export function holeMask(mask: SubjectMask, grow: number, feather: number): Float32Array {
+  return holeFrom(outlineDistance(mask), grow, feather);
 }
 
 /** The weight of what's known for a fill: anything touched by the hole counts as unknown. */

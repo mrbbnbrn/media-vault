@@ -32,6 +32,8 @@ export function RoundCover(props: {
   before?: number | null;
   /** Play a video or GIF cover (the library's Preview setting decides). */
   play?: boolean;
+  /** …with the small preview clip where there is one (many covers playing at once). */
+  light?: boolean;
 }) {
   const { cover, coverFace, coverPos, coverKind } = props.folder;
   const [aspect, setAspect] = useState<number | null>(null);
@@ -47,15 +49,16 @@ export function RoundCover(props: {
   return (
     <span className={`pround${props.open ? ' open' : ''}${props.className ? ` ${props.className}` : ''}`} aria-hidden="true"
       style={props.size ? { width: props.size, height: props.size } : undefined}>
-      <img src={`${thumbUrl(cover)}${bump != null ? `?c=${bump}` : ''}`} alt="" draggable={false}
-        style={at ?? { opacity: 0 }}
+      {/* (Not measured yet: the whole circle, so "on screen" is known; loaded only then.) */}
+      <img loading="lazy" src={`${thumbUrl(cover)}${bump != null ? `?c=${bump}` : ''}`} alt="" draggable={false}
+        style={at ?? { opacity: 0, left: 0, top: 0, width: '100%', height: '100%' }}
         onLoad={(e) => {
           const im = e.currentTarget;
           if (im.naturalWidth && im.naturalHeight) setAspect(im.naturalWidth / im.naturalHeight);
         }} />
       {/* The moving cover sits exactly over its still (same size and place). */}
       {playing && coverKind === 'gif' && <img className="pround-anim" src={mediaUrl(cover)} alt="" draggable={false} style={at!} />}
-      {playing && coverKind === 'video' && <span className="pround-vid" style={at!}><CoverVideo id={cover} /></span>}
+      {playing && coverKind === 'video' && <span className="pround-vid" style={at!}><CoverVideo id={cover} light={props.light} /></span>}
       {props.before != null && <img key={`b${props.before}`} className="pround-cycle still" src={thumbUrl(props.before)} alt="" draggable={false} />}
       {props.cycle != null && <img key={props.cycle} className="pround-cycle" src={thumbUrl(props.cycle)} alt="" draggable={false} />}
     </span>

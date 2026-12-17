@@ -1,15 +1,19 @@
 import { MessageStack } from './components/Messages';
-import { say } from './messages';
+import { TransferFailures } from './components/TransferFailures';
+import { dropVaultMessages, say } from './messages';
+import { forgetVault } from './vaultclosed';
 import { watchWindowErrors } from './diagwatch';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { continueIfNeeded, listenForEncryption } from './encryptionjob';
-import { api, DEFAULT_LOOK, inTauri, onEvent, onLocked, type AppState, type LockReason } from './api';
+import { api, DEFAULT_LOOK, inTauri, onLocked, type AppState, type LockReason } from './api';
 const inTauriNow = () => inTauri;
 import { applyAccent } from './theme';
 import { requestLock, setLockAsker, startKeepOpen } from './keepopen';
+import { lockVault } from './locking';
+import { SaveGuard } from './components/SaveGuard';
 import { ConfirmDialog } from './components/Dialogs';
-import { saveAppConfig, setPrefsConfig, useAppConfig } from './prefs';
+import { configIsNewest, configMark, currentConfig, saveAppConfig, setPrefsConfig, useAppConfig } from './prefs';
 import { applyLook, setZoom, zoomKey } from './look';
 import { clearUndo } from './undo';
 import { clearViewMemory } from './viewmemory';
@@ -39,6 +43,7 @@ import { startThumbnailer } from './media';
 import { resetGrid, whenGridShown } from './firstgrid';
 import { followFaceScanPause, startFaceScanner } from './ml/facescan';
 import { setSettingsOpener, type SettingsPage } from './settingslink';
+import { setFolderOpener } from './folderlink';
 import { startNativeAnalyser } from './ml/native';
 import { setPreviewStopper, startPreviewMaker } from './previews';
 import { startFingerprinter } from './fingerprint';
@@ -94,6 +99,8 @@ export interface ViewerRoute {
   overLibrary?: boolean;
   /** A folder's slideshow: its own settings and where you stopped are remembered. */
   place?: ShowPlace | null;
+  /** Opened by "Random journey": on to the next one. */
+  another?: () => void;
 }
 
 export interface Nav {
@@ -138,6 +145,8 @@ export function App() {
   const viewerIds = useRef(new WeakMap<ViewerRoute, number>());
   const nextViewerId = useRef(1);
   // Library tabs, each with its own back / forward through views, like a web browser.
+  /** The library is mounted (maybe asleep under another screen). */
+  const libraryKept = useRef(false);
   const tabs = useLibraryTabs(app?.session && !app.session.needsNewPassword ? app.session.path : null);
   const tabsRef = useRef(tabs);
   tabsRef.current = tabs;
@@ -199,11 +208,14 @@ export function App() {
   }, []);
   const refreshRef = useRef<(() => Promise<unknown>) | null>(null);
   const refresh = useCallback(async () => {
+    const mark = configMark();
     const s = await api.getState();
+    // Something was changed here meanwhile: what was asked for before is older than that.
+    if (!configIsNewest(mark)) s.config = currentConfig() ?? s.config;
     setApp(s);
     setPrefsConfig(s.config);
     // The face scan's Pause is remembered across restarts.
-    followFaceScanPause(!!s.config.facesPaused);
+    followFaceScanPause(!!s.config.facesPaused, !!s.config.facesAway);
     applyAccent(s.config.accent);
     applyLook(s.config.look);
     lookConfig.current = s.config;
@@ -214,7 +226,7 @@ export function App() {
   useEffect(() => {
     import('./selftest').then((m) => m.runSelfTestIfRequested()).catch(() => {});
     // The window is up: the built-in web engine (if used) works.
-    api.engineStarted().catch(() => {});
+    api.engineStarted().then((m) => m && say(m, 'problem')).catch(() => {});
     tellUpdateNews();
     refresh()
       .then((s) => {
@@ -250,8 +262,6 @@ export function App() {
     };
     window.addEventListener('keydown', onAltKey);
     window.addEventListener('keyup', onAltKey);
-    // If the library can't be saved, say so (changes are kept and retried).
-    const offSave = onEvent<string>('save-failed', (m) => setToast(`${m} Your changes are kept and saving is retried; don't close the app yet.`));
     startExternalDrops();
     const unlisten = onLocked((reason) => {
       stopAllPlaying();
@@ -268,12 +278,15 @@ export function App() {
       clearJobs();
       clearTasks();
       clearTransfer();
+      dropVaultMessages();
+      // Everything else that remembers something about this vault (vaultclosed.ts), and an open "Lock anyway?".
+      forgetVault();
+      setLockAsk(null);
       setToast(reason === 'manual' && !hadPassword.current ? 'Vault closed.' : LOCK_MESSAGES[reason] ?? 'Vault locked.');
       refresh().catch(() => {});
     });
     return () => {
       stopTracking();
-      offSave.then((u) => u());
       window.removeEventListener('keydown', onSaveKey);
       window.removeEventListener('keydown', onPerfKey, true);
       window.removeEventListener('keydown', onAltKey);
@@ -281,6 +294,10 @@ export function App() {
       unlisten.then((u) => u());
     };
   }, [refresh]);
+
+  // Once the vault's screens are gone too (they may have noted something on their way out).
+  const openVault = app?.session?.path ?? null;
+  useEffect(() => (openVault == null ? undefined : () => forgetVault()), [openVault]);
 
   // Turning encryption off or on: progress anywhere, and a change left unfinished carries on (encryptionjob.ts).
   useEffect(() => listenForEncryption(() => void refresh()), [refresh]);
@@ -334,8 +351,20 @@ export function App() {
   };
   // "More 3D settings…" in the viewer and the like open Settings on one page.
   setSettingsOpener((page, at) => go({ name: 'settings', page, at }));
+  // "Open folder" in a message: the library on that folder, whatever shows now.
+  setFolderOpener((id, item) => {
+    if (!app.session) return;
+    setMini(null);
+    goView({ kind: 'folder', id });
+    showItem(item);
+    setScreen({ name: 'library' });
+  });
+  // Once it has shown, the library stays there under Settings, Multi-screen and the viewer: coming back finds it
+  // as you left it (scroll position, selection, cut items, Ctrl+Z), without loading anything first.
+  const underneath = screen.name === 'settings' || screen.name === 'multi' || screen.name === 'player' || screen.name === 'viewer';
   const libraryShown = !!app.session && tabs.ready
-    && (screen.name === 'library' || (screen.name === 'viewer' && !!screen.overLibrary));
+    && (screen.name === 'library' || (screen.name === 'viewer' && !!screen.overLibrary) || (underneath && libraryKept.current));
+  libraryKept.current = libraryShown;
   const nav: Nav = {
     app, go, refresh,
     mini: (r) => {
@@ -373,15 +402,16 @@ export function App() {
           <feConvolveMatrix order="3" preserveAlpha="true" kernelMatrix="0 -0.35 0 -0.35 2.4 -0.35 0 -0.35 0" />
         </filter>
       </svg>
+      <SaveGuard app={app} refresh={refresh} />
       {screen.name === 'start' && <Start nav={nav} select={screen.select} />}
       {screen.name === 'create' && <CreateVault nav={nav} />}
       {screen.name === 'recover' && <Recover nav={nav} path={screen.path} />}
       {screen.name === 'newPassword' && <NewPassword nav={nav} />}
       {screen.name === 'words' && <RecoveryWords nav={nav} words={screen.words} context={screen.context} />}
       {libraryShown && (
-        <Library nav={nav} view={tabs.view} setView={goView} frozen={screen.name !== 'library'}
+        <Library nav={nav} view={tabs.view} setView={goView} frozen={screen.name !== 'library'} covered={screen.name !== 'library' && screen.name !== 'viewer'}
           history={{ back: tabs.back, forward: tabs.forward, canBack: tabs.canBack, canForward: tabs.canForward }}
-          reveal={reveal} tabs={{ open: (v) => tabs.open(v), onFolders: tabs.onFolders }} />
+          reveal={reveal} tabs={{ open: (v) => tabs.open(v) }} />
       )}
       {screen.name === 'settings' && <Settings nav={nav} page={screen.page} at={screen.at} />}
       {viewerRoute && (
@@ -394,7 +424,7 @@ export function App() {
           <Viewer nav={nav} items={viewerRoute.items} startKey={viewerRoute.startKey} title={viewerRoute.title} auto={viewerRoute.auto} order={viewerRoute.order}
             fromRect={viewerRoute.fromRect} kenBurns={viewerRoute.kenBurns} titleCard={viewerRoute.titleCard} speedRound={viewerRoute.speedRound}
             person={viewerRoute.person}
-            place={viewerRoute.place}
+            place={viewerRoute.place} another={viewerRoute.another}
             mini={isMini}
             onBack={(last, close) => {
               setMini(null);
@@ -445,10 +475,11 @@ export function App() {
       {perfOpen && <PerfPanel onClose={() => setPerfOpen(false)} />}
       {lockAsk && (
         <ConfirmDialog title="Lock while this is running?" confirm="Lock anyway" danger onClose={() => setLockAsk(null)}
-          onConfirm={() => api.lock().catch(() => {})}>
+          onConfirm={() => lockVault().catch(() => {})}>
           {lockAsk.join(', ')} {lockAsk.length === 1 ? 'is' : 'are'} still running and will stop when the vault locks.
         </ConfirmDialog>
       )}
+      <TransferFailures />
       <MessageStack />
     </div>
     </>

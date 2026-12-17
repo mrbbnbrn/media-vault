@@ -1,15 +1,13 @@
 // "Save rotation" in the viewer: keeps an item turned the way it is shown.
 // JPEGs and videos are turned by Rust without re-encoding (rotate.rs,
 // videotool.rs). PNG, WebP and GIF are drawn turned here, in memory, and
-// the new file is handed over; the old one stays until the undo is gone.
+// the new file is handed over; the old one stays until the undo is gone, or
+// in the trash when encoding it again lost something (`lossless` false).
 
 import { api, type Turned } from './api';
 import type { PlayItem } from './media';
-import { gifFrame, gifLoops, isAnimatedPng, isLosslessWebp, saveWay, turnedSize, turnMatrix, turnPixels, type Quarter } from './rotation';
+import { gifFrame, gifLoops, halfSeeThrough, isAnimatedPng, isLosslessWebp, keepsEverything, saveWay, turnedSize, turnMatrix, turnPixels, type Quarter } from './rotation';
 import { GIFEncoder } from 'gifenc';
-
-export const NO_VIDEO_TOOL =
-  "Saving a video's rotation needs the video tool, which isn't installed. It comes with the full Media Vault download (the tools folder next to MediaVault.exe).";
 
 /** Why it can't be saved (said as it is, not as a failure). */
 export class RotateNote extends Error {}
@@ -39,8 +37,9 @@ export async function turnStill(bytes: Uint8Array, mime: 'image/png' | 'image/we
     const ctx = c.getContext('2d')!;
     ctx.setTransform(...turnMatrix(r, 0, 0, t.w, t.h));
     ctx.drawImage(bmp, 0, 0);
-    const lossless = mime === 'image/png' || isLosslessWebp(bytes);
-    const out = await new Promise<Blob | null>((res) => c.toBlob(res, mime, lossless ? 1 : 0.95));
+    const exact = mime === 'image/png' || isLosslessWebp(bytes);
+    const lossless = keepsEverything(bytes, mime) && !halfSeeThrough(ctx.getImageData(0, 0, t.w, t.h).data);
+    const out = await new Promise<Blob | null>((res) => c.toBlob(res, mime, exact ? 1 : 0.95));
     c.width = c.height = 0;
     if (!out || out.type !== mime) throw new Error(`this window can't make ${mime === 'image/png' ? 'PNG' : 'WebP'} pictures`);
     return { file: new Uint8Array(await out.arrayBuffer()), lossless };
@@ -121,11 +120,8 @@ export async function saveRotation(item: PlayItem, r: Quarter, onProgress?: (f: 
       throw new RotateNote(how.why);
     case 'jpeg':
       return api.rotatePicture(item.itemId, r);
-    case 'video': {
-      const tool = await api.videoToolInfo().catch(() => undefined);
-      if (!tool?.available) throw new RotateNote(NO_VIDEO_TOOL);
+    case 'video':
       return api.rotateVideo(item.itemId, r);
-    }
     case 'pixels': {
       const t = await turnStill(await bytesOf(item.src), how.mime, r);
       return api.rotateReplace({ itemId: item.itemId, quarter: r, lossless: t.lossless }, t.file);
@@ -140,5 +136,7 @@ export async function saveRotation(item: PlayItem, r: Quarter, onProgress?: (f: 
 /** "Saved the rotation" with what else happened. */
 export function savedText(t: Turned): string {
   const copies = t.copies === 1 ? ' (its free copy shares the file, so it turned too)' : t.copies > 1 ? ` (its ${t.copies} free copies share the file, so they turned too)` : '';
-  return `Saved the rotation${copies} · Ctrl+Z undoes it`;
+  // Encoded again with some loss: the old file can still be brought back later.
+  const kept = t.kept != null ? ' · the file from before is in the trash for 30 days' : '';
+  return `Saved the rotation${copies}${kept} · Ctrl+Z undoes it`;
 }

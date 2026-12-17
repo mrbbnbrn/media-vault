@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { beginJob, countText, endJob, formatLeft, jobFraction, jobList, loopJob, overall, secondsLeft, updateJob, visibleJobs, type Job } from './jobs';
+import { beginJob, clearJobs, countText, endJob, formatLeft, jobFraction, jobList, loopJob, overall, secondsLeft, updateJob, visibleJobs, type Job } from './jobs';
 import { niceTicks } from './components/VaultGrowth';
 
 const job = (p: Partial<Job>): Job => ({ id: 'x', label: 'X', done: 0, total: 0, unit: 'items', startedAt: 0, long: false, ...p });
@@ -24,6 +24,15 @@ describe('job maths', () => {
     expect(formatLeft(600)).toBe('about 10 min left');
     expect(formatLeft(3 * 3600 + 600)).toBe('about 3 h 10 min left');
     expect(formatLeft(null)).toBe('');
+  });
+
+  it('a job that knows its time left says it; one that is done waits for nothing', () => {
+    expect(secondsLeft(job({ done: 50, total: 100, startedAt: 0, left: 130 }), 1000)).toBe(130);
+    expect(secondsLeft(job({ done: 50, total: 100, startedAt: 0, left: null }), 60_000)).toBeNull();
+    beginJob({ id: 'held', label: 'Face scan', long: true, held: 'paused · 928 left', act: { label: 'Carry on', icon: 'play', run: () => {} } });
+    endJob('held');
+    expect(jobList().find((j) => j.id === 'held')).toMatchObject({ held: undefined, act: undefined });
+    clearJobs();
   });
 
   it('quick housekeeping jobs stay hidden, real ones show at once', () => {

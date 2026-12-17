@@ -59,7 +59,7 @@ const LIBRARY: i64 = vault_core::db::SCHEMA_VERSION;
 
 /// This version.
 fn running() -> Version {
-    Version { build: option_env!("MV_BUILD").and_then(|b| b.trim().parse().ok()), library: Some(LIBRARY) }
+    Version { build: diaglog::build().parse().ok(), library: Some(LIBRARY) }
 }
 
 fn disk<T>(patience: Duration, f: impl FnOnce(&mut Disk) -> T) -> T {

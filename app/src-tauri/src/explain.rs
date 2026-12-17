@@ -176,13 +176,13 @@ pub fn explain(conn: &Connection, id: i64, filter: &ItemFilter) -> R<Explanation
         let it = library::item_tags(conn, id)?;
         for t in &filter.tags {
             let one = vault_core::db::search_by_tags(conn, &[t.as_str()]).map_err(|x| x.to_string())?;
-            let lt = t.trim().to_lowercase();
-            let mut from: Vec<String> = it.inherited.iter().filter(|(x, _)| x.to_lowercase() == lt).map(|(_, f)| f.clone()).collect();
+            let lt = library::fold(t.trim());
+            let mut from: Vec<String> = it.inherited.iter().filter(|(x, _)| library::fold(x) == lt).map(|(_, f)| f.clone()).collect();
             from.dedup();
             tags.push(TagMatch {
                 tag: t.trim().to_string(),
                 found: one.contains(&id),
-                own: it.own.iter().any(|x| x.to_lowercase() == lt),
+                own: it.own.iter().any(|x| library::fold(x) == lt),
                 from_folders: from,
             });
         }
@@ -194,7 +194,7 @@ pub fn explain(conn: &Connection, id: i64, filter: &ItemFilter) -> R<Explanation
         let inside: HashSet<i64> = library::descendants(conn, &[*p])?.into_iter().collect();
         let in_folder = item.folder_id.is_some_and(|f| inside.contains(&f));
         let faces: i64 = conn
-            .query_row("SELECT COUNT(*) FROM faces WHERE media_id = ? AND person_id = ?", [id, *p], |r| r.get(0))
+            .query_row("SELECT COUNT(*) FROM faces WHERE media_id = ? AND +person_id = ?", [id, *p], |r| r.get(0))
             .map_err(e)?;
         let name: String = conn
             .query_row("SELECT name FROM folders WHERE id = ?", [*p], |r| r.get(0))
@@ -361,6 +361,21 @@ mod tests {
             ItemFilter { recent_days: Some(14), favourites_only: true, kinds: s(&["image"]), ..Default::default() },
             ItemFilter { trash: true, ..Default::default() },
         ]
+    }
+
+    #[test]
+    fn turkish_tags_are_found_and_explained() {
+        let l = lib();
+        library::tag_items(&l.c, &[l.items[0]], &["Özlem".into(), "IŞIK".into()]).unwrap();
+        library::tag_folder(&l.c, l.trips, &["İzmir".into()]).unwrap();
+        for asked in ["özlem", "ÖZLEM", "ışık", "Işık", "izmir", "İZMİR", "IZMIR"] {
+            let f = ItemFilter { tags: vec![asked.into()], ..Default::default() };
+            let hits: Vec<i64> = library::query_items(&l.c, &f).unwrap().into_iter().map(|i| i.id).collect();
+            assert!(hits.contains(&l.items[0]), "{asked}");
+            let x = explain(&l.c, l.items[0], &f).unwrap();
+            assert!(x.matched && x.tags[0].found, "{asked}");
+            assert!(x.tags[0].own || x.tags[0].from_folders == ["Trips"], "{asked}: {:?}", x.tags[0]);
+        }
     }
 
     #[test]

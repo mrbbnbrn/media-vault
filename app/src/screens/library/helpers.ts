@@ -85,7 +85,9 @@ export function groupBy<K>(ids: number[], key: (id: number) => K): Map<K, number
   const m = new Map<K, number[]>();
   for (const id of ids) {
     const k = key(id);
-    m.set(k, [...(m.get(k) ?? []), id]);
+    const g = m.get(k);
+    if (g) g.push(id);
+    else m.set(k, [id]);
   }
   return m;
 }

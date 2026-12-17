@@ -3,8 +3,8 @@
 
 use tauri::State;
 
-use crate::{Shared, edit_db, edit_db_bg, read_db};
-use crate::{duel, engine, selftest};
+use crate::{Shared, edit_db, note_db, read_db};
+use crate::{duel, engine, extras, selftest};
 
 // ---- small remembered UI state (per vault, encrypted) -------------------------------------
 
@@ -23,15 +23,7 @@ pub(crate) async fn ui_set(state: State<'_, Shared>, key: String, value: String)
     if key.len() > 64 || value.len() > 512 * 1024 {
         return Err("Too large.".into());
     }
-    edit_db_bg(state.inner(), move |c| {
-        c.execute(
-            "INSERT INTO settings(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            [format!("ui:{key}"), value],
-        )
-        .map_err(|e| e.to_string())?;
-        Ok(())
-    })
-    .await
+    note_db(state.inner(), move |c| extras::ui_set(c, &key, &value)).await
 }
 
 // ---- web engine --------------------------------------------------------------------
@@ -41,9 +33,11 @@ pub(crate) fn engine_info(state: State<'_, Shared>) -> engine::EngineInfo {
     state.engine.clone()
 }
 
+/// The page is up. Returns what it should say first, if anything (crashguard.rs).
 #[tauri::command]
-pub(crate) fn engine_started(state: State<'_, Shared>) {
+pub(crate) fn engine_started(state: State<'_, Shared>) -> Option<String> {
     engine::started(&state.config_dir, &state.engine);
+    crate::crashguard::take_message()
 }
 
 #[tauri::command]

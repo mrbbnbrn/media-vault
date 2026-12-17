@@ -3,8 +3,8 @@
 import { errText } from '../text';
 import { dismissShare } from '../tasks';
 import { PROBLEM_MS, RESULT_MS, useAutoDismiss } from '../autodismiss';
-import { useState } from 'react';
-import { api, pickFolder, type DamageReport, type ExportRequest, type LoginInfo } from '../api';
+import { useEffect, useState } from 'react';
+import { api, onEvent, pickFolder, type DamageReport, type LastCheck, type ExportRequest, type LoginInfo } from '../api';
 import { dismissCheck, dismissExport, startExport, useTasks } from '../tasks';
 import { formatBytes } from '../theme';
 import { plural } from '../undo';
@@ -59,7 +59,13 @@ export function DamageReportView(props: { report: DamageReport; onTrashed?: () =
   return (
     <div className="damage">
       {r.cancelled && <p className="faint">Stopped early — only part of the vault was checked.</p>}
-      {r.damaged.length === 0 && r.backupsBad.length === 0 ? (
+      {r.drive && (
+        <div className="error">
+          The drive stopped answering, so the check ended early ({r.drive}). That is not damage to your files: check the cable or the drive,
+          then check again.
+        </div>
+      )}
+      {r.damaged.length === 0 && r.backupsBad.length === 0 ? r.drive ? null : (
         <p className="row" style={{ gap: 8 }}><ShieldIcon size={18} /> <b>Everything is fine.</b></p>
       ) : (
         <p className="row" style={{ gap: 8, color: 'var(--danger)' }}><WarnIcon size={18} /> <b>Some damage was found.</b></p>
@@ -68,6 +74,8 @@ export function DamageReportView(props: { report: DamageReport; onTrashed?: () =
         Checked {plural(r.itemsChecked, 'item')} ({formatBytes(r.bytesChecked)}) in {Math.max(1, Math.round(r.seconds))} s.
         {' '}{plural(r.backupsOk, 'library backup')} OK{r.backupsBad.length ? `, ${r.backupsBad.length} damaged` : ''}.
         {r.thumbsRedone > 0 && ` ${plural(r.thumbsRedone, 'damaged thumbnail')} will be made again.`}
+        {r.madeRedone > 0 && ` ${plural(r.madeRedone, 'damaged preview or 3D file')} will be made again.`}
+        {r.vaultFilesFixed > 0 && ' A damaged copy of the vault’s own files (key file or library) was found and written again.'}
       </p>
       {r.damaged.length > 0 && (
         <>
@@ -93,10 +101,30 @@ export function DamageReportView(props: { report: DamageReport; onTrashed?: () =
         </>
       )}
       {r.backupsBad.length > 0 && (
-        <p className="muted" style={{ fontSize: 13 }}>Damaged library backups: {r.backupsBad.join(', ')}. A fresh backup is made every time the library is saved.</p>
+        <p className="muted" style={{ fontSize: 13 }}>Damaged library backups: {r.backupsBad.join(', ')}. Fresh ones are made while you use the vault.</p>
       )}
     </div>
   );
+}
+
+/** Settings: when the vault was last checked, and how that ended. */
+export function LastCheckLine() {
+  const [last, setLast] = useState<LastCheck | null | undefined>(undefined);
+  useEffect(() => {
+    const load = () => void api.lastCheck().then(setLast).catch(() => {});
+    load();
+    const off = onEvent('check-done', load);
+    return () => void off.then((u) => u());
+  }, []);
+  if (last === undefined) return null;
+  return <p className="faint" style={{ margin: 0 }}>{lastCheckText(last)}</p>;
+}
+
+export function lastCheckText(last: LastCheck | null): string {
+  if (!last) return 'This vault has not been checked yet.';
+  const on = when(Math.round(last.at / 1000));
+  if (!last.whole) return `Last check: ${on}, ended early because the drive stopped answering (${plural(last.items, 'item')} checked, ${last.damaged ? `${last.damaged} damaged` : 'no damage'} until then).`;
+  return `Last check: ${on}, ${plural(last.items, 'item')}, ${last.damaged ? `${last.damaged} damaged` : 'no damage found'}.`;
 }
 
 /** Progress cards for the corner of the library (they close by themselves; hovering keeps them). */
@@ -112,7 +140,7 @@ export function TaskCards(props: { paused?: boolean }) {
       {t.checkResult && (
         <div className="icard">
           <div className="row-between">
-            <b>{'error' in t.checkResult ? 'Check stopped' : t.checkResult.report.damaged.length ? 'Damage found' : 'No damage found'}</b>
+            <b>{'error' in t.checkResult ? 'Check stopped' : t.checkResult.report.damaged.length ? 'Damage found' : t.checkResult.report.drive ? 'The drive stopped answering' : 'No damage found'}</b>
             <span className="row" style={{ gap: 10 }}>
               {'report' in t.checkResult && <button type="button" className="link" onClick={() => setShowReport(true)}>Details</button>}
               <button type="button" className="link" onClick={dismissCheck}>Dismiss</button>

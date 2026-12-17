@@ -1,10 +1,11 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { api, pickFolder, type VaultEntry } from '../api';
 import type { Nav } from '../App';
 import { beginStep, dropStep } from '../perf';
 import { Busy, ErrorBox, OfflineFooter, TopBar } from '../components/Chrome';
 import { PlayIcon } from '../components/Icons';
 import { FolderIcon, LockIcon, PlusIcon } from '../components/Icons';
+import { UnsavedNotice } from '../components/SaveGuard';
 import { formatBytes } from '../theme';
 import { pickAction, vaultBadge } from '../vaultpick';
 
@@ -36,10 +37,18 @@ export function Start({ nav, select }: { nav: Nav; select?: string }) {
     setPassword('');
     setError(null);
   }, [selected]);
+  // The password box has the keyboard whenever it is there to be typed in: another vault picked, and after a
+  // wrong password (marked, so typing replaces it).
+  const box = useRef<HTMLInputElement>(null);
+  const [wrong, setWrong] = useState(0);
+  useEffect(() => {
+    box.current?.focus();
+    box.current?.select();
+  }, [selected, wrong]);
 
   async function unlock(e: React.FormEvent) {
     e.preventDefault();
-    if (!vault || !password) return;
+    if (!vault || !password || busy) return;
     setBusy(true);
     setError(null);
     beginStep('Unlock', 'until the first page of the library shows');
@@ -51,6 +60,7 @@ export function Start({ nav, select }: { nav: Nav; select?: string }) {
     } catch (err) {
       dropStep('Unlock');
       setError((err as Error).message);
+      setWrong((n) => n + 1);
     } finally {
       setBusy(false);
     }
@@ -107,6 +117,7 @@ export function Start({ nav, select }: { nav: Nav; select?: string }) {
           <PlayIcon size={14} /> Open player
         </button>
       </TopBar>
+      {app.unsaved && <UnsavedNotice unsaved={app.unsaved} onSeen={() => void nav.refresh()} />}
       <div className="center">
         <section className="vaults" aria-label="Your vaults">
           <div className="eyebrow" style={{ marginBottom: 4 }}>Your vaults</div>
@@ -126,7 +137,7 @@ export function Start({ nav, select }: { nav: Nav; select?: string }) {
                 <span className="path">{v.path}</span>
               </span>
               <span className="status">
-                {v.status === 'ready' ? formatBytes(sizes[v.path] ?? v.sizeBytes) : v.status === 'missing' ? 'Drive not connected' : 'Not a vault'}
+                {v.status === 'ready' ? formatBytes(sizes[v.path] ?? v.sizeBytes) : v.status === 'missing' ? 'Drive not connected' : v.keyLost ? 'Key file missing' : 'Not a vault'}
               </span>
               {vaultBadge(v) === 'lock' && (
                 <span className="vault-lock" aria-label="Has a password"><LockIcon size={14} /></span>
@@ -161,13 +172,15 @@ export function Start({ nav, select }: { nav: Nav; select?: string }) {
           ) : vault.status !== 'ready' ? (
             <>
               <div className="field" style={{ gap: 6 }}>
-                <span className="muted" style={{ fontSize: 13 }}>{vault.status === 'missing' ? 'Not connected' : 'Not a vault'}</span>
+                <span className="muted" style={{ fontSize: 13 }}>{vault.status === 'missing' ? 'Not connected' : vault.keyLost ? 'Key file missing' : 'Not a vault'}</span>
                 <h1 style={{ fontSize: 24 }}>{vault.name}</h1>
               </div>
               <p className="lead" style={{ fontSize: 14 }}>
                 {vault.status === 'missing'
                   ? 'This vault’s folder can’t be found. If it’s on an external drive, plug it in and it will appear here.'
-                  : 'This folder no longer contains a Media Vault.'}
+                  : vault.keyLost
+                    ? 'This vault’s key file (vault.json) is missing or damaged, and there is no copy of it on this PC. Put vault.json back from a backup of the vault folder, or open the vault once on a PC where it was open before. Don’t delete anything in the folder.'
+                    : 'This folder no longer contains a Media Vault.'}
               </p>
               <ErrorBox error={error} />
               <div className="row">
@@ -203,12 +216,18 @@ export function Start({ nav, select }: { nav: Nav; select?: string }) {
               </div>
               <div className="field">
                 <label htmlFor="pw">Password</label>
-                <input id="pw" className="input" type="password" autoFocus autoComplete="current-password"
-                  value={password} onChange={(e) => setPassword(e.target.value)} disabled={busy}
+                {/* (Read-only while it works, not disabled: a disabled box loses the keyboard.) */}
+                <input id="pw" ref={box} className="input" type="password" autoFocus autoComplete="current-password"
+                  value={password} onChange={(e) => setPassword(e.target.value)} readOnly={busy}
                   onKeyDown={checkCaps} onKeyUp={checkCaps} onMouseDown={checkCaps} onFocus={checkCaps} onBlur={() => setCaps(false)}
                   aria-describedby={caps ? 'pw-caps' : undefined} />
                 {caps && <span id="pw-caps" className="caps-warn" role="status">Caps Lock is on</span>}
               </div>
+              {vault.keyLost && (
+                <div className="notice">
+                  This vault’s key file (vault.json) is missing or damaged. This PC has a copy: unlock as usual and it is put back.
+                </div>
+              )}
               <ErrorBox error={error} />
               <button type="submit" className="btn btn-primary" disabled={busy || !password}>
                 {busy ? <Busy label="Unlocking…" /> : 'Unlock'}

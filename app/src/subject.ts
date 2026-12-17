@@ -1,7 +1,6 @@
-// Subject effects for still pictures (GIFs and videos never get them):
+// Subject effects for still pictures (GIFs and videos have their own way):
 // "Lift-off" brings the subject forward a little with a soft shadow behind
-// it
-// background stays still. Both are drawn by components/Depth3D.tsx on top of
+// it; the background stays still. Drawn by components/Depth3D.tsx on top of
 // the 3D photo (and with it, when the 3D motion or the 3D mouse is on).
 //
 // The subject comes from an optional subject pack (Fast or Best; run
@@ -12,13 +11,16 @@
 // outlines from different models never mix). The neighbouring pictures are
 // worked out ahead while one of the effects is on.
 //
-// The rest of this file is pure maths for the drawing: where the subject is,
-// how far it is lifted, how it sways and breathes.
+// The rest of this file is pure maths for the drawing: where the subject is
+// and how far it is lifted.
 
-import { api, onLocked, type DepthMap, type SubjectInfo, type SubjectMask, type ViewerSettings } from './api';
+import { api, type DepthMap, type SubjectInfo, type SubjectMask, type ViewerSettings } from './api';
 import { viewerPrefs } from './prefs';
 import { savedId, savedOr } from './derived';
+import { Failures } from './failures';
+import { onForget3d } from './forget3d';
 import { pixelsOffThread } from './picturecache';
+import { noteMs, stillSpeed } from './speeds3d';
 
 /** The size used until the chosen model has said its own. */
 export const SUBJECT_SIDE = 1024;
@@ -36,7 +38,9 @@ export const NEED_OUTLINE = 'This needs a subject outline download: get MediaVau
 /** The download each known model comes in (for "not installed" hints). */
 export const SUBJECT_ZIPS: Record<string, string> = {
   'birefnet-lite': 'MediaVault-subject-birefnet-lite-windows.zip',
+  'birefnet-lite-fp16': 'MediaVault-subject-birefnet-lite-fp16-windows.zip',
   birefnet: 'MediaVault-subject-birefnet-windows.zip',
+  'birefnet-fp16': 'MediaVault-subject-birefnet-fp16-windows.zip',
 };
 
 // ---- the pack and the chosen model ----------------------------------------------------------
@@ -55,6 +59,8 @@ export function effectAmount(v: unknown): number {
 export interface SubjectSetup {
   model: string;
   side: number;
+  /** What its saved outlines are kept under, when that isn't `model` (a half-precision model shares them with the full one). */
+  as?: string;
 }
 
 /** An outline belongs to one picture and one model at one size. */
@@ -64,13 +70,15 @@ export function subjectKey(src: string, s: SubjectSetup): string {
 
 /** The model and size an outline was made with (what a saved outline is saved under). */
 export function subjectTag(s: SubjectSetup): string {
-  return `${s.model}@${s.side}`;
+  return `${s.as ?? s.model}@${s.side}`;
 }
 
 /** The setup from what subject_info said (null when there's no usable model). */
 export function subjectSetupOf(i: SubjectInfo | null): SubjectSetup | null {
   if (!i?.available) return null;
-  return { model: i.model ?? '', side: i.inputSide && i.inputSide > 0 ? i.inputSide : SUBJECT_SIDE };
+  const model = i.model ?? '';
+  const as = i.savedAs || model;
+  return { model, side: i.inputSide && i.inputSide > 0 ? i.inputSide : SUBJECT_SIDE, ...(as !== model ? { as } : {}) };
 }
 
 let setup: SubjectSetup | null = null;
@@ -117,6 +125,13 @@ interface Waiting {
 }
 
 const cache = new Map<string, SubjectMask | null>();
+/** Pictures the model failed on: tried again after a minute. */
+const failed = new Failures();
+/** Known already? (One that failed a while ago isn't: it is tried again.) */
+function known(key: string): boolean {
+  if (cache.get(key) === null && failed.due(key)) cache.delete(key);
+  return cache.has(key);
+}
 const waiting = new Map<string, Waiting>();
 let aheadKeys: string[] = [];
 let running: string | null = null;
@@ -131,19 +146,22 @@ function remember(key: string, m: SubjectMask | null) {
   while (cache.size > KEEP) cache.delete(cache.keys().next().value as string);
 }
 
-/** Forget every outline (the vault locked, or another model was chosen). */
+/** Forget every outline (the vault locked, a picture's file was replaced, or another model was chosen). */
 export function forgetSubjects() {
   generation += 1;
   cache.clear();
+  failed.clear();
   for (const w of waiting.values()) w.resolve.forEach((r) => r(null));
   waiting.clear();
   aheadKeys = [];
 }
-void onLocked(() => forgetSubjects()).catch(() => {});
+onForget3d(forgetSubjects);
 
-/** The outline of this picture if it's known already (null = it has none; undefined = not yet). */
+/** The outline of this picture if it's known already (null = it has none; undefined = not yet, or it failed). */
 export function knownSubject(src: string): SubjectMask | null | undefined {
-  return setup ? cache.get(subjectKey(src, setup)) : undefined;
+  if (!setup) return undefined;
+  const key = subjectKey(src, setup);
+  return failed.has(key) ? undefined : cache.get(key);
 }
 
 /** The outline of the picture at `src` (null if it can't be had); `urgent` puts it ahead of the pictures worked out in advance. */
@@ -152,7 +170,7 @@ export function subjectOf(src: string, urgent = false, use?: SubjectSetup): Prom
   const s = use ?? setup;
   if (!s) return subjectPack().then(() => (setup ? subjectOf(src, urgent) : null));
   const key = subjectKey(src, s);
-  if (cache.has(key)) {
+  if (known(key)) {
     const m = cache.get(key)!;
     remember(key, m);
     return Promise.resolve(m);
@@ -201,7 +219,7 @@ export function subjectAhead(srcs: string[], max = AHEAD_MAX) {
   aheadKeys = keys;
   for (const src of srcs.slice(0, max)) {
     const k = subjectKey(src, s);
-    if (!cache.has(k) && !waiting.has(k)) waiting.set(k, { src, setup: s, urgent: false, seq: ++seq, resolve: [] });
+    if (!known(k) && !waiting.has(k)) waiting.set(k, { src, setup: s, urgent: false, seq: ++seq, resolve: [] });
   }
   void pump();
 }
@@ -232,16 +250,18 @@ async function pump() {
       const gen = generation;
       running = key;
       let m: SubjectMask | null = null;
+      let broke = false;
       try {
         m = savedId(job.src) == null ? await compute(job.src, job.setup) : await savedOr('outline', subjectTag(job.setup), job.src, () => compute(job.src, job.setup));
       } catch {
-        m = null;
+        broke = true;
       } finally {
         running = null;
       }
       if (gen !== generation) continue;
       const w = waiting.get(key);
       waiting.delete(key);
+      if (broke) failed.note(key);
       remember(key, m);
       w?.resolve.forEach((r) => r(m));
     }
@@ -263,11 +283,14 @@ export function setSubjectSetupForTests(s: SubjectSetup | null) {
 
 async function computeReal(src: string, s: SubjectSetup): Promise<SubjectMask | null> {
   const side = s.side;
+  const t0 = performance.now();
   // Decoded and resized in the worker (picturecache.ts): the window doesn't freeze.
   const got = await pixelsOffThread(src, side, side);
-  if (!got) return null;
+  if (!got) throw new Error("the picture couldn't be read");
   const px = got.data;
-  return await api.subjectEstimate({ width: side, height: side, model: s.model }, new Uint8Array(px.buffer, px.byteOffset, px.byteLength));
+  const m = await api.subjectEstimate({ width: side, height: side, model: s.model }, new Uint8Array(px.buffer, px.byteOffset, px.byteLength));
+  noteMs(stillSpeed.outline(s), performance.now() - t0);
+  return m;
 }
 
 // ---- speed tests (remembered for this session only) ------------------------------------------
@@ -409,15 +432,11 @@ export function fadeDone(f: Fade, t: number, ms = LIFT_MS): boolean {
   return t - f.start >= ms;
 }
 
-/** Everything the drawing needs for the subject layer (uv = 0–1 of the picture; `asp` = width / height). */
+/** Everything the drawing needs for the subject layer (uv = 0–1 of the picture). */
 export interface SubjectFrame {
   /** Lift-off grows the subject from here, by this much. */
   centre: { x: number; y: number };
   lift: number;
-  /** The subject's bottom middle after lifting (kept for the drawing; no turning any more). */
-  pivot: { x: number; y: number };
-  angle: number;
-  breath: number;
   /** How far the outline is grown so the subject's old edge never shows (share of the picture's height). */
   grow: number;
   /** The shadow: darkness (0 = none), offset (uv) and softness (share of the height). */
@@ -430,17 +449,11 @@ export interface SubjectFrame {
 export function subjectFrame(st: SubjectStats, asp: number, lift: { level: number; amount: number }): SubjectFrame {
   const a = asp > 0 && Number.isFinite(asp) ? asp : 1;
   const lv = Math.min(1, Math.max(0, lift.level));
-  const scale = 1 + LIFT_GROW * Math.max(0, lift.amount) * lv;
-  const c = st.centroid;
-  const pivot = { x: c.x + (st.bottom.x - c.x) * scale, y: c.y + (st.bottom.y - c.y) * scale };
   const on = lv > 0;
   const k = Math.max(0, lift.amount);
   return {
-    centre: { ...c },
-    lift: scale,
-    pivot,
-    angle: 0,
-    breath: 1,
+    centre: { ...st.centroid },
+    lift: 1 + LIFT_GROW * k * lv,
     grow: on ? 0.003 : 0,
     shadow: SHADOW_DARK * lv,
     shadowOffset: { x: (SHADOW_OFFSET.x * k) / a, y: SHADOW_OFFSET.y * k },
@@ -448,32 +461,14 @@ export function subjectFrame(st: SubjectStats, asp: number, lift: { level: numbe
   };
 }
 
-/** Where a point of the picture (uv) ends up once the subject layer has moved (the shader does the reverse). */
-export function moveSubjectPoint(f: SubjectFrame, asp: number, p: { x: number; y: number }): { x: number; y: number } {
-  const a = asp > 0 ? asp : 1;
-  // Lifted (grown from the centre)…
-  const lx = f.centre.x + (p.x - f.centre.x) * f.lift;
-  const ly = f.centre.y + (p.y - f.centre.y) * f.lift;
-  // …then turned and breathing around the bottom middle (worked out in square units so turning keeps the shape).
-  const dx = (lx - f.pivot.x) * a * f.breath;
-  const dy = (ly - f.pivot.y) * f.breath;
-  const cs = Math.cos(f.angle);
-  const sn = Math.sin(f.angle);
-  return { x: f.pivot.x + (cs * dx - sn * dy) / a, y: f.pivot.y + sn * dx + cs * dy };
+/** Where a point of the picture (uv) ends up once the subject layer is lifted (the shader does the reverse). */
+export function moveSubjectPoint(f: SubjectFrame, p: { x: number; y: number }): { x: number; y: number } {
+  return { x: f.centre.x + (p.x - f.centre.x) * f.lift, y: f.centre.y + (p.y - f.centre.y) * f.lift };
 }
 
 /** The reverse of moveSubjectPoint: which point of the picture shows here (as the shader does it). */
-export function unmoveSubjectPoint(f: SubjectFrame, asp: number, q: { x: number; y: number }): { x: number; y: number } {
-  const a = asp > 0 ? asp : 1;
-  const dx = (q.x - f.pivot.x) * a;
-  const dy = q.y - f.pivot.y;
-  const cs = Math.cos(f.angle);
-  const sn = Math.sin(f.angle);
-  const rx = (cs * dx + sn * dy) / f.breath;
-  const ry = (-sn * dx + cs * dy) / f.breath;
-  const lx = f.pivot.x + rx / a;
-  const ly = f.pivot.y + ry;
-  return { x: f.centre.x + (lx - f.centre.x) / f.lift, y: f.centre.y + (ly - f.centre.y) / f.lift };
+export function unmoveSubjectPoint(f: SubjectFrame, q: { x: number; y: number }): { x: number; y: number } {
+  return { x: f.centre.x + (q.x - f.centre.x) / f.lift, y: f.centre.y + (q.y - f.centre.y) / f.lift };
 }
 
 /** A flat depth map (everything at the same depth): the subject effects work without a depth pack. */

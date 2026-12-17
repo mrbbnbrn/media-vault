@@ -14,10 +14,13 @@
 // starting again at the next picture (each picture takes over where the
 // camera is), like moving the mouse yourself with the 3D button.
 
-import { api, onLocked, type DepthDetail, type DepthInfo, type DepthMap, type ViewerSettings } from './api';
+import { api, type DepthDetail, type DepthInfo, type DepthMap, type ViewerSettings } from './api';
 import { viewerPrefs } from './prefs';
 import { savedId, savedOr } from './derived';
+import { Failures } from './failures';
+import { onForget3d } from './forget3d';
 import { pixelsOffThread } from './picturecache';
+import { noteMs, stillSpeed } from './speeds3d';
 
 /** The Fast model's input size, and the size used until the chosen model has said its own. */
 export const DEPTH_SIDE = 518;
@@ -34,6 +37,7 @@ export const DEPTH_ZIPS: Record<string, string> = {
   'v2-small': 'MediaVault-depth-windows.zip',
   'v2-small-fp16': 'MediaVault-depth-v2-small-fp16-windows.zip',
   'da3-mono-large': 'MediaVault-depth-da3-mono-large-windows.zip',
+  'da3-mono-large-fp16': 'MediaVault-depth-da3-mono-large-fp16-windows.zip',
 };
 
 // ---- the pack and the chosen model ----------------------------------------------------------
@@ -50,6 +54,8 @@ export interface DepthSetup {
   detail: DepthDetail;
   /** Edge softening (1 = as designed, smaller = sharper; absent = 1). */
   soft?: number;
+  /** What its saved maps are kept under, when that isn't `model` (a half-precision model shares them with the full one). */
+  as?: string;
 }
 
 /** Edge softening used when "Edges" is left automatic: Best's more accurate edges are softened half as much. */
@@ -69,14 +75,18 @@ export function depthKey(src: string, s: DepthSetup): string {
 
 /** The model, size and softening a depth map was made with (what a saved map is saved under). */
 export function depthTag(s: DepthSetup): string {
-  return `${s.model}@${s.side}~${s.soft ?? 1}`;
+  return `${s.as ?? s.model}@${s.side}~${s.soft ?? 1}`;
 }
 
 /** The setup from what depth_info said (null when there's no usable model); `edges` = the Edges setting. */
 export function setupOf(i: DepthInfo | null, edges?: number): DepthSetup | null {
   if (!i?.available) return null;
   const model = i.model ?? '';
-  return { model, side: i.inputSide && i.inputSide > 0 ? i.inputSide : DEPTH_SIDE, detail: i.detail === 'high' ? 'high' : 'standard', soft: edgesSetting(edges) ?? autoSoft(model) };
+  const as = i.savedAs || model;
+  return {
+    model, side: i.inputSide && i.inputSide > 0 ? i.inputSide : DEPTH_SIDE, detail: i.detail === 'high' ? 'high' : 'standard', soft: edgesSetting(edges) ?? autoSoft(as),
+    ...(as !== model ? { as } : {}),
+  };
 }
 
 let setup: DepthSetup | null = null;
@@ -131,6 +141,13 @@ interface Waiting {
 }
 
 const cache = new Map<string, DepthMap | null>();
+/** Pictures the model failed on: tried again after a minute. */
+const failed = new Failures();
+/** Known already? (One that failed a while ago isn't: it is tried again.) */
+function known(key: string): boolean {
+  if (cache.get(key) === null && failed.due(key)) cache.delete(key);
+  return cache.has(key);
+}
 const waiting = new Map<string, Waiting>();
 /** The latest pictures to work out ahead, most wanted first. */
 let aheadKeys: string[] = [];
@@ -146,19 +163,22 @@ function remember(key: string, m: DepthMap | null) {
   while (cache.size > KEEP) cache.delete(cache.keys().next().value as string);
 }
 
-/** Forget every depth map (the vault locked, or another model or detail was chosen). */
+/** Forget every depth map (the vault locked, a picture's file was replaced, or another model or detail was chosen). */
 export function forgetDepth() {
   generation += 1;
   cache.clear();
+  failed.clear();
   for (const w of waiting.values()) w.resolve.forEach((r) => r(null));
   waiting.clear();
   aheadKeys = [];
 }
-void onLocked(() => forgetDepth()).catch(() => {});
+onForget3d(forgetDepth);
 
-/** The depth map of this picture if it's known already (null = it has none; undefined = not yet). */
+/** The depth map of this picture if it's known already (null = it has none; undefined = not yet, or it failed). */
 export function knownDepth(src: string): DepthMap | null | undefined {
-  return setup ? cache.get(depthKey(src, setup)) : undefined;
+  if (!setup) return undefined;
+  const key = depthKey(src, setup);
+  return failed.has(key) ? undefined : cache.get(key);
 }
 
 /**
@@ -171,7 +191,7 @@ export function depthOf(src: string, urgent = false, use?: DepthSetup): Promise<
   const s = use ?? setup;
   if (!s) return depthPack().then(() => (setup ? depthOf(src, urgent) : null));
   const key = depthKey(src, s);
-  if (cache.has(key)) {
+  if (known(key)) {
     const m = cache.get(key)!;
     remember(key, m);
     return Promise.resolve(m);
@@ -237,7 +257,7 @@ export function depthAhead(srcs: string[], max = AHEAD_MAX) {
   aheadKeys = keys;
   for (const src of srcs.slice(0, max)) {
     const k = depthKey(src, s);
-    if (!cache.has(k) && !waiting.has(k)) waiting.set(k, { src, setup: s, urgent: false, seq: ++seq, resolve: [] });
+    if (!known(k) && !waiting.has(k)) waiting.set(k, { src, setup: s, urgent: false, seq: ++seq, resolve: [] });
   }
   void pump();
 }
@@ -269,17 +289,19 @@ async function pump() {
       const gen = generation;
       running = key;
       let m: DepthMap | null = null;
+      let broke = false;
       try {
         // A still picture in the vault: its saved depth map if there is one (and a new one is saved).
         m = savedId(job.src) == null ? await compute(job.src, job.setup) : await savedOr('depth', depthTag(job.setup), job.src, () => compute(job.src, job.setup));
       } catch {
-        m = null;
+        broke = true;
       } finally {
         running = null;
       }
       if (gen !== generation) continue; // forgotten meanwhile (locked, or another model chosen)
       const w = waiting.get(key);
       waiting.delete(key);
+      if (broke) failed.note(key);
       remember(key, m);
       w?.resolve.forEach((r) => r(m));
     }
@@ -295,12 +317,15 @@ export function setDepthCompute(f: Compute | null) {
 
 async function computeReal(src: string, s: DepthSetup): Promise<DepthMap | null> {
   const side = s.side;
+  const t0 = performance.now();
   // Straight to the model's size (square; the map is stretched back over the picture),
   // decoded and resized in the worker (picturecache.ts): the window doesn't freeze.
   const got = await pixelsOffThread(src, side, side);
-  if (!got) return null;
+  if (!got) throw new Error("the picture couldn't be read");
   const px = got.data;
-  return await api.depthEstimate({ width: side, height: side, model: s.model, detail: s.detail, soft: s.soft ?? 1 }, new Uint8Array(px.buffer, px.byteOffset, px.byteLength));
+  const m = await api.depthEstimate({ width: side, height: side, model: s.model, detail: s.detail, soft: s.soft ?? 1 }, new Uint8Array(px.buffer, px.byteOffset, px.byteLength));
+  noteMs(stillSpeed.depth(s), performance.now() - t0);
+  return m;
 }
 
 // ---- moving pictures: GIFs, animated WebP/PNG ----------------------------------------------------

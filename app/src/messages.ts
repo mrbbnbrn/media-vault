@@ -7,15 +7,24 @@
 //   say('Copied 3 items')               a note
 //   say('Everything is saved.', 'done') a result
 //   say('The drive is full', 'problem') a problem (stays longer, red)
+//   say('12 items arrived', 'done', { label: 'Open folder', run: () => … })
+//                                       with a button (or a list of them); pressing it closes the message
 
 import { useSyncExternalStore } from 'react';
 
 export type MessageKind = 'note' | 'done' | 'problem';
 
+/** A button on a message ("Open folder", "Show"). Pressing it closes the message. */
+export interface MessageAction {
+  label: string;
+  run: () => void;
+}
+
 export interface Message {
   id: number;
   text: string;
   kind: MessageKind;
+  actions?: MessageAction[];
 }
 
 let list: Message[] = [];
@@ -24,9 +33,10 @@ const subs = new Set<() => void>();
 const changed = () => subs.forEach((f) => f());
 
 /** Show a message; the same text again just moves it to the top instead of repeating it. Returns its id. */
-export function say(text: string, kind: MessageKind = 'note'): number {
+export function say(text: string, kind: MessageKind = 'note', action?: MessageAction | MessageAction[]): number {
   const id = nextId++;
-  list = [{ id, text, kind }, ...list.filter((m) => m.text !== text)].slice(0, 6);
+  const actions = action ? [action].flat() : [];
+  list = [{ id, text, kind, ...(actions.length ? { actions } : {}) }, ...list.filter((m) => m.text !== text)].slice(0, 6);
   changed();
   return id;
 }
@@ -36,6 +46,22 @@ export function dismiss(id: number) {
   list = list.filter((m) => m.id !== id);
   if (list.length !== before) changed();
 }
+
+/** A button of a message was pressed: the message goes, then its action runs. */
+export function act(m: Message, a: MessageAction | undefined = m.actions?.[0]) {
+  dismiss(m.id);
+  a?.run();
+}
+
+/** The vault was locked: messages that lead into it (their button, the names in them) go with it. Plain problems stay. */
+export function dropVaultMessages() {
+  const before = list.length;
+  list = list.filter((m) => m.kind === 'problem' && !m.actions);
+  if (list.length !== before) changed();
+}
+
+/** For code outside React (and the tests): what is shown now. */
+export const messagesNow = (): readonly Message[] => list;
 
 /** Problems first, then the newest. */
 export function useMessages(): Message[] {

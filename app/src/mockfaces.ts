@@ -3,7 +3,8 @@
 // serves vault.localhost (the UI check answers `thumb/<id>` with photo
 // `id % 24`; the face boxes below match those photos). Never used in the app.
 
-import type { FaceEngineStatus, FaceReview, FolderCard, Item, OwnerProposal, PersonGroup, Suggestion, UnknownGroup } from './api';
+import type { AnalyseStatus, FaceEngineStatus, FaceReview, FaceScan, FolderCard, Item, OwnerProposal, PersonGroup, SortOffers, Suggestion, UnknownGroup } from './api';
+import { faceScanPaused } from './ml/facescan';
 
 const on = () => typeof location !== 'undefined' && /[?&]people\b/.test(location.search);
 
@@ -70,7 +71,7 @@ const state = {
   hidden: new Set<string>(['x13', 'x16']),
   gone: new Set<number>(),
   merged: false,
-  offered: false,
+  offered: false, stopped: false,
 };
 
 function group(who: string, photos: number, looksLike: UnknownGroup['looksLike'] = null): UnknownGroup {
@@ -107,6 +108,13 @@ function review(): FaceReview {
     merges: state.merged ? [] : [{ a: 2, aName: 'Ayşe', b: 4, bName: 'Ayse (phone)', confidence: 88 }],
     status: { queued: 1240, scanned: 3760, faces: 9210, failed: 2 },
     engine: engine(),
+  };
+}
+
+function mockScan(): FaceScan {
+  return {
+    waiting: state.stopped ? 0 : 928, asked: 1240, askedLeft: state.stopped ? 0 : 928, folders: [1], singleItems: false, done: 312, faces: 48, failed: 3,
+    secondsLeft: 130, hold: faceScanPaused() ? 'paused' : null, device: 'gpu', problem: null,
   };
 }
 
@@ -155,6 +163,39 @@ export function facesAnswer(cmd: string, a: Record<string, unknown>): unknown {
       return engine();
     case 'faces_status':
       return review().status;
+    // A folder being scanned.
+    case 'analyse_start':
+    case 'analyse_status':
+      return { running: false, busy: true, done: 312, thumbs: 0, prints: 0, faces: 312, left: 928, facesLeft: 928, scan: mockScan() } satisfies AnalyseStatus;
+    case 'faces_stop': {
+      const left = state.stopped ? 0 : 928;
+      state.stopped = true;
+      return left;
+    }
+    case 'faces_queue':
+      state.stopped = false;
+      return 928;
+    case 'faces_unreadable':
+      return [13, 27];
+    case 'get_item':
+      return item(a.id as number);
+    // Undo: what was said is put back (everything, in this preview).
+    case 'faces_said':
+      return (a.faceIds as number[]).map((id) => ({ id, person: null, auto: false, namedAt: null, hidden: false, rejects: [] }));
+    case 'faces_put_back':
+      (a.was as { id: number }[]).forEach((w) => state.gone.delete(w.id));
+      state.hidden.clear();
+      return (a.was as unknown[]).length;
+    case 'faces_part_people':
+      state.merged = false;
+      return null;
+    case 'faces_matches':
+      return [[2, 62], [3, 31]];
+    case 'faces_sort_all':
+      return {
+        waiting: state.stopped ? 0 : 928, unscanned: 14, failed: 2, people: 3,
+        offers: [{ folder: 1, name: 'Baran', items: [10, 11, 16, 17, 22].map(item) }, { folder: 2, name: 'Ayşe', items: [34, 35].map(item) }],
+      } satisfies SortOffers;
     case 'faces_find_owner': {
       const faces = facesOf('baran', 6, () => true, 0).map((s, k) => ({ ...s, confidence: 95 - ((k * 3) % 30) }));
       return { person: a.person as number, name: 'Baran', faces } satisfies OwnerProposal;
@@ -173,6 +214,8 @@ export function facesAnswer(cmd: string, a: Record<string, unknown>): unknown {
       return ids.length;
     }
     case 'faces_merge_people':
+      state.merged = true;
+      return { keep: a.keep as number, other: a.other as number, faces: [], rejects: [], rejectsNew: [], notSameGone: [], notSameNew: [], madePerson: false };
     case 'faces_not_same':
       state.merged = true;
       return 0;

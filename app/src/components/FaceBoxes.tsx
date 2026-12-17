@@ -10,22 +10,34 @@ import { errText } from '../text';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { api, type FaceBox, type FolderCard } from '../api';
+import { onFacesPutBack, sayAboutFaces, undoable } from '../facesaid';
+import { onFoldersChanged } from '../folderbus';
+import { foldName } from '../peoplelogic';
 import type { Box } from '../flip';
 import { ContextMenu, PromptDialog } from './Dialogs';
 import { faceKind } from '../poorfaces';
+import { knownFolders, onFolderList } from '../folderstore';
+import { onVaultClosed } from '../vaultclosed';
 import './poorfaces.css';
 
 // Person folder names, loaded once and shared by every viewer.
 let people: Promise<FolderCard[]> | null = null;
+const forgetPeople = () => {
+  people = null;
+};
+onVaultClosed(forgetPeople);
+// Someone named, renamed or made a person folder meanwhile: the names are worked out again.
+onFolderList(forgetPeople);
 export function personFolders(fresh = false): Promise<FolderCard[]> {
   if (!people || fresh) {
-    people = api.folders().then((f) => f.filter((x) => x.person).sort((a, b) => a.name.localeCompare(b.name)));
+    people = (fresh ? api.folders() : knownFolders()).then((f) => f.filter((x) => x.person).sort((a, b) => a.name.localeCompare(b.name)));
     people.catch(() => {
       people = null;
     });
   }
   return people;
 }
+onFoldersChanged(forgetPeople);
 
 /** What a face's right-click menu and the picture's menu can do with faces. */
 export interface FaceTools {
@@ -43,11 +55,13 @@ export interface FaceTools {
  *  it: "not important". A hidden one is shown again. */
 async function toggleImportant(f: FaceBox): Promise<string> {
   if (f.hidden) {
-    await api.facesHide([f.id], false);
+    await sayAboutFaces([f.id], 'Shown a face again', () => api.facesHide([f.id], false));
     return 'Important again';
   }
-  if (f.person != null) await api.facesReject([f.id], f.person);
-  await api.facesHide([f.id], true);
+  await sayAboutFaces([f.id], 'Hid a face (not important)', async () => {
+    if (f.person != null) await api.facesReject([f.id], f.person);
+    await api.facesHide([f.id], true);
+  });
   return 'Hidden: not important';
 }
 
@@ -76,6 +90,10 @@ export function FaceLayer(props: {
     onAsking?.(holding);
   }, [holding, onAsking]);
   useEffect(() => () => onAsking?.(false), [onAsking]);
+  // Ctrl+Z put a face back as it was: draw the boxes again.
+  const changed = useRef(props.onChanged);
+  changed.current = props.onChanged;
+  useEffect(() => onFacesPutBack(() => changed.current()), []);
   useEffect(() => {
     let alive = true;
     personFolders().then((f) => alive && setNames(new Map(f.map((x) => [x.id, x.name])))).catch(() => {});
@@ -191,7 +209,7 @@ export function FaceLayer(props: {
               onSelect: async () => {
                 setMenu(null);
                 try {
-                  await api.facesReject([mf.id], mf.person!);
+                  await sayAboutFaces([mf.id], `Not ${mname}`, () => api.facesReject([mf.id], mf.person!));
                   props.onMessage(`Not ${mname} any more`);
                   props.onChanged();
                 } catch (e) {
@@ -224,9 +242,24 @@ export function FaceLayer(props: {
   );
 }
 
-/** "Who is this?" for one face: people most like it first, a new person, or not important. */
+/** A new person with these faces. Undo: the faces are as before and the new folder goes to the trash. */
+export async function newPerson(name: string, faceIds: number[], before: () => Promise<unknown> = async () => {}): Promise<number> {
+  const was = await api.facesSaid(faceIds);
+  const made = await undoable(`Made the person “${name}”`, async () => {
+    await before();
+    return api.facesNewPerson(name, null, faceIds);
+  }, async (m) => {
+    await api.facesPutBack(was);
+    await api.deleteFolder(m.folder);
+  });
+  return made.folder;
+}
+
+/** "Who is this?" for one face, or a group of the same face: people most like it first, a new person, or not important. */
 export function WhoIsIt(props: {
-  face: FaceBox; left: number; top: number; onClose: () => void; onDone: (msg: string) => void;
+  face: FaceBox; left: number; top: number; onClose: () => void; onDone: (msg: string, failed?: boolean) => void;
+  /** A whole group ("Person 3 · 312 photos"): every one of its faces is named at once; `face` is one of them. */
+  group?: { faceIds: number[]; what: string };
   /** The face already has a name: the box offers to change or remove it. */
   current?: { id: number; name: string } | null;
   onShowPerson?: (folderId: number) => void;
@@ -254,26 +287,28 @@ export function WhoIsIt(props: {
     return () => window.removeEventListener('mousedown', close, true);
   }, [naming]); // eslint-disable-line react-hooks/exhaustive-deps
   const shown = useMemo(() => {
-    const t = q.trim().toLowerCase();
+    const t = foldName(q);
     // Best guesses on top (most likely first), then everyone else by name.
     return (list ?? [])
-      .filter((f) => f.id !== props.current?.id && (!t || f.name.toLowerCase().includes(t)))
+      .filter((f) => f.id !== props.current?.id && (!t || foldName(f.name).includes(t)))
       .sort((a, b) => (likely.get(b.id) ?? -1) - (likely.get(a.id) ?? -1) || a.name.localeCompare(b.name));
   }, [list, q, props.current?.id, likely]);
   const cur = props.current ?? null;
+  const ids = props.group?.faceIds ?? [props.face.id];
+  const what = props.group?.what ?? 'a face';
   /** Takes the name off this face ("not this person": it won't be suggested for them again). */
   const unname = async () => {
-    if (cur) await api.facesReject([props.face.id], cur.id);
+    if (cur) await api.facesReject(ids, cur.id);
   };
 
   const accept = async (f: FolderCard) => {
     setBusy(true);
     try {
-      await api.facesAccept([props.face.id], f.id);
-      props.onDone(cur ? `Changed to ${f.name}` : `Marked as ${f.name}`);
+      await sayAboutFaces(ids, `Named ${what} ${f.name}`, () => api.facesAccept(ids, f.id));
+      props.onDone(props.group ? `Named ${what} as ${f.name}.` : cur ? `Changed to ${f.name}` : `Marked as ${f.name}`);
     } catch (e) {
       setBusy(false);
-      props.onDone(`Couldn't save that: ${errText(e)}`);
+      props.onDone(`Couldn't save that: ${errText(e)}`, true);
     }
   };
 
@@ -297,17 +332,17 @@ export function WhoIsIt(props: {
               onClick={async () => {
                 setBusy(true);
                 try {
-                  await unname();
+                  await sayAboutFaces(ids, `Not ${cur.name}`, unname);
                   props.onDone(`Not ${cur.name} any more`);
                 } catch (e) {
                   setBusy(false);
-                  props.onDone(`Couldn't change it: ${errText(e)}`);
+                  props.onDone(`Couldn't change it: ${errText(e)}`, true);
                 }
               }}>This isn't {cur.name}</button>
             <span className="faint" style={{ fontSize: 12 }}>Or change it to:</span>
           </>
         ) : <b>Who is this?</b>}
-        <input className="input small" autoFocus placeholder="Search people…" value={q} onChange={(e) => setQ(e.target.value)} aria-label="Search people" />
+        <input autoComplete="off" className="input small" autoFocus placeholder="Search people…" value={q} onChange={(e) => setQ(e.target.value)} aria-label="Search people" />
         <div className="who-list">
           {list === null && <span className="faint">Loading…</span>}
           {list !== null && shown.length === 0 && <span className="faint">{list.length ? 'Nobody with that name.' : 'No person folders yet.'}</span>}
@@ -325,12 +360,14 @@ export function WhoIsIt(props: {
             onClick={async () => {
               setBusy(true);
               try {
-                await unname();
-                await api.facesHide([props.face.id], true);
+                await sayAboutFaces(ids, `Hid ${what} (not important)`, async () => {
+                  await unname();
+                  await api.facesHide(ids, true);
+                });
                 props.onDone('Hidden: not important');
               } catch (e) {
                 setBusy(false);
-                props.onDone(`Couldn't hide it: ${errText(e)}`);
+                props.onDone(`Couldn't hide it: ${errText(e)}`, true);
               }
             }}>Not important</button>
         </div>
@@ -340,10 +377,9 @@ export function WhoIsIt(props: {
           hint="A person folder is made for them, and every photo they are recognised in shows on their page. Nothing is moved."
           onClose={() => setNaming(false)}
           onSubmit={async (name) => {
-            await unname();
-            await api.facesNewPerson(name.trim(), null, [props.face.id]);
+            await newPerson(name.trim(), ids, unname);
             personFolders(true).catch(() => {});
-            props.onDone(`Made a folder for ${name.trim()}`);
+            props.onDone(props.group ? `Made “${name.trim()}” · named ${what}.` : `Made a folder for ${name.trim()}`);
           }} />
       )}
     </div>,

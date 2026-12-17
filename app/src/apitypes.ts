@@ -132,6 +132,8 @@ export interface ViewerSettings {
   poorFaces?: boolean;
   /** Discovery river: pictures, or round faces of known people (whose: riverPeople, empty = everyone; smallest face in px: riverFaceMin). */
   riverMode?: 'pictures' | 'faces';
+  /** Discovery river: only pictures, only videos, or both. */
+  riverKinds?: 'both' | 'pictures' | 'videos';
   riverPeople?: number[];
   riverFaceMin?: number;
   // ---- a person's faces (face wall, Best faces, face time-lapse) ----
@@ -163,7 +165,7 @@ export const DEFAULT_VIEWER: ViewerSettings = {
   depthWiggle: false, depthWiggleViews: 3, depthWiggleSpeed: 5, depthWiggleOrder: 'bounce', depthWiggleDir: 'side', depthWiggleSmooth: false, depthWiggleGifWidth: 640,
   riverFlow: 1, riverDensity: 1, riverLayers: 5, riverDir: 'left',
   poorFaces: false,
-  riverMode: 'pictures', riverPeople: [], riverFaceMin: 0,
+  riverMode: 'pictures', riverKinds: 'both', riverPeople: [], riverFaceMin: 0,
   faceWallMin: 40, bestFacesMin: 80, timelapseMin: 120, bestFacesCount: 24, timelapseFps: 8, timelapseMorph: false, timelapseMorphShare: 0.5,
   swipeNav: true,
 };
@@ -190,6 +192,8 @@ export interface AppConfig {
   look: LookSettings;
   /** Remove camera info, location and dates from files that leave the vault. */
   stripMetadata: boolean;
+  /** Files added on this PC that the window can't show (MOV, HEIC…) get a viewable copy. On when missing. */
+  viewableCopies?: boolean;
   /** A Windows notification when a long job finishes in the background. */
   notifyDone: boolean;
   vaults: { path: string }[];
@@ -204,6 +208,8 @@ export interface AppConfig {
   todaysPick?: boolean;
   /** The face scan is paused (remembered across restarts). */
   facesPaused?: boolean;
+  /** New pictures are scanned for faces only while nobody is at the computer (what you ask for is scanned at once). */
+  facesAway?: boolean;
 }
 
 // ---- poor faces (begin) ----
@@ -260,6 +266,43 @@ export interface VaultEntry {
   passwordless: boolean;
   /** False for a vault without encryption. */
   encrypted?: boolean;
+  /** Its vault.json is lost. With status 'ready' a copy on this PC can put it back (unlocking does). */
+  keyLost?: boolean;
+}
+
+/** Saving the open library doesn't work at the moment. */
+export interface SaveTrouble {
+  /** Milliseconds since 1970. */
+  since: number;
+  why: string;
+  /** The vault's folder can't be reached. */
+  gone: boolean;
+}
+
+/** The last changes of a vault that couldn't be saved when it was locked or closed. */
+export interface Unsaved {
+  path: string;
+  name: string;
+  at: number;
+  since: number;
+  why: string;
+}
+
+/** Originals no item points to, and items whose original is gone (strays.rs). */
+export interface Strays {
+  count: number;
+  bytes: number;
+  missing: number;
+  tell: boolean;
+}
+
+/** The last "Check for damage" (kept in the library). */
+export interface LastCheck {
+  at: number;
+  items: number;
+  damaged: number;
+  /** It got to the end (not stopped by the drive). */
+  whole: boolean;
 }
 
 export interface SessionInfo {
@@ -291,6 +334,12 @@ export interface DamageReport {
   bytesChecked: number;
   damaged: { id: number; name: string; location: string; inTrash: boolean; problem: string }[];
   thumbsRedone: number;
+  /** Preview clips and prepared 3D files that will be made again. */
+  madeRedone: number;
+  /** vault.json, its copy or the library file was damaged and has been written again. */
+  vaultFilesFixed: number;
+  /** The drive stopped answering: the check ended there. */
+  drive: string | null;
   backupsOk: number;
   backupsBad: string[];
   cancelled: boolean;
@@ -356,6 +405,8 @@ export interface EngineInfo {
   mode: 'builtin' | 'system' | 'fallback';
   available: boolean;
   version: string | null;
+  /** The app's own build number ("dev" when it isn't a release). */
+  build?: string;
 }
 
 /** A downloaded zip that was looked into (update.rs). */
@@ -518,6 +569,19 @@ export interface FaceEngineInfo {
   deviceKnown: boolean;
   /** ONNX Runtime comes from the upscaler pack. */
   sharedRuntime: boolean;
+  /** Why the graphics card isn't used (it refused; it is tried again later). */
+  cardProblem?: string | null;
+}
+
+/** "Test" in Settings: a picture with three faces on each device (faceid.rs `check`). */
+export interface FaceEngineCheck {
+  cpuMs: number;
+  /** null: no graphics card that can be tried. */
+  gpuMs: number | null;
+  /** The card couldn't load the models (the processor does it then)… */
+  gpuLoadError: string | null;
+  /** …or loaded them and refused a picture. */
+  gpuRunError: string | null;
 }
 
 export interface FaceEngineStatus {
@@ -567,7 +631,71 @@ export interface SortOffers {
   waiting: number;
   /** Of the items asked about (pictures, GIFs, videos), never scanned for faces. */
   unscanned?: number;
+  /** Of the items asked about, the ones that couldn't be read. */
+  failed?: number;
+  /** How many people you confirmed faces of (0: there is nobody to sort by yet). */
+  people?: number;
   offers: { folder: number; name: string; items: Item[] }[];
+}
+
+/** Why the face scan waits or goes slowly now (facescan.rs). */
+export type FaceScanHold = 'paused' | 'pausedAll' | 'away' | 'video' | 'showing' | 'hands';
+
+/** The whole face scan: the app's own pass and the window's part together (facescan.rs `State`). */
+export interface FaceScan {
+  /** Everything waiting to be scanned. */
+  waiting: number;
+  /** What you asked for: how many items, and how many of them still wait. */
+  asked: number;
+  askedLeft: number;
+  /** The folders you asked for, and whether single items were among it. */
+  folders: number[];
+  singleItems: boolean;
+  /** Since this scan began. */
+  done: number;
+  faces: number;
+  failed: number;
+  secondsLeft: number | null;
+  hold: FaceScanHold | null;
+  device: string | null;
+  /** The faces pack is missing or its models can't start. */
+  problem: string | null;
+}
+
+/** "faces-scan-done": a scan, or the part you asked for, is done. */
+export interface FaceScanDone {
+  asked: boolean;
+  folders: number[];
+  singleItems: boolean;
+  items: number;
+  faces: number;
+  failed: number;
+  seconds: number;
+  device: string | null;
+  /** Other items that still wait. */
+  waiting: number;
+}
+
+/** What was said about a face, to put it back (undo). */
+export interface FaceWas {
+  id: number;
+  person: number | null;
+  auto: boolean;
+  namedAt: number | null;
+  hidden: boolean;
+  rejects: number[];
+}
+
+/** Everything joining two people changed (undo sends it back as it came). */
+export interface PeopleMerge {
+  keep: number;
+  other: number;
+  faces: number[];
+  rejects: number[];
+  rejectsNew: number[];
+  notSameGone: [number, number][];
+  notSameNew: [number, number][];
+  madePerson: boolean;
 }
 
 /** The native analysis pass (analyse.rs). */
@@ -582,6 +710,8 @@ export interface AnalyseStatus {
   /** Items still with something to do. */
   left: number;
   facesLeft: number;
+  /** The face scan as a whole. */
+  scan?: FaceScan;
 }
 
 export interface AnalyseReport {
@@ -598,6 +728,8 @@ export interface AppState {
   vaults: VaultEntry[];
   session: SessionInfo | null;
   minPasswordChars: number;
+  saveTrouble?: SaveTrouble | null;
+  unsaved?: Unsaved | null;
 }
 
 /** `audio`: music, played in the app. `file`: any other file, only stored and exported. */
@@ -816,12 +948,48 @@ export interface ImportReport {
   job: number;
   imported: number;
   duplicates: number;
+  /** Which files were there already (the first 50). */
+  duplicateNames?: string[];
   skipped: string[];
   skippedCount: number;
   failed: [string, string][];
   cancelled: boolean;
   bytes: number;
   seconds: number;
+}
+
+/** What "Make a viewable copy" did with the chosen items (viewable.rs). */
+export interface ViewableAsked {
+  /** Copies of these are being made now ("viewable-progress", then "viewable-done"). */
+  copying: number;
+  /** Plain files before, ordinary pictures or videos now. */
+  shown: number;
+  already: number;
+  noTool: boolean;
+}
+
+/** "viewable-progress" */
+export interface ViewableProgress {
+  done: number;
+  total: number;
+  /** Everything together, 0…1. */
+  fraction: number;
+  made: number;
+}
+
+/** "viewable-done" */
+export interface ViewableDone {
+  made: number;
+  failed: [string, string][];
+  cancelled: boolean;
+  error: string | null;
+}
+
+/** "copy_into": what was made, and why it stopped when it isn't all of it. */
+export interface Copied {
+  items: number[];
+  folders: number[];
+  error: string | null;
 }
 
 export interface LocalItem {
@@ -866,6 +1034,8 @@ export interface DataInfo {
   backups: number;
   backupBytes: number;
   libraryBytes: number;
+  /** Why the last library backup couldn't be made (null: it was). */
+  backupTrouble?: string | null;
 }
 
 /** One of the library backups (meta-backups/ in the vault folder). */
@@ -876,7 +1046,7 @@ export interface LibraryBackup {
   bytes: number;
 }
 
-export type StorageTask = 'convert' | 'reclaim' | 'deleteThumbs' | 'deletePreviews';
+export type StorageTask = 'convert' | 'reclaim' | 'deleteThumbs' | 'deletePreviews' | 'recover' | 'missingToTrash';
 
 export interface StorageProgress {
   task: StorageTask;
@@ -924,6 +1094,8 @@ export interface TransferStatus {
   pairing: TransferPairing | null;
   /** A transfer is running in either direction. */
   busy: boolean;
+  /** Items that go by themselves when the phone connects (0: none wait). */
+  waiting?: number;
 }
 
 /** Payload of 'transfer-progress' (a few times a second while sending or receiving). */
@@ -950,8 +1122,35 @@ export interface TransferDone {
   failed: [string, string][];
   /** Why it was cut short, if it was. */
   stopped: string | null;
-  /** Where received items landed ("Received from phone"). */
+  /** …because someone pressed Stop, here or on the phone. */
+  cancelled?: boolean;
+  /** Sending broke off: this many go by themselves when the phone is back. */
+  waiting?: number;
+  /** The vault locked meanwhile. */
+  locked?: boolean;
+  /** Where the received items are: their folder when it is one, else "Received from phone". */
   folder: number | null;
-  /** Playable copies made (receive only). */
-  playable: number;
+}
+
+/** Payload of 'transfer-copies' (viewable copies of received HEIC, MOV… files are being made). */
+export interface TransferCopies {
+  done: number;
+  total: number;
+}
+
+/** Payload of 'transfer-copies-done'. */
+export interface TransferCopiesDone {
+  made: number;
+  /** (name, why) */
+  failed: [string, string][];
+  stopped: boolean;
+}
+
+/** What became of "Send to phone". */
+export interface TransferQueued {
+  items: number;
+  /** Left out: the phone's vault takes only pictures, GIFs and videos. */
+  skipped?: number;
+  /** The phone isn't here: they go when it connects. */
+  waiting?: boolean;
 }

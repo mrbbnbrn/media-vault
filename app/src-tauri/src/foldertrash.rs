@@ -20,7 +20,7 @@ use serde::Serialize;
 use tauri::State;
 
 use crate::library::{self, R};
-use crate::util::sql_err as e;
+use crate::util::{Step, sql_err as e};
 use crate::{Shared, edit_db, read_db};
 
 /// What the folders hold that "Keep them" would keep (an item can be several of these; `total` counts it once).
@@ -130,7 +130,7 @@ pub fn trash_keeping(conn: &Connection, roots: &[i64]) -> R<KeptTrash> {
     }
     let stamp = library::next_stamp(conn)?;
     let mut out = KeptTrash { stamp, ..Default::default() };
-    let tx = conn.unchecked_transaction().map_err(e)?;
+    let tx = Step::begin(conn).map_err(e)?;
     {
         let mut st = tx.prepare("UPDATE media SET deleted_at = ?1 WHERE id = ?2 AND deleted_at IS NULL").map_err(e)?;
         for r in &items {
@@ -170,7 +170,7 @@ pub fn untrash_stamp(conn: &Connection, roots: &[i64], stamp: i64) -> R<()> {
         .collect::<rusqlite::Result<_>>()
         .map_err(e)?;
     let coming: HashSet<i64> = back.iter().map(|(id, _, _)| *id).collect();
-    let tx = conn.unchecked_transaction().map_err(e)?;
+    let tx = Step::begin(conn).map_err(e)?;
     // The top of each part that comes back: a free name next to what is there now.
     for (id, p, name) in back.iter().filter(|(_, p, _)| !p.is_some_and(|p| coming.contains(&p))) {
         let free = library::free_name(&tx, *p, name, *id)?;

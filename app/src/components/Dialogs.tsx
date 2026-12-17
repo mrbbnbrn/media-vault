@@ -1,6 +1,6 @@
 // Small modal dialogs and a dropdown menu, kept plain and keyboard-friendly.
 
-import { errText, fold } from '../text';
+import { count, errText, fold } from '../text';
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import type { FolderCard } from '../api';
@@ -35,6 +35,19 @@ export function menuKeys(e: KeyboardEvent, menu: HTMLElement | null, close: () =
   return true;
 }
 
+/** Boxes you type text in (a search box only filters; ticks and choices are quickly made again). */
+const TYPED = 'textarea, input:not([type]), input[type="text"], input[type="password"], input[type="number"]';
+type TextBox = HTMLInputElement | HTMLTextAreaElement;
+
+/**
+ * Text typed in a dialog and not used yet: the first such box, or null. `before` holds
+ * what each box said when it was first seen (so a box that is back to that counts as done).
+ */
+export function unsavedText(boxes: Iterable<TextBox>, before: ReadonlyMap<TextBox, string>): TextBox | null {
+  for (const b of boxes) if (b.value !== (before.get(b) ?? '')) return b;
+  return null;
+}
+
 export function Modal(props: {
   title: string; children: ReactNode; onClose: () => void; wide?: boolean;
   /** Keys for the dialog itself (← / → in a preview…): return true when handled. Esc still closes it. */
@@ -57,10 +70,29 @@ export function Modal(props: {
     const r = ref.current;
     (r?.querySelector<HTMLElement>('[data-autofocus]') ?? r?.querySelector<HTMLElement>('input, select, button.btn-primary') ?? r)?.focus();
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  // A click beside the dialog closes it, unless you typed something in it: a note or a list of
+  // names used to be gone with one stray click. (Esc and Cancel still close it.) The press has to
+  // begin and end beside it, so marking text out of a box, or into it, never closes it either.
+  const before = useRef(new Map<TextBox, string>());
+  const noteBoxes = () => ref.current?.querySelectorAll<TextBox>(TYPED).forEach((b) => {
+    if (!before.current.has(b)) before.current.set(b, b.value);
+  });
+  useEffect(noteBoxes); // (boxes that came later: "One by one", a tag being renamed)
+  const pressed = useRef(false);
+  const besideClick = () => {
+    const typed = unsavedText(ref.current?.querySelectorAll<TextBox>(TYPED) ?? [], before.current);
+    if (!typed) return props.onClose();
+    typed.focus();
+    ref.current?.animate?.([{ transform: 'none' }, { transform: 'translateX(-5px)' }, { transform: 'translateX(5px)' }, { transform: 'none' }], { duration: 180 });
+  };
   // On the page itself (a portal): a dialog opened from the library still works while the
   // viewer covers the library (which is inert then), e.g. from the viewer's right-click menu.
   return createPortal(
-    <div className="modal-back" onMouseDown={(e) => e.target === e.currentTarget && props.onClose()}>
+    <div className="modal-back" onMouseDown={(e) => { pressed.current = e.target === e.currentTarget; }}
+      onClick={(e) => {
+        if (pressed.current && e.target === e.currentTarget) besideClick();
+        pressed.current = false;
+      }}>
       <div className={`modal${props.wide ? ' wide' : ''}`} role="dialog" aria-modal="true" aria-label={props.title} ref={ref} tabIndex={-1}>
         <h2>{props.title}</h2>
         {props.children}
@@ -106,7 +138,7 @@ export function PromptDialog(props: {
       >
         <div className="field">
           <label htmlFor="prompt-input">{props.label}</label>
-          <input id="prompt-input" className="input" type={props.type ?? 'text'} value={v} autoFocus
+          <input autoComplete="off" id="prompt-input" className="input" type={props.type ?? 'text'} value={v} autoFocus
             step={props.type === 'number' ? 'any' : undefined} onChange={(e) => setV(e.target.value)} />
           {props.hint && <span className="faint" style={{ fontSize: 12 }}>{props.hint}</span>}
         </div>
@@ -130,13 +162,23 @@ export function ConfirmDialog(props: {
   /** Label of the other button (default "Cancel"), and what it does (default: just close). */
   cancel?: string;
   onCancel?: () => void;
+  /** Something still has to be looked up: shown with a spinner, and the confirm button stays off until it is gone. */
+  waitFor?: string;
 }) {
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const cancel = props.onCancel ?? props.onClose;
+  const main = useRef<HTMLButtonElement>(null);
+  // The confirm button gets the keyboard once it can be pressed (a button that is off can't hold it).
+  useEffect(() => {
+    const at = document.activeElement;
+    const taken = !!at && at !== main.current && at.tagName === 'BUTTON' && !!main.current?.closest('[role="dialog"]')?.contains(at);
+    if (!props.waitFor && !taken) main.current?.focus();
+  }, [props.waitFor]);
   return (
     <Modal title={props.title} onClose={cancel}>
       <div className="muted" style={{ fontSize: 14, lineHeight: 1.6 }}>{props.children}</div>
+      {props.waitFor && <div className="row faint" role="status" style={{ gap: 8, fontSize: 13 }}><span className="spinner small" /> {props.waitFor}</div>}
       {err && <div className="error" role="alert">{err}</div>}
       {/* The confirm button has the focus: Enter confirms, ← / → switch between the buttons. */}
       <div className="row" style={{ justifyContent: 'flex-end' }} onKeyDown={(e) => {
@@ -151,10 +193,11 @@ export function ConfirmDialog(props: {
       }}>
         <button type="button" className="btn" onClick={cancel}>{props.cancel ?? 'Cancel'}</button>
         <button
+          ref={main}
           type="button"
           className={props.danger ? 'btn btn-danger-solid' : 'btn btn-primary'}
           data-autofocus
-          disabled={busy}
+          disabled={busy || !!props.waitFor}
           onClick={async () => {
             setBusy(true);
             try {
@@ -223,7 +266,7 @@ export function FolderPicker(props: {
   };
   return (
     <Modal title={props.title} onClose={props.onClose}>
-      <input type="search" className="input" placeholder={`Search ${props.folders.length.toLocaleString()} folders…`} value={q} autoFocus
+      <input autoComplete="off" type="search" className="input" placeholder={`Search ${count(props.folders.length)} folders…`} value={q} autoFocus
         aria-label="Search folders"
         onChange={(e) => {
           setQ(e.target.value);
@@ -267,6 +310,9 @@ export function FolderPicker(props: {
     </Modal>
   );
 }
+
+/** A menu row's key: two folders may have the same name, so its place counts too (with equal keys a row of the last submenu stayed behind, and worked). */
+const rowKey = (it: MenuItem, i: number) => `${i}:${it.label}`;
 
 export interface MenuItem {
   label: string;
@@ -328,9 +374,9 @@ export function Dropdown(props: {
       </button>
       {open && (
         <div className={`menu${props.up ? ' up' : ''}${right ? ' right' : ''}`} role="menu">
-          {items.map((it) => [
-            it.sepBefore && <div key={`${it.label}-sep`} className="menu-sep" role="separator" />,
-            <button key={it.label} type="button" role={it.checked === undefined ? 'menuitem' : 'menuitemradio'}
+          {items.map((it, i) => [
+            it.sepBefore && <div key={`${rowKey(it, i)}-sep`} className="menu-sep" role="separator" />,
+            <button key={rowKey(it, i)} type="button" role={it.checked === undefined ? 'menuitem' : 'menuitemradio'}
               aria-checked={it.checked} disabled={it.disabled}
               className={`menu-item${it.checked ? ' on' : ''}${it.danger ? ' danger' : ''}`}
               onClick={() => {
@@ -418,15 +464,15 @@ export function ContextMenu(props: { x: number; y: number; title?: string; items
       if (inSub && e.key === 'ArrowLeft') {
         const key = sub?.key;
         setSub(null);
-        [...(ref.current?.querySelectorAll<HTMLElement>(':scope > button') ?? [])].find((b) => b.dataset.label === key)?.focus();
+        [...(ref.current?.querySelectorAll<HTMLElement>(':scope > button') ?? [])].find((b) => b.dataset.row === key)?.focus();
         return true;
       }
       if (!inSub && e.key === 'ArrowRight') {
         const b = document.activeElement as HTMLElement | null;
-        const it = b?.getAttribute('aria-haspopup') === 'menu' ? props.items.find((x) => x.label === b.dataset.label) : undefined;
+        const it = b?.getAttribute('aria-haspopup') === 'menu' ? props.items.find((x, i) => rowKey(x, i) === b.dataset.row) : undefined;
         if (b && it?.sub?.length) {
           const r = b.getBoundingClientRect();
-          setSub({ items: it.sub, left: r.right - 4, top: r.top - 5, key: it.label });
+          setSub({ items: it.sub, left: r.right - 4, top: r.top - 5, key: b.dataset.row! });
           requestAnimationFrame(() => subRef.current?.querySelector<HTMLElement>('button')?.focus());
           return true;
         }
@@ -440,21 +486,21 @@ export function ContextMenu(props: { x: number; y: number; title?: string; items
     <div ref={ref} className="menu context" role="menu" aria-label={props.title} style={{ left: pos.left, top: pos.top, maxHeight: 'calc(100vh - 16px)' }}
       onContextMenu={(e) => e.preventDefault()}>
       {props.title && <div className="menu-title ellipsis">{props.title}</div>}
-      {props.items.map((it) => [
-        it.sepBefore && <div key={`${it.label}-sep`} className="menu-sep" role="separator" />,
-        <button key={it.label} type="button" role="menuitem" disabled={it.disabled} aria-haspopup={it.sub ? 'menu' : undefined} data-label={it.label}
-          className={`menu-item${it.danger ? ' danger' : ''}${sub?.key === it.label ? ' on' : ''}`}
+      {props.items.map((it, i) => [
+        it.sepBefore && <div key={`${rowKey(it, i)}-sep`} className="menu-sep" role="separator" />,
+        <button key={rowKey(it, i)} type="button" role="menuitem" disabled={it.disabled} aria-haspopup={it.sub ? 'menu' : undefined} data-row={rowKey(it, i)}
+          className={`menu-item${it.danger ? ' danger' : ''}${sub?.key === rowKey(it, i) ? ' on' : ''}`}
           onPointerEnter={(e) => {
             if (it.sub?.length) {
               const r = e.currentTarget.getBoundingClientRect();
-              setSub({ items: it.sub, left: r.right - 4, top: r.top - 5, key: it.label });
+              setSub({ items: it.sub, left: r.right - 4, top: r.top - 5, key: rowKey(it, i) });
             } else setSub(null);
           }}
           onClick={(e) => {
             if (it.subOnly && it.sub?.length) {
               // Opens its submenu (and its first entry gets the keyboard).
               const r = e.currentTarget.getBoundingClientRect();
-              setSub({ items: it.sub, left: r.right - 4, top: r.top - 5, key: it.label });
+              setSub({ items: it.sub, left: r.right - 4, top: r.top - 5, key: rowKey(it, i) });
               requestAnimationFrame(() => subRef.current?.querySelector<HTMLElement>('button')?.focus());
               return;
             }
@@ -469,8 +515,8 @@ export function ContextMenu(props: { x: number; y: number; title?: string; items
       ])}
       {sub && (
         <div ref={subRef} className="menu context sub" role="menu" style={{ left: sub.left, top: sub.top }}>
-          {sub.items.map((it) => (
-            <button key={it.label} type="button" role="menuitem" disabled={it.disabled} className={`menu-item${it.danger ? ' danger' : ''}`}
+          {sub.items.map((it, i) => (
+            <button key={rowKey(it, i)} type="button" role="menuitem" disabled={it.disabled} className={`menu-item${it.danger ? ' danger' : ''}`}
               onClick={() => {
                 props.onClose();
                 it.onSelect();

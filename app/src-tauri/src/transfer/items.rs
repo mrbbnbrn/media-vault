@@ -58,14 +58,16 @@ pub fn clean_item_name(name: &str) -> String {
 
 pub fn mime_of(ext: &str) -> &'static str {
     match ext {
-        "jpg" | "jpeg" => "image/jpeg",
+        "jpg" | "jpeg" | "jpe" | "jfif" => "image/jpeg",
         "png" => "image/png",
+        "apng" => "image/apng",
         "webp" => "image/webp",
         "gif" => "image/gif",
         "heic" => "image/heic",
-        "heif" => "image/heif",
+        "heif" | "hif" => "image/heif",
         "avif" => "image/avif",
         "bmp" => "image/bmp",
+        "tif" | "tiff" => "image/tiff",
         "mp4" | "m4v" => "video/mp4",
         "webm" => "video/webm",
         "mov" => "video/quicktime",
@@ -85,7 +87,6 @@ pub fn mime_of(ext: &str) -> &'static str {
 
 /// One item to send: its library row and what goes in the offer.
 pub struct Outgoing {
-    #[allow(dead_code)] // kept for logs and later use
     pub media_id: i64,
     pub object_id: String,
     pub item: OfferItem,
@@ -107,6 +108,15 @@ pub const PHONE_KINDS: &[&str] = &["image", "gif", "video"];
 pub fn skipped_text(n: usize) -> String {
     let what = if n == 1 { "1 file was".to_string() } else { format!("{n} files were") };
     format!("{what} skipped: the phone's vault takes only pictures, GIFs and videos.")
+}
+
+/// Nothing in what was picked can go to the phone: why.
+pub fn nothing_to_send(skipped: usize) -> String {
+    if skipped > 0 {
+        format!("Nothing was sent. {}", skipped_text(skipped))
+    } else {
+        "There's nothing to send in what you picked.".into()
+    }
 }
 
 /// Items in these folders and all folders under them (not in the trash).
@@ -356,8 +366,22 @@ impl Tree {
         }
     }
 
+    /// Where an item of offer folder `f` goes now, under the landing folder as
+    /// it is now. Folders deleted while files were still arriving are made
+    /// again: nothing that just arrived may land in the trash.
+    pub fn place(&mut self, conn: &Connection, f: i64) -> Result<i64, String> {
+        let landing = super::store::landing_folder(conn)?;
+        if let Ok(id) = self.folder(conn, landing, f)
+            && super::store::folder_alive(conn, id)?
+        {
+            return Ok(id);
+        }
+        self.made.clear();
+        self.folder(conn, landing, f)
+    }
+
     /// The library folder for offer folder `f` (−1 = the landing folder itself).
-    pub fn folder(&mut self, conn: &Connection, landing: i64, f: i64) -> Result<i64, String> {
+    fn folder(&mut self, conn: &Connection, landing: i64, f: i64) -> Result<i64, String> {
         if f < 0 {
             return Ok(landing);
         }
@@ -603,6 +627,54 @@ mod tests {
         let id2 = insert_received(&c, landing, "obj2", &it2, &"ee".repeat(32), 10).unwrap();
         let t2: i64 = c.query_row("SELECT taken_at FROM media WHERE id = ?", [id2], |r| r.get(0)).unwrap();
         assert!(t2 > 1_700_000_000);
+    }
+
+    /// Deleting folders while files are still arriving: the next ones get them
+    /// made again, instead of landing (and later being erased) in the trash.
+    #[test]
+    fn a_folder_deleted_meanwhile_is_made_again() {
+        let c = db();
+        let mut t = Tree::default();
+        t.add(&[
+            OfferFolder { f: 0, parent: -1, name: "Tatil".into(), tags: vec![] },
+            OfferFolder { f: 1, parent: 0, name: "Bodrum".into(), tags: vec![] },
+            OfferFolder { f: 2, parent: 0, name: "İzmir".into(), tags: vec![] },
+        ]);
+        let path = |id: i64| -> Vec<(String, bool)> {
+            let mut out = Vec::new();
+            let mut cur = Some(id);
+            while let Some(f) = cur {
+                let (name, parent, dead): (String, Option<i64>, bool) = c
+                    .query_row("SELECT name, parent_id, deleted_at IS NOT NULL FROM folders WHERE id = ?", [f], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    })
+                    .unwrap();
+                out.push((name, dead));
+                cur = parent;
+            }
+            out.reverse();
+            out
+        };
+        let want = |leaf: &str| ["Received from phone", "Tatil", leaf].map(|n| (n.to_string(), false)).to_vec();
+        let first = t.place(&c, 1).unwrap();
+        assert_eq!(path(first), want("Bodrum"));
+        // The folder itself.
+        crate::library::trash_folder(&c, first).unwrap();
+        let second = t.place(&c, 1).unwrap();
+        assert_ne!(second, first);
+        assert_eq!(path(second), want("Bodrum"));
+        // Its parent, for a folder that wasn't needed yet.
+        let tatil: i64 = c.query_row("SELECT parent_id FROM folders WHERE id = ?", [second], |r| r.get(0)).unwrap();
+        crate::library::trash_folder(&c, tatil).unwrap();
+        assert_eq!(path(t.place(&c, 2).unwrap()), want("İzmir"));
+        // Everything, the landing folder included.
+        let landing = super::super::store::landing_folder(&c).unwrap();
+        crate::library::trash_folder(&c, landing).unwrap();
+        assert_eq!(path(t.place(&c, 1).unwrap()), want("Bodrum"));
+        // Moved away by you instead: it keeps filling where it is.
+        let there = t.place(&c, 2).unwrap();
+        c.execute("UPDATE folders SET parent_id = NULL WHERE id = ?", [there]).unwrap();
+        assert_eq!(t.place(&c, 2).unwrap(), there);
     }
 
     #[test]

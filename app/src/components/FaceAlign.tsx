@@ -6,13 +6,22 @@
 // face instead. The maths is in facealign.ts.
 
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { api, type FaceBox } from '../api';
+import { api, onLocked, type FaceBox } from '../api';
 import { alignedCss, alignFace, faceTarget, mainFace, maxScaleFor, NO_ALIGN, zoomAbout, type Aligned } from '../facealign';
 import { drawnRect, type Fit } from '../flip';
 import type { PlayItem } from '../media';
+import { onFacesPutBack } from '../facesaid';
+import { onFaceProgress } from '../ml/facescan';
 
 /** Faces per item, kept for the session (also for upcoming items). */
 const faceCache = new Map<number, FaceBox[]>();
+// Forgotten when the vault locks; asked again after faces were found or put back
+// (a picture without faces so far may have one now).
+void onLocked(() => faceCache.clear()).catch(() => {});
+onFacesPutBack(() => faceCache.clear());
+onFaceProgress(() => {
+  for (const [id, f] of faceCache) if (!f.length) faceCache.delete(id);
+});
 const GENTLE_ZOOM = 1.06;
 
 function pictureId(it: PlayItem | null | undefined): number | null {
@@ -56,7 +65,7 @@ export function useFaceAlign(o: {
       for (const [m, f] of res) faceCache.set(m, f);
       if (alive) setFacesTick((t) => t + 1);
     }).catch(() => {
-      for (const x of ids) faceCache.set(x, []);
+      for (const x of ids) if (!faceCache.has(x)) faceCache.set(x, []);
       if (alive) setFacesTick((t) => t + 1);
     });
     return () => {

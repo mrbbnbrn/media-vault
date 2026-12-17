@@ -1,12 +1,39 @@
 // Dialogs for organising: merging folders, deleting originals that have free
 // copies, and notes.
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { api, thumbUrl, type FolderCard, type Item, type Merged } from '../api';
 import { formatBytes } from '../theme';
 import { plural } from '../undo';
 import { Modal } from './Dialogs';
 import { FolderIcon } from './Icons';
+
+/** What a merge does to the people whose person folders are merged away. */
+export function mergePeopleText(names: string[], target: string, targetIsPerson: boolean): string {
+  const who = names.length === 1 ? names[0] : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
+  if (targetIsPerson) return `Photos named ${who} will be named ${target} (everywhere, not only in these folders).`;
+  if (names.length === 1) return `“${target}” becomes a person folder: photos named ${who} will be named ${target}.`;
+  return `${who} are different people and “${target}” isn't a person folder: their files move, and their own folders stay (empty), so nobody loses their name on photos elsewhere.`;
+}
+
+/** In "move this folder to the trash?": photos elsewhere that are named after it. */
+export function NamedElsewhere(props: { folders: number[] }) {
+  const [n, setN] = useState(0);
+  const key = props.folders.join(',');
+  useEffect(() => {
+    let live = true;
+    api.facesNamedElsewhere(props.folders).then((x) => live && setN(x)).catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [key]); // eslint-disable-line react-hooks/exhaustive-deps
+  if (!n) return null;
+  return (
+    <span className="named-elsewhere" style={{ display: 'block', marginTop: 10 }}>
+      {plural(n, 'photo')} elsewhere {n === 1 ? 'is' : 'are'} named after {props.folders.length === 1 ? 'this person' : 'people in these folders'}. The names stay while it is in the trash, and go when it's deleted for good.
+    </span>
+  );
+}
 
 /** Merge several folders into one of them; asks about identical files first. */
 export function MergeDialog(props: { folders: FolderCard[]; onClose: () => void; onDone: (m: Merged, target: FolderCard, sources: FolderCard[]) => void }) {
@@ -18,6 +45,7 @@ export function MergeDialog(props: { folders: FolderCard[]; onClose: () => void;
   const [err, setErr] = useState<string | null>(null);
   const tgt = props.folders.find((f) => f.id === target)!;
   const sources = props.folders.filter((f) => f.id !== target);
+  const persons = sources.filter((f) => f.person);
 
   const next = async () => {
     setBusy(true);
@@ -61,6 +89,9 @@ export function MergeDialog(props: { folders: FolderCard[]; onClose: () => void;
             </button>
           ))}
         </div>
+        {persons.length > 0 && tgt && (
+          <p className="faint" style={{ margin: 0, fontSize: 13 }}>{mergePeopleText(persons.map((f) => f.name), tgt.name, tgt.person)}</p>
+        )}
         {err && <div className="error" role="alert">{err}</div>}
         <div className="row" style={{ justifyContent: 'flex-end' }}>
           <button type="button" className="btn" onClick={props.onClose}>Cancel</button>
@@ -158,7 +189,7 @@ export function NoteDialog(props: { name: string; note: string | null; onClose: 
   };
   return (
     <Modal title={`Note · ${props.name}`} onClose={props.onClose}>
-      <textarea className="input" style={{ minHeight: 140, padding: 10, resize: 'vertical', fontFamily: 'inherit' }} value={v} autoFocus
+      <textarea autoComplete="off" className="input" style={{ minHeight: 140, padding: 10, resize: 'vertical', fontFamily: 'inherit' }} value={v} autoFocus
         aria-label="Note" placeholder="Anything you want to remember about it. Notes are found by search."
         onChange={(e) => setV(e.target.value)}
         onKeyDown={(e) => { if (e.key === 'Enter' && e.ctrlKey) save(); }} />

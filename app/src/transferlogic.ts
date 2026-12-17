@@ -1,7 +1,8 @@
 // Wi-Fi transfer with the phone: the words and small sums the window shows
 // (pure, so they can be tested). The shared state lives in transfer.ts.
 
-import type { TransferDone, TransferProgress } from './apitypes';
+import type { TransferCopiesDone, TransferDone, TransferProgress } from './apitypes';
+import { PHONE_HINT } from './kinds';
 
 const many = (n: number, one: string, more = `${one}s`) => `${n.toLocaleString('en-US')} ${n === 1 ? one : more}`;
 
@@ -32,15 +33,32 @@ export function progressFraction(p: TransferProgress): number | undefined {
   return undefined;
 }
 
-/** The message after a batch finished, and how it shows (say()). */
-export function doneMessage(d: TransferDone, phone: string | null): { text: string; kind: 'note' | 'done' | 'problem' } {
+/** A message: how it shows (say()), and a short one without any names (notifications stay readable on the lock screen). */
+export interface DoneText {
+  text: string;
+  kind: 'note' | 'done' | 'problem';
+  short: string;
+}
+
+/** Only numbers: "12 items arrived from your phone, 2 failed". */
+function shortDone(d: TransferDone): string {
+  let s = d.dir === 'receive'
+    ? d.done > 0 ? `${many(d.done, 'item')} arrived from your phone` : 'Nothing new arrived from your phone'
+    : d.done > 0 ? `${many(d.done, 'item')} sent to your phone` : 'Nothing was sent to your phone';
+  if (d.failed.length) s += `, ${d.failed.length.toLocaleString('en-US')} failed`;
+  if (d.waiting) s += `, ${d.waiting.toLocaleString('en-US')} waiting for it`;
+  else if (d.stopped) s += ', stopped';
+  return s;
+}
+
+/** The message after a batch finished. Several failed files are told separately (`failedTitle`). */
+export function doneMessage(d: TransferDone, phone: string | null): DoneText {
   const name = phone || 'your phone';
-  const failed = d.failed.length;
+  const failed = d.failed.length === 1 ? 1 : 0;
   const extras: string[] = [];
   let text: string;
   if (d.dir === 'receive') {
     text = d.done > 0 ? `${many(d.done, 'item')} arrived from ${name} — in Received from phone` : `Nothing new arrived from ${name}`;
-    if (d.playable > 0) extras.push(`${many(d.playable, 'playable copy', 'playable copies')} made`);
     if (d.have > 0) extras.push(`${d.have.toLocaleString('en-US')} you already had`);
     if (d.cant > 0) extras.push(`${d.cant.toLocaleString('en-US')} couldn't be taken`);
     if (failed > 0) extras.push(`${failed.toLocaleString('en-US')} failed`);
@@ -54,10 +72,41 @@ export function doneMessage(d: TransferDone, phone: string | null): { text: stri
   }
   if (extras.length) text += ` (${extras.join(', ')})`;
   if (failed === 1 && d.failed[0][1]) text += `. “${d.failed[0][0]}”: ${d.failed[0][1]}`;
-  if (d.stopped) text += `. Stopped: ${d.stopped}`;
-  const kind = d.stopped || (failed > 0 && d.done === 0) ? 'problem' : d.done > 0 ? 'done' : 'note';
-  return { text, kind };
+  const end = (s: string) => { text += /[.!?]$/.test(text) ? ` ${s}` : `. ${s}`; };
+  let kind: DoneText['kind'] = failed > 0 && d.done === 0 ? 'problem' : d.done > 0 ? 'done' : 'note';
+  if (d.waiting) {
+    // Not a problem: it carries on by itself.
+    end(`The connection broke off: ${d.waiting === 1 ? '1 is left and goes' : `${d.waiting.toLocaleString('en-US')} are left and go`} by ${d.waiting === 1 ? 'itself' : 'themselves'} when the phone is back.`);
+    kind = 'note';
+  } else if (d.cancelled) {
+    end(d.stopped ?? 'Stopped.');
+    if (kind === 'problem') kind = 'note';
+  } else if (d.stopped) {
+    end(`Stopped: ${d.stopped}`);
+    kind = 'problem';
+  }
+  return { text, kind, short: shortDone(d) };
 }
+
+/** "3 files didn’t arrive" (with a button that lists them). */
+export const failedTitle = (dir: TransferDone['dir'], n: number) =>
+  dir === 'receive' ? `${many(n, 'file')} didn’t arrive` : `${many(n, 'file')} ${n === 1 ? 'wasn’t' : 'weren’t'} sent`;
+
+/** After viewable copies of received files were made: for the jobs list, and what went wrong (null: nothing). */
+export function copiesMessage(d: TransferCopiesDone): { short: string; problem: string | null } {
+  const made = `${many(d.made, 'viewable copy', 'viewable copies')} made`;
+  const n = d.failed.length;
+  // One entry can also be about the video tool itself.
+  const problem = n === 0 ? null : n === 1 ? `“${d.failed[0][0]}”: ${d.failed[0][1]}` : `${many(n, 'viewable copy', 'viewable copies')} couldn’t be made. The originals are kept.`;
+  return { short: d.stopped ? `${made}, stopped` : n ? `${made}, ${n.toLocaleString('en-US')} failed` : made, problem };
+}
+
+/** Said when something is sent while the phone is away. */
+export const waitingText = (n: number) =>
+  `${many(n, 'item')} ${n === 1 ? 'waits' : 'wait'} for your phone and ${n === 1 ? 'goes' : 'go'} as soon as it connects. ${PHONE_HINT}. Locking this vault forgets ${n === 1 ? 'it' : 'them'}.`;
+
+/** The status line and the title bar while something waits: "34 waiting for your phone". */
+export const waitingShort = (n: number) => `${n.toLocaleString('en-US')} waiting for your phone`;
 
 /** "Paired on 8 Nov 2026" from seconds since 1970. */
 export function pairedOn(pairedAt: number): string {

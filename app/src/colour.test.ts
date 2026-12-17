@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { bestMatch, columnOrder, isNeutral, measureColour, packColour, quantile, rainbowPos, sortSlots, unpackColour } from './colour';
+import { bestMatch, columnOrder, isNeutral, measureColour, quantile, rainbowPos, sortSlots } from './colour';
 
 /** A 16×16 picture, every pixel from `f(x, y)`. */
 const pic = (f: (x: number, y: number) => [number, number, number]) => {
@@ -60,13 +60,5 @@ describe('colour flow maths', () => {
     expect(bestMatch(['d', 'a'], 0.12, p)).toBe('a');
     expect(bestMatch(['d', 'a'], null, p)).toBe('d');
     expect(bestMatch([], 0.5, p)).toBeNull();
-  });
-
-  it('stores numbers only, and refuses odd ones', () => {
-    const c = measureColour(pic(() => [200, 100, 20]))!;
-    expect(unpackColour(packColour(c))).toEqual(c);
-    expect(unpackColour('1,2,3')).toBeNull();
-    expect(unpackColour('300,0,0,10,0.5,0.5')).toBeNull();
-    expect(unpackColour(42)).toBeNull();
   });
 });

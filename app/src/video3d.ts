@@ -9,14 +9,19 @@
 // Preparing a video again replaces what it had. For each frame: depth (any
 // model), the subject outline (Lift-off, 3D only on the subject), sharper depth
 // edges, and Layered 3D's background fill. The worker
-// (video3dworker.ts) calms it over time and encodes it; each finished piece is
-// saved at once, so a stopped job carries on where it stopped next time.
+// (video3dworker.ts) calms it over time and encodes it, while the graphics card
+// is already on the next frames; each finished piece is saved at once, so a
+// stopped job carries on where it stopped next time. What a video had before
+// goes only once its new 3D is whole.
 //
 // Videos are decoded by the backend's ffmpeg (video3d.rs), GIFs here.
-// One video at a time; the others wait in the queue. Stops on lock.
+// One video at a time; the others wait in the queue. It steps aside while you
+// use the window, waits with "Pause background work", and stops on lock.
 
 import { useSyncExternalStore } from 'react';
 import { api, mediaUrl, onLocked, type DepthMap, type DerivedKind, type SubjectMask } from './api';
+import { backgroundPaused, giveWay } from './bgpace';
+import { Conveyor } from './conveyor';
 import { saveViewerPrefs, viewerPrefs } from './prefs';
 import { beginJob, endJob, updateJob } from './jobs';
 import { depthChoice, depthTag, edgesSetting, lastSpeed, pivotOf, setupOf, type DepthSetup } from './depth';
@@ -24,8 +29,9 @@ import { lastSubjectSpeed, maskStats, subjectChoice, subjectDepth, subjectSetupO
 import { bgDepthNear, edgesStrength } from './layers';
 import { inpaintChoice, inpaintPack } from './inpaint';
 import { savedChanged } from './derived';
-import { cleanChoices, findTrack, needsOutline, packIndex, parseIndex, trackChanged, trackTag, type TrackIndex, type Video3dChoices } from './track3d';
-import { alignTo, COLS, ROWS, roundInfo, smoothInfo, tileSize, type FrameInfo } from './video3dmath';
+import { allPrepared, cleanChoices, END_SLACK, findTrack, needsOutline, packIndex, parseIndex, trackChanged, trackTag, type TrackIndex, type Video3dChoices } from './track3d';
+import { alignTo, COLS, fillStillGood, ROWS, roundInfo, smoothInfo, tileSize, type FrameInfo } from './video3dmath';
+import { knownMs, noteMs } from './speeds3d';
 import { errText } from './text';
 
 // ---- settings -------------------------------------------------------------------------------------
@@ -117,39 +123,81 @@ export interface Want3d {
   durationMs?: number | null;
 }
 
-/** Rough time (seconds) and size (bytes) to prepare these, from the speed tests when they were run. */
-export function estimate3d(items: Want3d[], s: Setup): { seconds: number; bytes: number; frames: number } {
-  const big = /large|base/.test(s.depth.model);
-  const depthMs = lastSpeed(s.depth.model, s.depth.detail)?.ms ?? (big ? 450 : 120);
-  const subjMs = s.subject ? lastSubjectSpeed(s.subject.model)?.ms ?? 180 : 0;
-  const fillMs = s.plate ? (s.fill === 'lama' ? 260 : s.fill ? 90 : 40) / s.fillEvery : 0;
-  const perFrame = (depthMs + subjMs + fillMs + 60) / 1000;
+/** The names the real times are kept under (speeds3d.ts): a model at its size, one run; a whole frame with this setup. */
+const speedOf = {
+  depth: (d: DepthSetup) => `depth:${d.model}@${d.side}`,
+  outline: (s: SubjectSetup) => `outline:${s.model}@${s.side}`,
+  fill: (model: string, side: number) => `fill:${model}@${side}`,
+  /** The processor's part of a frame (calming, layers, packing, encoding). */
+  work: (s: Pick<Setup, 'plate' | 'subject' | 'size'>) => `work:${s.plate ? 'plate' : s.subject ? 'outline' : 'depth'}@${s.size}`,
+  frame: (tag: string) => `frame:${tag}`,
+};
+
+/**
+ * How long one frame takes with this setup (ms), and whether that was measured here: the whole thing when a
+ * video was prepared like this before, else added up from its models (each one's real time when it has run,
+ * the speed test's, or a guess). The card and the processor work at the same time, so the slower one counts.
+ */
+export function frameMs(s: Setup): { ms: number; measured: boolean } {
+  const whole = knownMs(speedOf.frame(s.tag));
+  if (whole != null) return { ms: whole, measured: true };
+  let measured = true;
+  const real = (known: number | null, guess: number) => {
+    if (known == null) measured = false;
+    return known ?? guess;
+  };
+  const card = real(knownMs(speedOf.depth(s.depth)) ?? lastSpeed(s.depth.model, s.depth.detail)?.ms ?? null, /large|base/.test(s.depth.model) ? 450 : 120)
+    + (s.subject ? real(knownMs(speedOf.outline(s.subject)) ?? lastSubjectSpeed(s.subject.model)?.ms ?? null, /lite/.test(s.subject.model) ? 600 : 2000) : 0)
+    + (s.plate && s.fill ? real(knownMs(speedOf.fill(s.fill, s.fillSide)), s.fill === 'lama' ? 300 : 100) / s.fillEvery : 0);
+  // Measured at 1024 px on an ordinary PC: about 0.4 s with the fill, half of that without it.
+  const work = real(knownMs(speedOf.work(s)), (s.size / 1024) ** 2 * (s.plate ? 450 : s.subject ? 250 : 80));
+  return { ms: Math.max(card, work) + 30, measured };
+}
+
+/** About how many frames an item has to be prepared (its real frame rate isn't known yet). */
+function framesOf(it: Want3d, every: number): { frames: number; fps: number; secs: number } {
+  const fps = it.kind === 'gif' ? 15 : 30;
+  const secs = Math.max(1, (it.durationMs ?? 10_000) / 1000);
+  return { frames: Math.ceil((secs * fps) / every), fps, secs };
+}
+
+/** Rough time (seconds) and size (bytes) to prepare these, from how long it really takes here when that's known. */
+export function estimate3d(items: Want3d[], s: Setup): { seconds: number; bytes: number; frames: number; measured: boolean } {
+  const { ms, measured } = frameMs(s);
   let frames = 0;
   let bytes = 0;
   for (const it of items) {
-    const fps = it.kind === 'gif' ? 15 : 30;
-    const secs = Math.max(1, (it.durationMs ?? 10_000) / 1000);
-    const n = Math.ceil((secs * fps) / s.every);
-    frames += n;
+    const n = framesOf(it, s.every);
+    frames += n.frames;
     const t = tileSize(it.width || 1920, it.height || 1080, s.size);
     // The encoder's budget (video3dworker.ts): an upper end; still scenes come out smaller.
-    bytes += (t.w * COLS * t.h * ROWS * fps * 0.09 * secs) / 8 / s.every;
+    bytes += (t.w * COLS * t.h * ROWS * n.fps * 0.09 * n.secs) / 8 / s.every;
   }
-  return { seconds: frames * perFrame, bytes, frames };
+  return { seconds: (frames * ms) / 1000, bytes, frames, measured };
+}
+
+/** "about 4 minutes", "about 2 hours". */
+export function aboutTime(seconds: number): string {
+  if (seconds < 90) return `about ${Math.max(1, Math.round(seconds / 10)) * 10} seconds`;
+  if (seconds < 90 * 60) return `about ${Math.round(seconds / 60)} minutes`;
+  const h = seconds / 3600;
+  return `about ${h < 10 ? h.toFixed(1) : Math.round(h)} hours`;
 }
 
 // ---- the queue and its state ------------------------------------------------------------------
 
 export interface Prep3dState {
   running: boolean;
-  /** The one being prepared now (fraction 0–1). */
-  current: { id: number; name: string; fraction: number } | null;
+  /** Stop was pressed: it ends after what the models are working on right now. */
+  stopping: boolean;
+  /** The one being prepared now (fraction 0–1; `left`: seconds still to go, from how fast it really goes, null = not known yet). */
+  current: { id: number; name: string; fraction: number; left: number | null } | null;
   queue: { id: number; name: string }[];
   /** Why the last one that failed failed ('' = none since the app started), shown in the Prepare 3D window. */
   lastError?: string;
 }
 
-let state: Prep3dState = { running: false, current: null, queue: [], lastError: '' };
+let state: Prep3dState = { running: false, stopping: false, current: null, queue: [], lastError: '' };
 const subs = new Set<() => void>();
 function set(patch: Partial<Prep3dState>) {
   state = { ...state, ...patch };
@@ -179,6 +227,10 @@ export function prep3dOf(s: Prep3dState, id: number): number | null {
 const JOB = 'video3d';
 let stopAll = false;
 let stopOne: number | null = null;
+/** The vault locked: nothing can be saved any more, so nothing is finished either. */
+let locked = false;
+/** The choices of the one being prepared now. */
+let currentChoices: Video3dChoices | null = null;
 let queue: { it: Want3d; c: Video3dChoices }[] = [];
 let done = 0;
 let failed = 0;
@@ -188,13 +240,15 @@ const queued = () => queue.map((q) => ({ id: q.it.id, name: q.it.name }));
 
 /**
  * Prepare these videos and GIFs with these choices (added to the queue; one already waiting takes the new
- * choices). What a video had before is replaced; when only how it plays changed, that's saved at once.
+ * choices). What a video had before is replaced once the new one is whole; when only how it plays changed,
+ * that's saved at once. Asked for while the last job is still stopping, they start right after it.
  */
 export function prepare3d(items: Want3d[], c: Video3dChoices) {
   for (const it of items) {
     const known = queue.find((q) => q.it.id === it.id);
     if (known) known.c = c;
-    else if (state.current?.id !== it.id) queue.push({ it, c });
+    // The one being prepared now: again only when it's being stopped, or when it was asked for differently.
+    else if (state.current?.id !== it.id || stopAll || stopOne === it.id || JSON.stringify(currentChoices) !== JSON.stringify(c)) queue.push({ it, c });
   }
   set({ queue: queued() });
   if (!state.running) void run();
@@ -204,57 +258,78 @@ export function prepare3d(items: Want3d[], c: Video3dChoices) {
 export function stopPrepare3d() {
   stopAll = true;
   queue = [];
-  set({ queue: [] });
+  set({ queue: [], stopping: state.running });
+  if (state.running) updateJob(JOB, { detail: 'Stopping…' });
 }
 
 /** Stop one item (taken out of the queue, or stopped if it's being prepared). */
 export function stopPrepare3dOf(id: number) {
   queue = queue.filter((q) => q.it.id !== id);
-  set({ queue: queued() });
   if (state.current?.id === id) stopOne = id;
+  set({ queue: queued(), stopping: stopAll || stopOne != null });
 }
 
-void onLocked(() => stopPrepare3d()).catch(() => {});
+void onLocked(() => {
+  locked = true;
+  stopPrepare3d();
+}).catch(() => {});
 
 async function run() {
   stopAll = false;
+  locked = false;
   done = 0;
   failed = 0;
   lastError = '';
-  set({ running: true });
+  set({ running: true, stopping: false });
+  /** Frames done and to do, over everything in the queue (for the ring: its time left follows from it). */
+  let doneFrames = 0;
   beginJob({ id: JOB, label: 'Preparing 3D for videos', long: true, unit: 'videos', total: queue.length, cancel: stopPrepare3d, cancelLabel: 'Stop' });
   try {
     while (queue.length && !stopAll) {
       const { it, c } = queue.shift()!;
-      set({ current: { id: it.id, name: it.name, fraction: 0 }, queue: queued() });
-      updateJob(JOB, { total: done + failed + 1 + queue.length, detail: it.name });
       stopOne = null;
+      currentChoices = c;
+      set({ current: { id: it.id, name: it.name, fraction: 0, left: null }, queue: queued(), stopping: false });
+      updateJob(JOB, { total: done + failed + 1 + queue.length, detail: it.name });
+      const stopped = () => stopAll || stopOne === it.id;
+      const mine = framesOf(it, c.every).frames;
       try {
         const setup = await setupFor(c);
         if (!setup) throw new Error("3D needs a depth pack (Settings → AI & 3D).");
-        // Replaces what it had: its 3D made with other choices goes first.
-        await forgetOthers(it.id, setup.tag);
-        await prepareOne(it, setup, c, (f) => {
-          set({ current: { id: it.id, name: it.name, fraction: f } });
-          updateJob(JOB, { fraction: (done + failed + f) / Math.max(1, done + failed + 1 + queue.length) });
-        }, () => stopAll || stopOne === it.id);
-        if (!stopAll && stopOne !== it.id) done++;
+        const whole = await prepareOne(it, setup, c, (f, left) => {
+          set({ current: { id: it.id, name: it.name, fraction: f, left } });
+          if (stopped()) return;
+          const all = doneFrames + mine + queue.reduce((n, q) => n + framesOf(q.it, q.c.every).frames, 0);
+          const fraction = (doneFrames + f * mine) / Math.max(1, all);
+          // (The ring works out its own time left once it has gone on for a bit.)
+          updateJob(JOB, { fraction, detail: fraction < 0.025 && left != null ? `${it.name} · ${aboutTime(left)} left` : it.name });
+        }, stopped);
+        // Replaces what it had: its 3D made with other choices goes now that the new one is whole
+        // (stopped or failed before that, the old one keeps playing).
+        if (whole) await forgetOthers(it.id, setup.tag).catch((e) => console.warn("The video's older 3D couldn't be deleted:", e));
+        if (whole) done++;
       } catch (e) {
-        failed++;
-        lastError = `${it.name}: ${errText(e)}`;
-        set({ lastError });
-        console.warn('Preparing 3D failed:', lastError);
+        // (Stopped, or the vault locked under it: that isn't a failure.)
+        if (!stopped()) {
+          failed++;
+          lastError = `${it.name}: ${errText(e)}`;
+          set({ lastError });
+          console.warn('Preparing 3D failed:', lastError);
+        }
       }
+      doneFrames += mine;
       updateJob(JOB, { done: done + failed });
     }
   } finally {
     const stopped = stopAll;
-    set({ running: false, current: null, queue: [] });
-    queue = [];
+    currentChoices = null;
+    set({ running: false, stopping: false, current: null });
     endJob(JOB, {
       failed: failed > 0 && done === 0,
       summary: stopped ? `3D preparing stopped (${done} done; it carries on where it stopped next time)` : failed ? `3D prepared for ${done}, failed for ${failed} (${lastError})` : `3D prepared for ${done} ${done === 1 ? 'video' : 'videos'}`,
     });
+    // Asked for while the last job was stopping (Stop and lock empty the queue themselves).
+    if (queue.length) void run();
   }
 }
 
@@ -333,6 +408,8 @@ export async function frameReader(io: FrameIo, w: number, h: number, start: numb
   let retries = 0;
   /** After opening again: frames up to the last one already handed out are skipped. */
   let after = -Infinity;
+  /** The last frame when the video seemed to end too early (looked once more after it). */
+  let endedAt = -Infinity;
   return {
     w,
     h,
@@ -370,6 +447,14 @@ export async function frameReader(io: FrameIo, w: number, h: number, start: numb
           lastT = t;
           const o = 8 + n * 8 + i * px;
           buf.push({ t, rgba: new Uint8ClampedArray(b.buffer.slice(b.byteOffset + o, b.byteOffset + o + px)) });
+        }
+        // An end well before the video's length: ffmpeg may have been cut off. Opened again after the last
+        // frame; it really is the end when nothing more comes.
+        if (ended && lastT > endedAt && lastT < duration - END_SLACK) {
+          void io.close(open.id).catch(() => {});
+          open = await io.open(lastT + 0.0005);
+          after = endedAt = lastT;
+          ended = false;
         }
       }
       return buf.shift() ?? null;
@@ -434,9 +519,8 @@ async function gifSource(src: string, size: number, from: number): Promise<Sourc
   };
 }
 
-/** The worker, with replies matched to requests. */
-function newWorker() {
-  const w = new Worker(new URL('./video3dworker.ts', import.meta.url), { type: 'module' });
+/** A worker, with replies matched to requests. */
+function asking(w: Worker) {
   let n = 0;
   const waiting = new Map<number, { ok: (v: Record<string, unknown>) => void; fail: (e: Error) => void }>();
   w.onmessage = (e: MessageEvent<Record<string, unknown> & { id: number; error?: string }>) => {
@@ -462,17 +546,73 @@ function newWorker() {
   };
 }
 
+/** Square copies of frames for a model, made in a worker of their own. The frames are lent to it meanwhile. */
+function squareMaker(w: number, h: number) {
+  const worker = asking(new Worker(new URL('./squareworker.ts', import.meta.url), { type: 'module' }));
+  return {
+    async of(shots: { rgba: Uint8ClampedArray }[], side: number): Promise<Uint8Array[]> {
+      const frames = shots.map((b) => b.rgba.buffer as ArrayBuffer);
+      const r = await worker.ask<{ frames: ArrayBuffer[]; squares: ArrayBuffer[] }>({ w, h, side, frames }, frames);
+      shots.forEach((b, i) => (b.rgba = new Uint8ClampedArray(r.frames[i])));
+      return r.squares.map((q) => new Uint8Array(q));
+    },
+    close: worker.close,
+  };
+}
+
 type Piece = { bytes: Uint8Array | ArrayBuffer; t0: number; t1: number; frames: number };
+
+/** A frame on its way through the models. */
+interface Shot {
+  n: number;
+  t: number;
+  rgba: Uint8ClampedArray;
+  depth?: DepthMap;
+  mask?: SubjectMask | null;
+}
+
+/** What the worker says about a calmed frame. */
+interface CalmedShot {
+  depth: DepthMap;
+  mask: SubjectMask | null;
+  hole: Uint8Array | null;
+  /** The frame at the fill model's size (only on the frames it may run on). */
+  square: Uint8ClampedArray | null;
+  luma: Float32Array;
+  cut: boolean;
+  moving: number;
+}
+
+/** While you use the window, preparing lets go of the graphics card between two calls, for at most this long (ms). */
+const ASIDE_MS = 4000;
+/** Steps aside for you, and waits as long as background work is paused. Returns how long it waited (ms). */
+async function stepAside(stopped: () => boolean): Promise<number> {
+  // (Nobody is looking: on with it. A hidden window's timers also only run now and then.)
+  if (typeof document !== 'undefined' && document.hidden && !backgroundPaused()) return 0;
+  const t0 = performance.now();
+  await giveWay(() => stopped() || (!backgroundPaused() && performance.now() - t0 > ASIDE_MS));
+  return performance.now() - t0;
+}
 
 /** Frames worked out together, one model at a time (see prepareOne). */
 const BLOCK = 24;
+/** The worker may have at most this many frames left to finish when the next block's are handed to it (memory). */
+const BEHIND = 8;
 /** Frames per depth / outline call (one turn on the graphics card each). */
 const DEPTH_PER_CALL = 8;
 const OUTLINE_PER_CALL = 4;
 /** A video model's runs overlap by this many frames (to line them up). */
 const OVERLAP = 8;
 
-async function prepareOne(it: Want3d, s: Setup, c: Video3dChoices, progress: (f: number) => void, stopped: () => boolean) {
+const realSource = (it: Want3d, size: number, from: number) => (it.kind === 'video' ? videoSource(it.id, size, from) : gifSource(mediaUrl(it.id), size, from));
+let openSource = realSource;
+/** Tests only: frames from somewhere else (null puts the real way back). */
+export function setPrepSource(f: typeof realSource | null) {
+  openSource = f ?? realSource;
+}
+
+/** One video or GIF. True once all of it is prepared (false: stopped part way; what was made is kept). */
+async function prepareOne(it: Want3d, s: Setup, c: Video3dChoices, progress: (f: number, left: number | null) => void, stopped: () => boolean): Promise<boolean> {
   const name = (k: string) => `${s.tag}.${k}`;
   let index = parseIndex(await api.derivedGet(it.id, 'track', name('i')));
   if (index) {
@@ -480,22 +620,23 @@ async function prepareOne(it: Want3d, s: Setup, c: Video3dChoices, progress: (f:
     index.choices = c;
     await api.derivedPut(it.id, 'track', name('i'), packIndex(index));
     trackChanged(it.id);
-    if (index.complete) {
-      progress(1);
-      return;
+    if (allPrepared(index)) {
+      progress(1, 0);
+      return true;
     }
   }
   const last = index?.segs[index.segs.length - 1];
   // Carries on after the last saved piece.
   const from = last ? (it.kind === 'gif' ? last.t1 + 1 : last.t1 + 0.0005) : 0;
-  const src = it.kind === 'video' ? await videoSource(it.id, s.size, from) : await gifSource(mediaUrl(it.id), s.size, from);
-  const worker = newWorker();
+  const src = await openSource(it, s.size, from);
+  const worker = asking(new Worker(new URL('./video3dworker.ts', import.meta.url), { type: 'module' }));
+  const squares = squareMaker(src.w, src.h);
   try {
     const { w, h } = src;
     const init = await worker.ask<{ codec: string }>({ op: 'init', w, h, fps: src.fps, plate: s.plate, subject: !!s.subject });
     if (!index || index.w !== w || index.h !== h) {
       index = {
-        v: 1, tag: s.tag, kind: it.kind, w, h, codec: init.codec, segs: [], every: s.every, complete: false,
+        v: 2, tag: s.tag, kind: it.kind, w, h, codec: init.codec, segs: [], every: s.every, complete: false,
         has: { subject: !!s.subject, plate: s.plate },
         models: { depth: depthTag(s.depth), subject: s.subject ? subjectTag(s.subject) : '', fill: s.plate ? s.fill || 'simple' : '', edges: s.edges },
         duration: src.duration, made: Date.now(), choices: c,
@@ -507,46 +648,75 @@ async function prepareOne(it: Want3d, s: Setup, c: Video3dChoices, progress: (f:
       const n = idx.segs.length ? idx.segs[idx.segs.length - 1].n + 1 : 0;
       await api.derivedPut(it.id, 'track', name(`s${n}`), bytes);
       idx.segs.push({ n, t0: p.t0, t1: p.t1, frames: p.frames, bytes: bytes.length });
+      idx.v = 2;
       idx.made = Date.now();
       idx.codec = init.codec;
       await api.derivedPut(it.id, 'track', name('i'), packIndex(idx));
       trackChanged(it.id);
       savedChanged();
     };
-    // Canvases for the models' square copies.
-    const pic = new OffscreenCanvas(w, h);
-    const pctx = pic.getContext('2d', { willReadFrequently: true })!;
-    const squares = new Map<number, OffscreenCanvasRenderingContext2D>();
-    const square = (side: number): Uint8Array => {
-      let c = squares.get(side);
-      if (!c) {
-        c = new OffscreenCanvas(side, side).getContext('2d', { willReadFrequently: true })!;
-        c.imageSmoothingQuality = 'high';
-        squares.set(side, c);
-      }
-      c.drawImage(pic, 0, 0, side, side);
-      const d = c.getImageData(0, 0, side, side).data;
-      return new Uint8Array(d.buffer, d.byteOffset, d.byteLength);
-    };
-    let info: FrameInfo | null = null;
-    const total = src.duration > 0 ? (it.kind === 'gif' ? src.duration : src.duration * src.fps) : 0;
-    let skip = 0;
-    let ended = false;
-    const put = (rgba: Uint8ClampedArray) => pctx.putImageData(new ImageData(rgba as Uint8ClampedArray<ArrayBuffer>, w, h), 0, 0);
+    /** The video's frames (its real frame rate is known once a few have come). */
+    const total = () => (src.duration > 0 ? (it.kind === 'gif' ? src.duration : src.duration * src.fps) : 0);
     const saveAll = async (r: { segments?: Piece[] }) => {
       for (const p of r.segments ?? []) await save(p);
     };
+    /** How far the finished frames reach (frames of the video), where this run began, and one frame's time here (ms). */
+    const at = (t: number) => (it.kind === 'gif' ? t + 1 : t * src.fps);
+    let reached = it.kind === 'gif' ? from : from * src.fps;
+    const say = () => {
+      const ms = knownMs(speedOf.frame(s.tag)) ?? frameMs(s).ms;
+      const all = total();
+      progress(all > 0 ? Math.min(0.99, reached / all) : 0, all > 0 ? (Math.max(0, all - reached) / s.every) * (ms / 1000) : null);
+    };
+    say();
+    // Frames being finished in the worker; their pieces are saved in order as they come, nobody waits for them.
+    const finishing = new Conveyor<{ t: number; segments?: Piece[] }>(async (r) => {
+      await saveAll(r);
+      reached = at(r.t);
+      say();
+    });
+    let skip = 0;
+    let ended = false;
     // A video model sees its frames in runs of `clip`: each run starts with the last OVERLAP frames of the
     // one before (already done), so the new run's depth can be lined up with the old one at the seam.
     const block = s.clip ? s.clip - OVERLAP : BLOCK;
-    let before: { rgba: Uint8ClampedArray; depth: DepthMap }[] = [];
+    let before: { square: Uint8Array; depth: DepthMap }[] = [];
     let k = 0;
-    let lastFill: { data: Uint8Array; w: number; h: number } | null = null;
+    let lastFill: { data: Uint8Array; w: number; h: number; luma: Float32Array } | null = null;
+    let info: FrameInfo | null = null;
+    const fillWanted = s.plate && !!s.fill && !!s.fillSide;
+    /** Time spent standing aside in this block (it isn't how fast preparing goes). */
+    let aside = 0;
+    /** One model over these frames, several per call; the next call's squares are made while the card is busy. */
+    const overAll = async (shots: Shot[], perCall: number, side: number, speed: string, run: (sq: Uint8Array[]) => Promise<void>) => {
+      const parts: Shot[][] = [];
+      for (let i = 0; i < shots.length; i += perCall) parts.push(shots.slice(i, i + perCall));
+      const make = (p: Shot[] | undefined) => {
+        const q = p ? squares.of(p, side) : null;
+        q?.catch(() => {}); // (noticed when its turn comes)
+        return q;
+      };
+      let next = make(parts[0]);
+      for (let i = 0; i < parts.length; i++) {
+        const sq = (await next)!;
+        next = make(parts[i + 1]);
+        aside += await stepAside(stopped);
+        if (stopped()) {
+          await next;
+          return;
+        }
+        const t0 = performance.now();
+        await run(sq);
+        noteMs(speed, (performance.now() - t0) / parts[i].length);
+      }
+    };
     while (!ended && !stopped()) {
       // A block of frames, then each model over the whole block in turn (several frames per call): the
       // graphics card keeps one model loaded at a time when they don't all fit, so going model by model
-      // per frame reloaded them for every frame.
-      const frames: { t: number; rgba: Uint8ClampedArray; depth?: DepthMap; mask?: SubjectMask | null }[] = [];
+      // per frame reloaded them for every frame. Meanwhile the worker finishes the block before.
+      const t0 = performance.now();
+      aside = 0;
+      const frames: Shot[] = [];
       while (frames.length < block) {
         const f = await src.next();
         if (!f) {
@@ -555,41 +725,47 @@ async function prepareOne(it: Want3d, s: Setup, c: Video3dChoices, progress: (f:
         }
         // Every second frame only, when set so.
         if (s.every === 2 && skip++ % 2 === 1) continue;
-        frames.push(f);
+        frames.push({ n: k++, t: f.t, rgba: f.rgba });
       }
       if (!frames.length) break;
       const ds = s.depth;
       const dreq = { width: ds.side, height: ds.side, model: ds.model, detail: ds.detail, soft: ds.soft ?? 1 };
       if (s.clip) {
-        const run = [...before, ...frames];
-        const maps = await api.depthEstimateMany(dreq, run.map((b) => (put(b.rgba), square(ds.side))));
-        const fresh = maps.slice(before.length);
-        // Lined up with the run before where they overlap (same frames, depth from two runs).
-        const lined = before.length ? alignTo(before.map((b) => b.depth), maps.slice(0, before.length), fresh) : fresh;
-        frames.forEach((b, i) => (b.depth = lined[i]));
+        await overAll(frames, frames.length, ds.side, speedOf.depth(ds), async (sq) => {
+          const maps = await api.depthEstimateMany(dreq, [...before.map((b) => b.square), ...sq]);
+          const fresh = maps.slice(before.length);
+          // Lined up with the run before where they overlap (same frames, depth from two runs).
+          const lined = before.length ? alignTo(before.map((b) => b.depth), maps.slice(0, before.length), fresh) : fresh;
+          frames.forEach((b, i) => (b.depth = lined[i]));
+          before = frames.slice(-OVERLAP).map((b, i, all) => ({ square: sq[frames.length - all.length + i], depth: b.depth! }));
+        });
       } else {
-        for (let i = 0; i < frames.length && !stopped(); i += DEPTH_PER_CALL) {
-          const part = frames.slice(i, i + DEPTH_PER_CALL);
-          const maps = await api.depthEstimateMany(dreq, part.map((b) => (put(b.rgba), square(ds.side))));
-          part.forEach((b, j) => (b.depth = maps[j]));
-        }
+        let i = 0;
+        await overAll(frames, DEPTH_PER_CALL, ds.side, speedOf.depth(ds), async (sq) => {
+          for (const m of await api.depthEstimateMany(dreq, sq)) frames[i++].depth = m;
+        });
       }
       const sub = s.subject;
-      if (sub) {
-        for (let i = 0; i < frames.length && !stopped(); i += OUTLINE_PER_CALL) {
-          const part = frames.slice(i, i + OUTLINE_PER_CALL);
-          const masks = await api.subjectEstimateMany({ width: sub.side, height: sub.side, model: sub.model }, part.map((b) => (put(b.rgba), square(sub.side))));
-          part.forEach((b, j) => (b.mask = masks[j]));
-        }
+      if (sub && !stopped()) {
+        let i = 0;
+        await overAll(frames, OUTLINE_PER_CALL, sub.side, speedOf.outline(sub), async (sq) => {
+          for (const m of await api.subjectEstimateMany({ width: sub.side, height: sub.side, model: sub.model }, sq)) frames[i++].mask = m;
+        });
       }
       if (stopped()) break;
-      if (s.clip) before = frames.slice(-OVERLAP).map((b) => ({ rgba: b.rgba, depth: b.depth! }));
-      // Then frame by frame, in order: calmed over time (worker), its fill (one model), finished (worker).
-      for (const b of frames) {
+      // All of the block's frames calmed over time, in order (a moment each, ahead of those still being
+      // finished), so the fill model can then go through them without waiting for the worker.
+      await finishing.room(BEHIND, stopped);
+      if (stopped()) break;
+      const calmed = await Promise.all(frames.map((b) => worker.ask<CalmedShot>({
+        op: 'calm', n: b.n, t: b.t, rgba: b.rgba.buffer, depth: b.depth, mask: b.mask ?? null,
+        holeSide: fillWanted ? s.fillSide : 0, square: !lastFill || b.n % s.fillEvery === 0,
+      }, [b.rgba.buffer as ArrayBuffer])));
+      // Then frame by frame, in order: its fill (one model), and off to be finished while the next one starts.
+      for (let i = 0; i < frames.length; i++) {
         if (stopped()) break;
-        const fillWanted = s.plate && !!s.fill && !!s.fillSide;
-        const calm = await worker.ask<{ depth: DepthMap; mask: SubjectMask | null; hole: Uint8Array | null; cut: boolean; moving: number }>(
-          { op: 'calm', t: b.t, rgba: b.rgba.slice().buffer, depth: b.depth, mask: b.mask ?? null, holeSide: fillWanted ? s.fillSide : 0 });
+        const b = frames[i];
+        const calm = calmed[i];
         const now: FrameInfo = {
           p: pivotOf(calm.depth),
           z: calm.mask ? subjectDepth(calm.depth, calm.mask) : null,
@@ -600,31 +776,51 @@ async function prepareOne(it: Want3d, s: Setup, c: Video3dChoices, progress: (f:
         info = smoothInfo(info, now, calm.cut);
         let fill: { data: ArrayBuffer; w: number; h: number } | null = null;
         if (fillWanted && calm.hole && now.st) {
-          // The fill model on every 1st–3rd frame (and on a new scene); the frames between reuse its fill.
-          if (!lastFill || calm.cut || k % s.fillEvery === 0) {
-            put(b.rgba);
-            const out = await api.inpaintEstimate({ width: s.fillSide, height: s.fillSide, model: s.fill }, square(s.fillSide), calm.hole);
-            lastFill = { data: out.data.slice(), w: out.w, h: out.h };
+          // The fill model on every 1st–3rd frame (and on a new scene); the frames between reuse its fill, and
+          // so do the ones after it while the picture still looks as it did then.
+          const due = !lastFill || calm.cut || (b.n % s.fillEvery === 0 && !fillStillGood(calm.luma, lastFill.luma));
+          if (due && calm.square) {
+            aside += await stepAside(stopped);
+            if (stopped()) break;
+            const f0 = performance.now();
+            const sq = calm.square;
+            const out = await api.inpaintEstimate({ width: s.fillSide, height: s.fillSide, model: s.fill }, new Uint8Array(sq.buffer, sq.byteOffset, sq.byteLength), calm.hole);
+            noteMs(speedOf.fill(s.fill, s.fillSide), performance.now() - f0);
+            lastFill = { data: out.data.slice(), w: out.w, h: out.h, luma: calm.luma };
           }
-          fill = { data: lastFill.data.slice().buffer as ArrayBuffer, w: lastFill.w, h: lastFill.h };
+          if (lastFill) fill = { data: lastFill.data.slice().buffer as ArrayBuffer, w: lastFill.w, h: lastFill.h };
         }
-        k++;
-        await saveAll(await worker.ask<{ segments?: Piece[] }>({ op: 'finish', fill, edges: s.edges, info: roundInfo(info) }, fill ? [fill.data] : []));
-        if (total > 0) progress(Math.min(0.99, (it.kind === 'gif' ? b.t + 1 : b.t * src.fps) / total));
+        finishing.add(worker.ask<{ segments?: Piece[]; ms?: number }>({ op: 'finish', n: b.n, fill, edges: s.edges, info: roundInfo(info) }, fill ? [fill.data] : []).then((r) => {
+          if (r.ms) noteMs(speedOf.work(s), r.ms);
+          return { t: b.t, segments: r.segments };
+        }));
       }
+      await finishing.room(Infinity); // (something went wrong there: said now)
+      // How long a frame really takes, for the time left and the next estimate.
+      if (!stopped()) noteMs(speedOf.frame(s.tag), (performance.now() - t0 - aside) / frames.length);
     }
-    // The frames still waiting and the last piece.
-    await saveAll(await worker.ask<{ segments?: Piece[] }>({ op: 'end' }));
+    // (Locked: nothing can be saved any more.)
+    if (locked) return false;
+    // The frames still being finished (stopped: those not started yet are left out), the ones waiting for
+    // the frames after them, and the last piece.
+    const rest = worker.ask<{ segments?: Piece[] }>({ op: 'end', drop: stopped() });
+    rest.catch(() => {});
+    await finishing.drained();
+    await saveAll(await rest);
     if (ended && !stopped()) {
       if (!idx.segs.length) throw new Error('no frames came out of it');
       idx.complete = true;
+      if (!allPrepared(idx)) idx.short = true;
       await api.derivedPut(it.id, 'track', name('i'), packIndex(idx));
       trackChanged(it.id);
-      progress(1);
+      progress(1, 0);
+      return true;
     }
     // (Stopped: what was made so far is kept; the next time carries on from there.)
+    return false;
   } finally {
     worker.close();
+    squares.close();
     src.close();
   }
 }
@@ -650,7 +846,7 @@ export async function existing3d(items: Want3d[], tag: string, max = 60): Promis
     const i = await findTrack(it.id, tag);
     if (!i) return;
     has++;
-    if (i.tag === tag && i.complete) same.add(it.id);
+    if (i.tag === tag && allPrepared(i)) same.add(it.id);
   }));
   return { looked: some.length, has, same };
 }

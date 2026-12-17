@@ -241,7 +241,10 @@ pub fn measure_round(s: &crate::session::Session, here: &str) -> usize {
     let todo = measure_needed(&s.db(), here, 4).unwrap_or_default();
     let mut done = 0;
     for (id, object) in todo {
-        if s.is_closed() {
+        // While you are using the window, or a video plays: not now (userbusy.rs).
+        let shown = crate::focus::changes();
+        crate::userbusy::give_way(&|| s.is_closed() || crate::focus::changes() != shown);
+        if s.is_closed() || crate::userbusy::now().paused {
             break;
         }
         let pic = ObjectId::from_hex(&object)

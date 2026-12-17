@@ -4,9 +4,11 @@
 
 import { useSyncExternalStore } from 'react';
 import { onThumb } from './media';
+import { onVaultClosed } from './vaultclosed';
 
 const versions = new Map<number, number>();
 const subs = new Map<number, Set<() => void>>();
+onVaultClosed(() => versions.clear());
 let listening = false;
 
 function listen() {

@@ -5,7 +5,7 @@
 import { errText } from '../text';
 import { useEffect, useRef, useState } from 'react';
 import { api, onEvent, type ConvertDone, type ConvertTarget, type Item, type VideoToolInfo, type VideoToolProgress } from '../api';
-import { kickThumbnails } from '../media';
+import { showsResult } from '../toolresults';
 import { plural } from '../undo';
 import { Modal } from './Dialogs';
 
@@ -44,7 +44,6 @@ export function canConvert(item: Item, target: ConvertTarget): boolean {
 export function ConvertDialog(props: {
   items: Item[];
   onClose: () => void;
-  onDone?: () => void;
   /** Pick this format to start with (e.g. 'mp4' for a video that won't play). */
   target?: ConvertTarget;
 }) {
@@ -83,10 +82,6 @@ export function ConvertDialog(props: {
       onEvent<ConvertDone>('convert-done', (d) => {
         setRunning(false);
         setDone(d);
-        if (d.created.length) {
-          kickThumbnails();
-          props.onDone?.();
-        }
       }),
     ]);
     try {
@@ -97,7 +92,9 @@ export function ConvertDialog(props: {
     }
   };
   const stop = () => api.cancelVideoTask('convert').catch(() => {});
-  const close = () => (running ? undefined : props.onClose());
+  // While it works this window shows the result itself; closed, the library does (toolresults.ts).
+  const showing = running || !!done;
+  useEffect(() => (showing ? showsResult('convert') : undefined), [showing]);
 
   if (tool === null || (tool !== 'loading' && !tool.available)) {
     return (
@@ -143,7 +140,7 @@ export function ConvertDialog(props: {
   }
 
   return (
-    <Modal title={`Convert ${items.length === 1 ? `“${items[0].name}”` : plural(items.length, 'item')}`} onClose={close}>
+    <Modal title={`Convert ${items.length === 1 ? `“${items[0].name}”` : plural(items.length, 'item')}`} onClose={props.onClose}>
       {!targets.length ? (
         <p className="muted" style={{ margin: 0 }}>Only pictures, GIFs and videos can be converted.</p>
       ) : (
@@ -193,7 +190,10 @@ export function ConvertDialog(props: {
       {err && <div className="error">{err}</div>}
       <div className="row" style={{ justifyContent: 'flex-end' }}>
         {running
-          ? <button type="button" className="btn" onClick={stop}>Stop</button>
+          ? <>
+              <button type="button" className="btn" onClick={stop}>Stop</button>
+              <button type="button" className="btn" title="It goes on in the background; a message says when it is done" onClick={props.onClose}>Close, keep converting</button>
+            </>
           : <button type="button" className="btn" onClick={props.onClose}>Cancel</button>}
         <button type="button" className="btn btn-primary" disabled={running || !fits.length || tool === 'loading'} onClick={start}>
           {running ? 'Converting…' : fits.length > 1 ? `Convert ${fits.length}` : 'Convert'}

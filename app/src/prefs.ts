@@ -36,6 +36,13 @@ export function useAppConfig(): AppConfig | null {
 }
 
 let saving: Promise<unknown> = Promise.resolve();
+// How often the settings were changed here, and how many of those changes are still being saved.
+let edits = 0;
+let unsaved = 0;
+/** Before asking the app for its settings: a mark for `configIsNewest`. */
+export const configMark = () => (unsaved ? -1 : edits);
+/** Nothing was changed here since `mark`: the settings the app answered with are the newest. */
+export const configIsNewest = (mark: number) => mark >= 0 && mark === edits;
 /**
  * Change and save the settings, always starting from the latest ones (so a change in one
  * place never writes back old values of another: Settings used to keep its own copy).
@@ -45,7 +52,11 @@ export function saveAppConfig(change: (c: AppConfig) => AppConfig): Promise<AppC
   if (!config) return Promise.resolve(null);
   const next = change(config);
   setPrefsConfig(next); // feels instant; the saved copy follows
-  const p = saving.then(() => api.saveConfig(currentConfig() ?? next));
+  edits += 1;
+  unsaved += 1;
+  const p = saving.then(() => api.saveConfig(currentConfig() ?? next)).finally(() => {
+    unsaved -= 1;
+  });
   saving = p.catch(() => {});
   return p.then((saved) => saved);
 }

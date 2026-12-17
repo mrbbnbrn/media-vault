@@ -2,7 +2,7 @@
 // find & replace, added text, or one by one, with a preview. File
 // extensions are always kept.
 
-import { errText } from '../text';
+import { count, errText } from '../text';
 import { useMemo, useState } from 'react';
 import { FolderIcon } from './Icons';
 import { Modal } from './Dialogs';
@@ -25,6 +25,9 @@ export function splitName(e: RenameEntry): [string, string] {
   }
   return [e.name, ''];
 }
+
+/** At most this many are listed (and renamed one by one); numbering, replacing and adding work on all of them. */
+const ROWS = 200;
 
 type Mode = 'number' | 'replace' | 'add' | 'each';
 type Style = 'space' | 'paren' | 'under';
@@ -116,7 +119,7 @@ export function RenameDialog(props: {
       <Modal title={props.entries[0].kind === 'folder' ? 'Rename folder' : 'Rename'} onClose={props.onClose}>
         <form className="stack" onSubmit={(e) => { e.preventDefault(); submit(); }}>
           <div className="row" style={{ gap: 6, alignItems: 'center' }}>
-            <input className="input" style={{ flex: 1 }} value={each[0]} aria-label="New name" autoFocus
+            <input autoComplete="off" className="input" style={{ flex: 1 }} value={each[0]} aria-label="New name" autoFocus
               onFocus={(e) => e.currentTarget.select()} onChange={(e) => setEach([e.target.value])} />
             {suf && <span className="faint mono">{suf}</span>}
           </div>
@@ -137,7 +140,8 @@ export function RenameDialog(props: {
       <form className="stack" onSubmit={(e) => { e.preventDefault(); submit(); }}>
         <div role="group" aria-label="How" className="seg" style={{ alignSelf: 'flex-start' }}>
           {([['number', 'Numbered'], ['replace', 'Find and replace'], ['add', 'Add text'], ['each', 'One by one']] as const).map(([m, l]) => (
-            <button key={m} type="button" className={mode === m ? 'on' : ''} onClick={() => setMode(m)}>{l}</button>
+            <button key={m} type="button" className={mode === m ? 'on' : ''} disabled={m === 'each' && props.entries.length > ROWS}
+              title={m === 'each' && props.entries.length > ROWS ? `For up to ${ROWS} at a time` : undefined} onClick={() => setMode(m)}>{l}</button>
           ))}
         </div>
 
@@ -145,7 +149,7 @@ export function RenameDialog(props: {
           <div className="row" style={{ gap: 10, flexWrap: 'wrap', alignItems: 'flex-end' }}>
             <div className="field" style={{ flex: 2, minWidth: 200 }}>
               <label htmlFor="rn-base">Name</label>
-              <input id="rn-base" className="input" value={base} autoFocus onFocus={(e) => e.currentTarget.select()} onChange={(e) => setBase(e.target.value)} />
+              <input autoComplete="off" id="rn-base" className="input" value={base} autoFocus onFocus={(e) => e.currentTarget.select()} onChange={(e) => setBase(e.target.value)} />
             </div>
             <div className="field" style={{ width: 110 }}>
               <label htmlFor="rn-start">Start at</label>
@@ -162,11 +166,11 @@ export function RenameDialog(props: {
           <div className="row" style={{ gap: 10, flexWrap: 'wrap', alignItems: 'flex-end' }}>
             <div className="field" style={{ flex: 1, minWidth: 180 }}>
               <label htmlFor="rn-find">Find</label>
-              <input id="rn-find" className="input" value={find} autoFocus onChange={(e) => setFind(e.target.value)} />
+              <input autoComplete="off" id="rn-find" className="input" value={find} autoFocus onChange={(e) => setFind(e.target.value)} />
             </div>
             <div className="field" style={{ flex: 1, minWidth: 180 }}>
               <label htmlFor="rn-repl">Replace with</label>
-              <input id="rn-repl" className="input" value={repl} onChange={(e) => setRepl(e.target.value)} />
+              <input autoComplete="off" id="rn-repl" className="input" value={repl} onChange={(e) => setRepl(e.target.value)} />
             </div>
             <label className="check" style={{ minHeight: 44 }}>
               <input type="checkbox" checked={matchCase} onChange={(e) => setMatchCase(e.target.checked)} /> Match case
@@ -177,17 +181,17 @@ export function RenameDialog(props: {
           <div className="row" style={{ gap: 10, flexWrap: 'wrap' }}>
             <div className="field" style={{ flex: 1, minWidth: 180 }}>
               <label htmlFor="rn-before">At the start</label>
-              <input id="rn-before" className="input" value={before} autoFocus onChange={(e) => setBefore(e.target.value)} />
+              <input autoComplete="off" id="rn-before" className="input" value={before} autoFocus onChange={(e) => setBefore(e.target.value)} />
             </div>
             <div className="field" style={{ flex: 1, minWidth: 180 }}>
               <label htmlFor="rn-after">At the end (before the extension)</label>
-              <input id="rn-after" className="input" value={after} onChange={(e) => setAfter(e.target.value)} />
+              <input autoComplete="off" id="rn-after" className="input" value={after} onChange={(e) => setAfter(e.target.value)} />
             </div>
           </div>
         )}
 
         <div className="rename-list" role="list" aria-label="New names">
-          {props.entries.map((e, i) => {
+          {props.entries.slice(0, ROWS).map((e, i) => {
             const [, suf] = splitName(e);
             const changed = names[i] !== e.name;
             return (
@@ -196,7 +200,7 @@ export function RenameDialog(props: {
                 <span className="faint">→</span>
                 {mode === 'each' ? (
                   <span className="row" style={{ gap: 4, flex: 1, minWidth: 0 }}>
-                    <input className="input rename-input" value={each[i]} aria-label={`New name for ${e.name}`} autoFocus={i === 0}
+                    <input autoComplete="off" className="input rename-input" value={each[i]} aria-label={`New name for ${e.name}`} autoFocus={i === 0}
                       onChange={(ev) => setEach((a) => a.map((x, k) => (k === i ? ev.target.value : x)))} />
                     {suf && <span className="faint mono">{suf}</span>}
                   </span>
@@ -206,11 +210,12 @@ export function RenameDialog(props: {
               </div>
             );
           })}
+          {props.entries.length > ROWS && <div className="rename-row faint">and {count(props.entries.length - ROWS)} more, the same way</div>}
         </div>
 
         {(problem || err) && <div className="error" role="alert">{problem ?? err}</div>}
         <div className="row-between">
-          <span className="faint" style={{ fontSize: 13 }}>{changes.length ? `${changes.length} will change · Ctrl+Z undoes it` : 'Nothing changes yet'}</span>
+          <span className="faint" style={{ fontSize: 13 }}>{changes.length ? `${count(changes.length)} will change · Ctrl+Z undoes it` : 'Nothing changes yet'}</span>
           <span className="row" style={{ gap: 8 }}>
             <button type="button" className="btn" onClick={props.onClose}>Cancel</button>
             <button type="submit" className="btn btn-primary" disabled={!!problem || busy || !changes.length}>Rename {changes.length || ''}</button>

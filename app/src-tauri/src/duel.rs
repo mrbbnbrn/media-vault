@@ -73,7 +73,7 @@ pub fn ratings(c: &Connection, ids: &[i64]) -> Result<Vec<DuelState>, String> {
 }
 
 fn write(c: &Connection, s: &DuelState, elo: Option<f64>) -> Result<(), String> {
-    c.execute("UPDATE media SET elo = ?1, duels = ?2, weight = ?3 WHERE id = ?4", params![elo, s.duels, s.weight, s.id])
+    crate::util::quietly(c, |c| c.execute("UPDATE media SET elo = ?1, duels = ?2, weight = ?3 WHERE id = ?4", params![elo, s.duels, s.weight, s.id]))
         .map_err(|e| e.to_string())?;
     Ok(())
 }

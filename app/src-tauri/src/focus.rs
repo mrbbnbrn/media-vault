@@ -3,6 +3,7 @@
 //! native analysis pass and the window's own loops) does those first.
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Focus {
@@ -20,13 +21,35 @@ const MAX_IDS: usize = 400;
 /// The ORDER BY start for what is shown now, made once when it changes (not
 /// at every query), so queries using it keep the same text and stay prepared.
 static ORDER: Mutex<String> = Mutex::new(String::new());
+/// The same for "is it on screen" alone ("" = nothing is).
+static SCREEN: Mutex<String> = Mutex::new(String::new());
+/// Counts the changes: work that waits looks again at what is needed first.
+static CHANGES: AtomicU64 = AtomicU64::new(0);
 
 pub fn set(f: Option<Focus>) {
     let f = f.map(|mut f| {
         f.ids.truncate(MAX_IDS);
         f
     });
-    *ORDER.lock().unwrap_or_else(|x| x.into_inner()) = order_for(f.as_ref());
+    let screen = f.as_ref().filter(|f| !f.ids.is_empty()).map(|f| format!("id IN ({})", crate::util::id_list(&f.ids))).unwrap_or_default();
+    let order = order_for(f.as_ref());
+    *SCREEN.lock().unwrap_or_else(|x| x.into_inner()) = screen;
+    let mut kept = ORDER.lock().unwrap_or_else(|x| x.into_inner());
+    if *kept != order {
+        *kept = order;
+        CHANGES.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// SQL: the item is on screen now (None: no items are).
+pub fn on_screen() -> Option<String> {
+    let s = SCREEN.lock().unwrap_or_else(|x| x.into_inner()).clone();
+    (!s.is_empty()).then_some(s)
+}
+
+/// How often what is shown has changed (compare two answers).
+pub fn changes() -> u64 {
+    CHANGES.load(Ordering::SeqCst)
 }
 
 /// The start of an ORDER BY over media rows ("…, " or nothing): items on

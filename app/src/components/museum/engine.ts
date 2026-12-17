@@ -24,6 +24,7 @@ import {
 import {
   collide, fillDistance, hallAt, nearestHall, route, standSpot, tourOrder, WALL_T, yawOf, type Door, type Frame, type Hall, type Vec2, type WingLayout,
 } from './layout';
+import { bitmapToFit } from '../../fitpicture';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import * as tex from './textures';
 
@@ -64,6 +65,8 @@ export const WALK = 5.25;
 export const RUN = 13.1;
 const WALK_KEYS = ['KeyW', 'KeyA', 'KeyS', 'KeyD', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'];
 const DIRS = [1, -1] as const;
+/** Standing still for this long (ms), with no film or moving picture playing nearby, it draws 30 times a second. */
+const CALM_MS = 3000;
 
 type Bucket =
   | 'lamp' | 'floor' | 'damask' | 'wood' | 'goldRail' | 'skirt' | 'marble' | 'frameGold' | 'gold' | 'carpet' | 'ceiling' | 'velvet' | 'pool' | 'shade'
@@ -129,10 +132,14 @@ function loadImage(url: string): Promise<HTMLImageElement> {
 }
 
 /**
- * A picture made small enough for the GPU (in memory only). Prefers an
- * ImageBitmap, resized and flipped by the browser off the main thread.
+ * A picture made small enough for the GPU (in memory only), as a flipped
+ * ImageBitmap. `big`: a whole picture, decoded and shrunk in a worker
+ * (fitworker.ts): shrinking one here held the window up for a moment, felt as a
+ * hitch when walking up to a photo. Thumbnails are small enough to do it here.
  */
-async function decodeFor(url: string, max: number): Promise<{ src: TexImageSource; w: number; h: number; bitmap: boolean }> {
+async function decodeFor(url: string, max: number, big = false): Promise<{ src: TexImageSource; w: number; h: number; bitmap: boolean }> {
+  const got = big ? await bitmapToFit(url, max, true) : null;
+  if (got) return { src: got.bmp, w: got.natural.w, h: got.natural.h, bitmap: true };
   const img = await loadImage(url);
   const w = img.naturalWidth;
   const h = img.naturalHeight;
@@ -231,6 +238,11 @@ export class MuseumEngine {
   /** Automatic resolution: a share of the full pixel ratio, lowered while frames run long. */
   private scale = 1;
   private perf = { acc: 0, n: 0, good: 0 };
+  /** Where the camera was last, and since when nothing has moved. */
+  private stood: Pose = { x: 0, y: 0, yaw: 0, pitch: 0 };
+  private stoodSince = 0;
+  /** Items that left the vault: their frames stay empty. */
+  private gone: ReadonlySet<number> = new Set();
   /** Frames rendered, for tests and the preview's fps readout. */
   frames = 0;
 
@@ -391,6 +403,46 @@ export class MuseumEngine {
       this.dirty = true;
       this.loop();
     }
+  }
+
+  /** These left the vault (deleted in the viewer on top): their frames hang empty. Ones that came back (undo) load again. */
+  setGone(ids: ReadonlySet<number>) {
+    this.gone = ids;
+    for (const s of this.slots) if (ids.has(s.frame.item.id)) this.takeDown(s);
+    this.dirty = true;
+  }
+
+  /** These have another picture now (turned in the viewer on top): loaded again. */
+  refresh(ids: ReadonlySet<number>) {
+    for (const s of this.slots) if (ids.has(s.frame.item.id)) this.takeDown(s);
+    this.streamTick = 1;
+    this.dirty = true;
+  }
+
+  /** A frame's picture goes (and what is still loading for it is dropped). */
+  private takeDown(s: Slot) {
+    s.gen++;
+    s.anim?.stop();
+    s.anim = null;
+    this.stopVideo(s);
+    s.thumb?.dispose();
+    s.full?.dispose();
+    s.thumb = s.full = null;
+    this.dropPlaque(s);
+    this.show(s);
+  }
+
+  /** Nothing has moved for a while: not you, no glide, no film or moving picture, no texture waiting. */
+  private calm(now: number): boolean {
+    const p = this.pose;
+    const q = this.stood;
+    const moving = !!this.glide || this.uploads.length > 0 || this.keys.size > 0 || p.x !== q.x || p.y !== q.y || p.yaw !== q.yaw || p.pitch !== q.pitch
+      || this.slots.some((s) => !!s.video || !!s.anim);
+    if (moving) {
+      this.stoodSince = now;
+      this.stood = { x: p.x, y: p.y, yaw: p.yaw, pitch: p.pitch };
+    }
+    return now - this.stoodSince > CALM_MS;
   }
 
   /**
@@ -1239,6 +1291,9 @@ export class MuseumEngine {
     this.raf = requestAnimationFrame(this.loop);
     if (document.hidden) return;
     const now = performance.now();
+    // Standing still for a while: every second frame is plenty (looking round or walking draws the next one at once).
+    const calm = this.calm(now);
+    if (calm && now - this.last < 29) return;
     const raw = (now - this.last) / 1000;
     const dt = Math.min(0.05, raw);
     this.last = now;
@@ -1258,7 +1313,7 @@ export class MuseumEngine {
         this.stream(false);
       }
       if (!this.dirty) return;
-    } else this.adapt(raw);
+    } else if (!calm) this.adapt(raw); // (Frames left out on purpose aren't slow ones.)
     this.dirty = false;
     if (this.glide) this.glideStep(dt);
     else this.move(dt);
@@ -1589,6 +1644,8 @@ export class MuseumEngine {
     let videos = 0;
     let plaques = 0;
     sorted.forEach((s, rank) => {
+      // Deleted: the frame stays empty.
+      if (this.gone.has(s.frame.item.id)) return;
       const isVideo = s.frame.item.kind === 'video';
       const wantThumb = (s.dist < THUMB_IN || (s.thumb && s.dist < THUMB_OUT)) && rank < MAX_THUMBS;
       let wantFull = false;
@@ -1685,7 +1742,7 @@ export class MuseumEngine {
     const gen = s.gen;
     try {
       if (s.frame.item.kind === 'gif' && (await this.loadGif(s, gen))) return;
-      const d = await decodeFor(this.sources.full(s.frame.item.id), this.maxFull);
+      const d = await decodeFor(this.sources.full(s.frame.item.id), this.maxFull, true);
       if (this.disposed || gen !== s.gen || (s.dist > 10 && this.close?.frame !== s.frame)) {
         if (d.bitmap) (d.src as ImageBitmap).close();
         return;

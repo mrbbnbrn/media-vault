@@ -7,6 +7,8 @@
 // Text form: columns digit, rows digit, then 3 hex digits (R, G, B, 4 bits
 // each) per cell, row by row.
 
+import { onVaultClosed } from './vaultclosed';
+
 export interface Sketch {
   cols: number;
   rows: number;
@@ -110,6 +112,7 @@ export function smoothSketch(k: Sketch, f: number): Sketch {
 }
 
 const urls = new Map<string, string>();
+onVaultClosed(() => urls.clear());
 
 /** A data: URL to use as a tile's background (CSS `background-size: cover`), or null. Remembered per sketch. */
 export function sketchUrl(s: string | null | undefined): string | null {

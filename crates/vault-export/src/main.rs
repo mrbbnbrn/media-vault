@@ -7,7 +7,9 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use vault_core::{Access, ObjectKind, Vault, db, export, read_header};
+use vault_core::open::{is_sound, open_library};
+use vault_core::vault::Refused;
+use vault_core::{Access, Error, ObjectKind, Vault, db, export, read_header};
 
 const USAGE: &str = "\
 vault-export — get your files out of a Media Vault, without the main app.
@@ -33,19 +35,44 @@ accepted on the command line. A vault without a password opens without
 asking (unless --recovery is given).
 ";
 
+/// What was typed: the words without options, and the options.
+#[derive(Debug, Default, PartialEq)]
+struct Asked<'a> {
+    words: Vec<&'a str>,
+    recovery: bool,
+    help: bool,
+}
+
+/// An option this program doesn't know is an error (a mistyped `--recovery`
+/// would otherwise ask for a password).
+fn parse(args: &[String]) -> Result<Asked<'_>, String> {
+    let mut out = Asked::default();
+    for a in args {
+        match a.as_str() {
+            "--recovery" => out.recovery = true,
+            "--help" | "-h" => out.help = true,
+            o if o.starts_with("--") => return Err(format!("unknown option {o}")),
+            w => out.words.push(w),
+        }
+    }
+    Ok(out)
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let recovery = args.iter().any(|a| a == "--recovery");
-    let pos: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
-    if args.iter().any(|a| a == "--help" || a == "-h") || pos.is_empty() {
+    let Asked { words: pos, recovery, help } = match parse(&args) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("Error: {e}\n");
+            eprint!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    if help || pos.is_empty() {
         print!("{USAGE}");
-        return if pos.is_empty() && !args.iter().any(|a| a == "--help" || a == "-h") {
-            ExitCode::from(2)
-        } else {
-            ExitCode::SUCCESS
-        };
+        return if help { ExitCode::SUCCESS } else { ExitCode::from(2) };
     }
-    let result = match (pos[0].as_str(), pos.len()) {
+    let result = match (pos[0], pos.len()) {
         ("info", 2) => info(pos[1].into()),
         ("verify", 2) => verify(pos[1].into(), recovery),
         ("export", 3) => run_export(pos[1].into(), pos[2].into(), recovery),
@@ -98,20 +125,17 @@ fn unlock(root: &Path, recovery: bool) -> Result<Vault, Box<dyn std::error::Erro
 }
 
 fn load_conn(v: &Vault) -> Result<db::Connection, Box<dyn std::error::Error>> {
-    let (bytes, backup) = v.load_db()?;
-    if let Some(b) = backup {
+    // The newest copy that decrypts and is sound inside. It also says where
+    // each file lives in the packs; if anything is missing from that index,
+    // the packs are scanned automatically.
+    let lib = open_library(v)?;
+    if let Some(b) = lib.backup {
         eprintln!(
             "Note: the main database was damaged; using backup {}",
             b.display()
         );
     }
-    let conn = db::deserialize(&bytes)?;
-    // Where each encrypted file lives inside the pack files. If anything is
-    // missing from this index, the packs are scanned automatically.
-    v.load_index(db::load_index(&conn)?);
-    // A vault without encryption: where its ordinary media files are.
-    v.set_media_files(db::load_plain_files(&conn)?);
-    Ok(conn)
+    Ok(lib.conn)
 }
 
 fn info(root: PathBuf) -> R {
@@ -208,7 +232,17 @@ fn dump_db(root: PathBuf, out: PathBuf, recovery: bool) -> R {
         return Err(format!("{} already exists", out.display()).into());
     }
     let v = unlock(&root, recovery)?;
-    let (bytes, _) = v.load_db()?;
+    // A sound copy if there is one, else whatever still decrypts.
+    let sound = v.load_db_with(|b| {
+        if is_sound(&b) { Ok(b) } else { Err(Refused::Damaged(Error::Corrupt("the library is damaged inside".into()))) }
+    });
+    let bytes = match sound {
+        Ok(l) => l.value,
+        Err(e) => {
+            eprintln!("Note: no copy of the library is fully sound ({e}); writing the newest one that decrypts.");
+            v.load_db()?.0
+        }
+    };
     std::fs::write(&out, &bytes[..])?;
     println!("Wrote {} — this file is NOT encrypted.", out.display());
     Ok(ExitCode::SUCCESS)
@@ -218,5 +252,18 @@ fn progress(done: usize, total: usize, what: &str) {
     if done == total || done.is_multiple_of(25) {
         eprint!("\r{what} {done}/{total}");
         let _ = io::stderr().flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_mistyped_option_is_an_error_not_a_password_question() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let a = args(&["export", "V", "out", "--recovery"]);
+        assert_eq!(parse(&a).unwrap(), Asked { words: vec!["export", "V", "out"], recovery: true, help: false });
+        assert!(parse(&args(&["export", "V", "out", "--recover"])).unwrap_err().contains("--recover"));
     }
 }

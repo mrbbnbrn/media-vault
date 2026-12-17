@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { groupLabel, peopleInText, photos, ticks } from './peoplelogic';
+import { matching, groupLabel, peopleInText, photos, ticks } from './peoplelogic';
 
 const folders = [
   { id: 1, name: 'Baran', person: true },
@@ -43,5 +43,18 @@ describe('labels', () => {
     expect(groupLabel(0)).toBe('Person 1');
     expect(photos(1)).toBe('1 photo');
     expect(photos(312)).toBe('312 photos');
+  });
+});
+
+describe('finding a person by name', () => {
+  const all = ['Ayşe Yılmaz', 'Ayşe Demir', 'İrem', 'Bob'].map((name) => ({ name }));
+  const find = (t: string) => matching(all, t, (x) => x.name).map((x) => x.name);
+  it('every word somewhere in the name, Turkish letters and case aside', () => {
+    expect(find('')).toHaveLength(4);
+    expect(find('  ')).toHaveLength(4);
+    expect(find('ayşe')).toEqual(['Ayşe Yılmaz', 'Ayşe Demir']);
+    expect(find('yilmaz AYŞE')).toEqual(['Ayşe Yılmaz']);
+    expect(find('irem')).toEqual(['İrem']);
+    expect(find('zoe')).toEqual([]);
   });
 });

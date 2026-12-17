@@ -8,15 +8,18 @@ import { errText } from '../text';
 import { say } from '../messages';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, thumbUrl, type FaceReview, type FolderCard, type Item, type OwnerProposal, type ReviewRequest, type Suggestion, type UnknownGroup } from '../api';
-import { faceScanPaused, kickFaceScanner, NO_FACE_PACK, onFaceProgress, onFaceScanPaused, setFaceScanPaused, stopFaceSearch } from '../ml/facescan';
-import { openSortAll } from '../facesort';
-import { groupLabel, photos, ticks } from '../peoplelogic';
+import { askFaceScan, engineProblem, NO_FACE_PACK, onFaceProgress, tryFacesAgain } from '../ml/facescan';
+import { openSortAll, openUnreadable } from '../facesort';
+import { onFacesPutBack, sayAboutFaces, sayWithUndo, undoable } from '../facesaid';
+import { groupLabel, matching, photos, ticks } from '../peoplelogic';
 import { plural } from '../undo';
-import { Dropdown, Modal, PromptDialog, type MenuItem } from './Dialogs';
+import { Dropdown, Modal } from './Dialogs';
+import { personFolders, WhoIsIt } from './FaceBoxes';
 import { CloseIcon, FaceIcon } from './Icons';
 import type { LibView } from '../screens/Library';
 import { RoundCover } from './RoundCover';
 import { PoorFacesSection } from './PoorFaces';
+import { ScanLine } from './ScanLine';
 import './people.css';
 import { calmly } from '../calm';
 
@@ -80,25 +83,40 @@ export function PeopleView(props: {
   folders: FolderCard[]; onChanged: () => void; onOpenItem: (it: Item) => void; onTimeline?: (person: number) => void;
   /** Middle-click a person: open their folder (or timeline) in a new tab. */
   onOpenTab?: (v: LibView) => void;
+  /** Click a person's name: open their folder here. */
+  onOpenFolder?: (id: number) => void;
 }) {
   const [req, setReq] = useState<ReviewRequest>({});
   const { review, err, load } = useReview(req);
-  const [paused, setPaused] = useState(faceScanPaused());
   // Results go to the app's one message stack (messages.ts).
   const setMsg = (text: string | null) => { if (text) say(text, 'done'); };
-  // Paused or resumed somewhere else too (Settings, or remembered from last time).
-  useEffect(() => {
-    const off = onFaceScanPaused(setPaused);
-    return () => void off();
-  }, []);
+  const changed = useRef(props.onChanged);
+  changed.current = props.onChanged;
+  // Ctrl+Z put faces back as they were.
+  useEffect(() => onFacesPutBack(() => {
+    void load();
+    changed.current();
+  }), [load]);
   const [error, setError] = useState<string | null>(null);
   const [findMe, setFindMe] = useState<{ folder: number; name: string } | null>(null);
-  const [naming, setNaming] = useState<UnknownGroup | null>(null);
-  const people = review?.people ?? [];
+  /** "Who is this?" is open for this group (the searchable list of people). */
+  const [naming, setNaming] = useState<{ u: UnknownGroup; left: number; top: number } | null>(null);
+  const [find, setFind] = useState('');
+  const everyone = review?.people ?? [];
+  const people = useMemo(() => matching(everyone, find, (g) => g.person.name), [everyone, find]);
   const st = review?.status;
   const engine = review?.engine;
   // Faces are only scanned with the faces pack.
   const noPack = engine?.active === 'none';
+  const problem = engineProblem(engine?.native) ?? NO_FACE_PACK;
+  const [trying, setTrying] = useState(false);
+  const tryAgain = async () => {
+    setTrying(true);
+    await api.facesEngineCheck().catch((e) => say(`Face recognition can't start: ${errText(e)}`, 'problem'));
+    await tryFacesAgain();
+    await load();
+    setTrying(false);
+  };
   const folderOf = (id: number) => props.folders.find((f) => f.id === id);
 
   const done = async (p: Promise<unknown>, text: string) => {
@@ -111,19 +129,35 @@ export function PeopleView(props: {
       setError(errText(e));
     }
   };
-  const scanAll = async (again: boolean) => {
-    const n = await api.facesQueue({ all: true, again });
-    kickFaceScanner();
-    setMsg(n ? `${plural(n, 'item')} will be scanned.` : 'Everything has been scanned already.');
-    load();
+  /** Naming, "not them" and hiding: undoable (Ctrl+Z, or Undo on the message). */
+  const about = async (ids: number[], run: () => Promise<unknown>, text: string) => {
+    try {
+      await sayAboutFaces(ids, text.replace(/\.$/, ''), run);
+      sayWithUndo(text);
+      await load();
+      props.onChanged();
+    } catch (e) {
+      setError(errText(e));
+    }
   };
-  const nameItems = (u: UnknownGroup): MenuItem[] => [
-    ...people.map((p) => ({
-      label: `This is ${p.person.name}`,
-      onSelect: () => done(api.facesAccept(u.faceIds, p.person.folder), `Named ${photos(u.photos)} as ${p.person.name}.`),
-    })),
-    { label: 'Someone new…', sepBefore: people.length > 0, onSelect: () => setNaming(u) },
-  ];
+  const merge = async (keep: number, other: number, text: string) => {
+    try {
+      await undoable(text.replace(/\.$/, ''), () => api.facesMergePeople(keep, other), (m) => api.facesPartPeople(m));
+      sayWithUndo(text);
+      await load();
+      props.onChanged();
+    } catch (e) {
+      setError(errText(e));
+    }
+  };
+  const scanAll = async (again: boolean) => {
+    try {
+      await askFaceScan({ all: true, again });
+      load();
+    } catch (e) {
+      setError(errText(e));
+    }
+  };
 
   return (
     <div className="people">
@@ -132,27 +166,19 @@ export function PeopleView(props: {
           {st && (
             <span className="muted" style={{ fontSize: 13 }}>
               {st.scanned.toLocaleString()} scanned · {plural(st.faces, 'face')} found
-              {st.queued > 0 && <> · <b>{st.queued.toLocaleString()} waiting{paused ? ' (paused)' : ''}</b></>}
-              {st.failed > 0 && ` · ${st.failed} couldn't be read`}
+              {st.failed > 0 && <> · {st.failed.toLocaleString()} couldn't be read <button type="button" className="link" onClick={() => openUnreadable({ folder: null, label: 'all your pictures' })}>Show</button></>}
             </span>
           )}
           {engine?.active === 'buffalo_l' && (
             <span className="faint" style={{ fontSize: 12 }}>
               {`InsightFace on the ${engine.native.device === 'gpu' ? 'graphics card' : 'processor'}`}
+              {engine.native.cardProblem && <span title={engine.native.cardProblem}> (the graphics card couldn't take it; it is tried again later)</span>}
             </span>
           )}
         </div>
         <div className="row" style={{ gap: 8 }}>
-          {st && st.queued > 0 && !noPack && (
-            <button type="button" className="btn btn-sm" onClick={() => { setFaceScanPaused(!paused); setPaused(!paused); }}>
-              {paused ? 'Resume scanning' : 'Pause scanning'}
-            </button>
-          )}
-          {st && st.queued > 0 && (
-            <button type="button" className="btn btn-sm" title="Everything waiting leaves the scan queue (faces already found stay). Scan for faces starts it again."
-              onClick={async () => { const n = await stopFaceSearch(); setPaused(false); setMsg(n ? `Face search stopped: ${plural(n, 'item')} won't be scanned.` : 'Face search stopped.'); load(); }}>
-              Stop face search
-            </button>
+          {everyone.length > 6 && (
+            <input autoComplete="off" className="input small people-find" type="search" placeholder="Find a person…" aria-label="Find a person" value={find} onChange={(e) => setFind(e.target.value)} />
           )}
           <button type="button" className="btn btn-sm" title="Go through every recognised person and move (or free-copy) their photos into their folder — you choose, person by person"
             onClick={() => openSortAll()}>Sort into folders…</button>
@@ -163,7 +189,13 @@ export function PeopleView(props: {
         </div>
       </div>
 
-      {noPack && <div className="notice people-nopack"><FaceIcon size={16} /><span>{NO_FACE_PACK}</span></div>}
+      {!noPack && <ScanLine />}
+      {noPack && (
+        <div className="notice people-nopack">
+          <FaceIcon size={16} /><span style={{ flex: 1 }}>{problem === NO_FACE_PACK ? problem : `Face scan stopped: ${problem}`}</span>
+          <button type="button" className="btn btn-sm" disabled={trying} onClick={tryAgain}>{trying ? 'Trying…' : problem === NO_FACE_PACK ? 'Check again' : 'Try again'}</button>
+        </div>
+      )}
       {(err || error) && <div className="error"><span style={{ flex: 1 }}>{err ?? error}</span><button type="button" className="link" onClick={() => setError(null)}>Dismiss</button></div>}
       {engine && engine.upgradeLeft > 0 && (
         <div className="info people-upgrade">
@@ -172,7 +204,9 @@ export function PeopleView(props: {
         </div>
       )}
 
-      {review && !noPack && people.length === 0 && review.unknown.length === 0 && (
+      {find.trim() && people.length === 0 && everyone.length > 0 && <p className="faint" style={{ margin: 0 }}>Nobody called “{find.trim()}”.</p>}
+
+      {review && !noPack && everyone.length === 0 && review.unknown.length === 0 && (
         <div className="dropzone" style={{ minHeight: 0 }}>
           <FaceIcon size={28} />
           <b>No people yet</b>
@@ -196,8 +230,8 @@ export function PeopleView(props: {
             <span className="faint" style={{ fontSize: 12 }}>{m.confidence}% alike. Merging joins their faces; both folders and their files stay as they are.</span>
           </div>
           <div className="row" style={{ gap: 6 }}>
-            <button type="button" className="btn btn-sm btn-primary" onClick={() => done(api.facesMergePeople(m.a, m.b), `${m.bName} is now part of ${m.aName}.`)}>Keep “{m.aName}”</button>
-            <button type="button" className="btn btn-sm" onClick={() => done(api.facesMergePeople(m.b, m.a), `${m.aName} is now part of ${m.bName}.`)}>Keep “{m.bName}”</button>
+            <button type="button" className="btn btn-sm btn-primary" onClick={() => merge(m.a, m.b, `${m.bName} is now part of ${m.aName}.`)}>Keep “{m.aName}”</button>
+            <button type="button" className="btn btn-sm" onClick={() => merge(m.b, m.a, `${m.aName} is now part of ${m.bName}.`)}>Keep “{m.bName}”</button>
             <button type="button" className="btn btn-sm ghost" onClick={() => done(api.facesNotSame(m.a, m.b), 'Got it — they won’t be offered again.')}>Not the same</button>
           </div>
         </section>
@@ -205,8 +239,9 @@ export function PeopleView(props: {
 
       {people.map((g) => (
         <PersonCard key={g.person.folder} g={g} folder={folderOf(g.person.folder)}
-          onAccept={(ids) => done(api.facesAccept(ids, g.person.folder), `${plural(ids.length, 'face')} named ${g.person.name}.`)}
-          onReject={(ids) => done(api.facesReject(ids, g.person.folder), `Got it — ${plural(ids.length, 'face')} marked as not ${g.person.name}.`)}
+          onAccept={(ids) => about(ids, () => api.facesAccept(ids, g.person.folder), `${plural(ids.length, 'face')} named ${g.person.name}.`)}
+          onReject={(ids) => about(ids, () => api.facesReject(ids, g.person.folder), `${plural(ids.length, 'face')} marked as not ${g.person.name}.`)}
+          onOpenFolder={props.onOpenFolder ? () => props.onOpenFolder!(g.person.folder) : undefined}
           onFindMe={() => setFindMe({ folder: g.person.folder, name: g.person.name })}
           onMore={() => setReq((r) => ({ ...r, more: more(r.more, g.person.folder, 48, 24) }))}
           onMoreRecent={() => setReq((r) => ({ ...r, recent: more(r.recent, g.person.folder, 36, 12) }))}
@@ -236,13 +271,18 @@ export function PeopleView(props: {
                   {u.looksLike && (
                     <div className="row found-hint" style={{ gap: 6 }}>
                       <span>Looks like {u.looksLike.name}?</span>
-                      <button type="button" className="link" onClick={() => done(api.facesAccept(u.faceIds, u.looksLike!.folder), `Named ${photos(u.photos)} as ${u.looksLike!.name}.`)}>Yes</button>
+                      <button type="button" className="link" onClick={() => about(u.faceIds, () => api.facesAccept(u.faceIds, u.looksLike!.folder), `Named ${photos(u.photos)} as ${u.looksLike!.name}.`)}>Yes</button>
                     </div>
                   )}
                   <div className="row" style={{ gap: 6, marginTop: 2 }}>
-                    <Dropdown className="btn btn-sm btn-primary" label="Who is this? ▾" items={nameItems(u)} />
+                    <button type="button" className="btn btn-sm btn-primary" aria-haspopup="dialog"
+                      onClick={(e) => {
+                        const b = e.currentTarget.getBoundingClientRect();
+                        personFolders(true).catch(() => {});
+                        setNaming({ u, left: b.left, top: b.bottom + 6 });
+                      }}>Who is this? ▾</button>
                     <button type="button" className="btn btn-sm ghost" title="Never suggested again; listed under Hidden people"
-                      onClick={() => done(api.facesHide(u.faceIds, true), `${groupLabel(i)} is hidden. Find them under Hidden people.`)}>Not important</button>
+                      onClick={() => about(u.faceIds, () => api.facesHide(u.faceIds, true), `${groupLabel(i)} is hidden. Find them under Hidden people.`)}>Not important</button>
                   </div>
                 </div>
               </div>
@@ -269,7 +309,7 @@ export function PeopleView(props: {
                 )}
                 <div className="pcol" style={{ gap: 4 }}>
                   <span className="faint" style={{ fontSize: 12 }}>{photos(u.photos)}</span>
-                  <button type="button" className="btn btn-sm" onClick={() => done(api.facesHide(u.faceIds, false), 'Shown again.')}>Show again</button>
+                  <button type="button" className="btn btn-sm" onClick={() => about(u.faceIds, () => api.facesHide(u.faceIds, false), 'Shown again.')}>Show again</button>
                 </div>
               </div>
             ))}
@@ -283,13 +323,14 @@ export function PeopleView(props: {
       )}
 
       {naming && (
-        <PromptDialog title="Who is this?" label="Name" confirm="Make person"
-          hint={`A person folder with this name is made at the top level, and ${photos(naming.photos)} are named. Nothing is moved.`}
-          onClose={() => setNaming(null)}
-          onSubmit={async (name) => {
-            await api.facesNewPerson(name.trim(), null, naming.faceIds);
-            setMsg(`Made “${name.trim()}” · ${photos(naming.photos)} named.`);
-            await load();
+        <WhoIsIt key={naming.u.key ?? naming.u.faceIds[0]} left={naming.left} top={naming.top} onClose={() => setNaming(null)}
+          face={{ id: naming.u.faceIds[0], frameMs: 0, x: 0, y: 0, w: 0, h: 0, person: null }}
+          group={{ faceIds: naming.u.faceIds, what: photos(naming.u.photos) }}
+          onDone={(msg, failed) => {
+            setNaming(null);
+            if (failed) return setError(msg);
+            sayWithUndo(msg);
+            void load();
             props.onChanged();
           }} />
       )}
@@ -342,6 +383,7 @@ function PersonCard(props: {
   onOpenItem: (it: Item) => void;
   onTimeline?: () => void;
   onOpenTab?: (v: LibView) => void;
+  onOpenFolder?: () => void;
 }) {
   const { person, suggestions, owner } = props.g;
   const recent = props.g.recent ?? [];
@@ -363,7 +405,8 @@ function PersonCard(props: {
     <section className="person">
       <div className="person-head">
         <h2 {...middle({ kind: 'folder', id: person.folder })} title={props.onOpenTab ? 'Middle-click to open this person’s folder in a new tab' : undefined}>
-          {props.folder?.cover ? <RoundCover folder={props.folder} size={36} className="people-round" /> : <FaceIcon />} {name}
+          {props.folder?.cover ? <RoundCover folder={props.folder} size={36} className="people-round" /> : <FaceIcon />}{' '}
+          {props.onOpenFolder ? <button type="button" className="person-name" title={`Open ${name}'s folder`} onClick={props.onOpenFolder}>{name}</button> : name}
         </h2>
         {props.onTimeline && (
           <button type="button" className="btn btn-sm" onClick={props.onTimeline} {...middle({ kind: 'timeline', person: person.folder })}
@@ -451,8 +494,10 @@ export function FindMeDialog(props: { person: { folder: number; name: string }; 
     setBusy(true);
     try {
       const yes = [...t.ticked];
-      if (yes.length) await api.facesAccept(yes, props.person.folder);
-      if (t.unticked.length) await api.facesReject(t.unticked, props.person.folder);
+      await sayAboutFaces([...yes, ...t.unticked], `Confirmed ${name} in ${photos(yes.length)}`, async () => {
+        if (yes.length) await api.facesAccept(yes, props.person.folder);
+        if (t.unticked.length) await api.facesReject(t.unticked, props.person.folder);
+      });
       props.onMessage?.(`${name} confirmed in ${photos(yes.length)}. From now on they're recognised everywhere.`);
       props.onClose(true);
     } catch (e) {

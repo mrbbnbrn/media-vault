@@ -171,6 +171,8 @@ pub struct ViewerSettings {
     pub poor_faces: bool,
     /// Discovery river: "pictures" or "faces" (round bubbles of known people).
     pub river_mode: String,
+    /// Discovery river: "both", only "pictures" (GIFs too) or only "videos".
+    pub river_kinds: String,
     /// Faces river: whose faces (person folder ids; empty = everyone).
     pub river_people: Vec<i64>,
     /// Faces river: leave out faces smaller than this (px tall in the original picture; 0 = all).
@@ -273,6 +275,7 @@ impl Default for ViewerSettings {
             river_dir: "left".into(),
             poor_faces: false,
             river_mode: "pictures".into(),
+            river_kinds: "both".into(),
             river_people: Vec::new(),
             river_face_min: 0,
             face_wall_min: 40,
@@ -324,6 +327,9 @@ pub struct AppConfig {
     /// Remove camera info, location and dates from files that leave the
     /// vault (export, encrypted .7z, drag-out / copy to Explorer). Off by default.
     pub strip_metadata: bool,
+    /// Files added on the PC that the window can't show (MOV, MKV, HEIC…) get a
+    /// viewable MP4 / JPG copy after the import (viewable.rs). On by default.
+    pub viewable_copies: bool,
     /// A Windows notification when a long job finishes while the window
     /// isn't in front (counts only, never names).
     pub notify_done: bool,
@@ -343,6 +349,9 @@ pub struct AppConfig {
     pub todays_pick: bool,
     /// The face scan is paused (remembered across restarts).
     pub faces_paused: bool,
+    /// New pictures are scanned for faces only while nobody is at the
+    /// computer (no key or mouse for two minutes). Scans you ask for start at once.
+    pub faces_away: bool,
 }
 
 // ---- poor faces settings (begin) ----
@@ -438,6 +447,7 @@ impl Default for AppConfig {
             block_capture: true,
             look: LookSettings::default(),
             strip_metadata: false,
+            viewable_copies: true,
             notify_done: true,
             vaults: Vec::new(),
             last_vault: None,
@@ -446,6 +456,7 @@ impl Default for AppConfig {
             reclaim_all: false,
             todays_pick: true,
             faces_paused: false,
+            faces_away: false,
         }
     }
 }
@@ -482,6 +493,9 @@ impl AppConfig {
         self.poor_faces = self.poor_faces.clone().sanitized();
         if v.river_mode != "faces" {
             v.river_mode = "pictures".into();
+        }
+        if !matches!(v.river_kinds.as_str(), "pictures" | "videos") {
+            v.river_kinds = "both".into();
         }
         if v.river_dir != "top" {
             v.river_dir = "left".into();
@@ -652,6 +666,11 @@ mod tests {
         let c: AppConfig = serde_json::from_str::<AppConfig>(r#"{"viewer":{"riverMode":"other","riverFaceMin":99999}}"#).unwrap().sanitized();
         assert_eq!((c.viewer.river_mode.as_str(), c.viewer.river_face_min), ("pictures", 5000));
         assert_eq!(c.viewer.river_dir, "left");
+        assert_eq!(c.viewer.river_kinds, "both");
+        for (kinds, want) in [("videos", "videos"), ("pictures", "pictures"), ("music", "both")] {
+            let c: AppConfig = serde_json::from_str::<AppConfig>(&format!(r#"{{"viewer":{{"riverKinds":"{kinds}"}}}}"#)).unwrap().sanitized();
+            assert_eq!(c.viewer.river_kinds, want);
+        }
         let c: AppConfig = serde_json::from_str::<AppConfig>(r#"{"viewer":{"riverDir":"top"}}"#).unwrap().sanitized();
         assert_eq!(c.viewer.river_dir, "top");
     }
@@ -703,9 +722,9 @@ mod tests {
     fn privacy_and_notify_defaults_for_older_config_files() {
         let c: AppConfig = serde_json::from_str(r##"{"accent":"#2ec4b6"}"##).unwrap();
         assert!(!c.strip_metadata, "metadata removal is opt-in");
-        assert!(c.notify_done);
-        let c: AppConfig = serde_json::from_str::<AppConfig>(r#"{"stripMetadata":true,"notifyDone":false}"#).unwrap().sanitized();
-        assert!(c.strip_metadata && !c.notify_done);
+        assert!(c.notify_done && c.viewable_copies);
+        let c: AppConfig = serde_json::from_str::<AppConfig>(r#"{"stripMetadata":true,"notifyDone":false,"viewableCopies":false}"#).unwrap().sanitized();
+        assert!(c.strip_metadata && !c.notify_done && !c.viewable_copies);
         // A broken value doesn't stop the app: the file falls back to defaults.
         let t = tempfile::tempdir().unwrap();
         fs::write(t.path().join("config.json"), br#"{"stripMetadata":"yes"}"#).unwrap();

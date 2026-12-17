@@ -6,7 +6,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { Item } from '../apitypes';
 import { formatTime } from '../media';
 import { formatBytes } from '../theme';
-import { savedVolume, saveVolume, typeLabel, typeLine } from '../kinds';
+import { typeLabel, typeLine } from '../kinds';
 import { Modal } from './Dialogs';
 import { MuteIcon, NextIcon, PauseIcon, PlayIcon, PrevIcon, SoundIcon } from './Icons';
 
@@ -48,8 +48,9 @@ const noFocus = (e: React.MouseEvent) => e.preventDefault();
 
 /**
  * The viewer's music player: play / pause (Space too), a seek bar with the
- * time, volume, and the previous / next song of the list. Plays the vault's
- * stream (vault://, read in ranges like videos).
+ * time, volume (the viewer's: its buttons and keys work on it too), and the
+ * previous / next song of the list. Plays the vault's stream (vault://, read
+ * in ranges like videos).
  */
 export function AudioView(props: {
   src: string;
@@ -58,6 +59,12 @@ export function AudioView(props: {
   /** The viewer's play / pause (Space). */
   paused: boolean;
   onPausedChange: (paused: boolean) => void;
+  volume: number;
+  muted: boolean;
+  onVolume: (volume: number) => void;
+  onMuted: (muted: boolean) => void;
+  /** Bumps when the song plays again from the start (a list of one). */
+  again?: number;
   onPrev?: () => void;
   onNext?: () => void;
   onEnded: () => void;
@@ -66,8 +73,7 @@ export function AudioView(props: {
   const ref = useRef<HTMLAudioElement>(null);
   const [at, setAt] = useState(0);
   const [dur, setDur] = useState(0);
-  const [vol, setVol] = useState(savedVolume);
-  const [muted, setMuted] = useState(false);
+  const { volume: vol, muted } = props;
   const cb = useRef(props);
   cb.current = props;
   useEffect(() => {
@@ -83,14 +89,17 @@ export function AudioView(props: {
     a.volume = vol;
     a.muted = muted;
   }, [vol, muted]);
+  const played = useRef(props.again);
+  useEffect(() => {
+    const a = ref.current;
+    if (!a || played.current === props.again) return;
+    played.current = props.again;
+    a.currentTime = 0;
+    a.play().catch(() => cb.current.onPausedChange(true));
+  }, [props.again]);
   const seek = (s: number) => {
     const a = ref.current;
     if (a && Number.isFinite(s)) a.currentTime = Math.max(0, Math.min(dur || s, s));
-  };
-  const setVolume = (v: number) => {
-    setVol(v);
-    setMuted(false);
-    saveVolume(v);
   };
   return (
     <div className="audio-view" {...keep}>
@@ -107,8 +116,8 @@ export function AudioView(props: {
         <button type="button" className="pbtn" aria-label="Next song" title="Next (→)" disabled={!props.onNext} onMouseDown={noFocus} onClick={() => props.onNext?.()}><NextIcon /></button>
         <span className="audio-volume">
           <button type="button" className="pbtn" aria-label={muted || vol === 0 ? 'Sound on' : 'Mute'} title={muted || vol === 0 ? 'Sound on' : 'Mute'} onMouseDown={noFocus}
-            onClick={() => (vol === 0 ? setVolume(0.8) : setMuted((m) => !m))}>{muted || vol === 0 ? <MuteIcon size={16} /> : <SoundIcon size={16} />}</button>
-          <input type="range" aria-label="Volume" min={0} max={1} step={0.01} value={muted ? 0 : vol} onChange={(e) => setVolume(Number(e.target.value))} />
+            onClick={() => (vol === 0 ? props.onVolume(0.8) : props.onMuted(!muted))}>{muted || vol === 0 ? <MuteIcon size={16} /> : <SoundIcon size={16} />}</button>
+          <input type="range" aria-label="Volume" min={0} max={1} step={0.01} value={muted ? 0 : vol} onChange={(e) => props.onVolume(Number(e.target.value))} />
         </span>
       </div>
       <audio ref={ref} src={props.src} preload="auto"
