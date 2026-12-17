@@ -20,6 +20,11 @@
 //! when that still has it good; nothing good in the copy is ever written over.
 //! A vault that suddenly holds much less than the copy asks first.
 //!
+//! **Made for each other.** Every finished update has a random token, noted in
+//! the copy and (by the app) in the vault. When they differ, the vault isn't as
+//! it was after that update: it was put back from an older folder, or the vault
+//! of another PC made the last one. That is always asked about.
+//!
 //! A pack of the vault can have the name of another one in the copy (the vault
 //! was put back from an older folder, or got a new key). It is copied next to
 //! that one and takes its place at the very end, see [`NEW`].
@@ -35,7 +40,7 @@ use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use rusqlite::MAIN_DB;
 use serde::{Deserialize, Serialize};
@@ -57,6 +62,8 @@ use crate::vault::{
 
 /// How far a second copy has come (in the copy's folder).
 pub const STATE_FILE: &str = "second-copy.json";
+/// What [`write_whole`] makes of it first.
+const STATE_TMP: &str = "second-copy.json.tmp";
 const STATE_FORMAT: &str = "media-vault-second-copy";
 const STATE_VERSION: u32 = 1;
 const STATE_NOTE: &str = "This folder is the second copy of a Media Vault. The app keeps it up to date from the vault: don't change anything in it.";
@@ -110,14 +117,20 @@ pub struct How<'a> {
     pub free: &'a dyn Fn(&Path) -> Option<u64>,
     /// No file can be bigger than this on the copy's drive.
     pub max_file: Option<u64>,
-    /// The question ([`Ask`]) was answered: go on.
-    pub go_on: bool,
+    /// The token of the last update the vault knows of ([`Updated::token`]).
+    pub token: Option<&'a str>,
+    /// The vault was opened with an older library: asked about in any case.
+    pub older: bool,
+    /// This question was answered with yes. A bigger or another one is asked again.
+    pub answer: Option<&'a Ask>,
+    /// When there isn't enough room for the new copy beside the old one: delete the old one first.
+    pub start_over: bool,
 }
 
 impl<'a> How<'a> {
     /// Nothing to mind but when to stop.
     pub fn until(stop: &'a dyn Fn() -> bool) -> How<'a> {
-        How { stop, between: &|| {}, progress: &|_, _| {}, free: &|_| None, max_file: None, go_on: false }
+        How { stop, between: &|| {}, progress: &|_, _| {}, free: &|_| None, max_file: None, token: None, older: false, answer: None, start_over: false }
     }
 }
 
@@ -226,6 +239,11 @@ struct State {
     /// The one about to take its place.
     #[serde(default)]
     next: Option<String>,
+    /// Token of the update that made that library, and of the one that makes `next`.
+    #[serde(default)]
+    token: Option<String>,
+    #[serde(default)]
+    next_token: Option<String>,
     /// How many originals that library names.
     #[serde(default)]
     items: Option<usize>,
@@ -256,15 +274,19 @@ impl State {
 
 /// None: there is none, or it can't be read any more (what it noted is then found out again).
 fn read_state(dir: &Path) -> Result<Option<State>> {
-    let bytes = match fs::read(dir.join(STATE_FILE)) {
-        Ok(b) => b,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
-    };
-    let Ok(s) = serde_json::from_slice::<State>(&bytes) else { return Ok(None) };
-    if s.format != STATE_FORMAT {
-        return Ok(None);
+    // (A drive without safe renames may lose the name at a pulled cable: the new one is still there as ".tmp".)
+    let mut found = None;
+    for name in [STATE_FILE, STATE_TMP] {
+        match patiently(|| fs::read(dir.join(name))) {
+            Ok(b) => found = serde_json::from_slice::<State>(&b).ok().filter(|s| s.format == STATE_FORMAT),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        if found.is_some() {
+            break;
+        }
     }
+    let Some(s) = found else { return Ok(None) };
     if s.version > STATE_VERSION {
         return Err(Error::UnsupportedVersion(s.version));
     }
@@ -310,7 +332,7 @@ pub fn begin(dir: &Path, vault_id: &str) -> Result<String> {
 
 /// The copy is an ordinary vault now: what only a copy has goes.
 pub(crate) fn forget_marks(root: &Path) {
-    for name in [STATE_FILE, NEXT_DB] {
+    for name in [STATE_FILE, STATE_TMP, NEXT_DB] {
         let _ = fs::remove_file(root.join(name));
     }
 }
@@ -322,7 +344,7 @@ pub(crate) fn settle(root: &Path, master: &Key) -> Result<()> {
     let packs = root.join(PACK_DIR);
     if let Some(mut state) = read_state(root)? {
         let main = root.join(DB_FILE);
-        let here = library_id(&main);
+        let here = library_id(&main)?;
         // (The new library in place, and this key opens it: the new packs are the right ones.)
         let done = here.is_some() && here == state.next && opens(&main, master);
         if !done && !state.moved.is_empty() {
@@ -387,11 +409,17 @@ fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
     put_in_place(&tmp, path)
 }
 
-/// The header of a library file (hex): every save makes a new one. None: there is no such file.
-fn library_id(path: &Path) -> Option<String> {
+/// The header of a library file (hex): every save makes a new one. None:
+/// there is no such file. One that can't be read now (another program holds
+/// it) is an error: it is there.
+fn library_id(path: &Path) -> io::Result<Option<String>> {
     let mut head = Vec::new();
-    File::open(path).ok()?.take(HEADER_LEN).read_to_end(&mut head).ok()?;
-    Some(hex::encode(head))
+    match patiently(|| File::open(path)) {
+        Ok(f) => f.take(HEADER_LEN).read_to_end(&mut head)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    Ok(Some(hex::encode(head)))
 }
 
 /// The key belongs to this library file.
@@ -414,7 +442,15 @@ struct Library {
 
 /// Read a library file: it authenticates and is sound inside, or it is an error.
 fn read_library(path: &Path, master: &Key) -> Result<Library> {
-    let mut r = ObjectReader::open(Slice::whole(File::open(path)?)?, master, DB_OBJECT_ID, Some(ObjectKind::Database))?;
+    library_in(&open_library(open_file(path)?, master)?)
+}
+
+fn open_file(path: &Path) -> io::Result<Slice> {
+    Slice::whole(patiently(|| File::open(path))?)
+}
+
+fn open_library(file: impl Read + Seek, master: &Key) -> Result<Connection> {
+    let mut r = ObjectReader::open(file, master, DB_OBJECT_ID, Some(ObjectKind::Database))?;
     let mut bytes = Zeroizing::new(Vec::with_capacity(r.len() as usize));
     r.read_to_end(&mut bytes).map_err(damaged_or_unreadable)?;
     let mut conn = Connection::open_in_memory()?;
@@ -425,7 +461,11 @@ fn read_library(path: &Path, master: &Key) -> Result<Library> {
     if sound != "ok" {
         return Err(Error::Corrupt(format!("database check failed: {sound}")));
     }
-    let mut index = db::load_index(&conn)?;
+    Ok(conn)
+}
+
+fn library_in(conn: &Connection) -> Result<Library> {
+    let mut index = db::load_index(conn)?;
     index.sort_unstable_by_key(|(_, l)| (l.kind as u8, l.pack, l.offset));
     let placed: HashSet<ObjectId> = index.iter().map(|(id, _)| *id).collect();
     let mut st = conn.prepare("SELECT DISTINCT object_id FROM media")?;
@@ -485,35 +525,72 @@ fn undo_moves(packs: &Path, state: &mut State) -> Result<()> {
 // ---- an update ---------------------------------------------------------------------------------
 
 /// Something to ask before the copy is changed. Nothing was changed yet.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Ask {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ask {
+    pub why: Why,
+    /// The library that is in the copy now (what the question is about).
+    library: Option<String>,
+    /// When the copy was made, and when the vault was saved last (milliseconds since 1970).
+    pub copy_at: Option<u64>,
+    pub vault_at: Option<u64>,
+    /// How many originals each has (the copy's: None when nobody knows).
+    pub copy_items: Option<usize>,
+    pub vault_items: usize,
+    /// Originals only the copy has: they would go for good. (All 0 when its list can't be read.)
+    pub gone: Fewer,
+    /// How many originals only the vault has.
+    pub new: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Why {
     /// The vault holds much less than the copy: what it no longer has would go from the copy too.
-    Fewer(Fewer),
+    Fewer,
+    /// The vault isn't as it was after the copy's last update: put back from
+    /// an older folder, or used on two PCs.
+    Apart,
     /// The copy's library isn't the one that was put there (it was opened and changed as a vault).
     Changed,
-    /// The copy's library can't be read (the vault's encryption was changed
-    /// since, or it is damaged), and it held much more than the vault does now.
+    /// The copy's library is gone or can't be read, nor an earlier one.
     Unreadable,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fewer {
     /// Originals the copy has and the vault doesn't, and their size.
     pub items: usize,
     pub bytes: u64,
+    /// The size of the biggest one.
+    pub biggest: u64,
     /// How many the copy has in all.
     pub of: usize,
+}
+
+impl Ask {
+    /// A yes to this question is one to `now` too: nothing more would go than
+    /// was shown. `finishing`: a new library is in place already, only the
+    /// notes about it are missing.
+    fn covers(&self, now: &Ask, finishing: bool) -> bool {
+        if finishing {
+            return now.gone.items == 0 && now.why != Why::Unreadable;
+        }
+        // (Going on with an update after "changed", the notes know the library again.)
+        let same_kind = self.why == now.why || (self.why == Why::Changed && now.why == Why::Apart);
+        same_kind && self.library == now.library && now.gone.items <= self.gone.items && now.gone.bytes <= self.gone.bytes
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Updated {
     /// Bytes copied into packs.
     pub copied: u64,
+    /// To be noted with the vault, and given back at the next update ([`How::token`]).
+    pub token: String,
     /// What the copy holds now: originals, and the size of everything.
     pub items: usize,
     pub bytes: u64,
     pub packs_removed: usize,
-    /// Originals that are damaged in the vault, but good in the copy.
+    /// Originals that are damaged or missing in the vault, but good in the copy.
     pub healed: Vec<ObjectId>,
     /// Originals that are damaged in the vault and nowhere good.
     pub lost: Vec<ObjectId>,
@@ -546,20 +623,27 @@ impl From<io::Error> for End {
 
 type Run<T> = std::result::Result<T, End>;
 
-/// Does the vault hold so much less than the copy that it should be asked about?
-fn fewer(old: &[Place], new: &[Place]) -> Option<Fewer> {
+/// The originals only `old` has, the size of all of its, and how many only `new` has.
+fn compare(old: &[Place], new: &[Place]) -> (Fewer, u64, usize) {
     let originals = |i: &[Place]| i.iter().filter(|(_, l)| l.kind == ObjectKind::Media).map(|(id, l)| (*id, l.len)).collect::<HashMap<_, _>>();
     let (old, new) = (originals(old), originals(new));
-    let of_bytes: u64 = old.values().sum();
-    let mut f = Fewer { items: 0, bytes: 0, of: old.len() };
+    let mut f = Fewer { of: old.len(), ..Fewer::default() };
     for (id, len) in &old {
         if !new.contains_key(id) {
             f.items += 1;
             f.bytes += len;
+            f.biggest = f.biggest.max(*len);
         }
     }
-    let a_lot = f.items >= 20 && (f.items * 10 >= f.of || f.bytes.saturating_mul(10) >= of_bytes);
-    (a_lot || (f.items > 0 && new.is_empty())).then_some(f)
+    (f, old.values().sum(), new.keys().filter(|id| !old.contains_key(id)).count())
+}
+
+/// So much less in the vault that it should be asked about? `of_bytes`: what
+/// the copy has in all; `left`: originals in the vault.
+fn a_lot(f: &Fewer, of_bytes: u64, left: usize) -> bool {
+    const GB: u64 = 1 << 30;
+    let share = f.items >= 20 && (f.items * 50 >= f.of || f.bytes.saturating_mul(50) >= of_bytes);
+    share || f.items >= 500 || f.bytes >= 10 * GB || f.biggest > 5 * GB || (f.items > 0 && left == 0)
 }
 
 /// What is written to a pack of the copy.
@@ -652,6 +736,8 @@ struct Job<'a> {
     /// The library in the copy can't be read: everything there may be needed.
     old_unknown: bool,
     old_store: OnceCell<PackStore>,
+    /// Its notes were lost (the library there may be any).
+    notes_lost: bool,
     /// Packs that are complete, or will be, as "….pack.new".
     replace: Vec<String>,
     /// Objects in a row the vault's drive couldn't read.
@@ -669,15 +755,10 @@ fn enter<'a>(src: &'a Source, dir: &'a Path, copy_id: &str, how: &'a How<'a>) ->
         return Err(Error::NotItsCopy(dir.to_path_buf()));
     }
     let lock = lock_folder(dir)?;
-    let state = match read_state(dir)?.filter(|s| s.copy_id == copy_id) {
-        Some(s) => s,
-        None => {
-            // Its notes are lost: what is there is found out again.
-            let s = State::new(&src.header.vault_id, copy_id);
-            write_whole(&dir.join(STATE_FILE), &serde_json::to_vec_pretty(&s)?)?;
-            s
-        }
-    };
+    let noted = read_state(dir)?.filter(|s| s.copy_id == copy_id);
+    let notes_lost = noted.is_none();
+    // (Lost: what is there is found out again.)
+    let state = noted.unwrap_or_else(|| State::new(&src.header.vault_id, copy_id));
     Ok(Job {
         src,
         dir,
@@ -687,6 +768,7 @@ fn enter<'a>(src: &'a Source, dir: &'a Path, copy_id: &str, how: &'a How<'a>) ->
         old: None,
         old_unknown: false,
         old_store: OnceCell::new(),
+        notes_lost,
         replace: Vec::new(),
         silent: Cell::new(0),
         out: Updated::default(),
@@ -724,12 +806,96 @@ impl Job<'_> {
         self.dir.join(PACK_DIR).join(name)
     }
 
+    /// What the copy has, without changing anything. False: nothing was ever finished there.
+    fn read_copy(&mut self, here: &Option<String>) -> Run<bool> {
+        if here.is_some() {
+            match read_library(&self.dir.join(DB_FILE), &self.src.master) {
+                Ok(l) => {
+                    self.old = Some(Rc::new(l));
+                    return Ok(true);
+                }
+                Err(Error::Io(e)) => return Err(e.into()),
+                Err(_) => {}
+            }
+        }
+        // Damaged, or gone: an earlier one of the copy says what it needs.
+        let backups = list_backups(self.dir)?;
+        let header = [HEADER_FILE, HEADER_BACKUP_FILE].iter().any(|n| self.dir.join(n).exists());
+        if here.is_none() && self.state.library.is_none() && !header && backups.is_empty() && !self.notes_lost {
+            return Ok(false); // the first copy isn't finished
+        }
+        self.old_unknown = true;
+        for b in backups.iter().rev() {
+            match read_library(b, &self.src.master) {
+                Ok(l) => {
+                    self.old = Some(Rc::new(l));
+                    break;
+                }
+                Err(Error::Io(e)) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+                Err(_) => {}
+            }
+        }
+        Ok(true)
+    }
+
+    /// What has to be asked before the copy becomes like `new` (None: nothing).
+    fn question(&self, here: &Option<String>, finishing: bool, new: &Library, vault_at: Option<u64>) -> Option<Ask> {
+        let vault_items = new.index.iter().filter(|(_, l)| l.kind == ObjectKind::Media).count();
+        let token = if finishing { &self.state.next_token } else { &self.state.token };
+        let apart = self.how.older || token.is_none() || token.as_deref() != self.how.token;
+        let changed = here.is_some() && *here != self.state.library && !finishing;
+        let (gone, of_bytes, fresh) = self.old.as_ref().map(|old| compare(&old.index, &new.index)).unwrap_or_default();
+        let why = if self.old.is_none() {
+            // Only how many it had is known. (A vault that got a new key since is like that too.)
+            let fewer = self.state.items.map(|of| Fewer { items: of.saturating_sub(vault_items), of, ..Fewer::default() });
+            if here.is_some() && !apart && !changed && fewer.is_some_and(|f| !a_lot(&f, u64::MAX, vault_items)) {
+                return None;
+            }
+            Why::Unreadable
+        } else if changed {
+            Why::Changed
+        } else if apart {
+            Why::Apart
+        } else if a_lot(&gone, of_bytes, vault_items) {
+            Why::Fewer
+        } else {
+            return None;
+        };
+        Some(Ask {
+            why,
+            library: here.clone(),
+            copy_at: self.state.updated_at,
+            vault_at,
+            copy_items: if self.old.is_some() { Some(gone.of) } else { self.state.items },
+            vault_items,
+            gone,
+            new: fresh,
+        })
+    }
+
     fn update(&mut self) -> Run<Outcome> {
         let now = now_millis() as u64;
         let main = self.dir.join(DB_FILE);
-        let here = library_id(&main);
-        // Cut short right after the new library took its place: finish that first.
-        if here.is_some() && here == self.state.next && here != self.state.library {
+        let here = library_id(&main)?;
+        // Cut short right after the new library took its place?
+        let finishing = here.is_some() && here == self.state.next && here != self.state.library;
+        let had = self.read_copy(&here)?;
+
+        // The vault's library as it was saved last. When the copy has that one already, only its packs are looked at.
+        let (bytes, saved_at, id, new) = self.vaults_library()?;
+        let same = !self.old_unknown && here.as_ref() == Some(&id);
+        let vault_at = saved_at.and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64);
+        let new = Rc::new(new);
+        let items = new.index.iter().filter(|(_, l)| l.kind == ObjectKind::Media).count();
+        if had
+            && let Some(ask) = self.question(&here, finishing, &new, vault_at)
+            && !self.how.answer.is_some_and(|a| a.covers(&ask, finishing))
+        {
+            return Ok(Outcome::Asks(ask));
+        }
+
+        // From here on the copy changes. First what was cut short last time.
+        if finishing {
             if opens(&main, &self.src.master) {
                 self.finish(here.clone())?;
             } else {
@@ -737,64 +903,27 @@ impl Job<'_> {
                 self.settled(here.clone())?;
             }
         }
-        let changed = here.is_some() && here != self.state.library;
-        if changed && !self.how.go_on {
-            return Ok(Outcome::Asks(Ask::Changed));
-        }
         // Cut short while new packs took the place of others: as it was before.
         if !self.state.moved.is_empty() {
             self.step()?;
             undo_moves(&self.dir.join(PACK_DIR), &mut self.state)?;
             self.save_state()?;
         }
-        if changed {
+        if here.is_some() && here != self.state.library {
             // The notes are about another library: how far the packs go is found out again.
             self.state.packs.clear();
+            (self.state.token, self.state.next_token) = (None, None);
             self.settled(here.clone())?;
-        }
-        if here.is_some() {
-            match read_library(&main, &self.src.master) {
-                Ok(l) => self.old = Some(Rc::new(l)),
-                Err(Error::Io(e)) => return Err(e.into()),
-                Err(_) => {
-                    self.old_unknown = true;
-                    let backups = list_backups(self.dir)?;
-                    self.old = backups.iter().rev().find_map(|b| read_library(b, &self.src.master).ok()).map(Rc::new);
-                }
-            }
-        }
-
-        // The vault's library as it was saved last. When the copy has that one already, only its packs are looked at.
-        let same = here.is_some() && !self.old_unknown && library_id(&self.src.root.join(DB_FILE)) == here;
-        let (id, new) = match (&self.old, same) {
-            (Some(old), true) => (here.clone(), old.clone()),
-            _ => {
-                let (id, l) = self.fetch_library()?;
-                (Some(id), Rc::new(l))
-            }
-        };
-        let items = new.index.iter().filter(|(_, l)| l.kind == ObjectKind::Media).count();
-        if !self.how.go_on {
-            let ask = match &self.old {
-                Some(old) => fewer(&old.index, &new.index).map(Ask::Fewer),
-                // Only how many it named is known.
-                None => here.is_some().then_some(Ask::Unreadable).filter(|_| {
-                    let gone = self.state.items.map(|of| (of.saturating_sub(items), of));
-                    gone.is_none_or(|(gone, of)| (gone >= 20 && gone * 10 >= of) || (items == 0 && of > 0))
-                }),
-            };
-            if let Some(ask) = ask {
-                let _ = fs::remove_file(self.dir.join(NEXT_DB));
-                return Ok(Outcome::Asks(ask));
-            }
         }
 
         // What has to be copied.
         let mut fills: Vec<Fill> = Vec::new();
         for live in new.index.chunk_by(|a, b| (a.1.kind, a.1.pack) == (b.1.kind, b.1.pack)) {
             fills.extend(self.plan(live));
+            self.step()?;
         }
-        let mut need = 2 * fs::metadata(self.dir.join(NEXT_DB)).map(|m| m.len()).unwrap_or(0) + (16 << 20);
+        // (The new library, and maybe a copy of the old one where there are no links.)
+        let mut need = 2 * bytes.len() as u64 + (16 << 20);
         let mut total = 0;
         for f in &fills {
             let end = f.live.last().map_or(0, |(_, l)| end_of(l));
@@ -809,8 +938,17 @@ impl Job<'_> {
             && !fills.is_empty()
             && free < need
         {
+            if had && self.how.start_over {
+                let size = new.index.iter().map(|(_, l)| l.len + ENTRY_HEADER_LEN).sum::<u64>() + 2 * bytes.len() as u64 + (16 << 20);
+                self.wipe(&new, size, free)?;
+                return self.update();
+            }
             return Err(Error::NoSpace { need, free }.into());
         }
+        if !same {
+            self.put_next(&bytes, saved_at)?;
+        }
+        drop(bytes);
         self.count.total.set(total);
         (self.how.progress)(0, total);
         for f in &fills {
@@ -822,23 +960,28 @@ impl Job<'_> {
         // Everything it names is there: the new library takes its place.
         self.state.updated_at = Some(now);
         self.state.items = Some(items);
+        self.out.token = hex::encode(crypto::random_bytes::<16>());
+        self.state.next_token = Some(self.out.token.clone());
         if same {
             if !self.replace.is_empty() {
                 self.take_places()?;
             }
-            self.finish(id)?;
+            self.finish(Some(id))?;
         } else {
-            self.switch(id)?;
+            self.switch(Some(id))?;
         }
-        self.tidy(&new)?;
+        // It is done, and the vault has to hear its token: what can't be tidied up now goes next time.
+        let _ = self.tidy(&new);
+        let _ = self.missing_there(&new);
         self.out.items = items;
         self.out.bytes = new.index.iter().map(|(_, l)| l.len).sum();
         Ok(Outcome::Done(std::mem::take(&mut self.out)))
     }
 
-    /// Copy the vault's library file next to the copy's, and check that copy.
-    fn fetch_library(&self) -> Run<(String, Library)> {
-        let (from, to) = (self.src.root.join(DB_FILE), self.dir.join(NEXT_DB));
+    /// The vault's library: the file's bytes (still sealed), when it was saved, its id, and what it says.
+    #[allow(clippy::type_complexity)]
+    fn vaults_library(&self) -> Run<(Vec<u8>, Option<SystemTime>, String, Library)> {
+        let from = self.src.root.join(DB_FILE);
         let mut tries = 0;
         loop {
             self.step()?;
@@ -847,22 +990,14 @@ impl Job<'_> {
                 let mut f = File::open(&from)?;
                 let mut b = Vec::new();
                 f.read_to_end(&mut b)?;
-                Ok((b, f.metadata()?.modified()))
+                Ok((b, f.metadata()?.modified().ok()))
             })?;
-            let mut dst = patiently(|| File::create(&to))?;
-            for part in bytes.chunks(PIECE as usize) {
-                self.step()?;
-                dst.write_all(part)?;
-            }
-            drop(bytes);
-            // It keeps when its content was saved.
-            if let Ok(t) = saved_at {
-                let _ = dst.set_modified(t);
-            }
-            dst.sync_all()?;
-            drop(dst);
-            match read_library(&to, &self.src.master) {
-                Ok(l) => return Ok((library_id(&to).unwrap_or_default(), l)),
+            self.step()?;
+            match open_library(io::Cursor::new(&bytes[..]), &self.src.master).and_then(|c| library_in(&c)) {
+                Ok(l) => {
+                    let id = hex::encode(&bytes[..bytes.len().min(HEADER_LEN as usize)]);
+                    return Ok((bytes, saved_at, id, l));
+                }
                 Err(e) if tries >= 2 => return Err(e.into()),
                 Err(_) => {
                     tries += 1;
@@ -870,6 +1005,79 @@ impl Job<'_> {
                 }
             }
         }
+    }
+
+    /// The new library goes next to the copy's, and is read back.
+    fn put_next(&self, bytes: &[u8], saved_at: Option<SystemTime>) -> Run<()> {
+        self.step()?;
+        let to = self.dir.join(NEXT_DB);
+        let mut dst = patiently(|| File::create(&to))?;
+        for part in bytes.chunks(PIECE as usize) {
+            self.step()?;
+            dst.write_all(part)?;
+        }
+        // It keeps when its content was saved.
+        if let Some(t) = saved_at {
+            let _ = dst.set_modified(t);
+        }
+        dst.sync_all()?;
+        drop(dst);
+        if patiently(|| fs::read(&to))? != bytes {
+            return Err(Error::Corrupt("the copy's library isn't what was written".into()).into());
+        }
+        Ok(())
+    }
+
+    /// The old copy goes, so that a new one has room (asked for). Not while
+    /// the vault misses anything that may only be good there, and only when
+    /// there is enough room afterwards. Cut short, what is left asks, or is
+    /// an unfinished first copy.
+    fn wipe(&mut self, new: &Library, size: u64, free: u64) -> Run<()> {
+        let sizes = self.src.packs.sizes()?;
+        let missing = new.index.iter().any(|(id, l)| l.kind == ObjectKind::Media && !self.src.packs.in_place(id, &sizes));
+        if missing || !new.homeless.is_empty() || !self.src.answers() {
+            return Err(Error::Invalid("the vault misses files that may be good in the second copy: get them back first".into()).into());
+        }
+        let packs = self.dir.join(PACK_DIR);
+        let all_packs = || -> io::Result<Vec<PathBuf>> { fs::read_dir(&packs)?.map(|e| e.map(|e| e.path())).collect() };
+        let there: u64 = all_packs()?.iter().filter_map(|p| fs::metadata(p).ok()).map(|m| m.len()).sum();
+        if free + there < size {
+            return Err(Error::NoSpace { need: size, free: free + there }.into());
+        }
+        self.state = State::new(&self.src.header.vault_id, &self.state.copy_id);
+        self.save_state()?;
+        let backups = list_backups(self.dir)?;
+        let own = [HEADER_FILE, HEADER_BACKUP_FILE, DB_FILE, NEXT_DB].iter().map(|n| self.dir.join(n));
+        for p in own.chain(backups).chain(all_packs()?) {
+            self.step()?;
+            match patiently(|| fs::remove_file(&p)) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+        }
+        (self.old, self.old_unknown, self.notes_lost) = (None, false, false);
+        self.old_store = OnceCell::new();
+        self.replace.clear();
+        Ok(())
+    }
+
+    /// Originals that have no place in the vault any more (a lost or cut pack)
+    /// and are good in the copy: they can be taken from it.
+    fn missing_there(&mut self, new: &Library) -> Run<()> {
+        if !self.src.packs.dir().is_dir() {
+            return Ok(());
+        }
+        let sizes = self.src.packs.sizes()?;
+        for (id, loc) in new.index.iter().filter(|(_, l)| l.kind == ObjectKind::Media) {
+            let here = self.src.packs.in_place(id, &sizes) || self.src.packs.was_removed(id);
+            if !here && !self.out.healed.contains(id) && !self.out.lost.contains(id) {
+                self.step()?;
+                if self.good_in_copy(id, loc)? {
+                    self.out.healed.push(*id);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// What is missing of one pack (None: nothing).
@@ -924,9 +1132,11 @@ impl Job<'_> {
             live[..before]
                 .iter()
                 .take_while(|(id, l)| {
-                    old.binary_search_by_key(&l.offset, |(_, o)| o.offset).is_ok_and(|i| old[i] == (*id, *l))
-                        || has(&Part::of(&(*id, *l)))
-                        || self.state.lost.contains(&id.to_hex())
+                    // (Stopped: that is looked at again before anything is done with this.)
+                    !(self.how.stop)()
+                        && (old.binary_search_by_key(&l.offset, |(_, o)| o.offset).is_ok_and(|i| old[i] == (*id, *l))
+                            || has(&Part::of(&(*id, *l)))
+                            || self.state.lost.contains(&id.to_hex()))
                 })
                 .count()
         };
@@ -1226,7 +1436,7 @@ impl Job<'_> {
         if let Ok(f) = OpenOptions::new().write(true).open(&main) {
             f.sync_all()?;
         }
-        if library_id(&main) != id {
+        if library_id(&main)? != id {
             return Err(Error::Corrupt("the copy's library isn't what was written".into()).into());
         }
         self.finish(id)
@@ -1299,6 +1509,9 @@ impl Job<'_> {
     fn settled(&mut self, id: Option<String>) -> Run<()> {
         self.state.library = id;
         self.state.next = None;
+        if let Some(t) = self.state.next_token.take() {
+            self.state.token = Some(t);
+        }
         for name in std::mem::take(&mut self.state.moved).into_keys() {
             match self.state.packs.remove(&format!("{name}{NEW}")) {
                 Some(p) => self.state.packs.insert(name, p),
@@ -1339,11 +1552,18 @@ impl Job<'_> {
         let backups = list_backups(self.dir)?;
         let spare = backups.len().saturating_sub(KEPT_LIBRARIES);
         for (i, b) in backups.iter().enumerate() {
-            if i < spare || !opens(b, &self.src.master) {
+            // (One that only can't be read at this moment stays.)
+            let other_key = || {
+                open_file(b).is_ok_and(|f| {
+                    ObjectReader::open(f, &self.src.master, DB_OBJECT_ID, Some(ObjectKind::Database)).is_err_and(|e| !matches!(e, Error::Io(_)))
+                })
+            };
+            if i < spare || other_key() {
                 self.step()?;
                 let _ = fs::remove_file(b);
             }
         }
+        let _ = fs::remove_file(self.dir.join(BACKUP_DIR).join("second-copy.part"));
         let _ = fs::remove_file(self.dir.join(NEXT_DB));
         self.save_state()
     }
@@ -1402,7 +1622,7 @@ impl Job<'_> {
         };
         self.check_headers()?;
         // (Cut short just before an update was done: the library is the new one already.)
-        let here = library_id(&main);
+        let here = library_id(&main)?;
         let noted = here.is_some() && here == self.state.library;
         let index = if here == self.state.next { library.index } else { self.where_they_are(&library.index) };
         self.count.total.set(index.iter().map(|(_, l)| l.len).sum());
@@ -1563,6 +1783,36 @@ pub fn repair(src: &Source, dir: &Path, ids: &[ObjectId], how: &How) -> Result<R
     Ok(out)
 }
 
+/// The copy's library, to look something up in (the newest one that can be read).
+pub fn copys_library(src: &Source, dir: &Path, copy_id: &str) -> Result<Connection> {
+    if marks(dir).is_none_or(|m| m.copy_id != copy_id || m.vault_id != src.header.vault_id) {
+        return Err(Error::NotItsCopy(dir.to_path_buf()));
+    }
+    let mut files = vec![dir.join(DB_FILE)];
+    files.extend(list_backups(dir)?.into_iter().rev());
+    let mut first = None;
+    for f in files {
+        match open_file(&f).map_err(Error::from).and_then(|s| open_library(s, &src.master)) {
+            Ok(c) => return Ok(c),
+            Err(e) => first = first.or(Some(e)),
+        }
+    }
+    Err(first.unwrap_or_else(|| Error::Invalid("the first copy isn't finished yet".into())))
+}
+
+/// Which of these originals the copy has (found in its packs, not read whole).
+pub fn has(src: &Source, dir: &Path, copy_id: &str, ids: &[ObjectId]) -> Result<Vec<ObjectId>> {
+    let store = PackStore::new(dir, false);
+    store.load_index(db::load_index(&copys_library(src, dir, copy_id)?)?);
+    let mut out = Vec::new();
+    for id in ids {
+        if store.open(ObjectKind::Media, id)?.is_some() {
+            out.push(*id);
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1576,19 +1826,49 @@ mod tests {
 
     #[test]
     fn asks_about_a_vault_that_lost_a_lot_but_not_about_tidying_up() {
+        let asks = |old: &[(u8, u64)], new: &[(u8, u64)]| {
+            let (f, bytes, _) = compare(&index(old), &index(new));
+            a_lot(&f, bytes, new.len()).then_some((f.items, f.bytes, f.of))
+        };
         let all: Vec<(u8, u64)> = (0..100).map(|i| (i, 10)).collect();
-        let old = index(&all);
-        assert_eq!(fewer(&old, &old), None);
-        assert_eq!(fewer(&old, &index(&all[19..])), None, "a few");
-        assert_eq!(fewer(&old, &index(&all[20..])), Some(Fewer { items: 20, bytes: 200, of: 100 }));
-        assert_eq!(fewer(&index(&all[..3]), &index(&all[..1])), None, "a small vault");
-        assert_eq!(fewer(&index(&all[..3]), &index(&[])), Some(Fewer { items: 3, bytes: 30, of: 3 }), "an empty one");
-        assert_eq!(fewer(&index(&[]), &index(&[])), None);
-        // Few items, but most of the bytes.
-        let mut big = all.clone();
-        big.extend((100..250).map(|i| (i as u8, 10)));
-        big[..20].iter_mut().for_each(|x| x.1 = 10_000);
-        assert!(fewer(&index(&big), &index(&big[20..])).is_some());
+        assert_eq!(asks(&all, &all), None);
+        assert_eq!(asks(&all, &all[19..]), None, "a few");
+        assert_eq!(asks(&all, &all[20..]), Some((20, 200, 100)));
+        assert_eq!(asks(&all[..3], &all[..1]), None, "a small vault");
+        assert_eq!(asks(&all[..3], &[]), Some((3, 30, 3)), "an empty one");
+        assert_eq!(asks(&[], &[]), None);
+        assert_eq!(asks(&[(1, 6 << 30), (2, 5)], &[(2, 5)]), Some((1, 6 << 30, 2)), "a single big one");
+        assert_eq!(asks(&[(1, 4 << 30), (2, 5)], &[(2, 5)]), None);
+        assert!(asks(&[(1, 4 << 30), (2, 4 << 30), (3, 3 << 30), (4, 1 << 40)], &[(4, 1 << 40)]).is_some(), "over 10 GB");
+        // Out of very many: by number, by size, or just many.
+        let f = |items, bytes| Fewer { items, bytes, biggest: 10, of: 60_000 };
+        assert!(!a_lot(&f(499, 4990), 600_000, 59_000));
+        assert!(a_lot(&f(500, 5000), 600_000, 59_000));
+        assert!(a_lot(&f(20, 12_000), 600_000, 59_000));
+        assert!(!a_lot(&f(20, 11_000), 600_000, 59_000));
+        assert!(a_lot(&Fewer { of: 1000, ..f(20, 20) }, 600_000, 980));
+        assert_eq!(compare(&index(&all[..5]), &index(&all[3..])).2, 95, "only in the vault");
+    }
+
+    #[test]
+    fn a_yes_is_only_for_what_was_shown() {
+        let ask = |why, items, library: &str| Ask {
+            why,
+            library: Some(library.into()),
+            copy_at: None,
+            vault_at: None,
+            copy_items: None,
+            vault_items: 0,
+            gone: Fewer { items, bytes: items as u64, ..Fewer::default() },
+            new: 0,
+        };
+        let yes = ask(Why::Fewer, 25, "a");
+        assert!(yes.covers(&yes, false) && yes.covers(&ask(Why::Fewer, 20, "a"), false));
+        assert!(!yes.covers(&ask(Why::Fewer, 26, "a"), false), "more than was shown");
+        assert!(!yes.covers(&ask(Why::Apart, 25, "a"), false) && !yes.covers(&ask(Why::Unreadable, 0, "a"), false), "another question");
+        assert!(!yes.covers(&ask(Why::Fewer, 25, "b"), false), "the copy is another one since");
+        assert!(ask(Why::Changed, 3, "a").covers(&ask(Why::Apart, 3, "a"), false));
+        assert!(yes.covers(&ask(Why::Apart, 0, "b"), true) && !yes.covers(&ask(Why::Apart, 1, "b"), true));
     }
 
     #[test]
