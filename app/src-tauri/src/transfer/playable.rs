@@ -171,8 +171,19 @@ fn carry_over(conn: &Connection, original: i64, copy: i64) -> rusqlite::Result<(
 ///
 /// Returns how many copies were made and what went wrong (name, why). No
 /// video tool: no copies and a single entry saying so.
-#[allow(dead_code)] // called by the receive code (transfer)
+#[allow(dead_code)] // `make_copies_with` without the progress
 pub fn make_copies(s: &Arc<Session>, items: &[i64], cancel: &AtomicBool) -> (usize, Vec<(String, String)>) {
+    make_copies_with(s, items, cancel, &mut |_, _| {})
+}
+
+/// `make_copies`, telling how far it is: `progress(done, of how many)`, only
+/// counting the items that need a copy (never called when none does).
+pub fn make_copies_with(
+    s: &Arc<Session>,
+    items: &[i64],
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(usize, usize),
+) -> (usize, Vec<(String, String)>) {
     let stop = || cancel.load(Ordering::SeqCst) || s.is_closed();
     let mut failed = Vec::new();
     if stop() {
@@ -205,10 +216,12 @@ pub fn make_copies(s: &Arc<Session>, items: &[i64], cancel: &AtomicBool) -> (usi
         return (0, failed);
     };
     let mut made = 0;
-    for (id, name, target) in todo {
+    let total = todo.len();
+    for (n, (id, name, target)) in todo.into_iter().enumerate() {
         if stop() {
             break;
         }
+        progress(n, total);
         let req = ConvertRequest { ids: vec![id], target, replace: false };
         let done = videotool::run_convert(s, &tool, &req, cancel, &mut |_| {});
         if let Some(e) = done.error {
@@ -363,6 +376,7 @@ mod tests {
         let heic = add_original(&s, None, "b.heic", b"heic").unwrap();
         // Nothing that needs a copy: no tool needed, nothing reported.
         assert_eq!(make_copies(&s, &[png, 12345], &AtomicBool::new(false)), (0, vec![]));
+        assert_eq!(make_copies_with(&s, &[png], &AtomicBool::new(false), &mut |_, _| panic!("nothing to do")), (0, vec![]));
         // Stopped before it starts: nothing done, nothing reported.
         assert_eq!(make_copies(&s, &[heic], &AtomicBool::new(true)), (0, vec![]));
     }
@@ -422,8 +436,10 @@ mod tests {
         s.db().execute("UPDATE media SET favourite = 1, taken_at = 1600000000 WHERE id = ?", [c]).unwrap();
         library::tag_items(&s.db(), &[c], &["trip".into()]).unwrap();
 
-        let (made, failed) = make_copies(&s, &[a, b, c, d, broken], &AtomicBool::new(false));
+        let mut told = Vec::new();
+        let (made, failed) = make_copies_with(&s, &[a, b, c, d, broken], &AtomicBool::new(false), &mut |n, of| told.push((n, of)));
         assert_eq!(made, 4, "{failed:?}");
+        assert_eq!(told, (0..5).map(|n| (n, 5)).collect::<Vec<_>>());
         assert_eq!(failed.len(), 1, "{failed:?}");
         assert_eq!(failed[0].0, "IMG_0005.heic");
 

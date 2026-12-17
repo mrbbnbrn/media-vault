@@ -110,19 +110,21 @@ pub fn forget(conn: &Connection, id: &str) -> Result<bool, String> {
     Ok(removed)
 }
 
+/// Still there, not in the trash?
+pub fn folder_alive(conn: &Connection, id: i64) -> Result<bool, String> {
+    conn.query_row("SELECT 1 FROM folders WHERE id = ? AND deleted_at IS NULL", [id], |_| Ok(()))
+        .optional()
+        .map(|x| x.is_some())
+        .map_err(|e| e.to_string())
+}
+
 /// The landing folder as `landing_folder` would pick it, without making it
 /// (None = it doesn't exist yet). Used to answer offers (§9.2).
 pub fn landing_if_any(conn: &Connection) -> Option<i64> {
-    if let Some(id) = get(conn, K_LANDING).and_then(|v| v.parse::<i64>().ok()) {
-        let live = conn
-            .query_row("SELECT 1 FROM folders WHERE id = ? AND deleted_at IS NULL", [id], |_| Ok(()))
-            .optional()
-            .ok()
-            .flatten()
-            .is_some();
-        if live {
-            return Some(id);
-        }
+    if let Some(id) = get(conn, K_LANDING).and_then(|v| v.parse::<i64>().ok())
+        && folder_alive(conn, id).unwrap_or(false)
+    {
+        return Some(id);
     }
     crate::library::find_child(conn, None, "Received from phone").ok().flatten()
 }
@@ -130,15 +132,10 @@ pub fn landing_if_any(conn: &Connection) -> Option<i64> {
 /// The "Received from phone" folder: the one remembered (even if renamed),
 /// else found or made at the top level.
 pub fn landing_folder(conn: &Connection) -> Result<i64, String> {
-    if let Some(id) = get(conn, K_LANDING).and_then(|v| v.parse::<i64>().ok()) {
-        let live = conn
-            .query_row("SELECT 1 FROM folders WHERE id = ? AND deleted_at IS NULL", [id], |_| Ok(()))
-            .optional()
-            .map_err(|e| e.to_string())?
-            .is_some();
-        if live {
-            return Ok(id);
-        }
+    if let Some(id) = get(conn, K_LANDING).and_then(|v| v.parse::<i64>().ok())
+        && folder_alive(conn, id)?
+    {
+        return Ok(id);
     }
     let id = crate::library::get_or_create_folder(conn, None, "Received from phone")?;
     put(conn, K_LANDING, &id.to_string())?;

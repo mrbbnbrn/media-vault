@@ -2,23 +2,33 @@
 //! vault is unlocked, pairing (§5), finding (§6) and the session handshake
 //! (§7). One connected phone at a time; `conn.rs` takes over after the handshake.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use zeroize::Zeroizing;
 
 use super::conn::Conn;
+use super::items;
 use super::mvtp::{self, KeyPair, Sealer, ty};
 use super::store::{self, Peer};
+use crate::diaglog;
 use crate::session::Session;
 
 pub type EmitFn = Box<dyn Fn(&str, serde_json::Value) + Send + Sync>;
-pub type PlayableFn = Box<dyn Fn(&Arc<Session>, &[i64]) -> (usize, Vec<(String, String)>) + Send + Sync>;
+/// (the vault, the items, stop?, progress(done, of how many)) -> (copies made, what failed and why)
+pub type PlayableFn =
+    Box<dyn Fn(&Arc<Session>, &[i64], &AtomicBool, &mut dyn FnMut(usize, usize)) -> (usize, Vec<(String, String)>) + Send + Sync>;
+
+/// A lock that a panic elsewhere doesn't spoil.
+pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// How the transfer talks to the rest of the app (the window, auto-lock).
 pub struct Hooks {
@@ -81,6 +91,8 @@ pub struct Status {
     pub connected: Option<String>,
     pub pairing: Option<PairingDto>,
     pub busy: bool,
+    /// Items that go to the phone as soon as it is (back) here.
+    pub waiting: usize,
 }
 
 #[derive(Clone, Serialize, Debug)]
@@ -102,15 +114,71 @@ pub struct Done {
     pub have: usize,
     pub cant: usize,
     pub failed: Vec<(String, String)>,
+    /// Why it ended early, if it did.
     pub stopped: Option<String>,
+    /// Someone pressed Stop (here or on the phone): that is why.
+    pub cancelled: bool,
+    /// The connection broke off: this many go by themselves when the phone is back.
+    pub waiting: usize,
+    /// Where the received items are.
     pub folder: Option<i64>,
-    pub playable: usize,
+    // For the log: how much, how long, and why files failed (ITEM_FAILED reasons).
+    #[serde(skip)]
+    pub bytes: u64,
+    #[serde(skip)]
+    pub codes: Vec<u8>,
+    #[serde(skip)]
+    pub started: Option<Instant>,
 }
 
 impl Done {
     pub fn new(dir: &'static str) -> Self {
-        Done { dir, ..Default::default() }
+        Done { dir, started: Some(Instant::now()), ..Default::default() }
     }
+
+    /// A file that didn't make it: its name, why, and the reason as in ITEM_FAILED.
+    pub fn fail(&mut self, name: String, why: impl Into<String>, code: u8) {
+        self.failed.push((name, why.into()));
+        self.codes.push(code);
+    }
+
+    /// One line for diagnostics.log: numbers only, no names.
+    fn log_line(&self) -> String {
+        let secs = self.started.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
+        let mut s = format!(
+            "transfer: {} {} files, {:.1} MB in {secs:.1} s",
+            if self.dir == "send" { "sent" } else { "received" },
+            self.done,
+            self.bytes as f64 / 1e6,
+        );
+        for (n, what) in [(self.have, "already there"), (self.cant, "not taken"), (self.waiting, "wait for the phone")] {
+            if n > 0 {
+                s.push_str(&format!(", {n} {what}"));
+            }
+        }
+        if !self.codes.is_empty() {
+            s.push_str(&format!(", {} failed (reasons {:?})", self.codes.len(), &self.codes[..self.codes.len().min(20)]));
+        }
+        if let Some(w) = &self.stopped {
+            s.push_str(&format!(", ended early: {w}"));
+        }
+        s
+    }
+}
+
+/// 'transfer-copies' while playable copies are made.
+#[derive(Clone, Serialize, Debug)]
+struct CopiesProgress {
+    done: usize,
+    total: usize,
+}
+
+/// 'transfer-copies-done'.
+#[derive(Clone, Serialize, Debug)]
+struct CopiesDone {
+    made: usize,
+    failed: Vec<(String, String)>,
+    stopped: bool,
 }
 
 // ---- the running state ---------------------------------------------------------------
@@ -131,14 +199,40 @@ struct Pairing {
 struct Listeners {
     stop: Arc<AtomicBool>,
     tcp_port: u16,
-    #[cfg_attr(not(test), allow(dead_code))]
     udp_port: Option<u16>,
+}
+
+/// Items for a phone that isn't here (now). Only in memory: gone when the vault locks.
+struct Waiting {
+    /// None: the first paired phone that comes (several are paired, none was here yet).
+    peer: Option<String>,
+    ids: Vec<i64>,
+    /// How often the connection already broke off during an item (see conn.rs).
+    breaks: HashMap<i64, u8>,
+}
+
+/// Playable copies of received items: one job for all batches.
+#[derive(Default)]
+struct Copies {
+    queue: Vec<i64>,
+    running: bool,
+    cancel: Arc<AtomicBool>,
 }
 
 pub struct Rt {
     s: Arc<Session>,
     hooks: Hooks,
     ports: Ports,
+    // Read once when the vault opens and kept up to date here, so finding the
+    // PC, the handshake and the window's status never wait for the library.
+    name: String,
+    root: PathBuf,
+    peers: Mutex<Vec<Peer>>,
+    identity: Mutex<Option<Arc<KeyPair>>>,
+    /// The phone that was connected last (while this vault is open).
+    last_peer: Mutex<Option<String>>,
+    waiting: Mutex<Vec<Waiting>>,
+    copies: Mutex<Copies>,
     listeners: Mutex<Option<Listeners>>,
     pairing: Mutex<Option<Pairing>>,
     conn: Mutex<Option<Arc<Conn>>>,
@@ -175,10 +269,22 @@ pub fn is_home_address(ip: IpAddr) -> bool {
 /// A vault was unlocked: listen if a phone is paired.
 pub fn on_unlock(s: Arc<Session>, hooks: Hooks, ports: Ports) {
     on_lock(); // anything left from another vault
+    let root = s.vault().root().to_path_buf();
+    let (peers, identity) = {
+        let db = s.db();
+        (store::peers(&db), store::identity(&db).map(Arc::new))
+    };
     let rt = Arc::new(Rt {
         s,
         hooks,
         ports,
+        name: crate::session::folder_name(&root),
+        root,
+        peers: Mutex::new(peers),
+        identity: Mutex::new(identity),
+        last_peer: Mutex::new(None),
+        waiting: Mutex::new(Vec::new()),
+        copies: Mutex::new(Copies::default()),
         listeners: Mutex::new(None),
         pairing: Mutex::new(None),
         conn: Mutex::new(None),
@@ -191,11 +297,14 @@ pub fn on_unlock(s: Arc<Session>, hooks: Hooks, ports: Ports) {
     rt.status_changed();
 }
 
-/// The vault is locking: tell the phone, stop everything.
+/// The vault is locking: tell the phone, stop everything. Never waits for the
+/// library or for a send that is stuck (the panic key waits for this).
 pub fn on_lock() {
     let Some(rt) = RT.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
     // Before taking the connection: a handshake finishing now sees this under the same lock.
     rt.stopped.store(true, Ordering::SeqCst);
+    lock(&rt.waiting).clear();
+    lock(&rt.copies).cancel.store(true, Ordering::SeqCst);
     let conn = rt.conn.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some(c) = conn {
         c.bye(true, Some("This vault locked.".into()));
@@ -206,7 +315,21 @@ pub fn on_lock() {
 pub fn status() -> Status {
     match current() {
         Some(rt) => rt.status(),
-        None => Status { listening: false, port: None, peers: vec![], connected: None, pairing: None, busy: false },
+        None => Status { listening: false, port: None, peers: vec![], connected: None, pairing: None, busy: false, waiting: 0 },
+    }
+}
+
+/// The library was replaced by a backup: which phones are paired is read again.
+pub fn reload() {
+    if let Some(rt) = current() {
+        let (peers, identity) = {
+            let db = rt.s.db();
+            (store::peers(&db), store::identity(&db).map(Arc::new))
+        };
+        *lock(&rt.peers) = peers;
+        *lock(&rt.identity) = identity;
+        rt.update_listening();
+        rt.status_changed();
     }
 }
 
@@ -282,8 +405,16 @@ pub fn pair_cancel() -> Result<(), String> {
 
 pub fn forget(id: &str) -> Result<(), String> {
     let rt = need()?;
-    let removed = store::forget(&rt.s.db(), id)?;
+    let removed = {
+        let db = rt.s.db();
+        let removed = store::forget(&db, id)?;
+        *lock(&rt.peers) = store::peers(&db);
+        removed
+    };
     if removed {
+        // What waited for this phone goes with it.
+        let none_left = lock(&rt.peers).is_empty();
+        lock(&rt.waiting).retain(|w| !none_left && w.peer.as_deref() != Some(id));
         rt.s.mark_dirty();
         let _ = rt.s.save();
         let conn = rt.conn.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -296,24 +427,63 @@ pub fn forget(id: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Queue a send. Returns (items queued, items left out: see `items::PHONE_KINDS`).
-pub fn send(media: &[i64], folders: &[i64]) -> Result<(usize, usize), String> {
-    let rt = need()?;
-    let conn = rt.conn.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let Some(c) = conn.filter(|c| !c.is_closed()) else {
-        return Err(
-            "Your phone isn't connected. Unlock the hidden vault in Baro Alarm on your phone (older Baro Alarm: open Aktarım), both on the same Wi-Fi."
-                .into(),
-        );
-    };
-    c.queue_send(media, folders)
+/// What became of a "Send to phone".
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct Queued {
+    pub items: usize,
+    /// Left out: the phone's vault takes only pictures, GIFs and videos (`items::PHONE_KINDS`).
+    pub skipped: usize,
+    /// The phone isn't here: they go when it connects.
+    pub waiting: bool,
 }
 
+/// Queue a send: now, or for when the phone connects.
+pub fn send(media: &[i64], folders: &[i64]) -> Result<Queued, String> {
+    let rt = need()?;
+    let conn = rt.conn.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(c) = conn.filter(|c| !c.is_closed()) {
+        let (items, skipped) = c.queue_send(media, folders, HashMap::new())?;
+        return Ok(Queued { items, skipped, waiting: false });
+    }
+    let for_peer = {
+        let peers = lock(&rt.peers);
+        match peers.len() {
+            0 => return Err("No phone is paired with this vault yet. Pair it in Settings → Phone transfer.".into()),
+            1 => Some(peers[0].id()),
+            // The one that was here last, else whichever comes first.
+            _ => lock(&rt.last_peer).clone().filter(|id| peers.iter().any(|p| p.id() == *id)),
+        }
+    };
+    let ob = items::outbox(&rt.s.db(), media, folders, 1)?;
+    if ob.items.is_empty() {
+        return Err(items::nothing_to_send(ob.skipped));
+    }
+    let ids: Vec<i64> = ob.items.iter().map(|o| o.media_id).collect();
+    let items = ids.len();
+    rt.keep_for_later(for_peer.as_deref(), ids, HashMap::new());
+    rt.status_changed();
+    rt.send_waiting_soon(); // it may have connected this moment
+    Ok(Queued { items, skipped: ob.skipped, waiting: true })
+}
+
+/// Stop: what is being sent and received, and what waits for the phone.
 pub fn cancel() -> Result<(), String> {
     let rt = need()?;
+    lock(&rt.waiting).clear();
     let conn = rt.conn.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if let Some(c) = conn {
         c.cancel_all();
+    }
+    rt.status_changed();
+    Ok(())
+}
+
+/// Stop making playable copies (the originals stay as they are).
+pub fn cancel_copies() -> Result<(), String> {
+    let rt = need()?;
+    let c = lock(&rt.copies);
+    if c.running {
+        c.cancel.store(true, Ordering::SeqCst);
     }
     Ok(())
 }
@@ -331,15 +501,115 @@ impl Rt {
     }
 
     pub fn vault_name(&self) -> String {
-        self.s.info().name
+        self.name.clone()
     }
 
     pub fn free_bytes(&self) -> Option<u64> {
-        crate::diskspace::free_bytes(self.s.vault().root())
+        crate::diskspace::free_bytes(&self.root)
     }
 
-    pub fn make_playable(&self, ids: &[i64]) -> (usize, Vec<(String, String)>) {
-        (self.hooks.playable)(&self.s, ids)
+    // ---- what waits for the phone ----------------------------------------------------------
+
+    /// Keep these items for this phone (None: for the first that comes) until
+    /// it is (back) here. Returns how many now wait because of this (0 when
+    /// the vault is locking).
+    pub fn keep_for_later(&self, peer: Option<&str>, ids: Vec<i64>, breaks: HashMap<i64, u8>) -> usize {
+        let mut seen = HashSet::new();
+        let ids: Vec<i64> = ids.into_iter().filter(|i| seen.insert(*i)).collect();
+        let n = ids.len();
+        let mut w = lock(&self.waiting);
+        // Looked at under the lock: `on_lock` sets it first, then empties the list.
+        if n == 0 || self.is_stopped() {
+            return 0;
+        }
+        w.push(Waiting { peer: peer.map(str::to_string), ids, breaks });
+        n
+    }
+
+    /// The phone that is here and has said hello.
+    fn ready_conn(&self) -> Option<Arc<Conn>> {
+        lock(&self.conn).clone().filter(|c| !c.is_closed() && lock(&c.info).is_some())
+    }
+
+    /// Send what waited, if its phone is here (on a thread of its own: this
+    /// reads the library). Called whenever either side of that changes.
+    pub fn send_waiting_soon(self: &Arc<Self>) {
+        if lock(&self.waiting).is_empty() || self.is_stopped() {
+            return;
+        }
+        let rt = self.clone();
+        let _ = std::thread::Builder::new().name("transfer-resume".into()).spawn(move || {
+            let Some(c) = rt.ready_conn() else { return };
+            let mine: Vec<Waiting> = {
+                let mut w = lock(&rt.waiting);
+                let (mine, others) = std::mem::take(&mut *w).into_iter().partition(|x| x.peer.as_deref().is_none_or(|p| p == c.peer_id));
+                *w = others;
+                mine
+            };
+            for x in mine {
+                // Items deleted meanwhile are simply left out.
+                let _ = c.queue_send(&x.ids, &[], x.breaks);
+            }
+            rt.status_changed();
+        });
+    }
+
+    // ---- playable copies -------------------------------------------------------------------
+
+    /// Make playable copies of these received items (those that need one). A
+    /// job of its own, one for all batches: the phone and the next batch don't wait for it.
+    pub fn queue_copies(self: &Arc<Self>, ids: Vec<i64>) {
+        if ids.is_empty() || self.is_stopped() {
+            return;
+        }
+        {
+            let mut c = lock(&self.copies);
+            c.queue.extend(ids);
+            if std::mem::replace(&mut c.running, true) {
+                return; // it takes them next
+            }
+            c.cancel = Arc::new(AtomicBool::new(false));
+        }
+        let rt = self.clone();
+        if std::thread::Builder::new().name("transfer-copies".into()).spawn(move || rt.copies_loop()).is_err() {
+            lock(&self.copies).running = false;
+        }
+    }
+
+    fn copies_loop(&self) {
+        let t0 = Instant::now();
+        let mut d = CopiesDone { made: 0, failed: Vec::new(), stopped: false };
+        loop {
+            let (ids, cancel) = {
+                let mut c = lock(&self.copies);
+                if c.cancel.load(Ordering::SeqCst) {
+                    d.stopped = true;
+                    c.queue.clear();
+                }
+                if c.queue.is_empty() {
+                    c.running = false;
+                    break;
+                }
+                (std::mem::take(&mut c.queue), c.cancel.clone())
+            };
+            let (made, failed) = (self.hooks.playable)(&self.s, &ids, &cancel, &mut |done, total| {
+                (self.hooks.keep_awake)();
+                self.emit("transfer-copies", &CopiesProgress { done, total });
+            });
+            d.made += made;
+            d.failed.extend(failed);
+        }
+        if self.is_stopped() || (d.made == 0 && d.failed.is_empty() && !d.stopped) {
+            return;
+        }
+        diaglog::note(&format!(
+            "transfer: {} playable copies made in {:.1} s, {} failed{}",
+            d.made,
+            t0.elapsed().as_secs_f64(),
+            d.failed.len(),
+            if d.stopped { ", stopped" } else { "" }
+        ));
+        self.emit("transfer-copies-done", &d);
     }
 
     fn emit<T: Serialize>(&self, name: &str, v: &T) {
@@ -364,8 +634,19 @@ impl Rt {
     }
 
     pub fn emit_done(&self, d: &Done) {
+        diaglog::note(&d.log_line());
         self.emit("transfer-done", d);
         self.status_changed();
+    }
+
+    /// Received items are in the library (so far `items` of this batch): the window can show them.
+    pub fn emit_arrived(&self, items: usize) {
+        self.emit("transfer-arrived", &serde_json::json!({ "items": items }));
+    }
+
+    /// Waiting for the phone's answer is using the vault too (no auto-lock in the middle of it).
+    pub fn still_busy(&self) {
+        (self.hooks.keep_awake)();
     }
 
     pub fn conn_closed(&self, c: &Conn) {
@@ -374,11 +655,13 @@ impl Rt {
             *cur = None;
         }
         drop(cur);
+        let why = lock(&c.ended).clone().unwrap_or_else(|| "the phone said goodbye".into());
+        diaglog::note(&format!("transfer: connection ended ({why})"));
         self.status_changed();
     }
 
     fn peers(&self) -> Vec<Peer> {
-        store::peers(&self.s.db())
+        lock(&self.peers).clone()
     }
 
     fn status(&self) -> Status {
@@ -407,6 +690,7 @@ impl Rt {
             connected: conn.as_ref().map(|c| c.peer_name.clone()),
             pairing,
             busy: conn.as_ref().is_some_and(|c| c.busy()),
+            waiting: lock(&self.waiting).iter().map(|w| w.ids.len()).sum(),
         }
     }
 
@@ -428,8 +712,12 @@ impl Rt {
         let running = self.listeners.lock().unwrap_or_else(|e| e.into_inner()).is_some();
         if want && !running {
             match self.start_listening() {
-                Ok(l) => *self.listeners.lock().unwrap_or_else(|e| e.into_inner()) = Some(l),
-                Err(e) => crate::diaglog::note(&format!("transfer: can't listen ({e})")),
+                Ok(l) => {
+                    let found = if l.udp_port.is_some() { "" } else { " (the phone can't find it by itself: UDP port busy)" };
+                    diaglog::note(&format!("transfer: listening on port {}{found}", l.tcp_port));
+                    *self.listeners.lock().unwrap_or_else(|e| e.into_inner()) = Some(l);
+                }
+                Err(e) => diaglog::note(&format!("transfer: can't listen ({e})")),
             }
         } else if !want && running {
             self.stop_listening();
@@ -630,8 +918,16 @@ impl Rt {
         // Phone's identity first, then ours.
         let p = read_enc(stream, &mut rx, ty::PAIR_ID)?;
         let (phone_id, phone_name) = mvtp::parse_pair_id(&p, 1, &k.t)?;
-        let me = store::identity_or_new(&self.s.db()).map_err(|_| mvtp::Error::Protocol("couldn't keep the pairing key"))?;
-        self.s.mark_dirty();
+        let known = lock(&self.identity).clone();
+        let me = match known {
+            Some(k) => k,
+            None => {
+                let k = Arc::new(store::identity_or_new(&self.s.db()).map_err(|_| mvtp::Error::Protocol("couldn't keep the pairing key"))?);
+                self.s.mark_dirty();
+                *lock(&self.identity) = Some(k.clone());
+                k
+            }
+        };
         let pc_name = self.vault_name();
         let frame = tx.seal(ty::PAIR_ID, &mvtp::pair_id_payload(&me, 2, &k.t, &pc_name))?;
         std::io::Write::write_all(stream, &frame)?;
@@ -698,16 +994,17 @@ impl Rt {
                 break;
             }
         }
-        store::add_peer(
-            &self.s.db(),
-            Peer {
-                key: hex::encode(phone_id),
-                name: phone_name.clone(),
-                pair_key: hex::encode(*k.pair_key),
-                paired_at: now_ms() / 1000,
-            },
-        )
-        .map_err(|_| mvtp::Error::Protocol("couldn't save the pairing"))?;
+        let peer = Peer {
+            key: hex::encode(phone_id),
+            name: phone_name.clone(),
+            pair_key: hex::encode(*k.pair_key),
+            paired_at: now_ms() / 1000,
+        };
+        {
+            let db = self.s.db();
+            store::add_peer(&db, peer).map_err(|_| mvtp::Error::Protocol("couldn't save the pairing"))?;
+            *lock(&self.peers) = store::peers(&db);
+        }
         self.s.mark_dirty();
         let _ = self.s.save();
         Ok(Some(phone_name))
@@ -725,7 +1022,7 @@ impl Rt {
             .ok_or(mvtp::Error::Protocol("unknown phone"))?;
         let phone_id = peer.public().ok_or(mvtp::Error::Protocol("bad stored key"))?;
         let pair_key = peer.pair_key().ok_or(mvtp::Error::Protocol("bad stored key"))?;
-        let me = store::identity(&self.s.db()).ok_or(mvtp::Error::Protocol("no identity"))?;
+        let me = lock(&self.identity).clone().ok_or(mvtp::Error::Protocol("no identity"))?;
         let eph = KeyPair::generate();
         let npc: [u8; 32] = mvtp::random();
         let th = mvtp::th(hello1, &eph.public, &npc);
@@ -756,7 +1053,10 @@ impl Rt {
         }
         *cur = Some(c);
         drop(cur);
+        *lock(&self.last_peer) = Some(peer.id());
+        diaglog::note("transfer: the phone is connected");
         self.status_changed();
+        self.send_waiting_soon();
         Ok(())
     }
 }
