@@ -442,19 +442,19 @@ fn strangers_and_refusals() {
     // Pairing packets get no reply outside pairing mode.
     assert!(udp_ask(udp.unwrap(), &mvtp::pair_discover(&mvtp::random())).is_none());
     // A HELLO1 with a hint for no known phone: closed without a word.
-    let mut s = TcpStream::connect(("127.0.0.1", tcp)).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut tcp1 = TcpStream::connect(("127.0.0.1", tcp)).unwrap();
+    tcp1.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let eph = KeyPair::generate();
     let np: [u8; 32] = mvtp::random();
-    mvtp::write_plain(&mut s, ty::HELLO1, &[&[1u8][..], &eph.public, &np, &[0u8; 8]].concat()).unwrap();
-    assert!(mvtp::read_body(&mut s).is_err());
+    mvtp::write_plain(&mut tcp1, ty::HELLO1, &[&[1u8][..], &eph.public, &np, &[0u8; 8]].concat()).unwrap();
+    assert!(mvtp::read_body(&mut tcp1).is_err());
     // The right phone, but a forged HELLO3: closed.
-    let mut s = TcpStream::connect(("127.0.0.1", tcp)).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut tcp2 = TcpStream::connect(("127.0.0.1", tcp)).unwrap();
+    tcp2.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let hello1 = [&[1u8][..], &eph.public, &np, &mvtp::hint(&dk, &np)].concat();
-    mvtp::write_plain(&mut s, ty::HELLO1, &hello1).unwrap();
-    mvtp::read_plain(&mut s, ty::HELLO2).unwrap();
-    mvtp::write_plain(&mut s, ty::HELLO3, &KeyPair::generate().sign(b"nonsense")).unwrap();
+    mvtp::write_plain(&mut tcp2, ty::HELLO1, &hello1).unwrap();
+    mvtp::read_plain(&mut tcp2, ty::HELLO2).unwrap();
+    mvtp::write_plain(&mut tcp2, ty::HELLO3, &KeyPair::generate().sign(b"nonsense")).unwrap();
     std::thread::sleep(Duration::from_millis(300));
     assert!(server::status().connected.is_none());
     // Nothing to send is said at once, also while the phone is away.
