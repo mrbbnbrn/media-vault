@@ -82,7 +82,7 @@ export function spaceRows(s: SpaceSizes, makesPreviews: boolean): SpaceRow[] {
 }
 
 /** Everything's size, asked for side by side. What can't be worked out is left out (`failed`). */
-async function loadSizes(): Promise<{ sizes: SpaceSizes; failed: string | null }> {
+export async function loadSizes(): Promise<{ sizes: SpaceSizes; failed: string | null }> {
   const sizes: SpaceSizes = {};
   let failed: string | null = null;
   const get = <K extends keyof SpaceSizes>(k: K, p: Promise<SpaceSizes[K]>) => p.then((v) => void (sizes[k] = v), (e) => void (failed ??= errText(e)));

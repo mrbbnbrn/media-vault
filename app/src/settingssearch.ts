@@ -34,6 +34,26 @@ export function findSettings(q: string, pageName: (p: SettingsPage) => string, l
   return hits.sort((a, b) => a.rank - b.rank).map((h) => h.e);
 }
 
+/** What this vault is like, as far as it decides which settings are on the pages. */
+export interface VaultNow {
+  password: boolean;
+  encrypted: boolean;
+  /** The rows of "Free up space" and "Tidy storage" that are there now (null: not looked up yet). */
+  rows: ReadonlySet<string> | null;
+}
+/** There only when a vault has something of it. */
+const rowOf = (e: SettingEntry) => (e.page === 'space' && e.title !== 'Free up space') || (e.page === 'storage' && e.title === 'Tidy storage');
+/** Most vaults never have these: not offered before it is known. */
+const RARE = ['Tidy storage', 'Left over from smart search', 'Files without a place in the library'];
+export const needsRows = (list: SettingEntry[]) => list.some(rowOf);
+/** Is this setting on its page now? */
+export function settingThere(e: SettingEntry, v: VaultNow): boolean {
+  if (rowOf(e)) return v.rows ? v.rows.has(e.title) : !RARE.includes(e.title);
+  if (e.page !== 'security') return true;
+  if (e.title === 'Change password' || e.title === 'Turn the password off') return v.password && v.encrypted;
+  return e.title !== 'New recovery key' || v.encrypted;
+}
+
 const LAST = 'mv-settings-page';
 /** The page Settings was last on (remembered on this computer; null: none yet, or one that is gone). */
 export function lastPage(pages: readonly SettingsPage[]): SettingsPage | null {
