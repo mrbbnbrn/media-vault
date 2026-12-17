@@ -76,6 +76,7 @@ mod sketch;
 mod storage;
 mod strays; // originals in the vault that no item points to
 mod restore; // putting a library backup back
+mod second; // the second copy of the vault on another drive
 mod throttle;
 mod diskspace; // free space on the vault's drive (one clear message when it is full)
 mod util; // small helpers shared by many modules
@@ -199,6 +200,7 @@ fn install_session(inner: &Shared, s: Session) -> SessionInfo {
 
 /// Work that runs while a vault is open: empty old trash, find dates taken.
 fn start_background(inner: Shared, s: Arc<Session>) {
+    second::start(inner.clone(), s.clone());
     let s2 = s.clone();
     std::thread::spawn(move || {
         // Does the library fit the pack files? (An older one, or a crash:
@@ -695,6 +697,14 @@ pub fn run() {
             cmd_vault::smart_data_delete,
             restore::library_backups,
             restore::restore_library_backup,
+            second::second_status,
+            second::second_look,
+            second::second_set,
+            second::second_update,
+            second::second_check,
+            second::second_repair,
+            second::second_settings,
+            second::second_forget,
             strays::strays_info,
             strays::strays_leave,
             integrity::last_check,

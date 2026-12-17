@@ -194,6 +194,7 @@ pub async fn encryption_off(app: AppHandle, state: State<'_, crate::Shared>, cur
             let root = s.vault().root().to_path_buf();
             session::verify_password(&root, current.as_deref().unwrap_or(""))?;
         }
+        crate::second::stop_and_wait(&inner, &s);
         s.save()?;
         {
             // Not while an import is storing files (it would store them the old way after the list is made).

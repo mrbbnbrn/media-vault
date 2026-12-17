@@ -554,6 +554,9 @@ pub(crate) fn reclaim_soon(inner: crate::Shared, s: std::sync::Arc<Session>, aft
             if s.is_closed() {
                 return;
             }
+            if s.vault().packs().is_pinned() {
+                continue; // the second copy is being updated: no pack could go
+            }
             let mut due = s.reclaim_due.lock().unwrap_or_else(|e| e.into_inner());
             if due.is_none_or(|d| std::time::Instant::now() >= d) {
                 *due = None;

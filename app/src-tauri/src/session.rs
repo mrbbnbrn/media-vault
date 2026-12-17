@@ -155,6 +155,9 @@ pub struct VaultEntry {
     /// Its vault.json is lost. "ready" then means a copy on this PC can put
     /// it back (unlocking as usual does).
     pub key_lost: bool,
+    /// It is the second copy of a vault (second.rs): opened only when it is
+    /// to be a vault of its own from now on.
+    pub second_copy: bool,
 }
 
 pub fn friendly(e: Error) -> String {
@@ -169,9 +172,12 @@ pub fn friendly(e: Error) -> String {
                 "This vault was made by a newer version of Media Vault (format {v}). Please update the app."
             )
         }
+        Error::SecondCopy(_) => SECOND_COPY.into(),
         other => other.to_string(),
     }
 }
+
+const SECOND_COPY: &str = "This folder is the second copy of a vault. The app keeps it up to date from that vault, so it isn't opened by itself.";
 
 pub fn folder_name(path: &Path) -> String {
     path.file_name()
@@ -217,8 +223,11 @@ pub fn describe(path: &str) -> VaultEntry {
 pub fn describe_quick(path: &str) -> VaultEntry {
     let p = Path::new(path);
     let lost = if p.exists() { crate::headercopy::lost(p) } else { None };
+    let copy = vault_core::second::marks(p);
     let (status, size) = if !p.exists() {
         ("missing", None)
+    } else if copy.as_ref().is_some_and(|m| !m.whole) {
+        ("notVault", None) // the first copy isn't finished
     } else if let Some(copy) = lost {
         (if copy { "ready" } else { "notVault" }, known_size(path))
     } else if !vault_core::is_vault(p) {
@@ -237,6 +246,7 @@ pub fn describe_quick(path: &str) -> VaultEntry {
         passwordless,
         encrypted,
         key_lost: lost.is_some(),
+        second_copy: copy.is_some(),
     }
 }
 
@@ -820,8 +830,54 @@ fn create_inner(
 /// vault.json is lost, and no copy on this PC opens with what was typed.
 const KEY_LOST: &str = "This vault's key file (vault.json) is missing or damaged, and what you typed doesn't open the copy kept on this PC. Try again, or put vault.json back from a backup of the vault folder.";
 
+/// A second copy isn't opened by accident (also when its vault.json is lost,
+/// which is what says so otherwise).
+fn not_a_copy(path: &str) -> Result<(), String> {
+    if vault_core::second::marks(Path::new(path)).is_some() { Err(SECOND_COPY.into()) } else { Ok(()) }
+}
+
+/// What opens a vault.
+pub enum Key<'a> {
+    Password(&'a str),
+    Words(&'a str),
+    /// It has no password.
+    Nothing,
+}
+
+/// Open the second copy of a vault as a vault of its own from now on (the
+/// vault it was made from is lost, say). That one leaves it alone afterwards.
+pub fn take_over(path: &str, key: Key) -> Result<Session, String> {
+    let root = Path::new(path);
+    if crate::headercopy::lost(root).is_some() {
+        let back = match &key {
+            Key::Password(p) => crate::headercopy::put_back(root, &HeaderKey::Password(p)),
+            Key::Words(w) => crate::headercopy::put_back(root, &HeaderKey::Words(w)),
+            Key::Nothing => false,
+        };
+        if !back {
+            return Err(KEY_LOST.into());
+        }
+    }
+    let vault = match key {
+        Key::Password(p) => Vault::unlock(root, p, Access::TakeOver),
+        Key::Words(w) => Vault::unlock_with_recovery(root, w, Access::TakeOver),
+        Key::Nothing => Vault::open_without_password(root, Access::TakeOver),
+    }
+    .map_err(friendly)?;
+    let needs_new = matches!(key, Key::Words(_)) && vault.header().has_password();
+    let s = open_session(vault, needs_new)?;
+    crate::second::forget(&s.db());
+    s.mark_dirty();
+    s.save()?;
+    // Only now the mark goes: until here it is a second copy like before.
+    s.vault_mut().end_second_copy().map_err(friendly)?;
+    diaglog::note("unlock: a second copy is a vault of its own from now on");
+    Ok(s)
+}
+
 pub fn unlock(path: &str, password: &str) -> Result<Session, String> {
     let t0 = Instant::now();
+    not_a_copy(path)?;
     if crate::headercopy::lost(Path::new(path)).is_some() && !crate::headercopy::put_back(Path::new(path), &HeaderKey::Password(password)) {
         return Err(KEY_LOST.into());
     }
@@ -837,6 +893,7 @@ pub fn open_without_password(path: &str) -> Result<Session, String> {
 }
 
 pub fn unlock_with_recovery(path: &str, phrase: &str) -> Result<Session, String> {
+    not_a_copy(path)?;
     if crate::headercopy::lost(Path::new(path)).is_some() && !crate::headercopy::put_back(Path::new(path), &HeaderKey::Words(phrase)) {
         return Err(KEY_LOST.into());
     }
