@@ -190,10 +190,11 @@ export function Viewer(props: {
     setOwn(false);
     setPresetName(null);
   };
-  /** This folder's settings become the usual ones too. */
+  /** This folder's settings become the usual ones too (not the speed it plays at just now: that is never a folder's own). */
   const makeUsual = () => {
-    lastSettings = settings;
-    void saveViewerPrefs({ lastPlayback: withoutSound(settings) });
+    const next = { ...settings, speed: lastPlayback().speed };
+    lastSettings = next;
+    void saveViewerPrefs({ lastPlayback: withoutSound(next) });
   };
   /** Said once, the first time a change makes this folder differ: that it is kept for this folder. */
   const [keptChip, setKeptChip] = useState(false);
