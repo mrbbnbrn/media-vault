@@ -124,6 +124,26 @@ describe('what left the page', () => {
     expect([...world.trash]).toEqual([second]);
   });
 
+  it('the Move window: ↓ past the folders found doesn’t put the new folder into one of them, a click does', async () => {
+    world.folders = [folder(1, 'Alpha'), folder(4, 'Rome 2019'), folder(5, 'Rome 2021')];
+    await openLibrary(A);
+    await click(tile(12));
+    await click(button('Move to'));
+    await until(() => $('.picker'));
+    const box = $('[role=dialog] input[type=search]');
+    box.value = 'Rome';
+    box.dispatchEvent(event('input'));
+    const last = () => $$('.picker-row').at(-1);
+    await until(() => last()?.textContent.includes('New folder'));
+    for (let k = 0; k < 2; k++) {
+      box.dispatchEvent(event('keydown', { key: 'ArrowDown' }));
+      await sleep(20);
+    }
+    expect([last().textContent.trim(), last().getAttribute('aria-selected')]).toEqual(['New folder “Rome”', 'true']);
+    await click($$('.picker-row')[0]);
+    expect(last().textContent.trim()).toBe('New folder “Rome” in “Rome 2019”');
+  });
+
   it('Ctrl+A with a filter takes only the items it shows, not the folders with what it hides', async () => {
     world.items = [item(11, 1, { kind: 'gif' }), item(12, 1), item(21, 2)];
     world.folders = [folder(1, 'Alpha'), folder(2, 'Inside', 1)];

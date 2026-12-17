@@ -77,9 +77,10 @@ export function FolderPicker(props: {
   const nameOf = (id: number | null) => (id == null ? null : props.folders.find((f) => f.id === id)?.name ?? 'the chosen folder');
   const inside = (id: number | null) => (id == null ? '' : ` in “${nameOf(id)}”`);
 
-  const choose = (r: PickRow) => {
+  /** `passing`: an arrow key on its way through what was found. That isn't where a new folder should go. */
+  const choose = (r: PickRow, passing = false) => {
     setSel(r.key);
-    if (r.folder !== 'new') setUnder(r.folder);
+    if (r.folder !== 'new' && !passing) setUnder(r.folder);
   };
   const show = (key: string) => requestAnimationFrame(() => listRef.current?.querySelector<HTMLElement>(`[data-row="${key}"]`)?.scrollIntoView({ block: 'nearest' }));
   /** A folder was made here: it is the chosen one now. */
@@ -123,7 +124,7 @@ export function FolderPicker(props: {
     if (!rows.length) return;
     const i = rows.findIndex((r) => r.key === sel);
     const next = rows[Math.max(0, Math.min(rows.length - 1, i < 0 ? (d > 0 ? 0 : rows.length - 1) : i + d))];
-    choose(next);
+    choose(next, !!q.trim());
     show(next.key);
   };
   const line = (r: PickRow) => {
