@@ -14,7 +14,7 @@ use vault_core::{ObjectId, ObjectKind};
 
 use crate::util::whole;
 use crate::{Shared, blocking, edit_db, note_db, read_db, sess, timed_db};
-use crate::{analyse, banner, extras, import, library, organize, session, storage, strays, throttle, thumbpages};
+use crate::{analyse, banner, extras, import, leftout, library, organize, session, storage, strays, throttle, thumbpages};
 
 #[tauri::command]
 pub(crate) async fn library_folders(state: State<'_, Shared>) -> Result<Vec<library::FolderCard>, String> {
@@ -104,6 +104,12 @@ pub(crate) async fn query_items(
     filter: library::ItemFilter,
 ) -> Result<Vec<library::Item>, String> {
     read_db(state.inner(), move |c| library::query_items(c, &filter)).await
+}
+
+/// How many items that would be (the page without its filter: "12 of 340").
+#[tauri::command]
+pub(crate) async fn count_items(state: State<'_, Shared>, filter: library::ItemFilter) -> Result<i64, String> {
+    read_db(state.inner(), move |c| library::count_items(c, &filter)).await
 }
 
 #[tauri::command]
@@ -271,6 +277,24 @@ pub(crate) async fn library_stats(state: State<'_, Shared>) -> Result<extras::St
 #[tauri::command]
 pub(crate) async fn mark_viewed(state: State<'_, Shared>, id: i64) -> Result<(), String> {
     note_db(state.inner(), move |c| extras::mark_viewed(c, id)).await
+}
+
+/// "Clear this list" in Recently viewed (`ids`: only these; `everything`: view
+/// counts and where videos were left off too). Returns what was there, for undo.
+#[tauri::command]
+pub(crate) async fn viewed_forget(state: State<'_, Shared>, ids: Option<Vec<i64>>, everything: bool) -> Result<Vec<extras::Viewed>, String> {
+    edit_db(state.inner(), move |c| extras::forget_viewed(c, ids.as_deref(), everything)).await
+}
+
+#[tauri::command]
+pub(crate) async fn viewed_restore(state: State<'_, Shared>, was: Vec<extras::Viewed>) -> Result<(), String> {
+    edit_db(state.inner(), move |c| extras::restore_viewed(c, &was)).await
+}
+
+/// "Leave out of the river, picks and memories" (subfolders too), or back in (leftout.rs).
+#[tauri::command]
+pub(crate) async fn leave_out_folders(state: State<'_, Shared>, folders: Vec<i64>, out: bool) -> Result<(), String> {
+    edit_db(state.inner(), move |c| leftout::set(c, &folders, out)).await
 }
 
 #[tauri::command]

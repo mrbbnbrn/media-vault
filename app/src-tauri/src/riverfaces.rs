@@ -3,8 +3,9 @@
 //! of the picture's thumbnail on screen, so no crop is ever stored.
 //!
 //! Left out: faces marked "not important", items in the trash, people whose
-//! folder is in the trash, and faces in videos (a video's thumbnail is one
-//! moment of it, rarely the moment the face was found in).
+//! folder is in the trash, faces in videos (a video's thumbnail is one
+//! moment of it, rarely the moment the face was found in), and folders that
+//! stay out of the river (leftout.rs), with their person unless you chose them.
 
 use rusqlite::Connection;
 use serde::Serialize;
@@ -44,6 +45,8 @@ pub fn list(conn: &Connection, people: &[i64]) -> R<Vec<RiverFace>> {
         let ids: Vec<String> = people.iter().map(|p| p.to_string()).collect();
         sql.push_str(&format!(" AND f.person_id IN ({})", ids.join(",")));
     }
+    sql.push_str(&crate::leftout::sql(conn, "m.folder_id", people)?);
+    sql.push_str(&crate::leftout::sql(conn, "f.person_id", people)?);
     sql.push_str(" ORDER BY f.id");
     let mut st = conn.prepare(&sql).map_err(e)?;
     let rows = st

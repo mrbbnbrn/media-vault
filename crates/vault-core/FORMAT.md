@@ -291,6 +291,8 @@ Decrypting `meta.db.enc` gives a normal SQLite 3 database file. Save it as
   `tags.color` — a tag's colour
 - `objects(object_id, kind, pack, offset, length)` — where each object is in the packs
 - `tags`, `media_tags`, `folder_tags` — tags; folder tags apply to everything inside
+- `left_out` — folders whose things don't come up by themselves (the river, Today's pick, Memories);
+  made when missing, so it doesn't change the format number.
 - `presets`, `layouts`, `free_layouts`, `settings` — app settings. The setting `packs:known`
   says how far the packs went when the library was saved (the highest pack of each kind and
   where it ended): what is stored beyond that place came after it, so an object there that

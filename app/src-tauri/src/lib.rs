@@ -62,6 +62,8 @@ mod growth;
 mod import;
 mod integrity;
 mod library;
+mod narrow; // the library's Filter button
+mod leftout; // folders left out of the river, picks and memories
 mod foldertrash; // deleting folders but keeping their favourites and free copies
 mod meta;
 mod protocol;
@@ -630,6 +632,7 @@ pub fn run() {
             foldertrash::restore_trashed,
             cmd_library::folder_view,
             cmd_library::query_items,
+            cmd_library::count_items,
             cmd_library::get_item,
             cmd_library::create_folder,
             cmd_library::rename_folder,
@@ -647,6 +650,9 @@ pub fn run() {
             cmd_library::set_folder_look,
             cmd_library::library_stats,
             cmd_library::mark_viewed,
+            cmd_library::viewed_forget,
+            cmd_library::viewed_restore,
+            cmd_library::leave_out_folders,
             cmd_library::random_journey,
             cmd_library::todays_pick,
             cmd_library::folder_samples,

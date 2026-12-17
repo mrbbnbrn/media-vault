@@ -2,11 +2,11 @@
 //! (random journey, today's pick), folder card samples and video bookmarks.
 
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::library::{self, Item, R};
 
-use crate::util::{quietly, sql_err as e};
+use crate::util::{quietly, sql_err as e, whole};
 
 // ---- statistics ------------------------------------------------------------------------
 
@@ -217,6 +217,67 @@ pub fn mark_viewed(conn: &Connection, id: i64) -> R<()> {
     Ok(())
 }
 
+/// What `forget_viewed` took away from an item, to put it back.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Viewed {
+    pub id: i64,
+    /// When it was last looked at (seconds).
+    pub at: Option<i64>,
+    /// How often, and where a video was left off (only when those were forgotten too).
+    pub views: i64,
+    pub resume_ms: Option<i64>,
+}
+
+/// "Recently viewed" forgets these items (None: all of them, also in the
+/// trash). `everything`: also how often they were opened and where videos were
+/// left off. Returns what was there.
+pub fn forget_viewed(conn: &Connection, ids: Option<&[i64]>, everything: bool) -> R<Vec<Viewed>> {
+    let (only, args) = match ids {
+        Some(ids) => {
+            let (list, args) = library::id_list(ids);
+            (format!(" AND id IN ({list})"), args)
+        }
+        None => Default::default(),
+    };
+    let which = format!("(last_viewed_at IS NOT NULL{}){only}", if everything { " OR views <> 0 OR resume_ms IS NOT NULL" } else { "" });
+    let set = if everything { "last_viewed_at = NULL, views = 0, resume_ms = NULL" } else { "last_viewed_at = NULL" };
+    quietly(conn, |c| {
+        whole(c, |c| {
+            let was = c
+                .prepare(&format!("SELECT id, last_viewed_at, views, resume_ms FROM media WHERE {which}"))
+                .map_err(e)?
+                .query_map(params_from_iter(args.iter()), |r| {
+                    let (views, resume_ms) = if everything { (r.get(2)?, r.get(3)?) } else { (0, None) };
+                    Ok(Viewed { id: r.get(0)?, at: r.get(1)?, views, resume_ms })
+                })
+                .map_err(e)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(e)?;
+            c.execute(&format!("UPDATE media SET {set} WHERE {which}"), params_from_iter(args.iter())).map_err(e)?;
+            Ok(was)
+        })
+    })
+}
+
+/// Undo of `forget_viewed`. What was looked at since then stays counted.
+pub fn restore_viewed(conn: &Connection, was: &[Viewed]) -> R<()> {
+    quietly(conn, |c| {
+        whole(c, |c| {
+            let mut st = c
+                .prepare(
+                    "UPDATE media SET last_viewed_at = MAX(IFNULL(last_viewed_at, ?2), IFNULL(?2, last_viewed_at)), \
+                     views = views + ?3, resume_ms = IFNULL(resume_ms, ?4) WHERE id = ?1",
+                )
+                .map_err(e)?;
+            for v in was {
+                st.execute(params![v.id, v.at, v.views, v.resume_ms]).map_err(e)?;
+            }
+            Ok(())
+        })
+    })
+}
+
 /// Remember something about the window in this vault (cmd_misc.rs `ui_set`).
 pub fn ui_set(conn: &Connection, key: &str, value: &str) -> R<()> {
     quietly(conn, |c| {
@@ -279,12 +340,14 @@ pub fn weighted_index(weights: &[f64], rng: &mut Rng) -> Option<usize> {
     weights.iter().rposition(|w| *w > 0.0)
 }
 
-/// Candidates for picks: pictures, GIFs and videos that can be shown.
+/// Candidates for picks: pictures, GIFs and videos that can be shown, and
+/// aren't in a folder left out of this (leftout.rs).
 fn pickable(conn: &Connection) -> R<Vec<(i64, Option<i64>, f64)>> {
-    conn.prepare(
+    conn.prepare(&format!(
         "SELECT id, folder_id, weight FROM media WHERE deleted_at IS NULL AND kind IN ('image', 'gif', 'video') \
-         AND thumb_object_id IS NOT NULL AND thumb_object_id <> '' ORDER BY id",
-    )
+         AND thumb_object_id IS NOT NULL AND thumb_object_id <> ''{} ORDER BY id",
+        crate::leftout::sql(conn, "folder_id", &[])?
+    ))
     .map_err(e)?
     .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
     .map_err(e)?
@@ -447,6 +510,52 @@ mod tests {
         let ratio = counts[2] as f64 / counts[0] as f64;
         assert!((3.6..4.4).contains(&ratio), "{ratio}");
         assert!(weighted_index(&[0.0, 0.0], &mut rng).is_none());
+    }
+
+    #[test]
+    fn recently_viewed_is_last_first_and_can_be_forgotten() {
+        let c = db::create_empty().unwrap();
+        let [a, b, v, never] = [None; 4].map(|f| add(&c, f, 1.0));
+        for (id, at) in [(a, 100), (b, 300), (v, 200)] {
+            mark_viewed(&c, id).unwrap();
+            c.execute("UPDATE media SET last_viewed_at = ?2 WHERE id = ?1", [id, at]).unwrap();
+        }
+        library::set_resume(&c, v, Some(9000)).unwrap();
+        let list = || library::query_items(&c, &library::ItemFilter { viewed: true, ..Default::default() }).unwrap();
+        let ids = || list().iter().map(|i| i.id).collect::<Vec<_>>();
+        let item = |id: i64| library::get_item(&c, id).unwrap();
+        assert_eq!((ids(), list()[0].last_viewed_at, item(never).last_viewed_at), (vec![b, v, a], Some(300), None));
+
+        // One taken off the list: how often it was opened stays.
+        let was = forget_viewed(&c, Some(&[b, never]), false).unwrap();
+        assert_eq!(was, [Viewed { id: b, at: Some(300), views: 0, resume_ms: None }]);
+        assert_eq!((ids(), item(b).views), (vec![v, a], 1));
+        restore_viewed(&c, &was).unwrap();
+        assert_eq!((ids(), item(b).views), (vec![b, v, a], 1));
+
+        // Everything, also what is in the trash; then back, with what was looked at meanwhile.
+        library::trash_items(&c, &[a]).unwrap();
+        let was = forget_viewed(&c, None, true).unwrap();
+        assert_eq!(was.len(), 3);
+        library::restore_items(&c, &[a]).unwrap();
+        assert_eq!((ids(), item(a).views, item(v).views, item(v).resume_ms), (vec![], 0, 0, None));
+        assert!(forget_viewed(&c, None, true).unwrap().is_empty());
+        mark_viewed(&c, a).unwrap();
+        restore_viewed(&c, &was).unwrap();
+        assert_eq!((ids(), item(a).views, item(v).views, item(v).resume_ms), (vec![a, b, v], 2, 1, Some(9000)));
+    }
+
+    #[test]
+    fn recently_viewed_reads_only_what_was_viewed() {
+        let c = db::create_empty().unwrap();
+        let plan: Vec<String> = c
+            .prepare("EXPLAIN QUERY PLAN SELECT m.id FROM media m WHERE m.deleted_at IS NULL AND m.last_viewed_at IS NOT NULL ORDER BY m.last_viewed_at DESC, m.id DESC LIMIT 5000")
+            .unwrap()
+            .query_map([], |r| r.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(plan.len() == 1 && plan[0].contains("media_viewed"), "no sorting, no other index: {plan:?}");
     }
 
     #[test]

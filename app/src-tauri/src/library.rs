@@ -37,6 +37,8 @@ pub struct Item {
     /// file's modified time, else when it was imported (seconds).
     pub taken_at: i64,
     pub views: i64,
+    /// When it was last looked at (seconds; on screen in the viewer for two seconds or more).
+    pub last_viewed_at: Option<i64>,
     /// When it was put in the trash (ms), if it is there.
     pub deleted_at: Option<i64>,
     /// Videos: a small preview clip exists (for smooth grids).
@@ -60,7 +62,7 @@ const ITEM_COLS: &str = "m.id, m.kind, m.original_name, m.ext, m.size, m.width, 
      COALESCE(NULLIF(m.taken_at, 0), NULLIF(m.file_mtime, 0), m.imported_at), m.views, m.deleted_at, \
      IFNULL(m.preview_object_id, '') <> '', m.copy_of, \
      EXISTS(SELECT 1 FROM media x WHERE x.object_id = m.object_id AND x.id <> m.id AND x.deleted_at IS NULL), \
-     m.note, m.resume_ms, m.sketch, IFNULL(m.tiny_object_id, '') <> ''";
+     m.note, m.resume_ms, m.sketch, IFNULL(m.tiny_object_id, '') <> '', m.last_viewed_at";
 
 fn item_row(r: &rusqlite::Row) -> rusqlite::Result<Item> {
     let thumb: Option<String> = r.get(10)?;
@@ -94,6 +96,7 @@ fn item_row(r: &rusqlite::Row) -> rusqlite::Result<Item> {
         resume_ms: r.get(20)?,
         sketch: r.get::<_, Option<String>>(21)?.filter(|s| !s.is_empty()),
         tiny: r.get(22)?,
+        last_viewed_at: r.get(23)?,
     })
 }
 
@@ -146,6 +149,9 @@ pub struct FolderCard {
     pub cover_face: Option<[f32; 4]>,
     /// The hand-set framing of the cover ("Adjust cover…"); None = automatic.
     pub cover_pos: Option<CoverPos>,
+    /// Left out of the river, Today's pick, Memories and Random journey
+    /// (leftout.rs): the folder that was chosen for, this one or one around it.
+    pub left_out: Option<i64>,
 }
 
 /// Which part of a folder's cover shows on its card: the point of the picture
@@ -406,6 +412,7 @@ fn make_all_folders(conn: &Connection) -> R<Vec<FolderCard>> {
         }
         out
     };
+    let left_out = crate::leftout::chosen(conn)?;
     Ok(order
         .into_iter()
         .map(|(id, path)| {
@@ -424,6 +431,7 @@ fn make_all_folders(conn: &Connection) -> R<Vec<FolderCard>> {
                 // The framing was made for the chosen cover; if that item is
                 // gone (the cover fell back to another picture) it doesn't fit.
                 cover_pos: if r.cover.is_some() { r.cover_pos } else { None },
+                left_out: std::iter::once(id).chain(path.iter().rev().map(|c| c.id)).find(|f| left_out.contains(f)),
                 cover_kind: cover.and_then(|c| kinds.get(&c).cloned()),
                 id,
                 name: r.name.clone(),
@@ -607,7 +615,19 @@ pub struct ItemFilter {
     /// Person folders: items in that folder (or below it), or confirmed by
     /// face recognition to show that person. Several = all of them.
     pub people: Vec<i64>,
+    /// Only among these.
+    pub ids: Option<Vec<i64>>,
+    /// What was looked at (the last `VIEWED_MOST` of them), last first.
+    pub viewed: bool,
+    /// For things that come up by themselves (the river, Memories): without
+    /// what is in folders left out of that (leftout.rs).
+    pub surprise: bool,
+    /// The Filter button's choices.
+    pub narrow: crate::narrow::Narrow,
 }
+
+/// "Recently viewed" goes back this many items.
+pub const VIEWED_MOST: i64 = 5000;
 
 mod double_option {
     use serde::{Deserialize, Deserializer};
@@ -621,7 +641,7 @@ pub fn descendants(conn: &Connection, roots: &[i64]) -> R<Vec<i64>> {
 }
 
 /// Every folder's subfolders (those in the trash too).
-fn children(conn: &Connection) -> R<HashMap<i64, Vec<i64>>> {
+pub(crate) fn children(conn: &Connection) -> R<HashMap<i64, Vec<i64>>> {
     let mut kids: HashMap<i64, Vec<i64>> = HashMap::new();
     let mut st = conn
         .prepare("SELECT id, parent_id FROM folders WHERE parent_id IS NOT NULL")
@@ -637,7 +657,7 @@ fn children(conn: &Connection) -> R<HashMap<i64, Vec<i64>>> {
 }
 
 /// These folders and everything below them.
-fn below(kids: &HashMap<i64, Vec<i64>>, roots: &[i64]) -> Vec<i64> {
+pub(crate) fn below(kids: &HashMap<i64, Vec<i64>>, roots: &[i64]) -> Vec<i64> {
     let mut out: Vec<i64> = roots.to_vec();
     let mut seen: HashSet<i64> = out.iter().copied().collect();
     let mut i = 0;
@@ -654,7 +674,9 @@ fn below(kids: &HashMap<i64, Vec<i64>>, roots: &[i64]) -> Vec<i64> {
     out
 }
 
-pub fn query_items(conn: &Connection, f: &ItemFilter) -> R<Vec<Item>> {
+/// The conditions of a filter (on `media m`) with their arguments; None when
+/// nothing can match. File names aren't in it: those are compared here.
+fn conditions(conn: &Connection, f: &ItemFilter) -> R<Option<(String, Vec<Value>)>> {
     let mut wh: Vec<String> = vec![if f.trash {
         "m.deleted_at IS NOT NULL".into()
     } else {
@@ -709,7 +731,7 @@ pub fn query_items(conn: &Connection, f: &ItemFilter) -> R<Vec<Item>> {
         let names: Vec<&str> = f.tags.iter().map(|s| s.as_str()).collect();
         let ids = vault_core::db::search_by_tags(conn, &names).map_err(|x| x.to_string())?;
         if ids.is_empty() {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         let (list, ids) = id_list(&ids);
         wh.push(format!("m.id IN ({list})"));
@@ -721,10 +743,32 @@ pub fn query_items(conn: &Connection, f: &ItemFilter) -> R<Vec<Item>> {
         args.extend(inside);
         args.push(Value::Integer(*p));
     }
-    let sql = format!(
-        "SELECT {ITEM_COLS} FROM media m WHERE {} ORDER BY m.imported_at DESC, m.id DESC",
-        wh.join(" AND ")
-    );
+    if let Some(ids) = &f.ids {
+        let (list, ids) = id_list(ids);
+        wh.push(format!("m.id IN ({list})"));
+        args.extend(ids);
+    }
+    if f.viewed {
+        wh.push("m.last_viewed_at IS NOT NULL".into());
+    }
+    f.narrow.add_to(conn, &mut wh, &mut args)?;
+    let mut sql = wh.join(" AND ");
+    if f.surprise {
+        let asked: Vec<i64> = f.folder.flatten().into_iter().chain(f.folders.iter().copied()).chain(f.people.iter().copied()).collect();
+        sql.push_str(&crate::leftout::sql(conn, "m.folder_id", &asked)?);
+    }
+    Ok(Some((sql, args)))
+}
+
+/// The items a filter asks for, newest import first (`viewed`: last viewed first).
+pub fn query_items(conn: &Connection, f: &ItemFilter) -> R<Vec<Item>> {
+    let Some((wh, args)) = conditions(conn, f)? else { return Ok(Vec::new()) };
+    let order = if f.viewed {
+        format!("m.last_viewed_at DESC, m.id DESC LIMIT {VIEWED_MOST}")
+    } else {
+        "m.imported_at DESC, m.id DESC".into()
+    };
+    let sql = format!("SELECT {ITEM_COLS} FROM media m WHERE {wh} ORDER BY {order}");
     let mut st = conn.prepare(&sql).map_err(e)?;
     let mut items = st
         .query_map(params_from_iter(args), item_row)
@@ -743,6 +787,18 @@ pub fn query_items(conn: &Connection, f: &ItemFilter) -> R<Vec<Item>> {
         items.retain(|i| names_match(i, &names));
     }
     Ok(items)
+}
+
+/// How many items a filter asks for, without reading them ("12 of 340").
+pub fn count_items(conn: &Connection, f: &ItemFilter) -> R<i64> {
+    if f.names.iter().any(|n| !fold(n.trim()).is_empty()) {
+        return Ok(query_items(conn, f)?.len() as i64);
+    }
+    let Some((wh, args)) = conditions(conn, f)? else { return Ok(0) };
+    let n: i64 = conn
+        .query_row(&format!("SELECT COUNT(*) FROM media m WHERE {wh}"), params_from_iter(args), |r| r.get(0))
+        .map_err(e)?;
+    Ok(if f.viewed { n.min(VIEWED_MOST) } else { n })
 }
 
 /// What a name search looks in: the file name and your note (folded).

@@ -705,6 +705,11 @@ fn migrate(conn: &Connection) -> Result<()> {
         "CREATE TABLE IF NOT EXISTS free_layouts (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, settings_json TEXT NOT NULL);",
     )?;
     // ---- free-form layouts (end) ----
+    // Folders left out of the river, Today's pick, Memories and Random
+    // journey. Made at every opening if missing, like the layouts above.
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS left_out (folder_id INTEGER PRIMARY KEY REFERENCES folders(id) ON DELETE CASCADE);",
+    )?;
     Ok(())
 }
 
@@ -730,6 +735,8 @@ CREATE INDEX IF NOT EXISTS media_folder_newest
 -- An original's free copies (asked before deleting), without reading the
 -- whole library for every item.
 CREATE INDEX IF NOT EXISTS media_copy_of ON media(copy_of) WHERE copy_of IS NOT NULL;
+-- "Recently viewed", last one first.
+CREATE INDEX IF NOT EXISTS media_viewed ON media(last_viewed_at) WHERE last_viewed_at IS NOT NULL;
 CREATE INDEX IF NOT EXISTS folders_parent ON folders(parent_id);
 CREATE INDEX IF NOT EXISTS folders_cover ON folders(cover_media_id);
 CREATE INDEX IF NOT EXISTS folders_banner ON folders(banner_media_id);
