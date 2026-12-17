@@ -10,9 +10,8 @@ import { api, DEFAULT_LOOK, inTauri, onLocked, type AppState, type LockReason } 
 const inTauriNow = () => inTauri;
 import { applyAccent } from './theme';
 import { requestLock, setLockAsker, startKeepOpen } from './keepopen';
-import { lockVault } from './locking';
 import { SaveGuard } from './components/SaveGuard';
-import { ConfirmDialog } from './components/Dialogs';
+import { CloseWhileRunning, LockWhileRunning } from './components/RunningWork';
 import { configIsNewest, configMark, currentConfig, saveAppConfig, setPrefsConfig, useAppConfig } from './prefs';
 import { applyLook, setZoom, zoomKey } from './look';
 import { clearUndo } from './undo';
@@ -125,11 +124,11 @@ export function App() {
   const [screen, setScreen] = useState<Screen>({ name: 'start' });
   // Its messages go to the one message stack (messages.ts).
   const setToast = (text: string | null) => { if (text) say(text, /fail|couldn|can't|error|retried/i.test(text) ? 'problem' : 'note'); };
-  /** "Lock anyway?": what would stop (keepopen.ts). */
-  const [lockAsk, setLockAsk] = useState<string[] | null>(null);
+  /** "Lock while this is running?" (keepopen.ts). */
+  const [lockAsk, setLockAsk] = useState(false);
   useEffect(() => {
     startKeepOpen();
-    setLockAsker(setLockAsk);
+    setLockAsker(() => setLockAsk(true));
     return () => setLockAsker(null);
   }, []);
   const [fatal, setFatal] = useState<string | null>(null);
@@ -279,7 +278,7 @@ export function App() {
       dropVaultMessages();
       // Everything else that remembers something about this vault (vaultclosed.ts), and an open "Lock anyway?".
       forgetVault();
-      setLockAsk(null);
+      setLockAsk(false);
       setToast(reason === 'manual' && !hadPassword.current ? 'Vault closed.' : LOCK_MESSAGES[reason] ?? 'Vault locked.');
       refresh().catch(() => {});
     });
@@ -401,6 +400,7 @@ export function App() {
         </filter>
       </svg>
       <SaveGuard app={app} refresh={refresh} />
+      <CloseWhileRunning open={!!app.session} />
       {screen.name === 'start' && <Start nav={nav} select={screen.select} />}
       {screen.name === 'create' && <CreateVault nav={nav} />}
       {screen.name === 'recover' && <Recover nav={nav} path={screen.path} />}
@@ -471,12 +471,7 @@ export function App() {
         <MultiScreen nav={nav} vault={false} onBack={() => setScreen(app.session ? { name: 'library' } : { name: 'start' })} />
       )}
       {perfOpen && <PerfPanel onClose={() => setPerfOpen(false)} />}
-      {lockAsk && (
-        <ConfirmDialog title="Lock while this is running?" confirm="Lock anyway" danger onClose={() => setLockAsk(null)}
-          onConfirm={() => lockVault().catch(() => {})}>
-          {lockAsk.join(', ')} {lockAsk.length === 1 ? 'is' : 'are'} still running and will stop when the vault locks.
-        </ConfirmDialog>
-      )}
+      {lockAsk && <LockWhileRunning onClose={() => setLockAsk(false)} />}
       <TransferFailures />
       <MessageStack />
     </div>

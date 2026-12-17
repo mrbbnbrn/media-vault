@@ -85,6 +85,12 @@ export function useJobs(): Job[] {
 
 export const jobList = () => jobs;
 
+/** Told after every change (for code outside React). Returns how to stop it. */
+export function onJobs(f: () => void): () => void {
+  subs.add(f);
+  return () => subs.delete(f);
+}
+
 /** Start (or restart) a job. */
 export function beginJob(j: Omit<Job, 'startedAt' | 'done' | 'total' | 'unit'> & Partial<Pick<Job, 'done' | 'total' | 'unit'>>) {
   const old = jobs.find((x) => x.id === j.id);

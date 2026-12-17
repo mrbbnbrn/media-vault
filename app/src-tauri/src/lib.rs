@@ -614,6 +614,8 @@ pub fn run() {
             closing::unsaved_seen,
             closing::close_question_shown,
             closing::close_answer,
+            closing::close_work,
+            closing::close_work_answer,
             cmd_vault::report_activity,
             userbusy::set_user_busy,
             gpuroom::models_log,

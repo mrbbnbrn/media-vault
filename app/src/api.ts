@@ -100,6 +100,9 @@ export const api = {
   unsavedSeen: () => call<void>('unsaved_seen'),
   closeQuestionShown: () => call<void>('close_question_shown'),
   closeAnswer: (anyway: boolean) => call<void>('close_answer', { anyway }),
+  /** Whether something you started is running: closing the window then asks first (keepopen.ts). */
+  closeWork: (running: boolean) => call<void>('close_work', { running }),
+  closeWorkAnswer: (answer: 'shown' | 'stop' | 'stay') => call<void>('close_work_answer', { answer }),
   reportActivity: (kind: 'input' | 'playing') => call<void>('report_activity', { kind }),
 
   // library

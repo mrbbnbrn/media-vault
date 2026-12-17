@@ -200,6 +200,8 @@ export const mock = {
         return;
       case 'close_question_shown':
       case 'close_answer':
+      case 'close_work':
+      case 'close_work_answer':
       case 'strays_leave':
         return;
       case 'strays_info':

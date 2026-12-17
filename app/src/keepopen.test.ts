@@ -1,0 +1,58 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const told: boolean[] = [];
+vi.mock('./api', () => ({ api: { closeWork: async (on: boolean) => void told.push(on), lock: async () => null }, inTauri: false, onEvent: async () => () => {} }));
+
+import { beginJob, clearJobs, endJob, updateJob } from './jobs';
+import { longJobs, requestLock, setLockAsker, watchForClose } from './keepopen';
+
+const start = (id: string, label = id) => beginJob({ id, label, long: true });
+let off: () => void = () => {};
+beforeEach(() => {
+  clearJobs();
+  told.length = 0;
+  off = watchForClose();
+});
+afterEach(() => off());
+
+describe('what asks before the window closes', () => {
+  it('is everything you started, with what becomes of it', () => {
+    for (const id of ['import-3', 'transfer-receive', 'export', 'share', 'copy', 'convert', 'storage', 'check', 'video3d', 'prepare-3d', 'encryption']) start(id);
+    expect(longJobs().map((j) => j.id)).toHaveLength(11);
+    for (const j of longJobs()) expect(j.after.length, j.id).toBeGreaterThan(20);
+    expect(longJobs().find((j) => j.id === 'video3d')!.after).toContain('goes on by itself');
+    expect(longJobs().find((j) => j.id === 'import-3')!.after).toContain("isn't added");
+  });
+
+  it("isn't the app's own background work", () => {
+    for (const id of ['thumbs', 'previews', 'faces', 'analyse', 'fingerprints', 'sharpen']) start(id);
+    expect(longJobs()).toEqual([]);
+    expect(told).toEqual([false]);
+  });
+
+  it('is told to the backend at the start and at every change, once', () => {
+    start('import-1');
+    updateJob('import-1', { done: 5 });
+    start('export');
+    endJob('export');
+    expect(told).toEqual([false, true]);
+    endJob('import-1');
+    expect(told).toEqual([false, true, false]);
+    start('copy');
+    clearJobs(); // the vault locked
+    expect(told).toEqual([false, true, false, true, false]);
+  });
+});
+
+describe('the Lock button', () => {
+  it('asks only while something runs', () => {
+    const ask = vi.fn();
+    setLockAsker(ask);
+    requestLock();
+    expect(ask).not.toHaveBeenCalled();
+    start('video3d');
+    requestLock();
+    expect(ask).toHaveBeenCalledTimes(1);
+    setLockAsker(null);
+  });
+});

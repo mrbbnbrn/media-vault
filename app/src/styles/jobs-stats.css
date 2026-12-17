@@ -84,3 +84,9 @@
 /* Tiles show where you are with the selection ring; no separate focus outline. */
 .tile:focus-visible { outline: none; }
 .who-pop > .input { width: 100%; }
+
+/* "Close while this is running?": a row per job, with what becomes of it. */
+.running-work { display: flex; flex-direction: column; }
+.running-work-row { display: flex; flex-direction: column; gap: 3px; padding: 9px 0; font-size: 14px; line-height: 1.5; }
+.running-work-row + .running-work-row { border-top: 1px solid var(--line); }
+.running-work-row .mono { font-size: 12px; white-space: nowrap; }

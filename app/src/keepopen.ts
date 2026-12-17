@@ -1,44 +1,87 @@
 // Long jobs you started (import, export, sharing, sending to and receiving from
-// the phone, encrypting, checking, storage work, preparing 3D data, copying out)
-// keep the vault open: the idle auto-lock
+// the phone, converting, encrypting, checking, storage work, preparing 3D data,
+// copying) keep the vault open: the idle auto-lock
 // only counted the mouse and keyboard, so walking away from a big import locked
 // the vault halfway and stopped it. While one runs, the app tells the backend
-// it is in use. Locking by hand while one runs asks first (requestLock).
+// it is in use. Locking by hand while one runs asks first (requestLock), and so
+// does closing the window (closing.rs, which hears here whether one runs).
 
 import { api } from './api';
-import { jobList } from './jobs';
+import { jobList, onJobs, type Job } from './jobs';
 import { lockVault } from './locking';
+import { onVaultClosed } from './vaultclosed';
 
-/** The jobs that keep the vault open (by their id in jobs.ts). Background analysis doesn't. */
-const KEEPS_OPEN = /^(import-|export|share|transfer-|check|storage|prepare-3d|encryption|copy)/;
+/** The jobs that keep the vault open (by their id in jobs.ts), and what becomes of each when the vault closes. Background analysis isn't one. */
+const LONG: [RegExp, string][] = [
+  [/^import-/, "What's in already stays. The rest isn't added: add the same files again later, the ones already there are skipped."],
+  [/^transfer-copies/, "The copies made so far stay. The originals are in the vault; right-click one for “Make a viewable copy”."],
+  [/^viewable/, "The copies made so far stay. The originals are in the vault; right-click one for “Make a viewable copy”."],
+  [/^transfer-/, 'What has arrived stays. Send the rest again later: what is already there is skipped.'],
+  [/^export/, "The files written so far stay. The rest isn't written."],
+  [/^share/, "The archive isn't finished, so it goes. Make it again later."],
+  [/^convert/, "What's converted already stays. The rest isn't converted."],
+  [/^animation/, "It isn't finished, so nothing is saved. Make it again later."],
+  [/^copy/, "The copies made so far stay. The rest isn't copied."],
+  [/^check/, 'The check ends without a result. Start it again when you like.'],
+  [/^storage/, 'Nothing gets lost. What is not done yet can be started again later.'],
+  [/^encryption/, 'Nothing gets lost. It goes on by itself the next time the vault is open.'],
+  [/^(video3d|prepare-3d)/, "What's done stays. The rest goes on by itself the next time the vault is open."],
+];
 
-/** What is running now that locking would stop (labels, for "Lock anyway?"). */
-export function longWork(): string[] {
-  return jobList()
-    .filter((j) => !j.endedAt && KEEPS_OPEN.test(j.id))
-    .map((j) => j.label);
+export interface LongJob {
+  id: string;
+  label: string;
+  /** "1,240 of 5,000 files", as the jobs ring says it. */
+  job: Job;
+  /** What becomes of it when the vault closes now. */
+  after: string;
+}
+
+/** What you started that is running now: locking or closing would stop it. */
+export function longJobs(): LongJob[] {
+  return jobList().flatMap((job) => {
+    const after = job.endedAt || job.held ? undefined : LONG.find(([id]) => id.test(job.id))?.[1];
+    return after ? [{ id: job.id, label: job.label, job, after }] : [];
+  });
 }
 
 let timer: ReturnType<typeof setInterval> | null = null;
 
-/** Started once by App: every half minute, a running long job counts as using the vault. */
+/** Started once by App: every half minute, a running long job counts as using the vault; and the backend knows when closing has to ask. */
 export function startKeepOpen() {
   if (timer) return;
   timer = setInterval(() => {
-    if (longWork().length) api.reportActivity('input').catch(() => {});
+    if (longJobs().length) api.reportActivity('input').catch(() => {});
   }, 30_000);
+  watchForClose();
 }
 
-let ask: ((work: string[]) => void) | null = null;
+/** Tells the backend (at once, and whenever it changes) whether something you started is running. Returns how to stop it. */
+export function watchForClose(): () => void {
+  // (Said at the start too: after a reload of the window it may still think that something runs.)
+  let told: boolean | null = null;
+  const tell = () => {
+    const now = longJobs().length > 0;
+    if (now === told) return;
+    told = now;
+    api.closeWork(now).catch(() => {
+      told = null;
+    });
+  };
+  tell();
+  const offs = [onJobs(tell), onVaultClosed(tell)];
+  return () => offs.forEach((o) => o());
+}
 
-/** Set by App: shows "Lock anyway?" with what would stop. */
-export function setLockAsker(f: ((work: string[]) => void) | null) {
+let ask: (() => void) | null = null;
+
+/** Set by App: shows "Lock while this is running?" (RunningWork.tsx). */
+export function setLockAsker(f: (() => void) | null) {
   ask = f;
 }
 
 /** The Lock buttons: lock at once, or ask first when a long job would stop. */
 export function requestLock() {
-  const work = longWork();
-  if (work.length && ask) ask(work);
+  if (longJobs().length && ask) ask();
   else lockVault().catch(() => {});
 }
