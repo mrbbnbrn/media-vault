@@ -222,6 +222,15 @@ impl Session {
         self.db.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// The library if nothing else holds it right now (locking never waits for it).
+    pub fn try_db(&self) -> Option<MutexGuard<'_, Connection>> {
+        match self.db.try_lock() {
+            Ok(g) => Some(g),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+
     /// False for a vault that opens without a password (it never locks by itself).
     pub fn has_password(&self) -> bool {
         self.vault().header().has_password()
