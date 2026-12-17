@@ -31,7 +31,9 @@ pub(crate) async fn get_state(state: State<'_, Shared>) -> Result<AppStateDto, S
     blocking(move || {
         // (Counting the library may wait for it. The settings are read after
         // that, so they are never older than what was saved meanwhile.)
-        let session = inner.session.lock().unwrap_or_else(|e| e.into_inner()).clone().map(|s| s.info());
+        // (Two steps: the session's own lock isn't held meanwhile, so locking never waits here.)
+        let open = inner.session.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let session = open.map(|s| s.info());
         let config = inner.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
         // Sizes take a while to add up: the window asks for them afterwards (vault_sizes).
         let vaults = config
