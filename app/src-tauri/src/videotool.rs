@@ -910,6 +910,8 @@ fn h264_args(tool: &Tool, card: bool, crf: u32, bitrate: u64) -> Vec<String> {
     if card {
         let mut a = s(&["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-b:v", "0", "-cq"]);
         a.push((crf + 1).to_string());
+        // Never much bigger than the others make it (grain and noise would otherwise cost any number of bits).
+        a.extend(["-maxrate".to_string(), (bitrate * 3 / 2).to_string(), "-bufsize".to_string(), (bitrate * 3).to_string()]);
         a.extend(s(&["-profile:v", "high"]));
         // No B-frames (their delay can't be written to a pipe, see `cut_args`), and a
         // keyframe every two seconds or so: its own default is one every 250 frames.
@@ -2141,6 +2143,8 @@ mod tests {
         assert!(has(&o, ["-c:v", "libopenh264"]));
         // The graphics card: constant quality, no B-frames.
         let n = cut_args(&fake_tool(&["libopenh264", "h264_nvenc"]), "u", 0.0, 1.0, CutWay::Exact, (Some(640), Some(360)), true);
+        let most = (bitrate_for(Some(640), Some(360), 30.0, 0.2) * 3 / 2).to_string();
+        assert!(has(&n, ["-maxrate", &most]), "never much bigger than the processor's");
         assert!(has(&n, ["-c:v", "h264_nvenc"]) && has(&n, ["-cq", "19"]) && has(&n, ["-bf", "0"]) && !n.iter().any(|x| x == "libopenh264"));
 
         assert_eq!(cut_range(2.0, 5.0, Some(10_000)), Ok((2.0, 3.0)));
