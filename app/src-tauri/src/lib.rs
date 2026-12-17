@@ -75,6 +75,7 @@ mod selftest;
 mod session;
 mod share7z;
 mod organize;
+mod outside; // what was written outside the vault (an export, an archive), shown in Explorer
 mod similar;
 mod sketch;
 mod storage;
@@ -661,6 +662,7 @@ pub fn run() {
             cmd_library::query_items,
             cmd_library::count_items,
             cmd_library::get_item,
+            cmd_library::items_by_ids,
             cmd_library::create_folder,
             cmd_library::rename_folder,
             cmd_library::rename_many,
@@ -697,7 +699,7 @@ pub fn run() {
             cmd_library::set_banner,
             cmd_faces::river_faces,
             cmd_library::all_tags,
-            cmd_library::item_tags,
+            cmd_library::tags_of_items,
             cmd_library::tag_items,
             cmd_library::untag_items,
             cmd_library::tag_folder,
@@ -749,6 +751,7 @@ pub fn run() {
             cmd_vault::cancel_task,
             cmd_media::export_start,
             cmd_media::share_7z_start,
+            outside::show_made,
             cmd_misc::engine_info,
             cmd_misc::engine_started,
             cmd_misc::engine_retry,

@@ -10,19 +10,17 @@ export function setFolderOpener(f: typeof opener) {
   opener = f;
 }
 
+let viewer: ((v: LibView | null) => void) | null = null;
+/** App: how to show any page of the library. */
+export function setViewOpener(f: typeof viewer) {
+  viewer = f;
+}
+/** Show this page of the library (Statistics, Look-alikes…; null: the one it is on), whatever is on the screen now. */
+export function openLibraryView(v: LibView | null) {
+  viewer?.(v);
+}
+
 /** Show this folder in the library, whatever is on the screen now. */
 export function openFolder(id: number | null, item?: number) {
   opener?.(id, item);
-}
-
-let viewOpener: ((view: LibView) => void) | null = null;
-
-/** App: how to show any page of the library. */
-export function setViewOpener(f: typeof viewOpener) {
-  viewOpener = f;
-}
-
-/** Show this page of the library (Statistics, Look-alikes…), whatever is on the screen now. */
-export function openView(view: LibView) {
-  viewOpener?.(view);
 }

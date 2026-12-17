@@ -15,6 +15,7 @@
 
 import { GifBar } from './GifBar';
 import { errText } from '../text';
+import { repeatName } from '../words';
 import { say } from '../messages';
 import { savedNextTo } from '../vieweractions';
 import { videoInto } from '../videopool';
@@ -35,11 +36,11 @@ import { askFaceScan, kickFaceScanner } from '../ml/facescan';
 import { viewerIsOpen } from '../modelsrest';
 import { saveWay, turn, turnBox, turnedRect, turnedSize, turnedStyle, turnLabel, type Quarter } from '../rotation';
 import { RotateNote, saveRotation, savedText } from '../rotatesave';
-import { peekUndo, pushUndo, undoLast, type UndoEntry } from '../undo';
-import { facesAt, kenBurnsPath, resumeStart, resumeValue, speedKey, volumeStep } from '../viewerlogic';
+import { isRedoKey, peekUndo, pushUndo, redoLast, redoText, undoLast, type UndoEntry } from '../undo';
+import { facesAt, kenBurnsPath, resumeStart, resumeValue, speedKey, volumeStep, withMade } from '../viewerlogic';
 import { noteResume } from '../resumebus';
 import { captureVideoFrame, derivedName } from '../clips';
-import { formatTime, kickThumbnails, noteItemsChanged, type PlayItem } from '../media';
+import { formatTime, fromItem, kickThumbnails, noteItemsChanged, type PlayItem } from '../media';
 import { ORDERS, Playlist, type Order, type Repeat } from '../playlist';
 import { gifShowMs, SPEEDS, stepSpeed, type PlaybackSettings } from '../presets';
 import { beatFilled, clockFrac, gifSegments, newClock, remainingWait, videoFrac, type RingInfo } from '../slidering';
@@ -84,6 +85,8 @@ import { ShortcutsDialog } from './Shortcuts';
 import { DepthSettingsDialog } from './DepthSettings';
 import { SETTINGS_3D, WORDS_3D as W, type Words } from '../threedwords';
 import { InfoPanel, infoPanelWasOpen, rememberInfoPanel } from './InfoPanel';
+import { TagWindow } from './TagWindow';
+import { HOW_OFTEN, howOften } from '../howoften';
 import { useUpscale } from './Upscale';
 import { BookmarksPanel, GifMakerDialog, Mp4CutDialog, PositionBar, preciseTime, ScalingMenu } from './VideoTools';
 import { ImageEditor } from './ImageEditor';
@@ -177,7 +180,6 @@ export interface PlayerProps {
   ref?: Ref<PlayerHandle>;
 }
 
-const WEIGHTS = [0, 0.5, 1, 2, 3, 5, 10];
 /** A picture that never gets on screen can't hold a slideshow longer than this (ms). */
 const SHOW_WAIT_MS = 10_000;
 /** The very first press of F in this window's memory (F was full screen before). */
@@ -245,7 +247,9 @@ export function Player(props: PlayerProps) {
   const [shownKey, setShownKey] = useState<string | null>(null);
   const [bestFrames, setBestFrames] = useState(false);
   const [help, setHelp] = useState(false);
-  const [flash, setFlash] = useState<string | null>(null);
+  /** A short message on the picture; `made`: things just saved, which it offers to open. */
+  const [flash, setFlashNow] = useState<{ text: string; made?: { ids: number[]; from: string } } | null>(null);
+  const setFlash = useCallback((text: string | null) => setFlashNow(text ? { text } : null), []);
   const lastWheel = useRef(0);
   const lastWheelStep = useRef(0);
   const wheelAcc = useRef(0);
@@ -255,7 +259,11 @@ export function Player(props: PlayerProps) {
   // Out of sight (minimised…): pictures wait, so nothing is opened, counted as viewed or moved on
   // that nobody sees. Videos and music go on (you may be listening).
   const hidden = useHidden();
-  const halted = paused || !!props.hold || (hidden && !!cur && cur.kind !== 'video' && cur.kind !== 'audio');
+  /** Typing in the info panel: the slideshow waits. */
+  const [typing, setTyping] = useState(false);
+  /** The tag window (T), for this item (the slideshow waits here too). */
+  const [tagging, setTagging] = useState<{ ids: number[]; name: string } | null>(null);
+  const halted = paused || !!props.hold || (slideshow && (typing || !!tagging)) || (hidden && !!cur && cur.kind !== 'video' && cur.kind !== 'audio');
   const mini = !!props.mini;
   const [vidSize, setVidSize] = useState<{ w: number; h: number } | null>(null);
   const [stageWH, setStageWH] = useState({ w: 0, h: 0 });
@@ -285,6 +293,11 @@ export function Player(props: PlayerProps) {
   const [infoOpen, setInfoOpen] = useState(() => infoAllowed && infoPanelWasOpen());
   /** Bumped when the item may have changed (an undo): the panel reads it again. */
   const [infoReload, setInfoReload] = useState(0);
+  /** Tags or a note changed here: the info panel reads them again, and the library loads again when the viewer closes. */
+  const itemEdited = () => {
+    setInfoReload((n) => n + 1);
+    noteItemsChanged();
+  };
   const toggleInfo = () => {
     const on = !infoOpen;
     setInfoOpen(on);
@@ -317,6 +330,7 @@ export function Player(props: PlayerProps) {
 
   // Build the play order whenever the item list changes.
   useEffect(() => {
+    madeHere.current = [];
     const p = new Playlist(props.items, s.order, s.repeat, props.startKey ?? listRef.current?.current()?.key);
     listRef.current = p;
     setCur(p.current());
@@ -379,9 +393,12 @@ export function Player(props: PlayerProps) {
 
   useEffect(() => {
     if (!flash) return;
-    const t = setTimeout(() => setFlash(null), 2600);
+    const t = setTimeout(() => setFlashNow(null), flash.made ? 8000 : 2600);
     return () => clearTimeout(t);
   }, [flash]);
+  /** Something was saved in the vault from the item on screen: "Open it" (only here in the full viewer). */
+  const flashMade = (text: string, ids: number[] = []) =>
+    setFlashNow({ text, made: infoAllowed && ids.length && cur ? { ids, from: cur.key } : undefined });
 
   /** Which way you are going through the items (what to decode ahead of time). */
   const travel = useRef<'next' | 'prev'>('next');
@@ -396,7 +413,27 @@ export function Player(props: PlayerProps) {
   /** Deletes still on their way (the same one is never sent twice; an undo waits for them). */
   const deleting = useRef(new Map<string, Promise<void>>());
   /** The list without what was deleted here. */
-  const notGone = () => props.items.filter((x) => !gone.current.has(x.key));
+  const notGone = () => allItems().filter((x) => !gone.current.has(x.key));
+  /** Opened with "Open it": made from something in the list, and in it from then on, right after that. */
+  const madeHere = useRef<{ item: PlayItem; after: string }[]>([]);
+  const allItems = () => withMade(props.items, madeHere.current);
+  const openMade = async (ids: number[], from: string) => {
+    const list = (await api.itemsByIds(ids).catch(() => [])).map(fromItem);
+    const p = listRef.current;
+    if (!p) return;
+    if (!list.length) return setFlash('It isn’t there any more');
+    let after = from;
+    for (const it of list) {
+      const there = allItems().some((x) => x.key === it.key);
+      if (!there) madeHere.current.push({ item: it, after });
+      // (Taken away by an undo and brought back by a redo: in the list again.)
+      if (gone.current.delete(it.key) || !there) p.insert(it.key, notGone(), false);
+      after = it.key;
+    }
+    setGoneCount(gone.current.size);
+    setFailed(false);
+    setCur(p.jump(list[0].key));
+  };
   /** It leaves the list; the next one shows if it was on screen. */
   const takeOut = (p: Playlist<PlayItem>, key: string) => {
     gone.current.add(key);
@@ -1204,7 +1241,7 @@ export function Player(props: PlayerProps) {
 
   // The offline AI upscaler (still pictures in the vault, full viewer only).
   const up = useUpscale({ item, enabled: inVault && item?.kind === 'image' && !props.compact && !props.bare && !mini && !failed,
-    keys: !!props.keys, onMessage: setFlash, onSaved: () => { lastTurn.current = peekUndo(); }, onStart: () => setPaused(true) });
+    keys: !!props.keys, onMessage: flashMade, onSaved: () => { lastTurn.current = peekUndo(); }, onStart: () => setPaused(true) });
   const upLayer = useRef<HTMLDivElement>(null);
 
   // ---- 3D photos (begin): gentle depth parallax for still pictures ----------------------------
@@ -1454,7 +1491,7 @@ export function Player(props: PlayerProps) {
   const saved = (r: SavedCopy, name: string, where: string) => {
     savedNextTo(r.reused ? [] : [r.id], `“${name}”`);
     if (!r.reused) lastTurn.current = peekUndo();
-    setFlash(r.reused ? 'The very same one is already in this folder' : `Saved “${name}” ${where} · Ctrl+Z undoes it`);
+    flashMade(r.reused ? 'The very same one is already in this folder' : `Saved “${name}” ${where} · Ctrl+Z undoes it`, [r.id]);
   };
   /** Saves the subject cut out at full size (a PNG with a transparent background) next to the original; Ctrl+Z undoes it. */
   const [savingSubject, setSavingSubject] = useState(false);
@@ -1785,6 +1822,16 @@ export function Player(props: PlayerProps) {
     setFlash(`Undone: ${label}`);
     await afterUndo(label);
   };
+  /** Ctrl+Y in the full viewer: what was undone last, done again; the viewer follows the same way. */
+  const redoHere = async () => {
+    try {
+      const r = await redoLast();
+      setFlash(redoText(r));
+      if (r?.done) await afterUndo(null);
+    } catch (e) {
+      setFlash(`Couldn't do it again: ${errText(e)}`);
+    }
+  };
   /** After an undo (here or in multi-screen): what came back shows again, what went away leaves, hearts and weights follow. */
   const afterUndo = async (label: string | null) => {
     noteItemsChanged(); // the library loads again when the viewer closes
@@ -1794,7 +1841,7 @@ export function Player(props: PlayerProps) {
     const now = p.current();
     const keys = new Set([...gone.current, ...touched.current, ...(now ? [now.key] : [])]);
     const looked = await Promise.all([...keys].map(async (key) => {
-      const it = props.items.find((x) => x.key === key);
+      const it = allItems().find((x) => x.key === key);
       return it?.itemId != null ? { key, it, full: await api.getItem(it.itemId).catch(() => null) } : null;
     }));
     if (listRef.current !== p) return;
@@ -1807,6 +1854,7 @@ export function Player(props: PlayerProps) {
       if (gone.current.has(x.key) && !inTrash) {
         gone.current.delete(x.key);
         back.push(x.key);
+        touched.current.add(x.key); // (Ctrl+Y may take it away again)
       } else if (!gone.current.has(x.key) && inTrash) {
         // Undoing took it away (e.g. a copy made here): it leaves the list like a delete.
         gone.current.add(x.key);
@@ -1934,6 +1982,12 @@ export function Player(props: PlayerProps) {
         }
         return;
       }
+      if (isRedoKey(e)) {
+        if (!props.undoAll) return;
+        e.preventDefault();
+        if (!e.repeat) void redoHere();
+        return;
+      }
       if (k === 'r' && !e.ctrlKey && !e.altKey && !e.metaKey && (canEdit || canTurn)) {
         // Still pictures turn in the picture editor (saved as a copy, or to the original).
         if (canEdit) openEditor(e.shiftKey ? 3 : 1);
@@ -1985,6 +2039,8 @@ export function Player(props: PlayerProps) {
       else if (k === 'm') set({ muted: !sound.muted });
       else if (k === 'f' && !e.ctrlKey && !e.altKey && !e.metaKey) {
         if (!e.repeat) favouriteKey();
+      } else if (k === 't' && !e.ctrlKey && !e.altKey && !e.metaKey && infoAllowed && item?.itemId != null && props.onFavourite) {
+        if (!e.repeat) setTagging({ ids: [item.itemId], name: item.name });
       } else if (k === 'f11') {
         e.preventDefault();
         if (!e.repeat) props.onFullscreen?.();
@@ -2022,7 +2078,7 @@ export function Player(props: PlayerProps) {
   });
 
   const index = listRef.current?.index() ?? -1;
-  const total = props.items.length - goneCount;
+  const total = props.items.length + madeHere.current.length - goneCount;
   const orderLabel = ORDERS.find((o) => o.id === s.order)?.label ?? '';
   const orderItems = ORDERS.map((o) => ({ label: o.label, hint: o.hint, checked: o.id === s.order, onSelect: () => set({ order: o.id as Order }) }));
   const showUi = controls && allowControls;
@@ -2116,7 +2172,7 @@ export function Player(props: PlayerProps) {
     Promise.resolve(props.onWeight(it, w, was)).catch((e) => {
       setOverrides((o) => ({ ...o, [it.key]: { ...o[it.key], weight: was } }));
       if (cur) cur.weight = was;
-      setFlash(`Couldn't change the weight: ${errText(e)}`);
+      setFlash(`Couldn't change how often it comes up: ${errText(e)}`);
     });
   };
   // The library's actions for the right-click menu (itemmenu.ts), asked for when it opens.
@@ -2153,7 +2209,7 @@ export function Player(props: PlayerProps) {
   const beatBadge = s.beatSync && slideshow && !keepOne && (
     <span className={`beat-badge${beatProblem.problem && !paused ? ' problem' : ''}`} title={beatProblem.problem ? beatProblem.text : 'The slideshow follows the music playing on your computer'}>
       <span className="beat-meter" aria-hidden="true"><span style={{ transform: `scaleY(${Math.max(0.08, Math.min(1, beat.level))})` }} /></span>
-      {paused ? 'Beat sync paused' : beatProblem.problem ? "Beat sync can't hear anything (see Timing)" : beat.silent || !beat.bpm ? 'Listening… play some music on your computer' : `♪ ${Math.round(beat.bpm)} BPM`}
+      {paused ? 'Beat sync paused' : beatProblem.problem ? "Beat sync can't hear anything (see Slideshow ▾)" : beat.silent || !beat.bpm ? 'Listening… play some music on your computer' : `♪ ${Math.round(beat.bpm)} BPM`}
     </span>
   );
 
@@ -2354,10 +2410,24 @@ export function Player(props: PlayerProps) {
         </button>
       )}
       {up.bar}
-      {flash && <div className="p-flash" role="status">{flash}</div>}
+      {flash && (
+        <div className={`p-flash${flash.made ? ' act' : ''}`} role="status">
+          {flash.text}
+          {flash.made && (
+            <button type="button" className="btn btn-sm" onPointerDown={(e) => e.stopPropagation()} onClick={() => {
+              const m = flash.made!;
+              setFlash(null);
+              void openMade(m.ids, m.from);
+            }}>{flash.made.ids.length === 1 ? 'Open it' : 'Open the first'}</button>
+          )}
+        </div>
+      )}
       {infoOpen && infoAllowed && item && (
         <InfoPanel item={item} natural={natural} playedSeconds={isVideo ? time.dur : 0} folder={props.folderOf?.(item)}
-          reload={infoReload} onClose={toggleInfo} />
+          reload={infoReload} onClose={toggleInfo} edit={inVault && props.onFavourite && props.onWeight && props.undoAll ? {
+            onFavourite: () => toggleFavourite(), onWeight: changeWeight, onChanged: itemEdited, onTyping: setTyping,
+            onStep: (d) => go(d > 0 ? 'next' : 'prev'), onUndo: () => void undoHere(), onRedo: () => void redoHere(),
+          } : undefined} />
       )}
       {resumed != null && !mini && (
         <div className="resume-chip" role="status">
@@ -2395,6 +2465,10 @@ export function Player(props: PlayerProps) {
           ] : []),
         ]} />
       )}
+      {tagging && (
+        <TagWindow ids={tagging.ids} name={tagging.name} did={pushUndo} onChanged={itemEdited} onClose={() => setTagging(null)}
+          onUndo={() => void undoHere()} onRedo={() => void redoHere()} />
+      )}
       {resetAsk && (
         <ConfirmDialog title="Reset faces and scan again?" confirm="Reset and scan" danger
           onClose={() => setResetAsk(false)}
@@ -2422,8 +2496,8 @@ export function Player(props: PlayerProps) {
           </div>
           <div className="row">
             {item?.itemId != null && props.onWeight && (
-              <Dropdown className="btn btn-sm glass" label={<>Weight {weight}</>} title="How often this file comes up in Weighted random"
-                items={WEIGHTS.map((w) => ({ label: String(w), hint: w === 0 ? 'never' : w === 1 ? 'normal' : undefined, checked: w === weight, onSelect: () => changeWeight(w) }))} />
+              <Dropdown className="btn btn-sm glass" label={<>Comes up {howOften(weight)}</>} title="How often it comes up when the sort is “Random, some more often”"
+                items={HOW_OFTEN.map((w) => ({ label: howOften(w), checked: w === weight, onSelect: () => changeWeight(w) }))} />
             )}
             {item?.itemId != null && props.onFavourite && (
               <button type="button" className={`btn btn-icon glass${fav ? ' accent' : ''}`} aria-label={fav ? 'Remove from favourites' : 'Add to favourites'}
@@ -2462,8 +2536,8 @@ export function Player(props: PlayerProps) {
               }}>{slideshow && !paused ? <PauseIcon size={14} /> : <PlayIcon size={14} />}</button>
               <button type="button" className="pbtn" aria-label="Next" title="Next" onClick={() => go('next')}><NextIcon size={14} /></button>
               <Dropdown up className={`pbtn${s.order === 'shuffle' || s.order === 'random' || s.order === 'weighted' ? ' on' : ''}`}
-                ariaLabel={`Order: ${orderLabel}`} title={`Order: ${orderLabel}`} label={<ShuffleIcon size={14} />} items={orderItems} />
-              <button type="button" className={`pbtn${s.repeat !== 'off' ? ' on' : ''}`} aria-label={`Repeat: ${s.repeat}`} title={`Repeat: ${s.repeat}`}
+                ariaLabel={`Sort: ${orderLabel}`} title={`Sort: ${orderLabel}`} label={<ShuffleIcon size={14} />} items={orderItems} />
+              <button type="button" className={`pbtn${s.repeat !== 'off' ? ' on' : ''}`} aria-label={repeatName(s.repeat, item?.kind)} title={repeatName(s.repeat, item?.kind)}
                 onClick={cycleRepeat}><RepeatIcon size={14} />{s.repeat === 'one' && <small>1</small>}</button>
               <Dropdown up className="pbtn mono" ariaLabel={`Playback speed: ${s.speed}×`} title="Speed (videos)" label={`${s.speed}×`} items={speedItems} />
               <input type="range" min={0} max={1} step={0.01} value={sound.volume} aria-label="Volume" className="vol"
@@ -2491,13 +2565,13 @@ export function Player(props: PlayerProps) {
             )}
             {timedTools}
             <span className="vsep" />
-            {/* With the video tools showing, order and repeat shrink to icons (names in the tooltip). */}
+            {/* With the video tools showing, sort and repeat shrink to icons (names in the tooltip). */}
             <Dropdown up className={`btn btn-sm glass${s.order === 'shuffle' || s.order === 'random' || s.order === 'weighted' ? ' accent-soft' : ''}`}
-              label={<><ShuffleIcon />{timedTools ? '' : ` ${orderLabel}`}</>} title={`Order: ${orderLabel}`} ariaLabel={`Order: ${orderLabel}`} items={orderItems} />
+              label={<><ShuffleIcon />{timedTools ? '' : ` ${orderLabel}`}</>} title={`Sort: ${orderLabel}`} ariaLabel={`Sort: ${orderLabel}`} items={orderItems} />
             <button type="button" className={`btn btn-sm glass${s.repeat !== 'off' ? ' accent-soft' : ''}`} onClick={cycleRepeat}
-              title={`${s.repeat === 'off' ? 'Repeat off' : s.repeat === 'all' ? 'Repeat all' : 'Repeat one'} (off → all → one)`}
-              aria-label={s.repeat === 'off' ? 'Repeat off' : s.repeat === 'all' ? 'Repeat all' : 'Repeat one'}>
-              <RepeatIcon />{timedTools ? (s.repeat === 'one' ? ' 1' : '') : ` ${s.repeat === 'off' ? 'Repeat off' : s.repeat === 'all' ? 'Repeat all' : 'Repeat one'}`}
+              title={`${repeatName(s.repeat, item?.kind)} (a click: off → all → this one)`}
+              aria-label={repeatName(s.repeat, item?.kind)}>
+              <RepeatIcon />{timedTools ? (s.repeat === 'one' ? ' 1' : '') : ` ${repeatName(s.repeat, item?.kind)}`}
             </button>
             {isVideo && speedButton}
             {beatBadge}
@@ -2574,12 +2648,12 @@ export function Player(props: PlayerProps) {
       )}
       {editing && item && canEdit && (
         <ImageEditor key={item.key} item={item} startQuarter={editing.quarter} onClose={() => setEditing(null)}
-          onMessage={setFlash} onSaved={() => { lastTurn.current = peekUndo(); }}
+          onMessage={flashMade} onSaved={() => { lastTurn.current = peekUndo(); }}
           onSaveRotation={(q) => { void saveTurn(q); }} />
       )}
       {bestFrames && item && isVideo && (
         // Saved frames can be undone with Ctrl+Z right here, like a saved rotation.
-        <BestFramesDialog item={item} rot={rot} onClose={() => setBestFrames(false)} onMessage={setFlash} onSaved={() => { lastTurn.current = peekUndo(); }} />
+        <BestFramesDialog item={item} rot={rot} onClose={() => setBestFrames(false)} onMessage={flashMade} onSaved={() => { lastTurn.current = peekUndo(); }} />
       )}
       {help && <ShortcutsDialog onClose={() => setHelp(false)} />}
       {depthSettings && <DepthSettingsDialog prefs={prefs} onClose={() => setDepthSettings(false)} />}

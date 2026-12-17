@@ -22,7 +22,7 @@ const OWN: { id: Own; label: string }[] = [
   { id: 'lastViewed', label: 'Last viewed first' },
   { id: 'mostViewed', label: 'Most viewed first' },
   { id: 'leastViewed', label: 'Never viewed first' },
-  { id: 'heaviest', label: 'Highest weight first' },
+  { id: 'heaviest', label: 'Comes up most often first' },
 ];
 const isOwn = (s: SortBy): s is Own => OWN.some((o) => o.id === s);
 
@@ -30,7 +30,7 @@ const isOwn = (s: SortBy): s is Own => OWN.some((o) => o.id === s);
 export const playOrder = (s: SortBy): Order => (isOwn(s) ? 'listed' : s);
 
 /** What a page is sorted by until you choose. */
-export const usualSort = (v: LibView): SortBy => (v.kind === 'recent' ? 'added' : v.kind === 'continue' || v.kind === 'viewed' ? 'listed' : 'newest');
+export const usualSort = (v: LibView): SortBy => (v.kind === 'recent' || v.kind === 'arrived' ? 'added' : v.kind === 'continue' || v.kind === 'viewed' ? 'listed' : 'newest');
 
 type Sortable = Entry & Pick<Item, 'durationMs' | 'views' | 'lastViewedAt'>;
 

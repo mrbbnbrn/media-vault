@@ -66,8 +66,8 @@ export function useUpscale(o: {
   enabled: boolean;
   /** Listen to U and O. */
   keys: boolean;
-  /** Short messages ("Saved …"). */
-  onMessage: (text: string) => void;
+  /** Short messages ("Saved …"); `made`: the new item's number, to open it. */
+  onMessage: (text: string, made?: number[]) => void;
   /** A result was saved (Ctrl+Z in the viewer can take it away again). */
   onSaved?: () => void;
   /** Called when an upscale starts (the slideshow waits). */
@@ -236,7 +236,7 @@ export function useUpscale(o: {
       setPhase({ ...phase });
       savedNextTo([s.id], `“${s.name}”`);
       oRef.current.onSaved?.();
-      oRef.current.onMessage(`Saved “${s.name}” next to the original (Ctrl+Z undoes it)`);
+      oRef.current.onMessage(`Saved “${s.name}” next to the original · Ctrl+Z undoes it`, [s.id]);
     } catch (e) {
       oRef.current.onMessage(`Couldn't save: ${errText(e)}`);
     }

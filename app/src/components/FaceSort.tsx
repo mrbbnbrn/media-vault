@@ -2,6 +2,7 @@
 // (facesort.ts). Move them, or make free copies (no extra space), or not.
 
 import { errText } from '../text';
+import { inFolderName, noSpaceCopies } from '../words';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, thumbUrl, type Item } from '../api';
 import { dismissOffer, openSortAll, openUnreadable, useSortAllOpen, useSortOffers, useSortScope, useUnreadable, watchImports, type Offer, type SortScope } from '../facesort';
@@ -9,14 +10,14 @@ import { askFaceScan, faceScan, onFaceScanDone, useFaceScan } from '../ml/facesc
 import { FaceUnreadableDialog } from './FaceUnreadable';
 import { ScanLine } from './ScanLine';
 import { Modal } from './Dialogs';
-import { plural } from '../undo';
+import { plural, type Did } from '../undo';
 import { CloseIcon, FaceIcon } from './Icons';
 import './people.css';
 import { calmly } from '../calm';
 
 export function FaceSortOffer(props: {
   /** Record an undoable change (Library's toast + Ctrl+Z). */
-  did: (label: string, undo: () => Promise<unknown>) => void;
+  did: Did;
   onChanged: () => void;
 }) {
   useEffect(() => watchImports(), []);
@@ -64,7 +65,7 @@ export function FaceSortOffer(props: {
       {err && <span className="error" style={{ margin: 0 }}>{err}</span>}
       <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
         <button type="button" className="btn btn-sm btn-primary" disabled={busy} onClick={() => run('move')}>Move them</button>
-        <button type="button" className="btn btn-sm" disabled={busy} title="A copy in their folder that takes no extra space" onClick={() => run('copy')}>Free copies</button>
+        <button type="button" className="btn btn-sm" disabled={busy} title="They stay here too; a copy takes no space" onClick={() => run('copy')}>Copy them</button>
         <button type="button" className="btn btn-sm ghost" disabled={busy} onClick={() => dismissOffer(o.folder)}>Not now</button>
       </div>
       <button type="button" className="link" style={{ alignSelf: 'flex-start', fontSize: 12 }}
@@ -77,7 +78,7 @@ export function FaceSortOffer(props: {
 }
 
 /** Moves (or free-copies) items into a person's folder, undoably. */
-async function placeInFolder(items: Item[], folder: number, name: string, how: 'move' | 'copy', did: (label: string, undo: () => Promise<unknown>) => void) {
+async function placeInFolder(items: Item[], folder: number, name: string, how: 'move' | 'copy', did: Did) {
   const ids = items.map((i) => i.id);
   if (how === 'move') {
     const before = new Map<number | null, number[]>();
@@ -85,10 +86,10 @@ async function placeInFolder(items: Item[], folder: number, name: string, how: '
     await api.moveItems(ids, folder);
     did(`Moved ${plural(ids.length, 'item')} to “${name}”`, async () => {
       for (const [f, g] of before) await api.moveItems(g, f);
-    });
+    }, () => api.moveItems(ids, folder));
   } else {
     const made = await api.freeCopy(ids, folder);
-    did(`Made ${plural(made.length, 'free copy', 'free copies')} in “${name}”`, async () => {
+    did(`Made ${noSpaceCopies(made.length)} ${inFolderName(name)}`, async () => {
       await api.deleteItems(made);
       await api.deleteForever(made);
     });
@@ -98,7 +99,7 @@ async function placeInFolder(items: Item[], folder: number, name: string, how: '
 /** "Sort people into their folders": every recognised person, one at a time,
  *  with the photos of them that aren't in their folder yet. Nothing moves
  *  unless you say so. */
-export function SortAllDialog(props: { scope?: SortScope | null; did: (label: string, undo: () => Promise<unknown>) => void; onChanged: () => void; onClose: () => void }) {
+export function SortAllDialog(props: { scope?: SortScope | null; did: Did; onChanged: () => void; onClose: () => void }) {
   const scope = props.scope ?? null;
   const [notScanned, setNotScanned] = useState({ waiting: 0, unscanned: 0, failed: 0, people: 1 });
   const [list, setList] = useState<Offer[] | null>(null);
@@ -221,7 +222,7 @@ export function SortAllDialog(props: { scope?: SortScope | null; did: (label: st
           </div>
           <p className="muted" style={{ margin: 0, fontSize: 13 }}>
             {plural(o.items.length, 'photo shows', 'photos show')} {o.name} but {o.items.length === 1 ? "isn't" : "aren't"} in {o.name}'s folder.
-            Untick any you want to leave where they are. Photos with several people: free copies keep them in both places.
+            Untick any you want to leave where they are. Photos with several people: copy them, and they are in both places (a copy takes no space).
           </p>
           <div className="sortall-grid">
             {o.items.map((it) => {
@@ -239,7 +240,7 @@ export function SortAllDialog(props: { scope?: SortScope | null; did: (label: st
           <div className="row" style={{ gap: 8, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
             <span className="faint" style={{ marginRight: 'auto', fontSize: 12 }}>{ticked.length} of {o.items.length} ticked · Ctrl+Z undoes</span>
             <button type="button" className="btn ghost" disabled={busy} onClick={skip}>Skip {o.name}</button>
-            <button type="button" className="btn" disabled={busy || !ticked.length} title="A copy in their folder that takes no extra space" onClick={() => act('copy')}>Free copies</button>
+            <button type="button" className="btn" disabled={busy || !ticked.length} title="They stay here too; a copy takes no space" onClick={() => act('copy')}>Copy {plural(ticked.length, 'photo')}</button>
             <button type="button" className="btn btn-primary" disabled={busy || !ticked.length} onClick={() => act('move')}>Move {plural(ticked.length, 'photo')}</button>
           </div>
         </>

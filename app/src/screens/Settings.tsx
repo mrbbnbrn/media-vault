@@ -669,10 +669,10 @@ function StorageSection() {
       {info && info.looseObjects > 0 && (
         <div className="setting">
           <div className="text">
-            <span className="title">Pack the separate files · {info.looseObjects.toLocaleString()}</span>
-            <span className="desc">This vault was made by the first version, which kept every item in its own file. Packing copies them into pack files, checks every copy, and only then removes the separate files. Safe to interrupt.</span>
+            <span className="title">Tidy storage · {info.looseObjects.toLocaleString()} separate files</span>
+            <span className="desc">This vault was made by the first version, which kept every item in its own file. Tidying puts them into a few large files, checks every copy, and only then removes the separate files. Safe to interrupt.</span>
           </div>
-          <button type="button" className="btn btn-primary" disabled={!!busy} onClick={() => void pack()}>Pack now</button>
+          <button type="button" className="btn btn-primary" disabled={!!busy} onClick={() => void pack()}>Tidy now</button>
         </div>
       )}
       {busy && <div className="info">{busy.label}… {busy.total ? `${busy.done.toLocaleString()} / ${busy.total.toLocaleString()}` : ''}</div>}
@@ -862,7 +862,7 @@ function BackgroundSection({ cfg, update }: { cfg: AppConfig; update: (c: AppCon
           desc="A few seconds of small, silent video and a strip of little frames for each video, made once in the background. Grid tiles play them straight away and switch to the real video when your PC keeps up." />
         <Toggle title="Make viewable copies of MOV, HEIC and similar files" on={cfg.viewableCopies !== false} set={(v) => update({ ...cfg, viewableCopies: v })}
           desc="Some pictures and videos can't be shown here as they are (HEIC, TIFF, MOV, MKV, AVI and a few more). When you add one, the original is kept untouched and a JPG or MP4 copy is made next to it, in the background. It uses the video tool and some extra space. Off: only the original is kept; right-click it for “Make a viewable copy”." />
-        <Toggle title="Reclaim space automatically" on={cfg.autoReclaim !== false} set={(v) => update({ ...cfg, autoReclaim: v })}
+        <Toggle title="Give back unused space automatically" on={cfg.autoReclaim !== false} set={(v) => update({ ...cfg, autoReclaim: v })}
           desc="After deleting for good (from the trash, emptying it, or after 30 days) and after each unlock, pack files that are at least a quarter unused space are rewritten in the background, a few GB at a time, and the old ones deleted. Space left by replaced thumbnails, previews and 3D data is freed too. Details in diagnostics.log." />
         <Toggle title="Remove deleted files' bytes right away" on={cfg.reclaimAll === true} set={(v) => update({ ...cfg, reclaimAll: v })}
           desc="Off: packs with only a little unused space are left as they are (what's deleted in them can't be read: its keys are gone). On: every pack holding anything deleted is rewritten, so nothing of it stays in the vault folder. Much more disk writing, and in a synced folder (OneDrive) whole packs are uploaded again." />

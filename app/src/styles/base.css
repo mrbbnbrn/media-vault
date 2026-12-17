@@ -22,6 +22,16 @@ input[type='range'] { accent-color: var(--accent); }
 .chip button { border: none; background: none; color: inherit; opacity: 0.7; cursor: pointer; padding: 2px; display: inline-flex; }
 .chip.accent { background: var(--accent-soft); color: var(--accent-text); }
 .chip.dashed { border: 1px dashed #3a3e46; background: transparent; color: var(--faint); cursor: pointer; padding: 3px 10px; }
+button.chip { font: inherit; font-size: var(--fs-sm); cursor: pointer; }
+button.chip:hover, .chip.part:hover { border-color: var(--accent); color: var(--text); }
+.chip small { opacity: 0.7; }
+.chip.part button { padding: 0 2px; align-items: center; gap: 6px; opacity: 1; font: inherit; }
+.tag-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
+/* The tag window: what they have, then what could be added. */
+.tagwin-has, .tagwin-more .row { gap: 6px; }
+.tagwin-more { display: flex; flex-wrap: wrap; gap: 8px; min-height: 64px; max-height: 220px; overflow: auto; align-content: flex-start; }
+.tagwin-more .row { width: 100%; }
+.tagwin-head { font-size: var(--fs-sm); margin-right: 4px; }
 .chip-dark { display: inline-block; padding: 4px 10px; border-radius: 6px; background: rgba(0, 0, 0, 0.62); color: #e9e7e3; font-size: var(--fs-sm); max-width: 70%; }
 
 /* ---- menus & dialogs ------------------------------------------------------- */
@@ -42,5 +52,8 @@ input[type='range'] { accent-color: var(--accent); }
 .picker { display: flex; flex-direction: column; gap: 2px; max-height: 360px; overflow: auto; border: 1px solid var(--line); border-radius: 10px; padding: 6px; background: #0f1013; }
 .picker-row { display: flex; align-items: center; gap: 8px; min-height: 36px; padding: 0 12px; border: none; border-radius: 8px; background: transparent; color: var(--text-2); font-size: var(--fs-base); text-align: left; cursor: pointer; }
 .picker-row.on { background: var(--accent-soft); color: var(--accent-text); }
+.picker-head { display: flex; align-items: center; gap: 6px; padding: 8px 12px 4px; color: var(--muted); font-size: var(--fs-sm); }
+.picker-new { gap: 8px; font-size: var(--fs-base); }
+.picker-new label { max-width: 45%; color: var(--muted); }
 .form-grid { display: grid; grid-template-columns: max-content 1fr; gap: 14px 18px; align-items: center; font-size: var(--fs-base); }
 .form-grid > label, .form-grid > span:nth-child(odd) { color: var(--muted); }

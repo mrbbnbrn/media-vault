@@ -256,7 +256,7 @@ function taskbar() {
 // ---- jobs the backend runs (events) ----------------------------------------------------------
 
 /** What a storage task is called. */
-export const storageLabel = (t: string) => (t === 'convert' ? 'Packing files' : t === 'reclaim' ? 'Reclaiming space' : t === 'recover' ? 'Putting files in “Recovered”' : t === 'missingToTrash' ? 'Moving items to the trash' : 'Freeing space');
+export const storageLabel = (t: string) => (t === 'convert' ? 'Tidying storage' : t === 'reclaim' ? 'Giving back unused space' : t === 'recover' ? 'Putting files in “Recovered”' : t === 'missingToTrash' ? 'Moving items to the trash' : 'Freeing space');
 
 let listening = false;
 /** Imports that finished (a quick one can be done before anyone heard that it started). */

@@ -4,6 +4,7 @@
 // everything in that group. Thumbnails only. Esc leaves.
 
 import { errText } from '../text';
+import { NO_FOLDER } from '../words';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, thumbUrl, type Item, type SlotData } from '../api';
 import { evaluate, planSpin, reelStrip, usefulGroups, type SlotGroup, type SpinResult } from '../slots';
@@ -195,7 +196,7 @@ export function SlotMachine({ folder, onClose, onPlay }: {
   const playGroup = (g: SlotGroup) => {
     const set = new Set(g.items);
     const list = (data?.items ?? []).filter((i) => set.has(i.id));
-    onPlay(list, `${g.label} · ${folder?.name ?? 'Top level'}`);
+    onPlay(list, `${g.label} · ${folder?.name ?? NO_FOLDER}`);
   };
 
   const spinning = phase !== 'idle';
@@ -247,7 +248,7 @@ export function SlotMachine({ folder, onClose, onPlay }: {
         <div className={`slot-cabinet${result?.kind === 'jackpot' ? ' won' : ''}`}>
           <div className="slot-marquee">
             <span className="slot-lights" aria-hidden="true" />
-            <b>{folder?.name ?? 'Top level'}</b>
+            <b>{folder?.name ?? NO_FOLDER}</b>
             <span className="slot-lights" aria-hidden="true" />
           </div>
           {error ? <div className="error">{error}</div>

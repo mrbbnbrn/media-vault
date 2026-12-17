@@ -137,7 +137,7 @@ export function startFingerprinter(): () => void {
       };
     });
   const job = loopJob('fingerprints', {
-    label: 'Fingerprinting pictures', left: () => api.similarStatus().then((s) => Math.max(0, s.total - s.done)),
+    label: 'Comparing pictures', left: () => api.similarStatus().then((s) => Math.max(0, s.total - s.done)),
   });
   (async () => {
     let told = 0;

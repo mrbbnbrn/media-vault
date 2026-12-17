@@ -1,6 +1,7 @@
 // Safety tools: export decrypted copies, check for damage, login history.
 
 import { errText } from '../text';
+import { inPlace } from '../words';
 import { dismissShare } from '../tasks';
 import { PROBLEM_MS, RESULT_MS, useAutoDismiss } from '../autodismiss';
 import { useEffect, useState } from 'react';
@@ -10,6 +11,7 @@ import { formatBytes } from '../theme';
 import { plural } from '../undo';
 import { Modal } from './Dialogs';
 import { ExportIcon, ShieldIcon, WarnIcon } from './Icons';
+import { MadeButton } from './MadeButton';
 import { ShareTaskCards } from './ShareDialog';
 
 
@@ -82,7 +84,7 @@ export function DamageReportView(props: { report: DamageReport; onTrashed?: () =
           <div className="damage-list">
             {r.damaged.map((d) => (
               <div key={d.id} className="row-between">
-                <span className="ellipsis"><b>{d.name}</b> <span className="faint">in {d.location}{d.inTrash ? ' (in the trash)' : ''}</span></span>
+                <span className="ellipsis"><b>{d.name}</b> <span className="faint">{inPlace(d.location)}{d.inTrash ? ' (in the trash)' : ''}</span></span>
                 <span className="faint" style={{ fontSize: 12 }}>{d.problem}</span>
               </div>
             ))}
@@ -133,8 +135,9 @@ export function TaskCards(props: { paused?: boolean }) {
   const [showReport, setShowReport] = useState(false);
   const damage = !!t.checkResult && 'report' in t.checkResult && t.checkResult.report.damaged.length > 0;
   useAutoDismiss(t.checkResult, dismissCheck, damage ? PROBLEM_MS * 3 : RESULT_MS, !!props.paused || showReport);
-  useAutoDismiss(t.exportDone, dismissExport, t.exportDone?.error ? PROBLEM_MS : RESULT_MS, !!props.paused);
-  useAutoDismiss(t.shareDone, dismissShare, t.shareDone?.error ? PROBLEM_MS : RESULT_MS, !!props.paused);
+  // (As long as a problem: there is a button to press.)
+  useAutoDismiss(t.exportDone, dismissExport, PROBLEM_MS, !!props.paused);
+  useAutoDismiss(t.shareDone, dismissShare, PROBLEM_MS, !!props.paused);
   return (
     <>
       {t.checkResult && (
@@ -159,6 +162,7 @@ export function TaskCards(props: { paused?: boolean }) {
             {t.exportDone.error ?? `${plural(t.exportDone.exported, 'file')} (${formatBytes(t.exportDone.bytes)}) written to ${t.exportDone.folder}`}
             {t.exportDone.failed.length > 0 && ` · ${t.exportDone.failed.length} couldn't be exported (${t.exportDone.failed.slice(0, 3).map((f) => f[0]).join(', ')}${t.exportDone.failed.length > 3 ? '…' : ''})`}
           </span>
+          {t.exportDone.exported > 0 && <div className="row" style={{ marginTop: 8 }}><MadeButton what="export" label="Open folder" /></div>}
         </div>
       )}
       {!t.shareWatched && <ShareTaskCards />}

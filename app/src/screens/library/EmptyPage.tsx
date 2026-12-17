@@ -15,6 +15,7 @@ export function emptyText(view: LibView): [string, string] {
     case 'favourites': return ['No favourites yet', 'Press F on a picture (or right-click it) to keep it here.'];
     case 'recent': return ['Nothing was added lately', 'What you import shows here for two weeks.'];
     case 'viewed': return ['Nothing viewed yet', 'Pictures and videos the viewer showed for at least 2 seconds are listed here, last one first.'];
+    case 'arrived': return ['Nothing left here', 'What an import or your phone just brought shows here, until it is deleted or the vault closes.'];
     case 'continue': return ['Nothing to continue', 'Videos you stopped part way show here.'];
     case 'timeline': return ['Nothing on this timeline yet', view.person != null ? 'Pictures and videos this person is found in show here, by date.' : drag];
     case 'similar': return ['Nothing similar found', 'Pictures are compared once they have been looked at in the background; try again later if you just imported.'];

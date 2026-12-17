@@ -13,7 +13,8 @@ import { open } from '@tauri-apps/plugin-dialog';
 import { onlyShown } from '../kinds';
 import { api, inTauri, onLocked, type FolderCard, type Named, type TagCount } from '../api';
 import type { Nav } from '../App';
-import { Dropdown, FolderPicker, Modal, PromptDialog } from '../components/Dialogs';
+import { Dropdown, Modal, PromptDialog } from '../components/Dialogs';
+import { FolderPicker } from '../components/FolderPicker';
 import {
   CloseIcon, FullscreenIcon, GridIcon, ImportIcon, LoopIcon, MuteIcon, NextIcon, PauseIcon, PlayIcon, PrevIcon, SoundIcon,
 } from '../components/Icons';
@@ -37,7 +38,7 @@ import { SettingsMenu } from './Viewer';
 import { useLayer } from '../keylayers';
 import { say } from '../messages';
 import { favouriteWithUndo, weightWithUndo } from '../vieweractions';
-import { pushUndo, undoLast } from '../undo';
+import { isRedoKey, pushUndo, redoLast, redoText, undoLast } from '../undo';
 import { freeEntry, freeSnapshot, restoreFree, setFreeLayouts, type FreeSnapshot } from '../customLayouts';
 import { onVaultClosed } from '../vaultclosed';
 import { hasSource, keepSetup, lastSetup, rememberSetup, sourceOf } from '../multiscreenmemory';
@@ -127,7 +128,7 @@ const FIT_NAMES = { contain: 'Fit', cover: 'Fill', original: 'Original' } as con
 /** What "Apply to every window…" can copy, and the settings each part covers. */
 type ApplyPart = 'playback' | 'sound' | 'fit' | 'source';
 const APPLY_PARTS: { id: ApplyPart; label: string }[] = [
-  { id: 'playback', label: 'Playback (speed, order, repeat, timing, transitions)' },
+  { id: 'playback', label: 'Playback (speed, sort, repeat, timing, transitions)' },
   { id: 'sound', label: 'Sound (volume, mute)' },
   { id: 'fit', label: 'Fit and looks (mirror world, echo trail)' },
   { id: 'source', label: 'What it shows (source)' },
@@ -399,6 +400,18 @@ export function MultiScreen({ nav, onBack, vault, from }: { nav: Nav; onBack: ()
     }
   };
 
+  /** Ctrl+Y: what was undone last, done again. */
+  const redoHere = async () => {
+    if (!vault) return;
+    try {
+      const r = await redoLast();
+      say(redoText(r), r?.done ? 'done' : 'note');
+      if (r?.done) handles.current.slice(0, n).forEach((h) => h?.undone());
+    } catch (e) {
+      say(`Couldn't do it again: ${errText(e)}`, 'problem');
+    }
+  };
+
   const changeLayout = (id: string) => {
     if (solo != null) exitSolo();
     closeWallSolo();
@@ -428,6 +441,11 @@ export function MultiScreen({ nav, onBack, vault, from }: { nav: Nav; onBack: ()
       if ((e.ctrlKey || e.metaKey) && k === 'z' && !e.shiftKey) {
         e.preventDefault();
         void undoHere();
+        return;
+      }
+      if (isRedoKey(e)) {
+        e.preventDefault();
+        if (!e.repeat) void redoHere();
         return;
       }
       if (k === 'backspace' || (e.altKey && k === 'arrowleft')) {
@@ -566,7 +584,7 @@ export function MultiScreen({ nav, onBack, vault, from }: { nav: Nav; onBack: ()
     return (
       <>
         <button type="button" className={`pbtn${ps.repeatThis ? ' on' : ''}`} aria-pressed={!!ps.repeatThis}
-          aria-label="Repeat this one" title={ps.repeatThis ? 'Repeating this one — click to go on with the slideshow' : 'Repeat this one: keep playing it over and over'}
+          aria-label="Stay on this one" title={ps.repeatThis ? 'Staying on this one: click to go on with the slideshow' : 'Stay on this one: a picture stays, a video plays again and again'}
           onClick={() => set({ repeatThis: !ps.repeatThis })}><LoopIcon size={14} /><small>1</small></button>
         <Dropdown up className="pbtn wide" label={FIT_NAMES[ps.fit] ?? 'Fit'} title="How it fits, and copying to every window" ariaLabel="Fit"
           items={() => [
@@ -858,7 +876,7 @@ export function MultiScreen({ nav, onBack, vault, from }: { nav: Nav; onBack: ()
               {wall.error && <span className="error-text">{wall.error}</span>}
               <GridIcon size={26} />
               <b>Wall</b>
-              <span className="muted">{wall.count} tiles that each change to a new picture, GIF or video at random times. Weights count; videos are muted.</span>
+              <span className="muted">{wall.count} tiles that each change to a new picture, GIF or video at random times. How often each one comes up counts; videos are muted.</span>
               <Dropdown className="btn btn-sm" label="Choose what to show ▾" items={pickMenu('wall')} />
             </div>
           )}

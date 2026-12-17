@@ -9,7 +9,7 @@ import {
   api, onEvent, type AppConfig, type CacheInfo, type DataInfo, type DerivedStats, type Stats, type StorageDone, type StorageInfo, type StorageTask, type Strays,
 } from '../api';
 import { onSavedChange } from '../derived';
-import { openView } from '../folderlink';
+import { openLibraryView } from '../folderlink';
 import { beginJob, endJob, jobList, storageLabel, useJobs } from '../jobs';
 import { say } from '../messages';
 import { count, errText } from '../text';
@@ -146,7 +146,7 @@ export function FreeSpaceSection({ cfg }: { cfg: AppConfig }) {
     }
   };
   const press = (id: RowId) => {
-    if (id === 'files') openView({ kind: 'stats' });
+    if (id === 'files') openLibraryView({ kind: 'stats' });
     else if (id === 'unused') void run('reclaim');
     else setAsk(id);
   };
@@ -183,7 +183,7 @@ export function FreeSpaceSection({ cfg }: { cfg: AppConfig }) {
           <b className="space-size">{r.bytes > 0 && formatBytes(r.bytes)}</b>
           <span className="space-act">
             <button type="button" className="btn" disabled={!!busy && r.id !== 'files'} onClick={() => press(r.id)}>{r.button}</button>
-            {r.id === 'files' && <button type="button" className="link" onClick={() => openView({ kind: 'lookalikes', folder: null })}>Look-alikes</button>}
+            {r.id === 'files' && <button type="button" className="link" onClick={() => openLibraryView({ kind: 'lookalikes', folder: null })}>Look-alikes</button>}
           </span>
         </div>
       ))}

@@ -1,6 +1,6 @@
 // Quick look: a big preview over the grid without leaving it.
 // Space or Esc closes, ←/→ go to the neighbours, Enter opens the viewer,
-// F favourites, Delete moves it to the trash (like in the library), Ctrl+Z undoes.
+// F favourites, T tags, Delete moves it to the trash (like in the library), Ctrl+Z undoes.
 // Still pictures come from the viewer's decoded pictures (picturecache.ts): the
 // neighbours are decoded ahead, so ←/→ show at once, and Enter opens the full
 // viewer without waiting either.
@@ -10,9 +10,10 @@ import { copyName, isPhoneOriginal, typeBadge } from '../phoneoriginal';
 import { mediaUrl, thumbUrl, type Item } from '../api';
 import { useViewerPrefs } from '../prefs';
 import { cachedPicture, holdPicture, loadPicture, preloadPictures, viewerOpened, windowBox, type Picture } from '../picturecache';
-import { peekUndo } from '../undo';
-import { ArrowIcon, CloseIcon, FolderIcon, HeartIcon, PlayIcon } from './Icons';
+import { isRedoKey, peekRedo, peekUndo, redoText } from '../undo';
+import { ArrowIcon, CloseIcon, FolderIcon, HeartIcon, PlayIcon, TagIcon } from './Icons';
 import { globalKey, useLayer } from '../keylayers';
+import { videoInto } from '../videopool';
 import { FileView, MusicIcon } from './StoredItems';
 
 /** How many neighbours on each side are made ready ahead. */
@@ -29,13 +30,18 @@ export function QuickLook(props: {
   onFavourite?: (item: Item) => void;
   /** Delete: to the trash, the same way as in the library (`next`: what to show instead). */
   onDelete?: (item: Item, next: Item | null) => void;
+  /** T: the tag window. */
+  onTags?: (item: Item) => void;
   /** Ctrl+Z: the library's undo. */
   onUndo?: () => void;
+  /** Ctrl+Y: the library's redo. */
+  onRedo?: () => void;
 }) {
   const i = Math.max(0, props.items.findIndex((x) => x.id === props.id));
   const it = props.items[i];
   const prefs = useViewerPrefs();
-  const video = useRef<HTMLVideoElement>(null);
+  const video = useRef<HTMLVideoElement | null>(null);
+  const [videoHere] = useState(() => videoInto(video));
   const [note, setNote] = useState<string | null>(null);
   const state = useRef({ props, i, setNote });
   state.current = { props, i, setNote };
@@ -66,6 +72,8 @@ export function QuickLook(props: {
       else if ((k === 'f' || k === 'F') && plain && cur && p.onFavourite) {
         p.onFavourite(cur);
         say(cur.favourite ? 'Removed from favourites · Ctrl+Z undoes it' : 'Added to favourites · Ctrl+Z undoes it');
+      } else if ((k === 't' || k === 'T') && plain && !e.repeat && cur && p.onTags) {
+        p.onTags(cur);
       } else if (k === 'Delete' && plain && !e.shiftKey && cur && p.onDelete) {
         p.onDelete(cur, p.items[at + 1] ?? p.items[at - 1] ?? null);
         say('Moved to the trash · Ctrl+Z undoes it');
@@ -73,6 +81,11 @@ export function QuickLook(props: {
         const top = peekUndo();
         p.onUndo();
         say(top ? `Undone: ${top.label}` : 'Nothing to undo');
+      } else if (isRedoKey(e) && p.onRedo) {
+        // (The library's own message says it when that can't be done.)
+        const top = peekRedo();
+        if (!e.repeat) p.onRedo();
+        if (top) say(redoText({ label: top.label, done: true }));
       } else {
         // Everything else stays inside quick look (the grid underneath doesn't react), except the app's own keys.
         if (!globalKey(e)) e.stopImmediatePropagation();
@@ -132,7 +145,7 @@ export function QuickLook(props: {
         ) : it.kind === 'file' ? (
           <FileView name={it.name} ext={it.ext} size={it.size} />
         ) : it.kind === 'video' ? (
-          <video key={it.id} ref={video} src={mediaUrl(it.id)} autoPlay loop controls playsInline />
+          <video key={it.id} ref={videoHere} src={mediaUrl(it.id)} autoPlay loop controls playsInline />
         ) : it.kind === 'image' ? (
           <QuickPicture key={it.id} item={it} />
         ) : it.kind === 'gif' ? (
@@ -154,6 +167,9 @@ export function QuickLook(props: {
               props.onFavourite?.(it);
               setNote(it.favourite ? 'Removed from favourites · Ctrl+Z undoes it' : 'Added to favourites · Ctrl+Z undoes it');
             }}><HeartIcon filled={it.favourite} size={14} /></button>
+        )}
+        {props.onTags && (
+          <button type="button" className="btn btn-icon btn-sm" aria-label="Tags (T)" title="Tags (T)" onClick={() => props.onTags?.(it)}><TagIcon size={14} /></button>
         )}
         {props.onShowFolder && (
           <button type="button" className="btn btn-sm" onClick={() => props.onShowFolder?.(it)}><FolderIcon size={14} /> Show in folder</button>

@@ -1,95 +1,16 @@
-// Smaller dialogs and cards the library opens: tagging items, an archive's
+// Smaller dialogs and cards the library opens: an archive's
 // password, the after-import summary, and choosing a folder cover.
 
 import { count, errText } from '../../text';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { api, mediaUrl, thumbUrl, type DropSummary, type FolderCard, type ImportReport, type Item, type Kind, type TagCount } from '../../api';
+import { api, mediaUrl, thumbUrl, type DropSummary, type FolderCard, type ImportReport, type Item, type Kind } from '../../api';
 import { Modal } from '../../components/Dialogs';
-import { CloseIcon } from '../../components/Icons';
+import { showArrived, sortArrived, tagArrived } from '../../arrived';
 import { formatBytes } from '../../theme';
-import { plural } from '../../undo';
+import { emptyWhenGone } from '../../videopool';
 
 const COVER_PAGE = 600;
-
-export function TagItemsDialog(props: {
-  ids: number[]; all: TagCount[]; onClose: () => void; onDone: () => Promise<void>;
-  did: (label: string, undo: () => Promise<unknown>) => void;
-}) {
-  const [own, setOwn] = useState<string[]>([]);
-  const [inherited, setInherited] = useState<[string, string][]>([]);
-  const [text, setText] = useState('');
-  const [err, setErr] = useState<string | null>(null);
-  const single = props.ids.length === 1;
-  const load = useCallback(async () => {
-    if (!single) return;
-    const t = await api.itemTags(props.ids[0]);
-    setOwn(t.own);
-    setInherited(t.inherited);
-  }, [props.ids, single]);
-  useEffect(() => { load(); }, [load]);
-  const add = async () => {
-    const list = text.split(',').map((t) => t.trim()).filter(Boolean);
-    if (!list.length) return;
-    try {
-      const added = await api.tagItems(props.ids, list);
-      const real = added.filter(([, ids]) => ids.length);
-      if (real.length)
-        props.did(`Tagged ${plural(new Set(real.flatMap(([, ids]) => ids)).size, 'item')} “${real.map(([t]) => t).join('”, “')}”`, async () => {
-          for (const [t, ids] of real) await api.untagItems(ids, t);
-        });
-      setText('');
-      await load();
-      await props.onDone();
-    } catch (e) { setErr(String(e)); }
-  };
-  const remove = async (t: string) => {
-    const had = await api.untagItems(props.ids, t);
-    if (had.length) props.did(`Removed tag “${t}” from ${plural(had.length, 'item')}`, () => api.tagItems(had, [t]));
-    await load();
-    await props.onDone();
-  };
-  return (
-    <Modal title={single ? 'Tags' : `Tag ${props.ids.length} items`} onClose={props.onClose}>
-      {single && (
-        <div className="stack" style={{ gap: 8 }}>
-          <div className="row" style={{ gap: 6 }}>
-            {own.length ? own.map((t) => (
-              <span key={t} className="chip">{t}<button type="button" aria-label={`Remove ${t}`} onClick={() => remove(t)}><CloseIcon size={11} /></button></span>
-            )) : <span className="faint">No tags of its own yet.</span>}
-          </div>
-          {inherited.length > 0 && (
-            <div className="faint" style={{ fontSize: 13 }}>
-              Also tagged through folders: {inherited.map(([t, f]) => `${t} (from ${f})`).join(', ')}
-            </div>
-          )}
-        </div>
-      )}
-      <form className="row" onSubmit={(e) => { e.preventDefault(); add(); }}>
-        <input autoComplete="off" className="input" style={{ flex: 1 }} list="known-tags" value={text} autoFocus aria-label="New tags"
-          placeholder="Add tags, separated by commas" onChange={(e) => setText(e.target.value)} />
-        <datalist id="known-tags">{props.all.map((t) => <option key={t.name} value={t.name} />)}</datalist>
-        <button type="submit" className="btn btn-primary">Add</button>
-      </form>
-      {!single && (
-        <form className="row" onSubmit={async (e) => {
-          e.preventDefault();
-          // (Kept: the event has let go of it by the time the tag is off.)
-          const form = e.currentTarget;
-          const t = (new FormData(form).get('rm') as string).trim();
-          if (t) { await remove(t); form.reset(); }
-        }}>
-          <input autoComplete="off" name="rm" className="input" style={{ flex: 1 }} list="known-tags" placeholder="Remove a tag from all of them" aria-label="Tag to remove" />
-          <button type="submit" className="btn">Remove</button>
-        </form>
-      )}
-      {err && <div className="error">{err}</div>}
-      <div className="row" style={{ justifyContent: 'flex-end' }}>
-        <button type="button" className="btn" onClick={props.onClose}>Done</button>
-      </div>
-    </Modal>
-  );
-}
 
 export function ArchivePasswordDialog(props: { summary: DropSummary; onClose: () => void; onImport: (pw: string) => Promise<void> }) {
   const [pw, setPw] = useState('');
@@ -136,7 +57,14 @@ export function ArchivePasswordDialog(props: { summary: DropSummary; onClose: ()
   );
 }
 
-export function ImportSummary({ r, onClose }: { r: ImportReport; onClose: () => void }) {
+/** What an import did, and what next: look at the new things, tag them, sort them into folders. */
+export function ImportSummary({ r, where, onClose }: {
+  r: ImportReport;
+  /** The folder they all went to (null: none, or several). */
+  where: string | null;
+  onClose: () => void;
+}) {
+  const ids = r.ids ?? [];
   const [more, setMore] = useState(false);
   const [which, setWhich] = useState(false);
   const had = r.duplicateNames ?? [];
@@ -147,7 +75,7 @@ export function ImportSummary({ r, onClose }: { r: ImportReport; onClose: () => 
         <button type="button" className="link" onClick={onClose}>Dismiss</button>
       </div>
       <div style={{ fontSize: 13, lineHeight: 1.6 }}>
-        {count(r.imported)} imported ({formatBytes(r.bytes)} in {Math.max(1, Math.round(r.seconds))} s)
+        {count(r.imported)} imported{where ? ` into “${where}”` : (r.folders ?? 0) > 1 ? ` into ${count(r.folders!)} folders` : ''} ({formatBytes(r.bytes)} in {Math.max(1, Math.round(r.seconds))} s)
         {r.duplicates > 0 && <> · {r.duplicates} already in that folder{had.length > 0 && <> (<button type="button" className="link" aria-expanded={which} onClick={() => setWhich((x) => !x)}>{which ? 'hide' : 'which?'}</button>)</>}</>}
         {r.skippedCount > 0 && <> · {r.skippedCount} system files (like Thumbs.db) skipped</>}
       </div>
@@ -160,6 +88,13 @@ export function ImportSummary({ r, onClose }: { r: ImportReport; onClose: () => 
         <div className="error" style={{ flexDirection: 'column', gap: 4 }}>
           {(more ? r.failed : r.failed.slice(0, 3)).map(([n, why], i) => <span key={i}>{n}: {why}</span>)}
           {r.failed.length > 3 && !more && <button type="button" className="link" onClick={() => setMore(true)}>Show all {r.failed.length}</button>}
+        </div>
+      )}
+      {ids.length > 0 && (
+        <div className="row" style={{ gap: 8, marginTop: 8 }}>
+          <button type="button" className="btn btn-sm btn-primary" onClick={() => { onClose(); showArrived(ids); }}>Show {ids.length === 1 ? 'it' : 'them'}</button>
+          <button type="button" className="btn btn-sm" onClick={() => tagArrived(ids)}>Tag {ids.length === 1 ? 'it' : 'them'}…</button>
+          <button type="button" className="btn btn-sm" title="Go through them one by one and send each to a folder" onClick={() => sortArrived(ids)}>Quick sort…</button>
         </div>
       )}
     </div>
@@ -257,7 +192,7 @@ export function CoverPicker(props: { folder: FolderCard; onClose: () => void; on
       {cur ? (
         <div className="cover-big">
           <div className="cover-big-media">
-            {cur.kind === 'video' ? <video key={cur.id} src={mediaUrl(cur.id)} autoPlay muted loop playsInline controls />
+            {cur.kind === 'video' ? <video key={cur.id} ref={emptyWhenGone} src={mediaUrl(cur.id)} autoPlay muted loop playsInline controls />
               : cur.kind === 'image' || cur.kind === 'gif' ? <img key={cur.id} src={mediaUrl(cur.id)} alt={cur.name} />
               : <img key={cur.id} src={thumbUrl(cur.id)} alt={cur.name} />}
           </div>
@@ -322,7 +257,7 @@ export function WholeCover(props: { id: number; kind: 'video' | 'gif' }) {
     setBox({ left, top, w, h });
   }, [nat]);
   const media = props.kind === 'video'
-    ? <video src={mediaUrl(props.id)} autoPlay muted loop playsInline crossOrigin="anonymous" onLoadedMetadata={(e) => setNat({ w: e.currentTarget.videoWidth, h: e.currentTarget.videoHeight })} />
+    ? <video ref={emptyWhenGone} src={mediaUrl(props.id)} autoPlay muted loop playsInline crossOrigin="anonymous" onLoadedMetadata={(e) => setNat({ w: e.currentTarget.videoWidth, h: e.currentTarget.videoHeight })} />
     : <img src={mediaUrl(props.id)} alt="" draggable={false} onLoad={(e) => setNat({ w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight })} />;
   return (
     <span ref={anchor} className="whole-anchor" aria-hidden="true">

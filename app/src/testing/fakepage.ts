@@ -202,10 +202,15 @@ class FakeElement extends FakeNode {
   scrollLeft = 0;
   top = 0;
   value: any = '';
-  defaultValue: any = '';
-  checked = false;
+  kept: any = '';
   selectionStart = 0;
   selectionEnd = 0;
+  get defaultValue() { return this.kept; }
+  set defaultValue(v: any) {
+    this.kept = v;
+    if (this.tagName === 'TEXTAREA') this.textContent = v; // (its text, like in a page)
+  }
+  checked = false;
   styles: any;
   constructor(tag: string) {
     super();
@@ -277,6 +282,8 @@ class FakeElement extends FakeNode {
     return null;
   }
   get children() { return this.childNodes.filter((c) => c.nodeType === 1); }
+  /** A drop-down's choices. */
+  get options() { return this.querySelectorAll('option'); }
   // Sizes: the page is 1800 × 900, anything else is as big as its style says (or 200 × 40), and what is
   // inside the page moves with its scroll position.
   getBoundingClientRect() {

@@ -4,29 +4,38 @@
 // of a recognised face) are one click away. "#tag" tags instead.
 
 import { count, errText, fold } from '../text';
+import { tagsUsed } from '../tagactions';
+import { NO_FOLDER } from '../words';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onlyShown } from '../kinds';
 import { api, mediaUrl, thumbUrl, type FolderCard, type Item } from '../api';
-import { plural } from '../undo';
+import { isRedoKey, plural, type Did } from '../undo';
 import { FaceIcon, FolderIcon, TagIcon, TrashIcon } from './Icons';
 import { useLayer } from '../keylayers';
+import { emptyWhenGone } from '../videopool';
 
 
 type Done = { kind: 'move' | 'trash' | 'tag'; item: Item; index: number; label: string };
 
 export function QuickSort(props: {
   source: FolderCard | null;
+  /** Exactly these instead of a folder (what an import just brought), and what they are called. */
+  only?: { ids: number[]; name: string };
   folders: FolderCard[];
   /** How often each folder was a destination (most-used buttons). */
   moveStats: Record<number, number>;
   onMoved: (folder: number) => void;
   /** Record an undoable action (the library's Ctrl+Z history). */
-  did: (label: string, undo: () => Promise<unknown>) => void;
+  did: Did;
   /** Undo the last action; false when there was nothing to undo or it didn't work. */
   undo: () => Promise<boolean>;
+  /** Do the last undone action again; false when that isn't possible. */
+  redo: () => Promise<boolean>;
   onClose: (changed: boolean) => void;
 }) {
-  const sourceId = props.source?.id ?? null;
+  const { only } = props;
+  /** The folder sorted (undefined: these items, wherever they are). */
+  const sourceId = only ? undefined : props.source?.id ?? null;
   const [withSub, setWithSub] = useState(false);
   const [queue, setQueue] = useState<Item[] | null>(null);
   const [index, setIndex] = useState(0);
@@ -36,6 +45,12 @@ export function QuickSort(props: {
   const [sorted, setSorted] = useState(0);
   const [suggest, setSuggest] = useState<{ folder: number; reason: 'face' | 'look' }[]>([]);
   const history = useRef<Done[]>([]);
+  /** What was undone here, for Ctrl+Y (anything new clears it). */
+  const undone = useRef<Done[]>([]);
+  const note1 = (d: Done) => {
+    history.current.push(d);
+    undone.current = [];
+  };
   // Folders made here: the library's own list only catches up when this closes.
   const [made, setMade] = useState<FolderCard[]>([]);
   const folders = useMemo(() => [...made.filter((m) => !props.folders.some((f) => f.id === m.id)), ...props.folders], [made, props.folders]);
@@ -55,7 +70,7 @@ export function QuickSort(props: {
   };
   const input = useRef<HTMLInputElement>(null);
   const changed = useRef(false);
-  const memKey = `quicksort:${sourceId ?? 'top'}`;
+  const memKey = only ? null : `quicksort:${sourceId ?? 'top'}`;
 
   // The most-used folders, fixed for this session so buttons don't jump around.
   const frequent = useMemo(() => {
@@ -73,11 +88,11 @@ export function QuickSort(props: {
     let live = true;
     (async () => {
       // Sorting goes by what you see: music and other files are left where they are (kinds.ts).
-      const list = onlyShown(await api.queryItems({ folder: sourceId, recursive: withSub }));
+      const list = onlyShown(await (only ? api.itemsByIds(only.ids) : api.queryItems({ folder: sourceId, recursive: withSub })));
       list.sort((a, b) => a.takenAt - b.takenAt || a.id - b.id);
       if (!live) return;
       setQueue(list);
-      const last = Number(await api.uiGet(memKey).catch(() => null));
+      const last = memKey ? Number(await api.uiGet(memKey).catch(() => null)) : 0;
       const at = last ? list.findIndex((i) => i.id === last) : -1;
       setIndex(at >= 0 ? at : 0);
     })().catch(() => setQueue([]));
@@ -88,7 +103,7 @@ export function QuickSort(props: {
 
   const cur = queue?.[index] ?? null;
   useEffect(() => {
-    if (cur) api.uiSet(memKey, String(cur.id)).catch(() => {});
+    if (cur && memKey) api.uiSet(memKey, String(cur.id)).catch(() => {});
     setSuggest([]);
     if (!cur) return;
     let live = true;
@@ -150,9 +165,9 @@ export function QuickSort(props: {
     const item = cur;
     const at = index;
     await api.moveItems([item.id], folder);
-    props.did(`Moved “${item.name}” to “${name}”`, () => api.moveItems([item.id], item.folderId));
+    props.did(`Moved “${item.name}” to “${name}”`, () => api.moveItems([item.id], item.folderId), () => api.moveItems([item.id], folder));
     props.onMoved(folder);
-    history.current.push({ kind: 'move', item, index: at, label: name });
+    note1({ kind: 'move', item, index: at, label: name });
     changed.current = true;
     setSorted((n) => n + 1);
     setNote(`Sent to “${name}”`);
@@ -175,11 +190,12 @@ export function QuickSort(props: {
     const added = await api.tagItems([item.id], [name]);
     const real = added.some(([, ids]) => ids.length);
     if (real) {
-      props.did(`Tagged “${item.name}” #${name}`, () => api.untagItems([item.id], name));
+      props.did(`Tagged “${item.name}” #${name}`, () => api.untagItems([item.id], name), () => api.tagItems([item.id], [name]));
       // (Only then: undoing "already tagged" would undo the action before it.)
-      history.current.push({ kind: 'tag', item, index, label: name });
+      note1({ kind: 'tag', item, index, label: name });
       changed.current = true;
     }
+    void tagsUsed([name]);
     setNote(real ? `Tagged #${name}` : `Already tagged #${name}`);
     setText('');
   });
@@ -188,8 +204,8 @@ export function QuickSort(props: {
     const item = cur;
     const at = index;
     await api.deleteItems([item.id]);
-    props.did(`Moved “${item.name}” to the trash`, () => api.restoreItems([item.id]));
-    history.current.push({ kind: 'trash', item, index: at, label: '' });
+    props.did(`Moved “${item.name}” to the trash`, () => api.restoreItems([item.id]), () => api.deleteItems([item.id]));
+    note1({ kind: 'trash', item, index: at, label: '' });
     changed.current = true;
     setSorted((n) => n + 1);
     setNote('Moved to the trash');
@@ -203,6 +219,7 @@ export function QuickSort(props: {
       return;
     }
     history.current.pop();
+    undone.current.push(h);
     if (h.kind !== 'tag') {
       setQueue((qu) => {
         if (!qu) return qu;
@@ -215,6 +232,23 @@ export function QuickSort(props: {
     setIndex(h.index);
     setNote('Undone');
   });
+  const redoLast = () => oneAtATime(async () => {
+    const h = undone.current[undone.current.length - 1];
+    if (!h) return;
+    if (!(await props.redo())) {
+      setNote('Couldn’t do that again');
+      return;
+    }
+    undone.current.pop();
+    history.current.push(h);
+    if (h.kind === 'tag') setIndex(h.index);
+    else {
+      setQueue((qu) => (qu ? qu.filter((x) => x.id !== h.item.id) : qu));
+      setIndex(h.index);
+      setSorted((n) => n + 1);
+    }
+    setNote('Done again');
+  });
   const choose = (o: Opt | undefined) => {
     if (!o) return;
     if (o.t === 'folder') send(o.f.id, o.f.name);
@@ -223,7 +257,10 @@ export function QuickSort(props: {
   };
 
   const onKey = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+    if (isRedoKey(e)) {
+      e.preventDefault();
+      if (!e.repeat) redoLast();
+    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
       e.preventDefault();
       if (!e.repeat) undoLast();
     } else if (e.key === 'Enter') {
@@ -258,10 +295,12 @@ export function QuickSort(props: {
   return (
     <div className="qsort" role="dialog" aria-modal="false" aria-label="Quick sort" ref={rootRef}>
       <div className="qsort-head">
-        <b>Quick sort · “{props.source?.name ?? 'Top level'}”</b>
-        <label className="check">
-          <input type="checkbox" checked={withSub} onChange={(e) => setWithSub(e.target.checked)} /> Also sort what's in subfolders
-        </label>
+        <b>Quick sort · {only?.name ?? (props.source ? `“${props.source.name}”` : NO_FOLDER)}</b>
+        {!only && (
+          <label className="check">
+            <input type="checkbox" checked={withSub} onChange={(e) => setWithSub(e.target.checked)} /> Also sort what's in subfolders
+          </label>
+        )}
         <span className="faint">{queue ? (total ? `${Math.min(index + 1, total)} of ${count(total)}` : 'Nothing left') : 'Loading…'} · {plural(sorted, 'item')} sorted</span>
         <button type="button" className="btn btn-sm" style={{ marginLeft: 'auto' }} onClick={() => props.onClose(changed.current)}>Done</button>
       </div>
@@ -289,7 +328,7 @@ export function QuickSort(props: {
             {opts.map((o, k) => (
               <button key={o.t === 'folder' ? o.f.id : o.t} type="button" role="option" aria-selected={k === hi}
                 className={`menu-item${k === hi ? ' on' : ''}`} onMouseDown={(e) => { e.preventDefault(); choose(o); }}>
-                {o.t === 'folder' ? <><FolderIcon size={13} /> {o.f.name}<span className="hint">{o.f.path.map((c) => c.name).join(' › ') || 'top level'}{k === hi ? ' · Enter' : ''}</span></>
+                {o.t === 'folder' ? <><FolderIcon size={13} /> {o.f.name}<span className="hint">{o.f.path.map((c) => c.name).join(' › ') || 'main folder'}{k === hi ? ' · Enter' : ''}</span></>
                   : o.t === 'create' ? <>+ Create folder “{o.name}” and move here</>
                   : <><TagIcon size={13} /> Tag it #{o.name}</>}
               </button>
@@ -299,8 +338,8 @@ export function QuickSort(props: {
       </div>
       <div className="qsort-stage">
         {!queue ? <span className="spinner" />
-          : !cur ? <div className="dropzone"><b>All sorted</b><span className="muted">Nothing left in this folder.</span></div>
-          : cur.kind === 'video' ? <video key={cur.id} src={mediaUrl(cur.id)} autoPlay loop muted playsInline />
+          : !cur ? <div className="dropzone"><b>All sorted</b><span className="muted">{only ? 'That was the last one.' : 'Nothing left in this folder.'}</span></div>
+          : cur.kind === 'video' ? <video key={cur.id} ref={emptyWhenGone} src={mediaUrl(cur.id)} autoPlay loop muted playsInline />
           : cur.kind === 'image' || cur.kind === 'gif' ? <img key={cur.id} src={mediaUrl(cur.id)} alt={cur.name} />
           : <img key={cur.id} src={thumbUrl(cur.id)} alt={cur.name} />}
         {cur && <div className="qsort-name ellipsis">{cur.name}</div>}
@@ -309,7 +348,7 @@ export function QuickSort(props: {
       <div className="qsort-keys faint">
         <span>Enter send</span><span>↑ ↓ pick</span><span>← → skip / back</span>
         <button type="button" className="link" onClick={trash}><TrashIcon size={12} /> Delete = trash</button>
-        <span>Ctrl+Z undo</span><span>#tag tags it</span><span>Esc close</span>
+        <span>Ctrl+Z undo, Ctrl+Y again</span><span>#tag tags it</span><span>Esc close</span>
       </div>
     </div>
   );

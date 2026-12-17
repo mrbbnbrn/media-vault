@@ -117,6 +117,16 @@ pub(crate) async fn get_item(state: State<'_, Shared>, id: i64) -> Result<librar
     read_db(state.inner(), move |c| library::get_item(c, id)).await
 }
 
+/// Several items by number, in the order asked (gone ones and those in the trash are left out).
+#[tauri::command]
+pub(crate) async fn items_by_ids(state: State<'_, Shared>, ids: Vec<i64>) -> Result<Vec<library::Item>, String> {
+    read_db(state.inner(), move |c| {
+        let mut found: std::collections::HashMap<i64, library::Item> = library::items_by_ids(c, &ids)?.into_iter().map(|i| (i.id, i)).collect();
+        Ok(ids.iter().filter_map(|id| found.remove(id)).collect())
+    })
+    .await
+}
+
 #[tauri::command]
 pub(crate) async fn create_folder(
     state: State<'_, Shared>,
@@ -401,9 +411,10 @@ pub(crate) async fn all_tags(state: State<'_, Shared>) -> Result<Vec<library::Ta
     read_db(state.inner(), library::all_tags).await
 }
 
+/// The tags of several items: which, and on how many of them.
 #[tauri::command]
-pub(crate) async fn item_tags(state: State<'_, Shared>, id: i64) -> Result<library::ItemTags, String> {
-    read_db(state.inner(), move |c| library::item_tags(c, id)).await
+pub(crate) async fn tags_of_items(state: State<'_, Shared>, ids: Vec<i64>) -> Result<library::TagsOn, String> {
+    read_db(state.inner(), move |c| library::tags_of_items(c, &ids)).await
 }
 
 #[tauri::command]

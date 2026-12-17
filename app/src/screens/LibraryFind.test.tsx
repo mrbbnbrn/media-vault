@@ -113,6 +113,38 @@ describe('the Filter button', () => {
     expect([tiles(), head().includes('2 of 3 items')]).toEqual([[2, 1], true]);
   });
 
+  it('works on what an import just brought, too', async () => {
+    const { keepArrived } = await import('../arrived');
+    await openLibrary({ kind: 'arrived', lot: keepArrived([11, 12, 31]) });
+    expect(tiles().length).toBe(3);
+    await choose('Videos');
+    await until(() => tiles().length === 1);
+    expect([tiles(), head().includes('1 of 3 items')]).toEqual([[11], true]);
+  });
+
+  it('tags given with “No tags” on: it leaves the page, the tag window stays on it', async () => {
+    await openLibrary(A);
+    await choose('No tags');
+    await key('Escape');
+    const [first, second] = tiles();
+    await click(tile(first));
+    await key('t');
+    await until(() => $('[role=dialog] input'));
+    const add = async (text: string) => {
+      const box = $('[role=dialog] input');
+      box.value = text;
+      box.dispatchEvent(event('input'));
+      await sleep(20);
+      box.dispatchEvent(event('keydown', { key: 'Enter' }));
+      await until(() => world.tags[text]);
+    };
+    await add('sea');
+    await until(() => !tiles().includes(first));
+    await add('sun');
+    expect([world.tags.sea.items, world.tags.sun.items, selected()]).toEqual([[first], [first], [second]]);
+    expect($('[role=dialog]').textContent).toContain(`item ${first}.jpg`);
+  });
+
   it('Statistics: what was never opened, and one type', async () => {
     await openLibrary({ kind: 'stats' });
     await until(() => button('Never opened'));
@@ -148,6 +180,12 @@ describe('Recently viewed', () => {
     expect(calls('viewed_forget')[0][1]).toEqual({ ids: null, everything: false });
     expect(button('Clear this list…')).toBeUndefined();
     await until(() => !$('[role=dialog]'));
+    await key('z', { ctrlKey: true });
+    await until(() => tiles().length === 3);
+    expect(tiles()).toEqual([1, 4, 2]);
+    // Cleared again with Ctrl+Y, and that can be undone too.
+    await key('y', { ctrlKey: true });
+    await until(() => !tiles().length);
     await key('z', { ctrlKey: true });
     await until(() => tiles().length === 3);
     expect(tiles()).toEqual([1, 4, 2]);
@@ -266,6 +304,22 @@ describe('left out of the river, picks and memories', () => {
     await key('z', { ctrlKey: true });
     await until(() => !$('.left-out'));
     expect(world.leftOut.size).toBe(0);
+    await key('y', { ctrlKey: true });
+    await until(() => $('.fcard[data-card="1"] .left-out'));
+    expect([...world.leftOut]).toEqual([1]);
+  });
+
+  it('several at once: undoing it leaves the one that was out already', async () => {
+    world.leftOut.add(3);
+    await openLibrary({ kind: 'folders' });
+    await click($('.fcard[data-card="1"] .fcover'));
+    await click($('.fcard[data-card="3"] .fcover'), { ctrlKey: true });
+    await menu($('.fcard[data-card="3"]'));
+    await click(row('Leave out of the river'));
+    await until(() => world.leftOut.has(1));
+    await key('z', { ctrlKey: true });
+    await until(() => !world.leftOut.has(1));
+    expect([...world.leftOut]).toEqual([3]);
   });
 });
 

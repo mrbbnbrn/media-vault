@@ -638,6 +638,7 @@ pub(crate) fn export_start(app: AppHandle, state: State<'_, Shared>, mut request
             }
         });
         inner.tasks.lock().unwrap_or_else(|e| e.into_inner()).remove("export");
+        crate::outside::note("export", &done.folder);
         let _ = app.emit("export-done", done);
     });
     Ok(())
@@ -661,6 +662,7 @@ pub(crate) fn share_7z_start(app: AppHandle, state: State<'_, Shared>, mut reque
             }
         });
         inner.tasks.lock().unwrap_or_else(|e| e.into_inner()).remove("share");
+        crate::outside::note("share", done.parts.first().map_or("", String::as_str));
         let _ = app.emit("share-done", done);
     });
     Ok(())

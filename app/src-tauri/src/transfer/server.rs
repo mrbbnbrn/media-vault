@@ -131,6 +131,8 @@ pub struct Done {
     pub locked: bool,
     /// Where the received items are.
     pub folder: Option<i64>,
+    /// The received items (to tag or sort them).
+    pub ids: Vec<i64>,
     // For the log: how much, how long, and why files failed (ITEM_FAILED reasons).
     #[serde(skip)]
     pub bytes: u64,

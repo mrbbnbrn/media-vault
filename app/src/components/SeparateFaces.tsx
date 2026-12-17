@@ -7,6 +7,7 @@
 // The other way round too: move the ones with faces. One Ctrl+Z undoes it.
 
 import { errText } from '../text';
+import { NO_FOLDER } from '../words';
 import { useEffect, useMemo, useState } from 'react';
 import { api, thumbUrl, type FaceSplit, type FolderCard, type Item } from '../api';
 import { onFaceProgress } from '../ml/facescan';
@@ -128,7 +129,7 @@ export function SeparateFaces(props: {
     return n;
   });
   const destOk = dest === 'new' ? newName.trim().length > 0 : picked !== undefined;
-  const destName = dest === 'new' ? `“${newName.trim()}” (new, inside “${props.folder.name}”)` : picked === null ? 'Top level' : `“${props.folders.find((f) => f.id === picked)?.name ?? 'folder'}”`;
+  const destName = dest === 'new' ? `“${newName.trim()}” (new, inside “${props.folder.name}”)` : picked === null ? 'outside the folders' : `“${props.folders.find((f) => f.id === picked)?.name ?? 'folder'}”`;
 
   return (
     <Modal title={`Separate pictures · ${props.what ?? `“${props.folder.name}”`}`} onClose={props.onClose} wide>
@@ -192,11 +193,11 @@ export function SeparateFaces(props: {
           <select className="input" style={{ width: 280, flex: "none", marginLeft: 8 }} value={picked === undefined ? '' : picked === null ? 'top' : String(picked)}
             onChange={(e) => { setPicked(e.target.value === '' ? undefined : e.target.value === 'top' ? null : Number(e.target.value)); setDest('pick'); }} aria-label="Folder">
             <option value="">Choose a folder…</option>
-            <option value="top">Top level</option>
+            <option value="top">{NO_FOLDER}</option>
             {props.folders.map((f) => <option key={f.id} value={f.id}>{'  '.repeat(f.depth)}{f.name}</option>)}
           </select>
         </label>
-        <label className="check"><input type="checkbox" checked={copy} onChange={(e) => setCopy(e.target.checked)} /> Free copies instead of moving (they stay here too, no extra space)</label>
+        <label className="check"><input type="checkbox" checked={copy} onChange={(e) => setCopy(e.target.checked)} /> Copy instead of moving (they stay here too; a copy takes no space)</label>
       </div>
       <ErrorBox error={err} />
       <div className="row" style={{ justifyContent: 'flex-end' }}>
@@ -213,7 +214,7 @@ export function SeparateFaces(props: {
               setBusy(false);
             }
           }}>
-          {copy ? `Free-copy ${plural(going.length, 'item')}` : `Move ${plural(going.length, 'item')}`}
+          {copy ? `Copy ${plural(going.length, 'item')}` : `Move ${plural(going.length, 'item')}`}
         </button>
       </div>
     </Modal>

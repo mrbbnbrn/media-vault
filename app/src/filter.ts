@@ -25,10 +25,10 @@ export const FILTER_SHAPES: Choice<NonNullable<Narrow['shape']>>[] = [
   { label: 'Square', value: 'square' },
 ];
 export const FILTER_WEIGHTS: Choice<NonNullable<Narrow['weight']>>[] = [
-  { label: 'Weight 0', value: 'never', hint: 'Never comes up in random play' },
-  { label: 'Under 1', value: 'less', hint: 'Comes up less often' },
-  { label: 'Weight 1', value: 'usual', hint: 'What everything starts with' },
-  { label: 'Over 1', value: 'more', hint: 'Comes up more often' },
+  { label: 'Never', value: 'never' },
+  { label: 'Less often', value: 'less' },
+  { label: 'As usual', value: 'usual', hint: 'What everything starts with' },
+  { label: 'More often', value: 'more' },
 ];
 const MB = 1_000_000;
 export const FILTER_SIZES: Choice<Span>[] = [
@@ -121,7 +121,7 @@ export function chipsOf(f: Narrow | undefined, now = new Date()): FilterChip[] {
   if (f.shape) add('shape', FILTER_SHAPES.find((c) => c.value === f.shape)?.label);
   if (f.length) add('length', named(FILTER_LENGTHS, f.length));
   if (f.size) add('size', named(FILTER_SIZES, f.size));
-  if (f.weight) add('weight', { never: 'Weight 0', less: 'Weight under 1', usual: 'Weight 1', more: 'Weight over 1' }[f.weight]);
+  if (f.weight) add('weight', { never: 'Never comes up', less: 'Comes up less often', usual: 'Comes up as usual', more: 'Comes up more often' }[f.weight]);
   if (f.noted) add('noted', 'With a note');
   return out;
 }
@@ -140,7 +140,7 @@ export function onlyKindWord(f: Narrow | undefined): string | null {
 
 /** Pages with the Filter button. */
 export const canFilter = (v: LibView) =>
-  ['folder', 'all', 'favourites', 'recent', 'viewed', 'timeline', 'search', 'similar', 'continue'].includes(v.kind);
+  ['folder', 'all', 'favourites', 'recent', 'viewed', 'arrived', 'timeline', 'search', 'similar', 'continue'].includes(v.kind);
 
 /** The same page with this filter (or with none). */
 export function withFilter(v: LibView, f: Narrow | undefined): LibView {

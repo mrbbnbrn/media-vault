@@ -362,9 +362,11 @@ export function App() {
     showItem(item);
     setScreen({ name: 'library' });
   });
-  setViewOpener((view) => {
+  // "Show them" after an import, Statistics from the settings: the same for any page of the library.
+  setViewOpener((v) => {
     if (!app.session) return;
-    goView(view);
+    setMini(null);
+    if (v) goView(v);
     setScreen({ name: 'library' });
   });
   // Once it has shown, the library stays there under Settings, Multi-screen and the viewer: coming back finds it

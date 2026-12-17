@@ -8,6 +8,7 @@
 
 import { bare } from '../filter';
 import type { LibView } from '../screens/Library';
+import { NO_FOLDER } from '../words';
 
 export interface Tab {
   id: number;
@@ -221,6 +222,7 @@ export function serializeTabs(s: TabsState): string {
   return JSON.stringify(saved);
 }
 
+/** Pages that are saved ('arrived' isn't: what just came in is only known until the vault closes). */
 const KINDS = new Set([
   'folders', 'folder', 'all', 'favourites', 'recent', 'viewed', 'timeline', 'trash', 'stats', 'search', 'people', 'lookalikes', 'similar', 'continue', 'memories',
 ]);
@@ -306,7 +308,7 @@ export function tabLook(v: LibView, folders: Map<number, FolderName>): { title: 
   switch (v.kind) {
     case 'folders': return { title: 'All folders', icon: 'folders', path: 'All folders' };
     case 'folder':
-      if (v.id == null) return { title: 'Top level', icon: 'folder', path: 'All folders › Top level' };
+      if (v.id == null) return { title: NO_FOLDER, icon: 'folder', path: NO_FOLDER };
       return { title: name(v.id, 'Folder'), icon: folders.get(v.id)?.person ? 'person' : 'folder', path: pathOf(v.id) };
     case 'all': return { title: 'All media', icon: 'images', path: 'All media' };
     case 'favourites': return { title: 'Favourites', icon: 'heart', path: 'Favourites' };
@@ -334,6 +336,7 @@ export function tabLook(v: LibView, folders: Map<number, FolderName>): { title: 
       return { title: t, icon: 'twin', path: t };
     }
     case 'similar': return { title: `Similar to “${v.name}”`, icon: 'twin', path: `Similar to “${v.name}”` };
+    case 'arrived': return { title: 'Just added', icon: 'recent', path: 'Just added' };
     case 'continue': return { title: 'Continue watching', icon: 'play', path: 'Continue watching' };
     case 'memories': return { title: 'Memories', icon: 'sparkle', path: 'Memories' };
   }

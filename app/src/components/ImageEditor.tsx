@@ -39,7 +39,8 @@ export function ImageEditor(props: {
   /** Opened with R / Shift+R: starts turned this way. */
   startQuarter?: Quarter;
   onClose: () => void;
-  onMessage: (text: string) => void;
+  /** `made`: the new picture's number, to open it. */
+  onMessage: (text: string, made?: number[]) => void;
   /** A copy was saved (Ctrl+Z in the viewer can take it away again). */
   onSaved?: () => void;
   /** Keep the rotation in the original file instead (the old "Save rotation"). */
@@ -234,7 +235,7 @@ export function ImageEditor(props: {
       await api.diagNote(`editor save: saved (${saved.reused ? 'already there' : 'new item'})`);
       savedNextTo(saved.reused ? [] : [saved.id], `“${name}”`);
       if (!saved.reused) props.onSaved?.();
-      props.onMessage(saved.reused ? `“${name}” was already in this folder` : `Saved “${name}” next to the original · Ctrl+Z undoes it`);
+      props.onMessage(saved.reused ? `“${name}” was already in this folder` : `Saved “${name}” next to the original · Ctrl+Z undoes it`, [saved.id]);
       props.onClose();
       void api.diagNote('editor save: editor closed');
     } catch (e) {

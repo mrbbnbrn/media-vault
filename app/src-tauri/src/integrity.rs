@@ -24,7 +24,7 @@ use crate::{Shared, read_db, util};
 pub struct Damaged {
     pub id: i64,
     pub name: String,
-    /// "People › Alex", or "Top level".
+    /// "People › Alex", or "Not in a folder".
     pub location: String,
     pub in_trash: bool,
     /// What went wrong, in plain words.
@@ -217,7 +217,7 @@ fn run_with(s: &Session, cancel: &AtomicBool, waits: &[Duration], progress: &mut
                 report.damaged.push(Damaged {
                     id,
                     name,
-                    location: folder.and_then(|f| paths.get(&f)).map(|p| p.join(" › ")).unwrap_or_else(|| "Top level".into()),
+                    location: folder.and_then(|f| paths.get(&f)).map(|p| p.join(" › ")).unwrap_or_else(|| "Not in a folder".into()),
                     in_trash,
                     problem: problem.into(),
                 });

@@ -22,7 +22,7 @@ describe('the filter itself', () => {
 
   it('a chip for each choice, and one taken off leaves the others', () => {
     const f: Narrow = { kinds: ['video', 'gif'], favourite: false, taken: filterDates(now)[3].value, size: [1_000_000, 10_000_000], weight: 'never' };
-    expect(chipsOf(f, now).map((c) => c.label)).toEqual(['GIFs, Videos', 'Not favourites', 'Last year', '1–10 MB', 'Weight 0']);
+    expect(chipsOf(f, now).map((c) => c.label)).toEqual(['GIFs, Videos', 'Not favourites', 'Last year', '1–10 MB', 'Never comes up']);
     expect(Object.keys(without(f, 'kinds')!)).toEqual(['favourite', 'taken', 'size', 'weight']);
     expect(without({ opened: false }, 'opened')).toBeUndefined();
   });

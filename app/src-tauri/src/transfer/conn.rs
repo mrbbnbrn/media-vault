@@ -722,6 +722,7 @@ impl Conn {
             let _ = s.save();
         }
         done.folder = batch.folder(&s);
+        done.ids = batch.ids.clone();
         self.finishing.fetch_sub(1, Ordering::SeqCst);
         self.rt.emit_done(&done);
         // Playable copies of formats this app can't show (the original stays): a job of their own.

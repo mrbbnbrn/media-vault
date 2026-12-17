@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { clipBox, drawnRect, invert } from './flip';
-import { clampSpeed, facesAt, kenBurnsPath, nearestFrame, pairKey, pickPair, resumeStart, resumeValue, speedKey, volumeStep } from './viewerlogic';
+import { clampSpeed, facesAt, kenBurnsPath, nearestFrame, pairKey, pickPair, resumeStart, resumeValue, speedKey, volumeStep, withMade } from './viewerlogic';
 import { normalize, SPEEDS, stepSpeed } from './presets';
+import { Playlist } from './playlist';
 import { frameTimes } from './previews';
 
 describe('continue watching', () => {
@@ -133,5 +134,25 @@ describe('speed and volume keys', () => {
     let v = 0;
     for (let i = 0; i < 20; i++) v = volumeStep(v, 1);
     expect(v).toBe(1);
+  });
+});
+
+describe('what was made here, opened in the viewer', () => {
+  const x = (key: string) => ({ key, name: key, added: 1, date: 1, size: 1, weight: 1 });
+  const list = ['a', 'b', 'c'].map(x);
+  it('goes right after what it was made from; one that is in the list already isn’t put in twice', () => {
+    const made = [{ item: x('b2'), after: 'b' }, { item: x('b3'), after: 'b2' }, { item: x('c'), after: 'a' }, { item: x('z'), after: 'gone' }];
+    expect(withMade(list, made).map((i) => i.key)).toEqual(['a', 'b', 'b2', 'b3', 'c', 'z']);
+    expect(withMade(list, [])).toBe(list);
+  });
+  it.each(['listed', 'newest', 'shuffle', 'random'] as const)('it shows, nothing is lost or shown twice in a round, and it can go again (%s)', (order) => {
+    const p = new Playlist(list, order, 'off', 'b');
+    const all = withMade(list, [{ item: x('b2'), after: 'b' }]);
+    p.insert('b2', all, false);
+    expect(p.current()!.key).toBe('b');
+    expect(p.jump('b2')!.key).toBe('b2');
+    expect(p.length).toBe(4);
+    expect(p.remove('b2')!.key).not.toBe('b2');
+    expect(p.length).toBe(3);
   });
 });

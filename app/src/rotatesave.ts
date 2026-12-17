@@ -135,7 +135,7 @@ export async function saveRotation(item: PlayItem, r: Quarter, onProgress?: (f: 
 
 /** "Saved the rotation" with what else happened. */
 export function savedText(t: Turned): string {
-  const copies = t.copies === 1 ? ' (its free copy shares the file, so it turned too)' : t.copies > 1 ? ` (its ${t.copies} free copies share the file, so they turned too)` : '';
+  const copies = t.copies === 1 ? ' (its copy shares the file, so it turned too)' : t.copies > 1 ? ` (its ${t.copies} copies share the file, so they turned too)` : '';
   // Encoded again with some loss: the old file can still be brought back later.
   const kept = t.kept != null ? ' · the file from before is in the trash for 30 days' : '';
   return `Saved the rotation${copies}${kept} · Ctrl+Z undoes it`;

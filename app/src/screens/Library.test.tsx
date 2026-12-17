@@ -71,6 +71,144 @@ describe('undo puts things back where they were', () => {
   });
 });
 
+describe('the Move window', () => {
+  const rows = () => $$('[role=dialog] .picker-row').map((b) => b.textContent);
+  const search = () => $('[role=dialog] input[type=search]');
+  const type = async (text: string) => {
+    search().value = text;
+    search().dispatchEvent(event('input'));
+    await sleep(10);
+  };
+  const enter = () => search().dispatchEvent(event('keydown', { key: 'Enter' }));
+  const openFor = async (id: number) => {
+    tile(id).dispatchEvent(event('contextmenu', { clientX: 5, clientY: 5 }));
+    await until(() => $$('.menu.context > .menu-item').length);
+    await click($$('.menu.context > .menu-item').find((b) => b.textContent.includes('Move to…')));
+    await until(search);
+  };
+
+  it('a name that isn’t there yet: Enter makes the folder and moves there; Ctrl+Z twice takes both back', async () => {
+    await openLibrary(A);
+    await openFor(11);
+    await type('Summer');
+    expect(rows()).toEqual([' New folder “Summer”']);
+    enter();
+    await until(() => !search(), 'the window closes');
+    const made = world.folders.find((f) => f.name === 'Summer')!;
+    expect([made.parentId, inFolder(11)]).toEqual([null, made.id]);
+    expect(undo.peekUndo()?.label).toBe('Moved 1 item to “Summer”');
+    await key('z', { ctrlKey: true });
+    await key('z', { ctrlKey: true });
+    await until(() => !world.folders.some((f) => f.name === 'Summer'));
+    expect(inFolder(11)).toBe(1);
+  });
+
+  it('“New folder here” makes it inside the chosen folder and chooses it; only then is anything moved', async () => {
+    await openLibrary(A);
+    await openFor(11);
+    await click($$('[role=dialog] .picker-row').find((b) => b.textContent.includes('Beta')));
+    await click(button('New folder here…'));
+    const name = $('#picker-new-name');
+    name.value = 'Rome';
+    name.dispatchEvent(event('input'));
+    $('[role=dialog] form').dispatchEvent(event('submit'));
+    await until(() => $('[role=dialog] .picker-row.on')?.textContent.includes('Rome'), 'the new folder is the chosen one');
+    const made = world.folders.find((f) => f.name === 'Rome')!;
+    expect([made.parentId, inFolder(11)]).toEqual([2, 1]);
+    enter();
+    await until(() => inFolder(11) === made.id);
+  });
+
+  it('a folder that can’t be made: says why, moves nothing', async () => {
+    world.fails.create_folder = 'A folder with that name is already there.';
+    await openLibrary(A);
+    await openFor(11);
+    await type('Summer');
+    enter();
+    await until(() => $('[role=dialog] .error')?.textContent.includes('already there'));
+    expect(calls('move_items')).toEqual([]);
+  });
+
+  it('the folders used last are on top, newest first, without the one they are in', async () => {
+    await openLibrary(A);
+    await drag(tile(11), $('.side-row[data-order="2"]'));
+    await drag(tile(12), $('.side-row[data-order="3"]'));
+    await openFor(13);
+    expect($$('[role=dialog] .picker-head').map((e) => e.textContent)).toEqual([' Used last', 'All folders']);
+    expect(rows().slice(0, 2).map((t) => t.trim())).toEqual(['Gamma', 'Beta']);
+    enter(); // (nothing is chosen yet: nothing happens)
+    await sleep(20);
+    expect(search()).not.toBeNull();
+    search().dispatchEvent(event('keydown', { key: 'ArrowDown' }));
+    await sleep(10);
+    enter();
+    await until(() => inFolder(13) === 3);
+  });
+});
+
+describe('redo', () => {
+  const toast = () => $('.undo-toast')?.textContent ?? '';
+
+  it('a folder made and filled: undone step by step, and done again in the same order', async () => {
+    await openLibrary(A);
+    await click(button('New folder'));
+    const box = $('[role=dialog] input');
+    box.value = 'Delta';
+    box.dispatchEvent(event('input'));
+    $('[role=dialog] form').dispatchEvent(event('submit'));
+    await until(() => world.folders.some((f) => f.name === 'Delta'));
+    const made = world.folders.find((f) => f.name === 'Delta')!.id;
+    await until(() => $(`.side-row[data-order="${made}"]`));
+    await drag(tile(11), $(`.side-row[data-order="${made}"]`));
+    expect(inFolder(11)).toBe(made);
+    await key('z', { ctrlKey: true });
+    await key('z', { ctrlKey: true });
+    await until(() => !world.folders.some((f) => f.id === made));
+    expect(inFolder(11)).toBe(1);
+    await key('y', { ctrlKey: true });
+    await until(() => world.folders.some((f) => f.id === made));
+    await key('Z', { ctrlKey: true, shiftKey: true });
+    await until(() => inFolder(11) === made);
+    await until(() => toast().includes('Done again: Moved 1 item to “Delta”'));
+    await key('y', { ctrlKey: true });
+    await until(() => toast().includes('Nothing to do again'));
+    await key('z', { ctrlKey: true });
+    await until(() => inFolder(11) === 1);
+  });
+
+  it('a delete done again goes to the trash, never for good', async () => {
+    await openLibrary(A);
+    await click(tile(11));
+    await key('Delete');
+    await key('z', { ctrlKey: true });
+    await until(() => !world.trash.size && tile(11));
+    await until(() => button('Do it again'));
+    await click(button('Do it again'));
+    await until(() => world.trash.has(11) && !tile(11));
+    expect(calls('delete_forever')).toEqual([]);
+    await key('z', { ctrlKey: true });
+    await until(() => !world.trash.size);
+  });
+
+  it('copies that take no space: says they can’t be done again, and makes none', async () => {
+    await openLibrary(A);
+    // (Beta is the folder used most then.)
+    await drag(tile(12), $('.side-row[data-order="2"]'));
+    tile(11).dispatchEvent(event('contextmenu', { clientX: 5, clientY: 5 }));
+    await until(() => button('Copy to…'));
+    $$('.menu.context > .menu-item').find((b) => b.textContent.includes('Copy to…')).dispatchEvent(event('pointerover'));
+    await until(() => $$('.menu.sub .menu-item').length);
+    await click($$('.menu.sub .menu-item').find((b) => b.textContent.startsWith('Beta')));
+    await until(() => undo.peekUndo()?.label.startsWith('Made 1'));
+    const n = world.items.length;
+    await key('z', { ctrlKey: true });
+    await until(() => world.items.length === n - 1);
+    await key('y', { ctrlKey: true });
+    await until(() => toast().includes('can’t be done again'));
+    expect(calls('free_copy')).toHaveLength(1);
+  });
+});
+
 describe('dragging', () => {
   it('a small drag let go over the page moves nothing', async () => {
     await openLibrary({ kind: 'favourites' });

@@ -5,6 +5,7 @@ import { type FolderCard, type Item } from '../../api';
 import type { ScrollAnchor } from '../../viewmemory';
 import { type SortBy } from '../../libsort';
 import { saveViewerPrefs } from '../../prefs';
+import { NO_FOLDER } from '../../words';
 import type { LibView } from '../Library';
 
 /** What the minimap preview says at an item: its month when sorted by date, its first letter when by name. */
@@ -29,7 +30,7 @@ export const PREVIEWS: { id: 'all' | 'hover' | 'off'; label: string; hint: strin
 export function viewTitle(v: LibView, folder: FolderCard | null): string {
   switch (v.kind) {
     case 'folders': return 'All folders';
-    case 'folder': return v.id === null ? 'Top level' : folder?.name ?? 'Folder';
+    case 'folder': return v.id === null ? NO_FOLDER : folder?.name ?? 'Folder';
     case 'all': return 'All media';
     case 'favourites': return 'Favourites';
     case 'recent': return 'Recently added';
@@ -41,6 +42,7 @@ export function viewTitle(v: LibView, folder: FolderCard | null): string {
     case 'people': return 'People';
     case 'lookalikes': return 'Look-alikes';
     case 'similar': return `Similar to “${v.name}”`;
+    case 'arrived': return 'Just added';
     case 'continue': return 'Continue watching';
     case 'memories': return 'Memories';
   }

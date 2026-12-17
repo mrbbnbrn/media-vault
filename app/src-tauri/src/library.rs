@@ -2,7 +2,7 @@
 //! covers, presets and layouts. Plain functions over the SQLite connection,
 //! so they are easy to test.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value};
 use serde::{Deserialize, Serialize};
@@ -842,6 +842,21 @@ pub fn items_by_ids(conn: &Connection, ids: &[i64]) -> R<Vec<Item>> {
     Ok(out)
 }
 
+/// The folders these items are in (None: not in a folder), each with how many of them.
+pub fn homes_of(conn: &Connection, ids: &[i64]) -> R<Vec<(Option<i64>, i64)>> {
+    let mut out: BTreeMap<Option<i64>, i64> = BTreeMap::new();
+    for chunk in ids.chunks(500) {
+        let sql = format!("SELECT folder_id, COUNT(*) FROM media WHERE id IN ({}) GROUP BY folder_id", crate::util::placeholders(chunk.len()));
+        let mut st = conn.prepare(&sql).map_err(e)?;
+        let rows = st.query_map(params_from_iter(chunk.iter()), |r| Ok((r.get(0)?, r.get::<_, i64>(1)?))).map_err(e)?;
+        for r in rows {
+            let (folder, n) = r.map_err(e)?;
+            *out.entry(folder).or_default() += n;
+        }
+    }
+    Ok(out.into_iter().collect())
+}
+
 // ---- folders ------------------------------------------------------------------------
 
 pub fn check_name(name: &str) -> R<String> {
@@ -1384,7 +1399,7 @@ pub fn trash_view(conn: &Connection) -> R<TrashView> {
             location: parent
                 .and_then(|p| paths.get(&p))
                 .map(|v| v.join(" › "))
-                .unwrap_or_else(|| "Top level".into()),
+                .unwrap_or_else(|| "Not in a folder".into()),
             deleted_at: stamp,
             items,
             bytes,
@@ -1702,7 +1717,7 @@ pub const MAX_WEIGHT: f64 = 1000.0;
 
 pub fn set_weight(conn: &Connection, ids: &[i64], weight: f64) -> R<()> {
     if !weight.is_finite() || !(0.0..=MAX_WEIGHT).contains(&weight) {
-        return Err(format!("Weight must be between 0 and {MAX_WEIGHT}."));
+        return Err(format!("How often it comes up is a number between 0 and {MAX_WEIGHT}."));
     }
     if ids.is_empty() {
         return Ok(());
@@ -1894,6 +1909,81 @@ pub fn item_tags(conn: &Connection, id: i64) -> R<ItemTags> {
         }
     }
     Ok(ItemTags { own, inherited })
+}
+
+/// A tag on a selection: how many of the items have it themselves.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TagOn {
+    pub name: String,
+    pub color: Option<String>,
+    pub items: i64,
+}
+
+/// The tags of several items at once (the tag window).
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TagsOn {
+    /// How many of the items there are (each counted once).
+    pub total: i64,
+    /// Their own tags, by name.
+    pub own: Vec<TagOn>,
+    /// Tags that come from a folder above: (tag, the folder's name, how many of the items).
+    pub inherited: Vec<(String, String, i64)>,
+}
+
+pub fn tags_of_items(conn: &Connection, ids: &[i64]) -> R<TagsOn> {
+    let mut ids = ids.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    let homes = homes_of(conn, &ids)?;
+    let mut on: HashMap<i64, i64> = HashMap::new();
+    for chunk in ids.chunks(500) {
+        let sql = format!("SELECT tag_id, COUNT(*) FROM media_tags WHERE media_id IN ({}) GROUP BY tag_id", crate::util::placeholders(chunk.len()));
+        let mut st = conn.prepare(&sql).map_err(e)?;
+        for r in st.query_map(params_from_iter(chunk.iter()), |r| Ok((r.get(0)?, r.get::<_, i64>(1)?))).map_err(e)? {
+            let (tag, n) = r.map_err(e)?;
+            *on.entry(tag).or_default() += n;
+        }
+    }
+    let mut own = Vec::new();
+    let mut st = conn.prepare("SELECT id, name, color FROM tags ORDER BY name COLLATE NOCASE").map_err(e)?;
+    for r in st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get(1)?, r.get(2)?))).map_err(e)? {
+        let (id, name, color) = r.map_err(e)?;
+        if let Some(n) = on.get(&id) {
+            own.push(TagOn { name, color, items: *n });
+        }
+    }
+    // Every folder these items are in, and the ones above it.
+    let mut folders: HashMap<i64, (String, Option<i64>)> = HashMap::new();
+    let mut st = conn.prepare("SELECT id, name, parent_id FROM folders").map_err(e)?;
+    for r in st.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?)))).map_err(e)? {
+        let (id, f) = r.map_err(e)?;
+        folders.insert(id, f);
+    }
+    let mut through: BTreeMap<(String, i64), i64> = BTreeMap::new();
+    let mut st = conn
+        .prepare("SELECT t.name FROM folder_tags ft JOIN tags t ON t.id = ft.tag_id WHERE ft.folder_id = ? ORDER BY t.name COLLATE NOCASE")
+        .map_err(e)?;
+    for (home, n) in &homes {
+        let mut at = *home;
+        let mut guard = 0;
+        while let Some((f, (_, parent))) = at.and_then(|f| folders.get(&f).map(|x| (f, x))) {
+            for t in st.query_map([f], |r| r.get::<_, String>(0)).map_err(e)? {
+                *through.entry((t.map_err(e)?, f)).or_default() += n;
+            }
+            at = *parent;
+            guard += 1;
+            if guard > 1000 {
+                break;
+            }
+        }
+    }
+    Ok(TagsOn {
+        total: homes.iter().map(|(_, n)| n).sum(),
+        own,
+        inherited: through.into_iter().map(|((tag, f), n)| (tag, folders[&f].0.clone(), n)).collect(),
+    })
 }
 
 // ---- presets & layouts (named JSON blobs) ----------------------------------------------
@@ -2526,6 +2616,40 @@ mod tests {
         let card = &all_folders(&c).unwrap()[0];
         assert_eq!(card.color, None);
         assert_eq!(card.emoji, None);
+    }
+
+    #[test]
+    fn tags_of_several_items_say_on_how_many_they_are() {
+        let c = db::create_empty().unwrap();
+        let trip = create_folder(&c, None, "Trip").unwrap();
+        let rome = create_folder(&c, Some(trip), "Rome").unwrap();
+        let a = add(&c, "1", Some(rome), "image");
+        let b = add(&c, "2", Some(trip), "image");
+        let x = add(&c, "3", None, "image");
+        let other = add(&c, "4", None, "image");
+        tag_folder(&c, trip, &["Holiday".into()]).unwrap();
+        tag_folder(&c, rome, &["Italy".into()]).unwrap();
+        tag_items(&c, &[a, b, x], &["sun".into()]).unwrap();
+        tag_items(&c, &[b], &["Beach".into()]).unwrap();
+        tag_items(&c, &[other], &["elsewhere".into()]).unwrap();
+        crate::organize::set_tag_color(&c, "Beach", Some("#112233")).unwrap();
+        // (One of them named twice: it still counts once.)
+        let t = tags_of_items(&c, &[a, b, x, b]).unwrap();
+        assert_eq!(t.total, 3);
+        assert_eq!(
+            t.own,
+            vec![
+                TagOn { name: "Beach".into(), color: Some("#112233".into()), items: 1 },
+                TagOn { name: "sun".into(), color: None, items: 3 },
+            ]
+        );
+        assert_eq!(t.inherited, vec![("Holiday".to_string(), "Trip".to_string(), 2), ("Italy".to_string(), "Rome".to_string(), 1)]);
+        // More than one question's worth of them (500 at a time).
+        let many: Vec<i64> = (0..1100).map(|k| add(&c, &format!("m{k}"), Some(rome), "image")).collect();
+        tag_items(&c, &many, &["sun".into()]).unwrap();
+        let t = tags_of_items(&c, &many).unwrap();
+        assert_eq!((t.total, t.own[0].items, t.inherited.len()), (1100, 1100, 2));
+        assert_eq!(tags_of_items(&c, &[]).unwrap(), TagsOn { total: 0, own: vec![], inherited: vec![] });
     }
 
     #[test]

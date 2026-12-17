@@ -81,12 +81,12 @@ function Panel({ filter, page, shown, total, onChange }: { filter: Narrow | unde
           <Row label="Shape">{one('shape', FILTER_SHAPES)}</Row>
           <Row label="Length" title="Videos, GIFs and music">{one('length', FILTER_LENGTHS)}</Row>
           <Row label="Size">{one('size', FILTER_SIZES)}</Row>
-          <Row label="Weight" title="How often something comes up in random play">{one('weight', FILTER_WEIGHTS)}</Row>
+          <Row label="Comes up" title="How often it comes up when the sort is “Random, some more often”, in the river and in Random journey">{one('weight', FILTER_WEIGHTS)}</Row>
           <Row label="Note"><Pick on={!!f.noted} label="With a note" onClick={() => set({ noted: !f.noted })} /></Row>
         </>
       )}
       <div className="filter-foot">
-        {!open && <button type="button" className="link" onClick={() => setMore(true)}>More: shape, length, size, weight…</button>}
+        {!open && <button type="button" className="link" onClick={() => setMore(true)}>More: shape, length, size, how often it comes up…</button>}
         <span className="faint" role="status">{total == null ? `${count(shown)} items` : `${count(shown)} of ${count(total)} items`}</span>
         <button type="button" className="btn btn-sm" disabled={!filter} onClick={() => onChange(undefined)}>Clear all</button>
       </div>

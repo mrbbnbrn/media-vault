@@ -7,7 +7,7 @@ import { noteCall, noteEvent } from './perf';
 import { open, save } from '@tauri-apps/plugin-dialog';
 export * from './apitypes';
 import type { CoverPos } from './coverframe';
-import type { Copied, FoldersProtected, KeptTrash, ViewableAsked, Viewed } from './apitypes';
+import type { Copied, FoldersProtected, KeptTrash, TagsOn, ViewableAsked, Viewed } from './apitypes';
 import type { RiverFace } from './riverplay';
 import { lockListeners, mockListeners, mockUpscaleListeners } from './mockbus';
 // The browser preview's stand-in for the backend: loaded only outside the app.
@@ -115,6 +115,8 @@ export const api = {
   queryItems: (filter: ItemFilter) => call<Item[]>('query_items', { filter }),
   countItems: (filter: ItemFilter) => call<number>('count_items', { filter }),
   getItem: (id: number) => call<Item>('get_item', { id }),
+  /** Several items by number, in that order (gone ones and those in the trash are left out). */
+  itemsByIds: (ids: number[]) => (ids.length ? call<Item[]>('items_by_ids', { ids }) : Promise.resolve([])),
   createFolder: (parent: number | null, name: string) => call<number>('create_folder', { parent, name }),
   renameFolder: (id: number, name: string) => call<void>('rename_folder', { id, name }),
   /** All or nothing; folders can swap names. */
@@ -209,7 +211,8 @@ export const api = {
   continueWatching: () => call<Item[]>('continue_watching'),
   suggestFolders: (item: number) => call<{ folder: number; reason: 'face'; score: number }[]>('suggest_folders', { item }),
   exactGroups: (folder: number | null) => call<Item[][]>('exact_groups', { folder }),
-  itemTags: (id: number) => call<{ own: string[]; inherited: [string, string][] }>('item_tags', { id }),
+  /** The tags of several items: which, and on how many of them. */
+  tagsOfItems: (ids: number[]) => call<TagsOn>('tags_of_items', { ids }),
   /** Returns, per tag, the items that newly got it. */
   tagItems: (ids: number[], tags: string[]) => call<[string, number[]][]>('tag_items', { ids, tags }),
   /** Returns the items that had the tag. */
@@ -307,6 +310,8 @@ export const api = {
   exportStart: (request: ExportRequest) => call<void>('export_start', { request }),
   // share as encrypted .7z: "share-progress" (ShareProgress), then "share-done" (ShareDone)
   share7zStart: (request: ShareRequest) => call<void>('share_7z_start', { request }),
+  /** Show what the last export or shared archive wrote, in Explorer. */
+  showMade: (what: 'export' | 'share') => call<void>('show_made', { what }),
   engineInfo: () => call<EngineInfo>('engine_info'),
   /** The page is up; returns a message to show first, if there is one (the window had failed). */
   engineStarted: () => call<string | null>('engine_started'),

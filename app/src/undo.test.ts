@@ -1,0 +1,112 @@
+// Undo and redo (Ctrl+Z, Ctrl+Y): what can be done again, in which order, and when that is forgotten.
+
+import { beforeEach, expect, it } from 'vitest';
+import { clearRedo, clearUndo, isRedoKey, peekRedo, peekUndo, pushUndo, redoLast, redoText, undoLast } from './undo';
+
+/** What was done and undone, in order. */
+let log: string[] = [];
+const step = (name: string, redo = true) =>
+  pushUndo(name, async () => log.push(`-${name}`), redo ? async () => log.push(`+${name}`) : undefined);
+
+beforeEach(() => {
+  clearUndo();
+  log = [];
+});
+
+it('does what was undone again, the last undone one first, and that can be undone once more', async () => {
+  for (const n of ['a', 'b', 'c']) step(n);
+  await undoLast();
+  await undoLast();
+  expect(await redoLast()).toEqual({ label: 'b', done: true });
+  expect(await redoLast()).toEqual({ label: 'c', done: true });
+  expect(await redoLast()).toBeNull();
+  expect(await undoLast()).toBe('c');
+  expect(log).toEqual(['-c', '-b', '+b', '+c', '-c']);
+});
+
+it('a new action clears the redo list', async () => {
+  step('a');
+  await undoLast();
+  expect(peekRedo()?.label).toBe('a');
+  step('b');
+  expect(peekRedo()).toBeNull();
+  expect(await redoLast()).toBeNull();
+  expect(log).toEqual(['-a']);
+});
+
+it('one that can’t be done again says so, stays there, and what came after it is never done without it', async () => {
+  step('earlier');
+  step('copies', false); // its undo removes the copies for good
+  step('favourite the copies');
+  await undoLast();
+  expect(peekRedo()?.label).toBe('favourite the copies');
+  await undoLast();
+  expect(peekRedo()).toBeNull();
+  await undoLast();
+  expect((await redoLast())?.done).toBe(true); // "earlier"
+  for (let k = 0; k < 3; k++) expect(await redoLast()).toEqual({ label: 'copies', done: false });
+  expect(log.filter((x) => x.startsWith('+'))).toEqual(['+earlier']);
+  expect(peekUndo()?.label).toBe('earlier');
+  expect(redoText({ label: 'copies', done: false })).toContain('can’t be done again');
+});
+
+it('keys pressed quickly wait for each other', async () => {
+  let free = () => {};
+  pushUndo('a', () => Promise.resolve(log.push('-a')), async () => log.push('+a'));
+  pushUndo('slow', () => new Promise<void>((r) => { free = () => { log.push('-slow'); r(); }; }), async () => log.push('+slow'));
+  const all = [undoLast(), redoLast(), undoLast(), undoLast()];
+  await Promise.resolve();
+  await Promise.resolve();
+  free();
+  await all[0];
+  await all[1];
+  await new Promise((r) => setTimeout(r, 0));
+  free();
+  await Promise.all(all);
+  expect(log).toEqual(['-slow', '+slow', '-slow', '-a']);
+});
+
+it('something new done while an undo is still at work: the undone one isn’t done again on top of it', async () => {
+  let free = () => {};
+  pushUndo('slow', () => new Promise<void>((r) => { free = r; }), async () => log.push('+slow'));
+  const p = undoLast();
+  await new Promise((r) => setTimeout(r, 0));
+  step('new');
+  free();
+  await p;
+  expect(await redoLast()).toBeNull();
+  expect(peekUndo()?.label).toBe('new');
+});
+
+it('a step that fails is said, and nothing after it is done again', async () => {
+  pushUndo('bad undo', () => Promise.reject(new Error('no')), async () => log.push('+bad undo'));
+  step('b');
+  await undoLast();
+  await expect(undoLast()).rejects.toThrow('no');
+  expect(await redoLast()).toBeNull();
+  pushUndo('bad redo', async () => {}, () => Promise.reject(new Error('full')));
+  step('after');
+  await undoLast();
+  await undoLast();
+  await expect(redoLast()).rejects.toThrow('full');
+  expect(await redoLast()).toBeNull();
+  expect(peekUndo()).toBeNull();
+});
+
+it('locking forgets both, deleting for good forgets what could be done again', async () => {
+  step('a');
+  step('b');
+  await undoLast();
+  clearRedo();
+  expect(await redoLast()).toBeNull();
+  expect(peekUndo()?.label).toBe('a');
+  await undoLast();
+  clearUndo();
+  expect(await redoLast()).toBeNull();
+});
+
+it('the keys', () => {
+  const k = (key: string, o = {}) => isRedoKey({ key, ctrlKey: true, metaKey: false, shiftKey: false, altKey: false, ...o });
+  expect([k('y'), k('Z', { shiftKey: true }), k('z'), k('Y', { shiftKey: true }), k('y', { ctrlKey: false }), k('y', { altKey: true })])
+    .toEqual([true, true, false, false, false, false]);
+});

@@ -11,6 +11,7 @@ import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'rea
 import { itemThumbUrl, mediaUrl, smallEnough, thumbUrl, type FaceBox, type Item } from '../api';
 import { formatBytes } from '../theme';
 import { count } from '../text';
+import { howOften } from '../howoften';
 // ---- video previews (VideoPreview.tsx, previewplan.ts) ----
 import { preferPreviews, useMadePreviews } from '../previews';
 import { chooseLayers, type Layer, type TileWant } from '../previewplan';
@@ -683,10 +684,10 @@ const Tile = memo(function Tile(p: {
           <span className="faint">{[it.width && it.height ? `${it.width}×${it.height}` : '', formatBytes(it.size)].filter(Boolean).join(' · ')}</span>
         </span>
       )}
-      {it.linked && <span className="linked" title={it.copyOf != null ? 'A free copy (shares the original’s stored file)' : 'Has free copies'}>⧉</span>}
+      {it.linked && <span className="linked" title={it.copyOf != null ? 'A copy that takes no space (it shares the original’s stored file)' : 'Has copies that take no space'}>⧉</span>}
       {sel && <span className="tick" aria-hidden="true">✓</span>}
       {it.favourite && <span className="fav" aria-label="Favourite"><HeartIcon filled size={15} /></span>}
-      {it.weight !== 1 && <span className="wt" title={`Weight ${it.weight}`}>×{it.weight}</span>}
+      {it.weight !== 1 && <span className="wt" title={`Comes up ${howOften(it.weight)}`}>×{it.weight}</span>}
       {it.kind === 'video' && !phone && <span className="badge">{formatTime(it.durationMs) || 'VIDEO'}</span>}
       {watched != null && <span className="tile-progress" title={`Watched ${Math.round(watched * 100)}%`}><span style={{ width: `${watched * 100}%` }} /></span>}
       {it.kind === 'gif' && <span className="badge">GIF</span>}

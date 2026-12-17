@@ -1,10 +1,8 @@
 // Small modal dialogs and a dropdown menu, kept plain and keyboard-friendly.
 
-import { count, errText, fold } from '../text';
+import { errText } from '../text';
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import type { FolderCard } from '../api';
-import { FolderIcon } from './Icons';
 import { useLayer } from '../keylayers';
 import { holdCalm } from '../calm';
 
@@ -211,101 +209,6 @@ export function ConfirmDialog(props: {
         >
           {props.confirm}
         </button>
-      </div>
-    </Modal>
-  );
-}
-
-/** Lower case, accents and Turkish dotted/dotless i folded, for matching typed text. */
-
-/**
- * Choose a destination folder (or the top level), from every folder. Typing filters the
- * list (by name or path); ↑/↓ choose, Enter confirms, a double-click confirms that row.
- * Nothing is chosen at first, so Enter never moves anything by accident.
- */
-export function FolderPicker(props: {
-  title: string;
-  folders: FolderCard[];
-  exclude?: number[];
-  confirm: string;
-  topLabel?: string;
-  onPick: (folder: number | null) => Promise<void> | void;
-  onClose: () => void;
-}) {
-  /** undefined = nothing chosen yet, null = the top level. */
-  const [sel, setSel] = useState<number | null | undefined>(undefined);
-  const [q, setQ] = useState('');
-  const [err, setErr] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const listRef = useRef<HTMLDivElement>(null);
-  const excluded = new Set<number>();
-  for (const x of props.exclude ?? []) {
-    excluded.add(x);
-    for (const f of props.folders) if (f.path.some((c) => c.id === x)) excluded.add(f.id);
-  }
-  const fq = fold(q);
-  const shown = props.folders.filter((f) => !excluded.has(f.id) && (!fq || fold([...f.path.map((c) => c.name), f.name].join(' ')).includes(fq)));
-  const rows: (number | null)[] = [...(fq ? [] : [null]), ...shown.map((f) => f.id)];
-  const pick = async (id: number | null | undefined = sel) => {
-    if (id === undefined || busy) return;
-    setBusy(true);
-    try {
-      await props.onPick(id);
-      props.onClose();
-    } catch (e) {
-      setErr(errText(e));
-      setBusy(false);
-    }
-  };
-  const step = (d: number) => {
-    if (!rows.length) return;
-    const i = sel === undefined ? -1 : rows.indexOf(sel);
-    const next = rows[Math.max(0, Math.min(rows.length - 1, i < 0 ? (d > 0 ? 0 : rows.length - 1) : i + d))];
-    setSel(next);
-    requestAnimationFrame(() => listRef.current?.querySelector<HTMLElement>(`[data-row="${next ?? 'top'}"]`)?.scrollIntoView({ block: 'nearest' }));
-  };
-  return (
-    <Modal title={props.title} onClose={props.onClose}>
-      <input autoComplete="off" type="search" className="input" placeholder={`Search ${count(props.folders.length)} folders…`} value={q} autoFocus
-        aria-label="Search folders"
-        onChange={(e) => {
-          setQ(e.target.value);
-          // The best match is chosen as you type, so Enter takes it.
-          const fq2 = fold(e.target.value);
-          const first = fq2 ? props.folders.find((f) => !excluded.has(f.id) && fold([...f.path.map((c) => c.name), f.name].join(' ')).includes(fq2)) : undefined;
-          setSel(first ? first.id : undefined);
-        }}
-        onKeyDown={(e) => {
-          if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-            e.preventDefault();
-            step(e.key === 'ArrowDown' ? 1 : -1);
-          } else if (e.key === 'Enter') {
-            e.preventDefault();
-            void pick();
-          }
-        }} />
-      <div className="picker" role="listbox" aria-label="Folders" ref={listRef}>
-        {!fq && (
-          <button type="button" role="option" data-row="top" aria-selected={sel === null} className={`picker-row${sel === null ? ' on' : ''}`}
-            onClick={() => setSel(null)} onDoubleClick={() => void pick(null)}>
-            <FolderIcon size={15} /> {props.topLabel ?? 'Top level'}
-          </button>
-        )}
-        {shown.map((f) => (
-          <button type="button" role="option" data-row={f.id} aria-selected={sel === f.id} key={f.id}
-            className={`picker-row${sel === f.id ? ' on' : ''}`} style={{ paddingLeft: 14 + (fq ? 0 : f.depth * 18) }}
-            onClick={() => setSel(f.id)} onDoubleClick={() => void pick(f.id)}>
-            <FolderIcon size={15} /> {f.name}
-            {fq && f.path.length > 0 && <span className="faint picker-path">{f.path.map((c) => c.name).join(' › ')}</span>}
-          </button>
-        ))}
-        {fq && !shown.length && <p className="faint" style={{ padding: '8px 12px' }}>No folder matches “{q}”.</p>}
-      </div>
-      {err && <div className="error" role="alert">{err}</div>}
-      <div className="row" style={{ justifyContent: 'flex-end' }}>
-        <button type="button" className="btn" onClick={props.onClose}>Cancel</button>
-        <button type="button" className="btn btn-primary" disabled={sel === undefined || busy} title={sel === undefined ? 'Choose a folder first' : undefined}
-          onClick={() => void pick()}>{props.confirm}</button>
       </div>
     </Modal>
   );

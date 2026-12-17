@@ -4,6 +4,7 @@
 import { errText } from '../text';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { api, onEvent, thumbUrl, type AnimationDone, type AnimationRequest, type Item, type VideoToolInfo, type VideoToolProgress } from '../api';
+import { showMade } from '../arrived';
 import { showsResult } from '../toolresults';
 import { plural } from '../undo';
 import { Modal } from './Dialogs';
@@ -137,6 +138,7 @@ export function AnimationDialog(props: { items: Item[]; onClose: () => void }) {
           )}
         </div>
         <div className="row" style={{ justifyContent: 'flex-end' }}>
+          {done.id != null && <button type="button" className="btn" onClick={() => { props.onClose(); void showMade([done.id!]); }}>Show it</button>}
           <button type="button" className="btn btn-primary" onClick={props.onClose}>Done</button>
         </div>
       </Modal>

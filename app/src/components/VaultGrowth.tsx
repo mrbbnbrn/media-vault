@@ -171,7 +171,7 @@ export function GrowthChart() {
       </div>
       {g && g.months.length > 0 && (
         <p className="faint growth-hint">
-          By the month things were added. Free copies share one file, so they count once.
+          By the month things were added. Copies that take no space share one file, so they count once.
           {g.trashItems > 0 ? ` Includes ${formatBytes(g.trashBytes)} in the trash: it takes space until the trash is emptied.` : ' Items in the trash count until it is emptied.'}
         </p>
       )}
