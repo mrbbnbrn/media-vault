@@ -94,9 +94,9 @@ export async function dropTag(ids: number[], tag: string, color: string | null |
 /** Tags on a folder (everything inside counts as tagged). */
 export async function putFolderTags(f: FolderCard, tags: string[], did: Did) {
   checkLength(tags);
-  const fresh = tags.filter((t) => !f.tags.some((x) => x.toLowerCase() === t.toLowerCase()));
+  // (The library says which are new: the card on screen may be older than the last change.)
+  const fresh = await api.tagFolder(f.id, tags);
   if (fresh.length) {
-    await api.tagFolder(f.id, fresh);
     did(`Tagged the folder “${f.name}” ${quoted(fresh)}`, async () => {
       for (const t of fresh) await api.untagFolder(f.id, t);
     }, () => api.tagFolder(f.id, fresh));

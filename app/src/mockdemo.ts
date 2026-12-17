@@ -295,10 +295,14 @@ export function demoCall(cmd: string, a: Record<string, unknown>): unknown {
     case 'tag_folder':
     case 'untag_folder': {
       const f = folders.find((x) => x.id === a.folder);
-      if (!f) return;
-      if (cmd === 'tag_folder') f.tags = [...new Set([...f.tags, ...(a.tags as string[]).map((t) => t.trim()).filter(Boolean)])];
-      else f.tags = f.tags.filter((t) => t !== a.tag);
-      return;
+      if (!f) return [];
+      if (cmd === 'untag_folder') {
+        f.tags = f.tags.filter((t) => t !== a.tag);
+        return;
+      }
+      const fresh = (a.tags as string[]).map((t) => t.trim()).filter((t) => t && !f.tags.some((x) => x.toLowerCase() === t.toLowerCase()));
+      f.tags = [...f.tags, ...fresh];
+      return fresh;
     }
     case 'move_items':
       for (const it of items) if ((a.ids as number[]).includes(it.id)) it.folderId = a.folder as number | null;

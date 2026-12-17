@@ -162,7 +162,7 @@ mock.call = async (cmd: string, a: any) => {
         dropUnused();
         return had;
       }
-      case 'tag_folder': for (const t of a.tags) if (!tagged(t).folders.includes(a.folder)) world.tags[t].folders.push(a.folder); return null;
+      case 'tag_folder': { const fresh = a.tags.filter((t: string) => !tagged(t).folders.includes(a.folder)); for (const t of fresh) world.tags[t].folders.push(a.folder); return fresh; }
       case 'untag_folder':
         if (world.tags[a.tag]) world.tags[a.tag].folders = world.tags[a.tag].folders.filter((id) => id !== a.folder);
         dropUnused();
@@ -174,7 +174,6 @@ mock.call = async (cmd: string, a: any) => {
         return { total: a.ids.length, own: own.filter((t) => t.items), inherited: [] };
       }
       case 'items_by_ids': return a.ids.map((id: number) => world.items.find((i) => i.id === id)).filter((i?: Item) => i && alive(i));
-      case 'set_weight': set(a.ids, { weight: a.weight }); return null;
       case 'set_note': { const i = world.items.find((x) => x.id === a.id)!; const was = i.note; i.note = a.note || null; return was; }
       case 'library_stats': return {
         items: 1, bytes: 1, folders: 1, tags: 0, favourites: 0, neverViewed: 2, totalViews: 3, trashItems: 0, trashBytes: 0,

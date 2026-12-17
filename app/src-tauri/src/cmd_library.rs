@@ -440,7 +440,7 @@ pub(crate) async fn tag_folder(
     state: State<'_, Shared>,
     folder: i64,
     tags: Vec<String>,
-) -> Result<(), String> {
+) -> Result<Vec<String>, String> {
     edit_db(state.inner(), move |c| {
         library::tag_folder(c, folder, &tags)
     })

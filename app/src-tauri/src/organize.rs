@@ -441,6 +441,9 @@ pub struct Merged {
     pub item_tags: Vec<(i64, i64)>,
     #[serde(default)]
     pub folder_tags: Vec<(i64, i64)>,
+    /// Folders left out of the river and picks (leftout.rs) because one that was merged into them was.
+    #[serde(default)]
+    pub left_out: Vec<i64>,
 }
 
 fn is_person(conn: &Connection, folder: i64) -> R<bool> {
@@ -477,6 +480,11 @@ fn merge_into(conn: &Connection, src: i64, dst: i64, carried: &[i64], make_perso
     tags.extend(carried.iter().filter(|t| !tags.contains(t)).copied().collect::<Vec<_>>());
     let given = tags_given_by(conn, dst)?;
     let extra: Vec<i64> = tags.iter().copied().filter(|t| !given.contains(t)).collect();
+    // Left out of the river and picks: what was in it must not come up again now.
+    if crate::leftout::chosen(conn)?.contains(&src) && !crate::leftout::hidden(conn, &[])?.contains(&dst) {
+        crate::leftout::set(conn, &[dst], true)?;
+        m.left_out.push(dst);
+    }
     // Who its faces are goes to the target (and "not them" answers with it).
     let mut stays = false;
     if is_person(conn, src)? {
@@ -574,6 +582,7 @@ pub fn unmerge(conn: &Connection, m: &Merged) -> R<()> {
     for (f, t) in &m.folder_tags {
         tx.execute("DELETE FROM folder_tags WHERE folder_id = ? AND tag_id = ?", [f, t]).map_err(e)?;
     }
+    crate::leftout::set(tx, &m.left_out, false)?;
     for p in m.people.iter().rev() {
         crate::faces::split_people(tx, p)?;
     }
@@ -843,6 +852,25 @@ mod tests {
         library::trash_items(&c, &[a, copies[0], c3]).unwrap();
         let o = library::delete_forever(&c, &[a, copies[0], c3]).unwrap();
         assert_eq!(o.media, vec!["o1".to_string()]);
+    }
+
+    #[test]
+    fn what_was_left_out_stays_left_out_when_its_folder_is_merged() {
+        let c = vault_core::db::create_empty().unwrap();
+        let f = |name: &str, parent| library::create_folder(&c, parent, name).unwrap();
+        let (a, b, both) = (f("A", None), f("B", None), f("C", None));
+        crate::leftout::set(&c, &[a], true).unwrap();
+        let m = merge(&c, b, &[a], &[]).unwrap();
+        assert!(crate::leftout::hidden(&c, &[]).unwrap().contains(&b));
+        assert_eq!(m.left_out, [b]);
+        unmerge(&c, &m).unwrap();
+        assert_eq!(crate::leftout::hidden(&c, &[]).unwrap(), [a]);
+        // One that was left out already stays so after an undo.
+        crate::leftout::set(&c, &[both], true).unwrap();
+        let m = merge(&c, both, &[a], &[]).unwrap();
+        assert!(m.left_out.is_empty());
+        unmerge(&c, &m).unwrap();
+        assert_eq!(crate::leftout::hidden(&c, &[]).unwrap(), [a, both]);
     }
 
     #[test]
