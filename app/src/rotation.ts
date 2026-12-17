@@ -149,16 +149,17 @@ export function isLosslessWebp(b: Uint8Array): boolean {
 }
 
 /**
- * Whether drawing this PNG or WebP on a canvas and encoding it losslessly gives back every picture value.
- * Not for lossy WebP, more than 8 bits a colour (the canvas has 8) or a colour profile of its own (the
- * colours are converted). See-through parts are looked at in the drawn picture (`halfSeeThrough`).
+ * Whether drawing this PNG or WebP on a canvas and encoding it losslessly gives back everything in it.
+ * Not for lossy WebP, more than 8 bits a colour (the canvas has 8), colours of its own (a profile or gamma:
+ * they are converted), or text and camera details saved in it (a canvas drops those). See-through parts
+ * are looked at in the drawn picture (`halfSeeThrough`).
  */
 export function keepsEverything(b: Uint8Array, mime: 'image/png' | 'image/webp'): boolean {
   const tag = (o: number) => String.fromCharCode(b[o], b[o + 1], b[o + 2], b[o + 3]);
   if (mime === 'image/webp') {
     if (!isLosslessWebp(b)) return false;
     for (let i = 12; i + 8 <= b.length; ) {
-      if (tag(i) === 'ICCP') return false;
+      if (['ICCP', 'EXIF', 'XMP '].includes(tag(i))) return false;
       const len = b[i + 4] | (b[i + 5] << 8) | (b[i + 6] << 16) | (b[i + 7] << 24);
       if (len < 0) return false;
       i += 8 + len + (len & 1);
@@ -166,13 +167,13 @@ export function keepsEverything(b: Uint8Array, mime: 'image/png' | 'image/webp')
     return true;
   }
   if (b.length < 33 || tag(12) !== 'IHDR' || b[24] > 8) return false;
-  for (let i = 8; i + 8 <= b.length; ) {
-    const t = tag(i + 4);
-    if (t === 'iCCP' || t === 'cICP') return false;
-    if (t === 'IDAT' || t === 'IEND') return true;
+  const has = new Set<string>();
+  for (let i = 8; i + 8 <= b.length && !has.has('IEND'); ) {
+    has.add(tag(i + 4));
     i += 12 + (((b[i] << 24) | (b[i + 1] << 16) | (b[i + 2] << 8) | b[i + 3]) >>> 0);
   }
-  return false;
+  if (!has.has('IEND') || ['iCCP', 'cICP', 'tEXt', 'zTXt', 'iTXt', 'eXIf'].some((t) => has.has(t))) return false;
+  return has.has('sRGB') || !(has.has('gAMA') || has.has('cHRM'));
 }
 
 /** RGBA pixels that are partly see-through: a canvas rounds their colours. */

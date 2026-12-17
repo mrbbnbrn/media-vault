@@ -131,16 +131,24 @@ describe('rotating in the viewer', () => {
   it('knows when drawing a picture again gives back every value (else the old file is kept)', () => {
     const bytes = (...x: (string | number)[]) => new Uint8Array(x.flatMap((v) => (typeof v === 'string' ? Array.from(v).map((c) => c.charCodeAt(0)) : [v])));
     const chunk = (tag: string, n: number) => [0, 0, 0, n, tag, ...new Array(n).fill(1), 0, 0, 0, 0];
+    let after: string[] = [];
     const png = (depth: number, ...more: string[]) =>
-      bytes(0x89, 'PNG', 13, 10, 26, 10, 0, 0, 0, 13, 'IHDR', 0, 0, 0, 9, 0, 0, 0, 9, depth, 6, 0, 0, 0, 0, 0, 0, 0, ...more.flatMap((t) => chunk(t, 5)), ...chunk('IDAT', 9));
+      bytes(0x89, 'PNG', 13, 10, 26, 10, 0, 0, 0, 13, 'IHDR', 0, 0, 0, 9, 0, 0, 0, 9, depth, 6, 0, 0, 0, 0, 0, 0, 0, ...more.flatMap((t) => chunk(t, 5)), ...chunk('IDAT', 9), ...after.flatMap((t) => chunk(t, 5)), ...chunk('IEND', 0));
     expect(keepsEverything(png(8), 'image/png')).toBe(true);
-    expect(keepsEverything(png(8, 'sRGB', 'tEXt'), 'image/png')).toBe(true);
+    expect(keepsEverything(png(8, 'sRGB', 'gAMA', 'pHYs'), 'image/png')).toBe(true);
+    expect(keepsEverything(png(8, 'gAMA'), 'image/png')).toBe(false);
+    // Text in it (how a picture was made, camera details): a canvas drops that, also when it comes last.
+    expect(keepsEverything(png(8, 'tEXt'), 'image/png')).toBe(false);
+    after = ['iTXt'];
+    expect(keepsEverything(png(8), 'image/png')).toBe(false);
+    after = [];
     expect(keepsEverything(png(16), 'image/png')).toBe(false);
-    expect(keepsEverything(png(8, 'tEXt', 'iCCP'), 'image/png')).toBe(false);
+    expect(keepsEverything(png(8, 'pHYs', 'iCCP'), 'image/png')).toBe(false);
     expect(keepsEverything(bytes('not a png'), 'image/png')).toBe(false);
     const webp = (...tags: string[]) => bytes('RIFF', 0, 0, 0, 0, 'WEBP', ...tags.flatMap((t) => [t, 3, 0, 0, 0, 1, 1, 1, 0]));
     expect(keepsEverything(webp('VP8L'), 'image/webp')).toBe(true);
     expect(keepsEverything(webp('ICCP', 'VP8L'), 'image/webp')).toBe(false);
+    expect(keepsEverything(webp('VP8L', 'EXIF'), 'image/webp')).toBe(false);
     expect(keepsEverything(webp('VP8 '), 'image/webp')).toBe(false);
     expect(halfSeeThrough(new Uint8ClampedArray([1, 2, 3, 255, 0, 0, 0, 0]))).toBe(false);
     expect(halfSeeThrough(new Uint8ClampedArray([1, 2, 3, 255, 9, 9, 9, 128]))).toBe(true);
