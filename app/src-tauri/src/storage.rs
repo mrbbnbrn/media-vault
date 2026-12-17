@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::Serialize;
 use vault_core::pack::{Mended, PackSizes};
+use vault_core::vault::{backup_ms, is_before_upgrade};
 use vault_core::{Error, ObjectId, ObjectKind, Vault};
 
 use crate::session::Session;
@@ -214,6 +215,9 @@ pub struct DataInfo {
     /// Copies of the library kept in meta-backups/.
     pub backups: usize,
     pub backup_bytes: u64,
+    /// Of those, the ones made right before an upgrade (the way back to an older build): when the newest was made (ms), and their size.
+    pub way_back_at: Option<u64>,
+    pub way_back_bytes: u64,
     /// The library itself (unencrypted size).
     pub library_bytes: u64,
     /// Why the last library backup couldn't be made (None: it was).
@@ -242,11 +246,16 @@ pub fn data_info(s: &Session) -> Result<DataInfo, String> {
     let backups = s.vault().db_backups().map_err(|x| x.to_string())?;
     d.backups = backups.len();
     d.backup_trouble = s.backup_trouble();
+    let way_back: Vec<_> = backups.iter().filter(|p| is_before_upgrade(p)).collect();
+    d.way_back_at = way_back.last().and_then(|p| backup_ms(p));
+    d.way_back_bytes = way_back.iter().filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len()).sum();
     d.backup_bytes = backups.iter().filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len()).sum();
     Ok(d)
 }
 
-/// Delete face-recognition data or the library backups.
+/// Delete face-recognition data or the library backups ("backups": not the
+/// copy made right before an upgrade, the only way back to an older build;
+/// "backupsAndWayBack": that one too).
 /// Your folders, person folders and files are not touched.
 pub fn delete_data(s: &Session, what: &str) -> Result<String, String> {
     let e = |x: rusqlite::Error| x.to_string();
@@ -264,8 +273,9 @@ pub fn delete_data(s: &Session, what: &str) -> Result<String, String> {
             crate::faces::forget_cache();
             format!("Deleted {n} faces. Person folders stay; scan again to find faces.")
         }
-        "backups" => {
-            let list = s.vault().db_backups().map_err(|x| x.to_string())?;
+        "backups" | "backupsAndWayBack" => {
+            let mut list = s.vault().db_backups().map_err(|x| x.to_string())?;
+            list.retain(|p| what == "backupsAndWayBack" || !is_before_upgrade(p));
             let mut freed = 0u64;
             for p in &list {
                 freed += std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
@@ -795,7 +805,12 @@ mod tests {
         delete_data(&s, "faces").unwrap();
         assert!(delete_data(&s, "clip").is_err(), "smart search data has its own command");
         smart_data_delete(&s).unwrap();
+        // The copy from before an upgrade goes only when that is asked for.
+        assert_eq!(s.vault().keep_before_upgrade(None, 0), vault_core::vault::BackupMade::Made);
         delete_data(&s, "backups").unwrap();
+        let d = data_info(&s).unwrap();
+        assert!(d.backups == 1 && d.way_back_at.is_some() && d.way_back_bytes == d.backup_bytes);
+        delete_data(&s, "backupsAndWayBack").unwrap();
         let d = data_info(&s).unwrap();
         assert_eq!((d.faces, d.clip_items, d.backups), (0, 0, 0));
         let (person, fs, cs): (i64, i64, i64) = s

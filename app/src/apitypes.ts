@@ -279,6 +279,8 @@ export interface SaveTrouble {
   why: string;
   /** The vault's folder can't be reached. */
   gone: boolean;
+  /** The library was upgraded and the one before it can't be kept: nothing is saved until that works or you go on without it. */
+  ask?: boolean;
 }
 
 /** The last changes of a vault that couldn't be saved when it was locked or closed. */
@@ -1090,6 +1092,9 @@ export interface DataInfo {
   clipBytes: number;
   backups: number;
   backupBytes: number;
+  /** Of those, the copy made right before an upgrade, the way back to an older build: when (ms), and its size. */
+  wayBackAt?: number | null;
+  wayBackBytes?: number;
   libraryBytes: number;
   /** Why the last library backup couldn't be made (null: it was). */
   backupTrouble?: string | null;
@@ -1101,6 +1106,8 @@ export interface LibraryBackup {
   /** When it was made (ms since 1970). */
   atMs: number;
   bytes: number;
+  /** Made right before the library was upgraded. */
+  beforeUpgrade?: boolean;
 }
 
 /** When the second copy is brought up to date by itself ('off': only with the button). */

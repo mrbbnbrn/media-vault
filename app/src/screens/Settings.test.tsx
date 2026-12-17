@@ -42,11 +42,16 @@ const SIZES: Record<string, unknown> = {
   engine_info: { mode: 'builtin', available: true, version: '1' },
 };
 const calls: string[] = [];
+const deleted: unknown[] = [];
 const preview = mock.call;
 mock.call = (async (cmd: string, a: Record<string, unknown>) => {
   calls.push(cmd);
   if (cmd in SIZES) return structuredClone(SIZES[cmd]);
   if (cmd === 'empty_trash') return 12;
+  if (cmd === 'delete_data') {
+    deleted.push(a.what);
+    return 'Deleted.';
+  }
   if (cmd === 'storage_task') {
     // Done before the answer is back, as a quick one is.
     mockEmit('storage-done', { task: a.task, ok: true, message: 'Done.' });
@@ -240,6 +245,25 @@ describe('Free up space', () => {
     await click(row('trash').querySelector('button'));
     await click(button('Empty trash', '.modal'));
     expect(calls).toContain('empty_trash');
+  });
+
+  it('keeps the copy from before an update unless it is ticked', async () => {
+    deleted.length = 0;
+    const was = SIZES.data_info;
+    SIZES.data_info = { ...(was as object), wayBackAt: 1.79e12, wayBackBytes: 1e6 };
+    await open('space');
+    for (const tick of [false, true]) {
+      await click(row('backups').querySelector('button'));
+      expect($('.modal')!.textContent).toContain('only way back');
+      if (tick) {
+        const box = $('.modal input');
+        box.checked = true;
+        await click(box);
+      }
+      await click(button('Delete', '.modal'));
+    }
+    expect(deleted).toEqual(['backups', 'backupsAndWayBack']);
+    SIZES.data_info = was;
   });
 
   it('a quick clean-up is over when it is over', async () => {

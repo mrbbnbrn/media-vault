@@ -31,6 +31,7 @@ function clock(ms: number): string {
 
 /** The red bar while saving doesn't work. */
 export function troubleText(t: SaveTrouble): string {
+  if (t.ask) return `${t.why} You can look around meanwhile. Put that right and try again, or go on without the old one.`;
   const kept = t.gone || /changes are kept/.test(t.why) ? '' : ' Your changes are kept while the app stays open, and saving is tried again by itself.';
   return `Nothing has been saved since ${clock(t.since)}. ${t.why}${kept}`;
 }

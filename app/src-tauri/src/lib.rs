@@ -729,6 +729,7 @@ pub fn run() {
             transfer::playable::playable_copy,
             viewable::make_viewable,
             cmd_vault::save_now,
+            cmd_vault::save_without_way_back,
             cmd_vault::data_info,
             cmd_vault::delete_data,
             cmd_vault::smart_data_delete,

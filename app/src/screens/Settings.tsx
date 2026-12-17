@@ -694,7 +694,7 @@ function StorageSection() {
             <div key={b.name} className="backup-row">
               <span className="when">
                 <b>{backupDate(b.atMs)}</b>
-                <span className="faint" style={{ fontSize: 12 }}>{timeAgo(b.atMs)} · {formatBytes(b.bytes)}</span>
+                <span className="faint" style={{ fontSize: 12 }}>{timeAgo(b.atMs)} · {formatBytes(b.bytes)}{b.beforeUpgrade && ' · from before the app’s update'}</span>
               </span>
               <button type="button" className="btn btn-sm" onClick={() => setRestoring(b)}>Restore…</button>
             </div>
