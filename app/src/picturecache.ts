@@ -390,22 +390,26 @@ async function decode(src: string, kind: 'image' | 'gif', size: Size | null | un
   let bytes = await fetchBytes(src);
   if (kind === 'gif') return { gif: true, bytes };
   let known = size;
-  // (Twice at most: the known size may be the other way round, turned by the file's orientation tag.)
+  let more = 1;
+  // (Twice at most. The known size may be the other way round, turned by the file's orientation tag; or
+  // the engine counted the width before turning it upright, and the copy came out too small.)
   for (let round = 0; round < 2; round++) {
     const k = displayScale(known, box);
-    if (k == null || !known) break;
-    const r = await bitmapOf(bytes, Math.max(1, Math.round(known.w * k)));
+    if (k == null || !known || k * more >= 1) break;
+    const r = await bitmapOf(bytes, Math.max(1, Math.round(known.w * k * more)));
     bytes = r.bytes;
     const a = r.bmp.width / r.bmp.height;
     const like = (s: Size) => Math.abs(a - s.w / s.h) < 0.02 * a;
     const natural: Size | null = like(known) ? known : like({ w: known.h, h: known.w }) ? { w: known.h, h: known.w } : null;
     const p: Picture | null = natural && { src, bmp: r.bmp, natural, full: false, bytes };
-    if (p && (round > 0 || bigEnough(p, box))) return p;
+    if (p && bigEnough(p, box)) return p;
+    const got = r.bmp.width;
     r.bmp.close();
-    // The size we were told is wrong altogether: decode the whole picture to be sure.
     if (!natural) break;
+    if (natural === known) more = (natural.w * shownScale(natural, box) * 1.02) / got;
     known = natural;
   }
+  // The size we were told is of no use: the whole picture, to be sure.
   const { bmp } = await bitmapOf(bytes);
   return { src, bmp, natural: { w: bmp.width, h: bmp.height }, full: true, bytes: null };
 }

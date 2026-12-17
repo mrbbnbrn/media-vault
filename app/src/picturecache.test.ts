@@ -188,6 +188,21 @@ describe('sharing decoded pictures', () => {
     expect(bigEnough(p, screen)).toBe(true);
   });
 
+  it('an engine that counts the width before turning the picture upright: still sharp, not decoded over and over', async () => {
+    // Stored lying down (4032 × 3024), shown upright: asking for a width gives that height.
+    engine({ w: 3024, h: 4032 });
+    const upright = globalThis.createImageBitmap;
+    vi.stubGlobal('createImageBitmap', (b: Blob, o?: { resizeWidth?: number }) => upright(b, o?.resizeWidth ? { resizeWidth: Math.round((o.resizeWidth * 3024) / 4032) } : undefined));
+    const box: ShownBox = { w: 2560, h: 1440, fit: 'contain' };
+    const p = (await loadPicture('a', 'image', { w: 3024, h: 4032 }, box)) as Picture;
+    expect(p.full).toBe(false);
+    expect(bigEnough(p, box)).toBe(true);
+    expect(made.map((b) => b.closed)).toEqual([1, 0]);
+    // Kept as it is: the next time nothing is decoded.
+    expect(await loadPicture('a', 'image', { w: 3024, h: 4032 }, box)).toBe(p);
+    expect(made).toHaveLength(2);
+  });
+
   it('the whole picture can be asked for again after it failed once', async () => {
     engine();
     const p = (await loadPicture('a', 'image', size, panel)) as Picture;
