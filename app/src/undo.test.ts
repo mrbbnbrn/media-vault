@@ -84,12 +84,16 @@ it('a step that fails is said, and nothing after it is done again', async () => 
   await undoLast();
   await expect(undoLast()).rejects.toThrow('no');
   expect(await redoLast()).toBeNull();
-  pushUndo('bad redo', async () => {}, () => Promise.reject(new Error('full')));
+  pushUndo('bad redo', async () => log.push('-bad redo'), () => Promise.reject(new Error('full')));
   step('after');
   await undoLast();
   await undoLast();
   await expect(redoLast()).rejects.toThrow('full');
   expect(await redoLast()).toBeNull();
+  // Perhaps it was half done: Ctrl+Z puts that back first.
+  log = [];
+  expect(await undoLast()).toBe('bad redo');
+  expect(log).toEqual(['-bad redo']);
   expect(peekUndo()).toBeNull();
 });
 
