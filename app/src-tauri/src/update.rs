@@ -419,10 +419,12 @@ fn install(app: &AppHandle, inner: &Inner, source: &Source, stop: &AtomicBool) -
         std::process::exit(0);
     });
     lock_now(app, inner, LockReason::Manual);
-    let app = app.clone();
+    let (app, config_dir) = (app.clone(), inner.config_dir.clone());
     std::thread::spawn(move || {
         // The window says "starting again" first.
         std::thread::sleep(Duration::from_millis(600));
+        // It comes back where it was.
+        crate::windowstate::save_now(&app, &config_dir);
         app.exit(0);
     });
     Ok(())
