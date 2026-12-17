@@ -31,6 +31,11 @@ button.stat-tile:focus-visible { outline: 2px solid var(--accent); outline-offse
 .info-tags { display: flex; flex-wrap: wrap; gap: 5px; }
 .info-tags .chip small { opacity: 0.7; }
 .info-note { white-space: pre-wrap; line-height: 1.5; }
+textarea.info-note { width: 100%; min-height: 0; padding: 8px 10px; font-family: inherit; font-size: var(--fs-md); }
+.input.info-tag { width: 100%; min-height: 34px; margin: 8px 0 6px; padding: 0 10px; font-size: var(--fs-md); }
+.info-list select.input { min-height: 30px; padding: 0 6px; font-size: var(--fs-md); }
+.info-heart { display: inline-flex; align-items: center; gap: 6px; padding: 2px 8px 2px 0; border: none; background: none; color: inherit; cursor: pointer; }
+.info-heart:hover { color: var(--accent); }
 .player.idle .info-panel { opacity: 0.9; }
 @media (prefers-reduced-motion: reduce) { .info-panel { animation: none; } }
 .qlook-stage { position: relative; }

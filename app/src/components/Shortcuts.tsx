@@ -92,7 +92,7 @@ export const shortcuts = (seek: number, big: number): { group: string; keys: [st
       ['Right-click', 'Edit or rotate, faces, favourite, tags, move, rename, share… (the library’s item options)'],
       ['Delete', 'Move it to the trash and go on to the next one'],
       ['Ctrl+Z', 'Undo the last change (favourite, weight, delete, tags, rotation…); a deleted item comes back. Ctrl+Y does it again'],
-      ['I', 'Info: size, dates, folder, tags and note'],
+      ['I', 'Info: size, dates, folder; favourite, tags and note can be changed there (←/→ in the empty tag box: previous and next)'],
       ['Alt+←', 'Back (like Esc)'],
       ['Esc', 'Reset zoom, leave full screen, go back'],
     ],

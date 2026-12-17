@@ -1,12 +1,18 @@
 // The viewer's info panel (I, or the ⓘ button): what is known about the item
 // on screen — name, size, shape, length, dates, folder, tags, its note,
-// favourite and weight. Read only; everything comes from the vault as it is.
+// favourite and how often it comes up. The last four can be changed right here.
 
-import { useEffect, useState, type ReactNode } from 'react';
-import { api, type Item } from '../api';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { api, type Item, type TagsOn } from '../api';
+import { HOW_OFTEN, howOften } from '../howoften';
 import { formatTime, type PlayItem } from '../media';
+import { say } from '../messages';
+import { dropTag } from '../tagactions';
+import { errText } from '../text';
 import { formatBytes } from '../theme';
+import { pushUndo } from '../undo';
 import { CloseIcon, HeartIcon } from './Icons';
+import { NoteBox, TagBox } from './InfoFields';
 
 const KIND: Record<string, string> = { image: 'Picture', gif: 'GIF', video: 'Video', text: 'Text', pdf: 'PDF', audio: 'Music', file: 'File' };
 
@@ -41,22 +47,53 @@ export function InfoPanel(props: {
   /** Bumped after an undo or another change, so the panel reads the item again. */
   reload: number;
   onClose: () => void;
+  /** What can be changed here (left out: it only shows). Each of them can be undone with Ctrl+Z. */
+  edit?: {
+    onFavourite: () => void;
+    onWeight: (w: number) => void;
+    /** Tags or the note changed. */
+    onChanged: () => void;
+    /** ← / → in the empty tag box. */
+    onStep: (dir: 1 | -1) => void;
+    onUndo: () => void;
+    onRedo: () => void;
+    /** Something is being typed here: the slideshow waits, so it doesn't end up at the next picture. */
+    onTyping: (on: boolean) => void;
+  };
 }) {
-  const { item } = props;
-  const [full, setFull] = useState<Item | null>(null);
-  const [tags, setTags] = useState<{ own: string[]; inherited: [string, string][] } | null>(null);
+  const { item, edit } = props;
+  const [read, setFull] = useState<Item | null>(null);
+  const [readTags, setTags] = useState<{ id: number; tags: TagsOn } | null>(null);
   useEffect(() => {
-    setFull(null);
-    setTags(null);
     if (item.itemId == null) return;
     const id = item.itemId;
     let live = true;
     api.getItem(id).then((it) => live && it && setFull(it)).catch(() => {});
-    api.itemTags(id).then((t) => live && setTags(t)).catch(() => {});
+    api.tagsOfItems([id]).then((tags) => live && setTags({ id, tags })).catch(() => {});
     return () => {
       live = false;
     };
   }, [item.itemId, props.reload]);
+  // (What was read for the item before never shows for this one.)
+  const full = read?.id === item.itemId ? read : null;
+  const tags = readTags?.id === item.itemId ? readTags.tags : null;
+
+  // Which box has the keyboard. A press anywhere else gives it back to the viewer (its keys work again).
+  const panel = useRef<HTMLElement>(null);
+  const typing = useRef(edit?.onTyping);
+  typing.current = edit?.onTyping;
+  const isBox = (e: unknown) => e instanceof HTMLElement && e.matches('input, textarea, select') && !!panel.current?.contains(e);
+  useEffect(() => typing.current?.(isBox(document.activeElement)), [item.itemId]);
+  useEffect(() => {
+    const away = (e: PointerEvent) => {
+      if (isBox(document.activeElement) && !panel.current?.contains(e.target as Node)) (document.activeElement as HTMLElement).blur();
+    };
+    window.addEventListener('pointerdown', away, true);
+    return () => {
+      window.removeEventListener('pointerdown', away, true);
+      typing.current?.(false);
+    };
+  }, []);
 
   const w = item.width ?? full?.width ?? props.natural?.w ?? null;
   const h = item.height ?? full?.height ?? props.natural?.h ?? null;
@@ -79,7 +116,8 @@ export function InfoPanel(props: {
   ];
 
   return (
-    <aside className="info-panel" aria-label="Info" onPointerDown={(e) => e.stopPropagation()} onWheel={(e) => e.stopPropagation()}>
+    <aside className="info-panel" ref={panel} aria-label="Info" onPointerDown={(e) => e.stopPropagation()} onWheel={(e) => e.stopPropagation()}
+      onFocus={(e) => edit?.onTyping(isBox(e.target))} onBlur={(e) => edit?.onTyping(isBox(e.relatedTarget))}>
       <div className="info-head">
         <h3 className="ellipsis" title={item.name}>{item.name}</h3>
         <button type="button" className="btn btn-icon btn-sm glass" aria-label="Close info (I)" title="Close info (I)" onClick={props.onClose}><CloseIcon size={12} /></button>
@@ -95,11 +133,23 @@ export function InfoPanel(props: {
           <>
             <div>
               <dt>Favourite</dt>
-              <dd className={fav ? 'accent' : 'faint'}>{fav ? <><HeartIcon filled size={13} /> Yes</> : 'No'}</dd>
+              <dd className={fav ? 'accent' : 'faint'}>
+                {edit ? (
+                  <button type="button" className="info-heart" aria-pressed={fav} title={fav ? 'Remove from favourites (F)' : 'Add to favourites (F)'} onClick={edit.onFavourite}>
+                    <HeartIcon filled={fav} size={14} /> {fav ? 'Yes' : 'No'}
+                  </button>
+                ) : fav ? <><HeartIcon filled size={13} /> Yes</> : 'No'}
+              </dd>
             </div>
-            <div>
-              <dt>Weight</dt>
-              <dd>{weight}{weight === 1 ? <span className="faint"> · normal</span> : weight === 0 ? <span className="faint"> · never in Weighted random</span> : null}</dd>
+            <div title="How often it comes up when the order is “Weighted random”">
+              <dt>Comes up</dt>
+              <dd>
+                {edit ? (
+                  <select className="input" aria-label="How often it comes up" value={weight} onChange={(e) => { edit.onWeight(Number(e.target.value)); e.currentTarget.blur(); }}>
+                    {[...new Set([...HOW_OFTEN, weight])].sort((a, b) => a - b).map((w) => <option key={w} value={w}>{howOften(w)}</option>)}
+                  </select>
+                ) : howOften(weight)}
+              </dd>
             </div>
           </>
         )}
@@ -107,18 +157,32 @@ export function InfoPanel(props: {
       {inVault && (
         <section>
           <h4>Tags</h4>
-          {!tags ? <p className="faint">…</p> : tags.own.length + tags.inherited.length === 0 ? <p className="faint">No tags</p> : (
+          {!tags ? <p className="faint">…</p> : tags.own.length + tags.inherited.length === 0 ? !edit && <p className="faint">No tags</p> : (
             <div className="info-tags">
-              {tags.own.map((t) => <span key={t} className="chip">{t}</span>)}
+              {tags.own.map((t) => (
+                <span key={t.name} className="chip">
+                  {t.name}
+                  {edit && (
+                    <button type="button" aria-label={`Take “${t.name}” off`} title="Take it off" onClick={() => {
+                      dropTag([item.itemId!], t.name, t.color, pushUndo).then(edit.onChanged, (e) => say(`Couldn't take the tag off: ${errText(e)}`, 'problem'));
+                    }}><CloseIcon size={11} /></button>
+                  )}
+                </span>
+              ))}
               {tags.inherited.map(([t, from]) => <span key={`${t}@${from}`} className="chip faint" title={`From the folder “${from}”`}>{t} <small>· {from}</small></span>)}
             </div>
+          )}
+          {edit && (
+            <TagBox id={item.itemId!} has={new Set(tags?.own.map((t) => t.name.toLowerCase()))} onChanged={edit.onChanged} onStep={edit.onStep}
+              onUndo={edit.onUndo} onRedo={edit.onRedo} />
           )}
         </section>
       )}
       {inVault && full && (
         <section>
           <h4>Note</h4>
-          {full.note ? <p className="info-note">{full.note}</p> : <p className="faint">No note</p>}
+          {edit ? <NoteBox key={full.id} id={full.id} name={item.name} note={full.note} onChanged={edit.onChanged} />
+            : full.note ? <p className="info-note">{full.note}</p> : <p className="faint">No note</p>}
         </section>
       )}
     </aside>

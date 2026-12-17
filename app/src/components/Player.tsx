@@ -83,6 +83,7 @@ import { ShortcutsDialog } from './Shortcuts';
 import { DepthSettingsDialog } from './DepthSettings';
 import { InfoPanel, infoPanelWasOpen, rememberInfoPanel } from './InfoPanel';
 import { TagWindow } from './TagWindow';
+import { HOW_OFTEN, howOften } from '../howoften';
 import { useUpscale } from './Upscale';
 import { BookmarksPanel, GifMakerDialog, Mp4CutDialog, PositionBar, preciseTime, ScalingMenu } from './VideoTools';
 import { ImageEditor } from './ImageEditor';
@@ -175,7 +176,6 @@ export interface PlayerProps {
   ref?: Ref<PlayerHandle>;
 }
 
-const WEIGHTS = [0, 0.5, 1, 2, 3, 5, 10];
 /** A picture that never gets on screen can't hold a slideshow longer than this (ms). */
 const SHOW_WAIT_MS = 10_000;
 /** The very first press of F in this window's memory (F was full screen before). */
@@ -253,7 +253,11 @@ export function Player(props: PlayerProps) {
   // Out of sight (minimised…): pictures wait, so nothing is opened, counted as viewed or moved on
   // that nobody sees. Videos and music go on (you may be listening).
   const hidden = useHidden();
-  const halted = paused || !!props.hold || (hidden && !!cur && cur.kind !== 'video' && cur.kind !== 'audio');
+  /** Typing in the info panel: the slideshow waits. */
+  const [typing, setTyping] = useState(false);
+  /** The tag window (T), for this item (the slideshow waits here too). */
+  const [tagging, setTagging] = useState<{ ids: number[]; name: string } | null>(null);
+  const halted = paused || !!props.hold || (slideshow && (typing || !!tagging)) || (hidden && !!cur && cur.kind !== 'video' && cur.kind !== 'audio');
   const mini = !!props.mini;
   const [vidSize, setVidSize] = useState<{ w: number; h: number } | null>(null);
   const [stageWH, setStageWH] = useState({ w: 0, h: 0 });
@@ -283,8 +287,6 @@ export function Player(props: PlayerProps) {
   const [infoOpen, setInfoOpen] = useState(() => infoAllowed && infoPanelWasOpen());
   /** Bumped when the item may have changed (an undo): the panel reads it again. */
   const [infoReload, setInfoReload] = useState(0);
-  /** The tag window (T), for this item. */
-  const [tagging, setTagging] = useState<{ ids: number[]; name: string } | null>(null);
   /** Tags or a note changed here: the info panel reads them again, and the library loads again when the viewer closes. */
   const itemEdited = () => {
     setInfoReload((n) => n + 1);
@@ -2376,7 +2378,10 @@ export function Player(props: PlayerProps) {
       {flash && <div className="p-flash" role="status">{flash}</div>}
       {infoOpen && infoAllowed && item && (
         <InfoPanel item={item} natural={natural} playedSeconds={isVideo ? time.dur : 0} folder={props.folderOf?.(item)}
-          reload={infoReload} onClose={toggleInfo} />
+          reload={infoReload} onClose={toggleInfo} edit={inVault && props.onFavourite && props.onWeight && props.undoAll ? {
+            onFavourite: () => toggleFavourite(), onWeight: changeWeight, onChanged: itemEdited, onTyping: setTyping,
+            onStep: (d) => go(d > 0 ? 'next' : 'prev'), onUndo: () => void undoHere(), onRedo: () => void redoHere(),
+          } : undefined} />
       )}
       {resumed != null && !mini && (
         <div className="resume-chip" role="status">
@@ -2446,7 +2451,7 @@ export function Player(props: PlayerProps) {
           <div className="row">
             {item?.itemId != null && props.onWeight && (
               <Dropdown className="btn btn-sm glass" label={<>Weight {weight}</>} title="How often this file comes up in Weighted random"
-                items={WEIGHTS.map((w) => ({ label: String(w), hint: w === 0 ? 'never' : w === 1 ? 'normal' : undefined, checked: w === weight, onSelect: () => changeWeight(w) }))} />
+                items={HOW_OFTEN.map((w) => ({ label: howOften(w), checked: w === weight, onSelect: () => changeWeight(w) }))} />
             )}
             {item?.itemId != null && props.onFavourite && (
               <button type="button" className={`btn btn-icon glass${fav ? ' accent' : ''}`} aria-label={fav ? 'Remove from favourites' : 'Add to favourites'}
