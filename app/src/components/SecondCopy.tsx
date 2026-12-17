@@ -141,7 +141,6 @@ export function OfferCard({ offer: o, onYes, onOther }: { offer: SecondOffer; on
               : `${formatBytes(o.bytes)} to copy${o.seconds != null ? `, ${roughTime(o.seconds)} the first time` : ''}${o.free != null ? ` (${formatBytes(o.free)} free there)` : ''}. Later only what is new or changed.`}
           </span>
           {!o.again && <span className="muted">It is made in the background. You can stop, lock or close the app at any time: it goes on where it stopped.</span>}
-          {o.warning && <div className="notice">{o.warning}</div>}
         </>
       )}
       <div className="row" style={{ gap: 8 }}>

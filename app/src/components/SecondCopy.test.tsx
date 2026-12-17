@@ -19,7 +19,7 @@ const copy = (over: Partial<SecondCopy> = {}): SecondCopy => ({
 });
 const status = (c: SecondCopy, running: SecondStatus['running'] = null): SecondStatus => ({ notPossible: null, copy: c, running });
 const offer = (over: Partial<SecondOffer> = {}): SecondOffer => ({
-  path: 'E:\\V - second copy', again: false, bytes: 8e9, free: 9e11, seconds: 1500, refused: null, warning: null, ...over,
+  path: 'E:\\V - second copy', again: false, bytes: 8e9, free: 9e11, seconds: 1500, refused: null, ...over,
 });
 const done = (over: Partial<SecondDone> = {}): SecondDone => ({ text: null, error: false, button: null, repaired: [], ...over });
 
@@ -64,9 +64,8 @@ describe('what the page says about the second copy', () => {
 describe('the offer for a folder', () => {
   const html = (o: SecondOffer) => renderToStaticMarkup(<OfferCard offer={o} onYes={() => {}} onOther={() => {}} />);
   it('says what it takes before anything is made', () => {
-    const h = html(offer({ warning: 'the same drive' }));
+    const h = html(offer());
     expect(h).toContain('about 25 minutes');
-    expect(h).toContain('the same drive');
     expect(h).toContain('Make the second copy');
   });
   it('offers no way on when the folder will not do', () => {
@@ -123,6 +122,16 @@ describe('while it works', () => {
     mockEmit('second-done', done({ text: 'The second copy is up to date.' }));
     expect(jobList().find((x) => x.id === 'second')!.endedAt).toBeTruthy();
     expect(messagesNow()[0]).toMatchObject({ text: 'The second copy is up to date.', kind: 'done' });
+  });
+
+  it('never comes back when its last word arrives after locking', () => {
+    mockEmit('second-progress', { what: 'update', run: 7, byHand: true, done: 0, total: 9 });
+    clearJobs();
+    mockEmit('second-progress', { what: 'update', run: 7, byHand: true, done: 8, total: 9 });
+    expect(jobList()).toEqual([]);
+    expect(longWork()).toEqual([]);
+    mockEmit('second-progress', { what: 'update', run: 8, byHand: true, done: 0, total: 9 });
+    expect(longWork(), 'the next one is shown').toHaveLength(1);
   });
 
   it('is quiet by itself, and says nothing when all went well', () => {

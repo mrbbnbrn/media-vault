@@ -56,8 +56,8 @@ export function secondAnswer(cmd: string, a: Record<string, unknown>): unknown {
       const inside = folder.startsWith('D:\\Vaults\\Photos');
       return {
         path: inside ? folder : `${folder}\\Photos - second copy`, again: false, bytes: BYTES, free: 9.1e11, seconds: 95,
-        refused: inside ? 'That folder is inside the vault. Choose one on another drive.' : null,
-        warning: folder.startsWith('D:') ? 'This is the same drive as the vault: if the drive fails, both are gone. Another drive is much safer.' : null,
+        refused: inside ? 'That folder is inside the vault. Choose one on another drive.'
+          : folder.startsWith('D:') ? 'This is the drive the vault is on: if it fails, both are gone, and it would only fill up. Choose a folder on another drive.' : null,
       } satisfies SecondOffer;
     }
     case 'second_set':

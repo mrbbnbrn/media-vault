@@ -877,7 +877,8 @@ impl Vault {
     /// open is written again: this is the last moment anyone knows it.
     fn check_home(&self) -> Result<()> {
         match read_header(&self.root) {
-            Ok(h) if h.vault_id == self.header.vault_id => Ok(()),
+            // (Its second copy has the same id, and may have got its drive letter.)
+            Ok(h) if h.vault_id == self.header.vault_id && h.second_copy == self.header.second_copy => Ok(()),
             Ok(_) => Err(Error::Invalid("another vault is in this one's folder now".into())),
             Err(Error::Io(e)) if held_elsewhere(&e) => Ok(()), // by another program, for a moment
             Err(e @ Error::UnsupportedVersion(_)) => Err(e),

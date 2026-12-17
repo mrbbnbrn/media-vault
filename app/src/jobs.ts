@@ -148,8 +148,13 @@ export function clearJobs() {
   jobs = [];
   recent = [];
   recentSnap = recent;
+  secondOver = secondRun;
   emit();
 }
+
+// The second copy's jobs are numbered: what one still reports after the vault was locked makes no job again.
+let secondRun = 0;
+let secondOver = 0;
 
 // ---- maths for the ring and the popover (exported for tests) ------------------------------
 
@@ -308,6 +313,10 @@ export function listenForJobs() {
   // The second copy (secondcopy.ts says how it ended). By itself it is only shown when it takes a
   // while, and doesn't keep the vault open (keepopen.ts): it goes on another time.
   onEvent<SecondRunning>('second-progress', (p) => {
+    if (p.run) {
+      if (p.run <= secondOver) return;
+      secondRun = p.run;
+    }
     const files = p.what === 'repair';
     const n = (bytes: number) => (files ? bytes : Math.round(bytes / 1e6));
     updateJob(p.byHand ? 'second' : 'second-auto', { done: n(p.done), total: n(p.total), fraction: p.total ? p.done / p.total : undefined }, {

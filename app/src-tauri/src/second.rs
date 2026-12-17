@@ -9,7 +9,7 @@
 //! when you lock.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -309,6 +309,11 @@ fn max_file(dir: &Path) -> Option<u64> {
     drives::file_system(dir).filter(|f| f.to_uppercase().starts_with("FAT")).map(|_| FAT_LIMIT)
 }
 
+/// (The tests have only one drive: there it counts as another one, unless the folder's name says otherwise.)
+fn same_drive(a: &Path, b: &Path) -> bool {
+    drives::same(a, b) && (!cfg!(test) || b.ends_with("same drive"))
+}
+
 /// How fast a drive takes a big file (bytes a second): a moment's writing of
 /// random bytes into a file that is removed again.
 fn speed(dir: &Path) -> Option<f64> {
@@ -347,8 +352,6 @@ pub struct Offer {
     pub seconds: Option<u64>,
     /// Why it can't go there.
     pub refused: Option<String>,
-    /// Good to know before saying yes.
-    pub warning: Option<String>,
 }
 
 fn plain_path(p: &Path) -> PathBuf {
@@ -405,6 +408,10 @@ fn look(s: &Session, chosen: &Path, measure: bool) -> Result<Offer, String> {
             return Ok(o);
         }
     }
+    if same_drive(&root, chosen) {
+        o.refused = Some("This is the drive the vault is on: if it fails, both are gone, and it would only fill up. Choose a folder on another drive.".into());
+        return Ok(o);
+    }
     if max_file(chosen).is_some_and(|max| size.biggest > max) {
         o.refused = Some(too_big(size.biggest));
         return Ok(o);
@@ -423,9 +430,6 @@ fn look(s: &Session, chosen: &Path, measure: bool) -> Result<Offer, String> {
                 return Ok(o);
             }
         }
-    }
-    if drives::same(&root, chosen) {
-        o.warning = Some("This is the same drive as the vault: if the drive fails, both are gone. Another drive is much safer.".into());
     }
     Ok(o)
 }
@@ -451,6 +455,8 @@ pub enum What {
 #[serde(rename_all = "camelCase")]
 pub struct Running {
     pub what: What,
+    /// Counts up with every job (the window knows by it what came late, after locking).
+    pub run: u64,
     /// You started it (not by itself).
     pub by_hand: bool,
     /// Bytes (for a repair: files).
@@ -747,10 +753,20 @@ fn question(a: Ask) -> Asked {
     Asked { text, yes: "Update anyway".into() }
 }
 
+const OWN_VAULT: &str = "The second copy was opened as a vault of its own, so it isn't updated any more. Choose a folder for a new second copy, or stop keeping one (Settings > Second copy).";
+
+/// The folder is there, but without its mark: it was taken over as a vault.
+fn is_own_vault(s: &Session, st: &Setup) -> bool {
+    vault_core::read_header(Path::new(&st.path)).is_ok_and(|h| h.second_copy.is_none() && h.vault_id == s.vault().header().vault_id)
+}
+
 /// The copy's folder (its drive may have another letter now).
 fn arrive(s: &Session) -> Result<(Setup, PathBuf), String> {
     let st = load(s).ok_or("No second copy is set up.")?;
-    let dir = find(&st).ok_or("The second copy's drive isn't connected (or its folder was moved: then choose it again).")?;
+    let dir = find(&st).ok_or_else(|| match is_own_vault(s, &st) {
+        true => OWN_VAULT,
+        false => "The second copy's drive isn't connected (or its folder was moved: then choose it again).",
+    })?;
     let path = dir.display().to_string();
     if path != st.path {
         note(s, |st| st.path = path);
@@ -761,9 +777,14 @@ fn arrive(s: &Session) -> Result<(Setup, PathBuf), String> {
 /// Run a job to its end and tell the window. `by_hand`: you pressed a button
 /// (it waits less for the window, and says when all went well).
 fn run(inner: &Shared, s: &Arc<Session>, cancel: &AtomicBool, what: What, by_hand: bool, job: impl FnOnce(&Job) -> Result<End, String>) -> Result<End, String> {
+    static RUNS: AtomicU64 = AtomicU64::new(0);
+    let number = RUNS.fetch_add(1, Ordering::SeqCst) + 1;
     let tell = Mutex::new(throttle::Throttle::new());
     let progress = |done: u64, total: u64| {
-        let r = Running { what, by_hand, done, total };
+        if s.is_closed() {
+            return;
+        }
+        let r = Running { what, run: number, by_hand, done, total };
         *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) = Some(r.clone());
         if tell.lock().unwrap_or_else(|e| e.into_inner()).ready(done >= total) {
             closing::tell("second-progress", r);
@@ -776,7 +797,10 @@ fn run(inner: &Shared, s: &Arc<Session>, cancel: &AtomicBool, what: What, by_han
         while adding() && !stop() {
             std::thread::sleep(Duration::from_millis(300));
         }
-        userbusy::give_way_for(if by_hand { Work::Asked } else { Work::Quiet }, &stop);
+        // (Background work that is paused: what you start by hand still runs.)
+        if !(by_hand && userbusy::now().paused) {
+            userbusy::give_way_for(if by_hand { Work::Asked } else { Work::Quiet }, &stop);
+        }
     };
     progress(0, 0);
     let ended = arrive(s).and_then(|(st, dir)| job(&Job { s, st, dir, stop: &stop, between: &between, progress: &progress }));
@@ -810,9 +834,8 @@ fn by_hand(inner: &Shared, s: &Arc<Session>, what: What, job: impl FnOnce(&Job) 
         // A repair writes into the vault's packs: not while files are added.
         let _turn = (what == What::Repair).then(|| inner.import_gate.lock().unwrap_or_else(|e| e.into_inner()));
         let ended = run(&inner, &s, &cancel, what, true, job);
-        if !s.is_closed() {
-            closing::tell("second-done", said(ended));
-        }
+        // Told in every case: a job without an end would keep the next vault open.
+        closing::tell("second-done", if s.is_closed() { Said::default() } else { said(ended) });
     });
     Ok(())
 }
@@ -884,10 +907,8 @@ pub fn start(inner: Shared, s: Arc<Session>) {
                 }
             }
             wait = LOOK_EVERY;
-            if let Some(said) = look_after(&inner, &s, &mut w)
-                && !s.is_closed()
-            {
-                closing::tell("second-done", said);
+            if let Some(said) = look_after(&inner, &s, &mut w) {
+                closing::tell("second-done", if s.is_closed() { Said::default() } else { said });
             }
         }
     });
@@ -934,7 +955,8 @@ fn look_after(inner: &Shared, s: &Arc<Session>, w: &mut Watch) -> Option<Said> {
         }
         if !st.said_missing {
             note(s, |st| (st.said_missing, st.reminded_at) = (true, now));
-            return Some(Said::ok("The second copy's drive isn't connected. It is updated when it is.").with("open"));
+            let text = if is_own_vault(s, &st) { OWN_VAULT } else { "The second copy's drive isn't connected. It is updated when it is." };
+            return Some(Said::ok(text).with("open"));
         }
     }
     if held {
@@ -943,6 +965,11 @@ fn look_after(inner: &Shared, s: &Arc<Session>, w: &mut Watch) -> Option<Said> {
     if let Some(days) = late(&st, now) {
         note(s, |st| st.reminded_at = now);
         return Some(Said::ok(format!("The second copy was last updated {days} days ago.")).with(if st.ask.is_some() { "open" } else { "update" }));
+    }
+    // No update runs until the question is answered: said again every week, also without reminders.
+    if st.ask.is_some() && now - st.reminded_at >= 7 * DAY_MS {
+        note(s, |st| st.reminded_at = now);
+        return Some(Said::ok("The second copy isn't updated: there is a question about it first.").with("open"));
     }
     if st.when == When::Off && st.updated_at.is_some() && st.key != key && st.said_key != key {
         note(s, |st| st.said_key = key);
@@ -1184,7 +1211,6 @@ mod tests {
         assert!(load(s).is_none());
         let offer = look(s, &h.drive(), true).unwrap();
         assert!(offer.refused.is_none() && !offer.again && offer.bytes > 14_000 && offer.seconds.is_some());
-        assert!(offer.warning.is_some(), "the same drive");
         assert_eq!(std::fs::read_dir(h.drive()).unwrap().count(), 0, "looking leaves nothing behind");
         let copy = h.set();
         assert!(copy.ends_with("V - second copy"));
@@ -1315,6 +1341,8 @@ mod tests {
         assert!(refused(&root).unwrap().contains("inside the vault"));
         assert!(refused(&root.join("packs")).unwrap().contains("inside the vault"));
         assert!(refused(&h.t.path().join("nowhere")).is_some());
+        std::fs::create_dir(h.t.path().join("same drive")).unwrap();
+        assert!(refused(&h.t.path().join("same drive")).unwrap().contains("the drive the vault is on"));
         // Another vault, and another vault's copy.
         let (other, _) = session::create(h.drive().to_str().unwrap(), "W", PW, KdfParams::TEST_ONLY).unwrap();
         let w = other.vault().root().to_path_buf();

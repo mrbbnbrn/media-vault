@@ -1135,6 +1135,8 @@ export interface SecondCopy {
 
 export interface SecondRunning {
   what: 'update' | 'check' | 'repair';
+  /** Counts up with every job. */
+  run?: number;
   byHand: boolean;
   /** Bytes (for a repair: files). */
   done: number;
@@ -1157,7 +1159,6 @@ export interface SecondOffer {
   free: number | null;
   seconds: number | null;
   refused: string | null;
-  warning: string | null;
 }
 
 /** A job of the second copy ended, or there is something to say about it. */

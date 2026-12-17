@@ -116,6 +116,8 @@ pub fn log_error(e: &Error) -> String {
         Error::Io(x) => format!("disk error {:?} (code {})", x.kind(), x.raw_os_error().unwrap_or(0)),
         Error::NotAVault(_) => "not a vault".into(),
         Error::AlreadyExists(_) => "already exists".into(),
+        Error::NotItsCopy(_) => "not this vault's second copy".into(),
+        Error::SecondCopy(_) => "a second copy".into(),
         other => other.to_string(),
     }
 }
