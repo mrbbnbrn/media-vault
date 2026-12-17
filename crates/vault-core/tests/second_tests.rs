@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use vault_core::open::open_library;
 use vault_core::pack::{Location, pack_file_name, parse_pack_name};
-use vault_core::second::{self, Ask, How, Outcome, Updated};
+use vault_core::second::{self, Ask, How, Outcome, Updated, Why};
 use vault_core::{Access, Error, KdfParams, ObjectId, ObjectKind, Vault, db, export, is_vault, known, read_header};
 
 const PW: &str = "second copy password";
@@ -56,6 +56,10 @@ struct World {
     made: u64,
     /// Every question is answered with "go on".
     yes: bool,
+    /// What the vault knows of the last update.
+    token: RefCell<Option<String>>,
+    /// An update was cut short: the next one may ask once, needlessly.
+    cut: Cell<bool>,
 }
 
 impl World {
@@ -64,7 +68,7 @@ impl World {
         let (mut v, _) = Vault::create(&dir.path().join("v"), PW, KdfParams::TEST_ONLY).unwrap();
         v.set_pack_limit(PACK);
         let copy_id = second::begin(&dir.path().join("copy"), &v.header().vault_id).unwrap();
-        World { dir, v: Some(v), conn: db::create_empty().unwrap(), pw: PW.into(), live: BTreeMap::new(), ever: BTreeMap::new(), copy_id, made: 0, yes: false }
+        World { dir, v: Some(v), conn: db::create_empty().unwrap(), pw: PW.into(), live: BTreeMap::new(), ever: BTreeMap::new(), copy_id, made: 0, yes: false, token: RefCell::default(), cut: Cell::new(false) }
     }
 
     fn root(&self) -> PathBuf {
@@ -134,11 +138,25 @@ impl World {
     }
 
     fn update(&self, how: &How) -> Outcome {
-        second::update(&self.v().second_source().unwrap(), &self.copy(), &self.copy_id, how).unwrap()
+        let token = self.token.borrow().clone();
+        let out = second::update(&self.v().second_source().unwrap(), &self.copy(), &self.copy_id, &How { token: token.as_deref(), ..*how }).unwrap();
+        if let Outcome::Done(u) = &out {
+            *self.token.borrow_mut() = Some(u.token.clone());
+            self.cut.set(false);
+        }
+        out
+    }
+
+    /// Questions are answered with yes when `yes` says so, or when an update was cut short just before it was noted.
+    fn update_yes(&self, how: &How) -> Outcome {
+        match self.update(how) {
+            Outcome::Asks(a) if self.yes || (self.cut.get() && a.why == Why::Apart && a.gone.items == 0) => self.update(&How { answer: Some(&a), ..*how }),
+            o => o,
+        }
     }
 
     fn update_all(&self) -> Updated {
-        match self.update(&How { go_on: self.yes, ..How::until(&|| false) }) {
+        match self.update_yes(&How::until(&|| false)) {
             Outcome::Done(u) => u,
             o => panic!("{o:?}"),
         }
@@ -151,10 +169,21 @@ impl World {
             asked.set(asked.get() + 1);
             asked.get() > at
         };
-        match self.update(&How { go_on: self.yes, ..How::until(&stop) }) {
-            Outcome::Done(_) => false,
-            Outcome::Stopped => true,
+        match self.update_yes(&How::until(&stop)) {
+            // (Only the tidying up was left out.)
+            Outcome::Done(_) => asked.get() > at,
+            Outcome::Stopped => {
+                self.cut.set(true);
+                true
+            }
             o => panic!("{o:?}"),
+        }
+    }
+
+    fn asks(&self) -> Ask {
+        match self.update(&How::until(&|| false)) {
+            Outcome::Asks(a) => a,
+            o => panic!("not asked: {o:?}"),
         }
     }
 
@@ -314,11 +343,13 @@ fn flip(path: &Path, at: u64) {
 fn at_every_step(w: &World, check: impl Fn(&Path)) -> usize {
     let before = w.dir.path().join("before");
     copy_dir(&w.copy(), &before);
+    let token = w.token.borrow().clone();
     let mut dice = Dice(7);
     let mut at = 0;
     loop {
         fs::remove_dir_all(w.copy()).unwrap();
         copy_dir(&before, &w.copy());
+        *w.token.borrow_mut() = token.clone();
         let stopped = w.update_until(at);
         check(&w.copy());
         if !stopped {
@@ -392,9 +423,10 @@ fn an_update_cut_short_anywhere_leaves_a_whole_copy() {
     assert!(packs(&w.copy()).is_subset(&packs(&w.root())), "packs the vault no longer has are gone from the copy");
 }
 
-/// Both went on from the same point: packs of the same name, with something else in them.
+/// Both went on from the same point: packs of the same name, with something
+/// else in them. Nothing goes from the copy unasked.
 #[test]
-fn a_vault_put_back_from_an_older_folder_replaces_packs_of_the_same_name() {
+fn a_vault_put_back_from_an_older_folder_is_asked_about_first() {
     let mut w = World::new();
     w.add_some(12);
     w.save();
@@ -412,9 +444,20 @@ fn a_vault_put_back_from_an_older_folder_replaces_packs_of_the_same_name() {
     fs::remove_dir_all(w.root()).unwrap();
     copy_dir(&older, &w.root());
     w.live = known_then;
+    w.token.take(); // (its library is from before the first copy)
     w.reopen();
+    let before = tree(&w.copy());
+    let a = w.asks();
+    assert_eq!((a.why, a.new, a.vault_items), (Why::Apart, 0, w.originals().len()));
+    assert!(a.gone.items > 5 && a.gone.items < 20 && a.copy_items == Some(a.gone.of) && a.copy_at.is_some() && a.vault_at.is_some());
     w.add_some(14);
     w.save();
+    let b = w.asks();
+    assert!(b.gone == a.gone && b.new > 8, "also when both have gone on");
+    // A yes to something else isn't one to this.
+    let Outcome::Asks(_) = w.update(&How { answer: Some(&Ask { why: Why::Fewer, ..b.clone() }), ..How::until(&|| false) }) else { panic!() };
+    assert!(tree(&w.copy()) == before, "nothing at all was changed there");
+    w.yes = true;
     let ours: BTreeSet<ObjectId> = w.live.keys().copied().collect();
     at_every_step(&w, |copy| {
         let s = look(copy, PW);
@@ -423,6 +466,223 @@ fn a_vault_put_back_from_an_older_folder_replaces_packs_of_the_same_name() {
     });
     let names = |dir: &Path| fs::read_dir(dir.join("packs")).unwrap().flatten().map(|e| e.file_name()).collect::<BTreeSet<_>>();
     assert!(names(&w.copy()).is_subset(&names(&w.root())), "nothing is left under another name");
+}
+
+fn tree(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    for e in fs::read_dir(dir).unwrap().flatten() {
+        if e.path().is_dir() {
+            out.extend(tree(&e.path()));
+        } else if e.file_name() != "vault.lock" {
+            out.insert(e.path(), fs::read(e.path()).unwrap());
+        }
+    }
+    out
+}
+
+/// What only the copy has can be brought into the vault, and then nothing would go.
+#[test]
+fn originals_only_the_copy_has_come_back_into_an_older_vault() {
+    let mut w = World::new();
+    w.add_some(10);
+    w.save();
+    w.v = None;
+    let older = w.dir.path().join("older");
+    copy_dir(&w.root(), &older);
+    w.reopen();
+    w.add_some(10);
+    w.save();
+    w.update_all();
+    let all = w.originals();
+    w.v = None;
+    fs::remove_dir_all(w.root()).unwrap();
+    copy_dir(&older, &w.root());
+    w.token.take();
+    w.reopen();
+    assert!(w.asks().gone.items > 5);
+    let src = w.v().second_source().unwrap();
+    assert_eq!(second::has(&src, &w.copy(), &w.copy_id, &[all[0], ObjectId::random()]).unwrap(), [all[0]]);
+    let gone: Vec<ObjectId> = all.iter().filter(|id| !w.v().packs().contains(id)).copied().collect();
+    let r = second::repair(&src, &w.copy(), &gone, &How::until(&|| false)).unwrap();
+    assert_eq!(r.put_right, gone);
+    w.save();
+    let a = w.asks();
+    assert_eq!((a.why, a.gone.items), (Why::Apart, 0), "still another vault state, but nothing would go");
+    for id in all {
+        assert!(w.v().read_object(ObjectKind::Media, &id).unwrap()[..] == w.ever[&id].1[..]);
+    }
+}
+
+/// Two PCs, each with the vault, and one copy between them.
+#[test]
+fn two_copies_of_the_vault_never_undo_each_others_updates() {
+    let mut w = World::new();
+    w.add_some(8);
+    w.save();
+    w.update_all();
+    let first = w.token.borrow().clone();
+    w.v = None;
+    let other = w.dir.path().join("other");
+    copy_dir(&w.root(), &other);
+    w.reopen();
+    w.add(ObjectKind::Media, 3000);
+    w.save();
+    w.update_all();
+    let v = Vault::unlock(&other, PW, Access::ReadWrite).unwrap();
+    let conn = open_library(&v).unwrap().conn;
+    save(&v, &conn);
+    let out = second::update(&v.second_source().unwrap(), &w.copy(), &w.copy_id, &How { token: first.as_deref(), ..How::until(&|| false) }).unwrap();
+    assert!(matches!(out, Outcome::Asks(a) if a.why == Why::Apart && a.gone.items == 1));
+    w.assert_same();
+}
+
+/// The vault didn't hear of the last update (a crash right after it): one question, then all goes on.
+#[test]
+fn an_update_the_vault_never_heard_of_is_asked_about_once() {
+    let mut w = World::new();
+    w.add_some(8);
+    w.save();
+    w.update_all();
+    let before = w.token.borrow().clone();
+    w.add_some(3);
+    w.save();
+    w.update_all();
+    *w.token.borrow_mut() = before;
+    let a = w.asks();
+    assert_eq!((a.why, a.gone.items, a.new), (Why::Apart, 0, 0));
+    assert!(matches!(w.update(&How { answer: Some(&a), ..How::until(&|| false) }), Outcome::Done(_)));
+    w.add_some(2);
+    w.save();
+    assert!(matches!(w.update(&How::until(&|| false)), Outcome::Done(_)));
+    w.assert_same();
+    // Opened with an older library: asked about, whatever the token says.
+    let out = w.update(&How { older: true, ..How::until(&|| false) });
+    assert!(matches!(out, Outcome::Asks(a) if a.why == Why::Apart));
+}
+
+/// Cut short right after the new library took its place, and then something is
+/// deleted in the vault: asked, and one yes is enough.
+#[test]
+fn a_yes_helps_also_when_the_last_update_was_cut_at_its_very_end() {
+    let mut w = World::new();
+    let ids = w.add_some(12);
+    w.save();
+    w.update_all();
+    w.add_some(2);
+    w.save();
+    let (before, token) = (w.dir.path().join("before"), w.token.borrow().clone());
+    copy_dir(&w.copy(), &before);
+    let cut = (0..1000).any(|at| {
+        fs::remove_dir_all(w.copy()).unwrap();
+        copy_dir(&before, &w.copy());
+        *w.token.borrow_mut() = token.clone();
+        w.update_until(at);
+        state(&w.copy())["next"].as_str() == Some(&head(&w.copy()))
+    });
+    assert!(cut, "cut where it was meant to be");
+    w.delete(&ids[0]);
+    w.save();
+    let a = w.asks();
+    assert_eq!((a.why, a.gone.items), (Why::Apart, 1));
+    assert!(matches!(w.update(&How { answer: Some(&a), ..How::until(&|| false) }), Outcome::Done(_)));
+    w.assert_same();
+}
+
+/// What the notes call a library: the header of its file.
+fn head(copy: &Path) -> String {
+    fs::read(copy.join("meta.db.enc")).unwrap()[..83].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The name of the copy's library was lost (a drive without safe renames), or
+/// all of its libraries were.
+#[test]
+fn a_copy_without_its_library_is_never_taken_for_a_first_copy() {
+    let mut w = World::new();
+    let ids = w.add_some(40);
+    w.save();
+    w.update_all();
+    w.add_some(3);
+    w.save();
+    w.update_all();
+    w.add_some(1);
+    w.save();
+    w.update_all();
+    // Everything is stored anew in other packs, and one is gone.
+    w.delete(&ids[0]);
+    w.save();
+    w.reclaim();
+    fs::remove_file(w.copy().join("meta.db.enc")).unwrap();
+    at_every_step(&w, |copy| {
+        let s = look(copy, PW);
+        assert!(s.bad.is_empty(), "{:?}", s.bad);
+    });
+    // Half of it goes from the vault: asked about as ever.
+    fs::remove_file(w.copy().join("meta.db.enc")).unwrap();
+    for id in &w.originals()[..20] {
+        w.delete(id);
+    }
+    w.save();
+    assert_eq!(w.asks().why, Why::Fewer);
+    for b in fs::read_dir(w.copy().join("meta-backups")).unwrap().flatten() {
+        fs::remove_file(b.path()).unwrap();
+    }
+    let a = w.asks();
+    assert!(a.why == Why::Unreadable && a.copy_items.is_some());
+    assert!(matches!(w.update(&How { answer: Some(&a), ..How::until(&|| false) }), Outcome::Done(_)));
+    w.assert_same();
+}
+
+/// No room for the new copy beside the old one: said, and only when asked for is the old one deleted first.
+#[test]
+fn the_copy_is_started_over_when_only_that_helps() {
+    let mut w = World::new();
+    let ids = w.add_some(40);
+    w.save();
+    w.update_all();
+    for id in ids.iter().step_by(9) {
+        w.delete(id);
+    }
+    w.save();
+    w.reclaim();
+    let token = w.token.borrow().clone();
+    let src = w.v().second_source().unwrap();
+    let before = tree(&w.copy());
+    let little = |_: &Path| Some(1000u64);
+    for start_over in [false, true] {
+        let r = second::update(&src, &w.copy(), &w.copy_id, &How { token: token.as_deref(), free: &little, start_over, ..How::until(&|| false) });
+        assert!(matches!(r, Err(Error::NoSpace { .. })), "that wouldn't help either: {r:?}");
+        assert!(tree(&w.copy()) == before, "nothing was changed");
+    }
+    let snap = w.dir.path().join("snap");
+    copy_dir(&w.copy(), &snap);
+    // Too little beside the old copy, enough without it.
+    let packs = |d: &Path| fs::read_dir(d.join("packs")).unwrap().flatten().map(|e| e.metadata().unwrap().len()).sum::<u64>();
+    let library = fs::metadata(w.root().join("meta.db.enc")).unwrap().len();
+    let all = (16 << 20) + 2 * library + 60_000 + packs(&snap);
+    let at_copy = w.copy();
+    let free = |_: &Path| Some(all - packs(&at_copy));
+    w.yes = true;
+    for at in 0.. {
+        fs::remove_dir_all(w.copy()).unwrap();
+        copy_dir(&snap, &w.copy());
+        *w.token.borrow_mut() = token.clone();
+        let asked = Cell::new(0);
+        let stop = || {
+            asked.set(asked.get() + 1);
+            asked.get() > at
+        };
+        if at == 0 {
+            assert!(second::update(&src, &w.copy(), &w.copy_id, &How { token: token.as_deref(), free: &free, ..How::until(&|| false) }).is_err());
+        }
+        let r = w.update_yes(&How { free: &free, start_over: true, ..How::until(&stop) });
+        assert!(second::marks(&w.copy()).is_some_and(|m| m.copy_id == w.copy_id), "found again whatever happened");
+        if matches!(r, Outcome::Done(_)) {
+            break;
+        }
+        w.update_all();
+        w.assert_same();
+    }
+    w.assert_same();
 }
 
 /// The encryption was taken off and put on again: another key, every object
@@ -461,7 +721,7 @@ fn a_vault_with_a_new_key_is_copied_again_without_a_gap() {
 
     let before = w.dir.path().join("before");
     copy_dir(&w.copy(), &before);
-    let mut at = 0;
+    let mut at = 0; // (An update that is cut short leaves the token as it is.)
     loop {
         fs::remove_dir_all(w.copy()).unwrap();
         copy_dir(&before, &w.copy());
@@ -499,6 +759,7 @@ fn whatever_happens_the_copy_opens_and_has_all_it_names() {
         w.add_some(10);
         w.save();
         let mut finished = false;
+        let mut token_then = None;
         for step in 0..60 {
             match dice.below(16) {
                 0..=2 => {
@@ -533,6 +794,11 @@ fn whatever_happens_the_copy_opens_and_has_all_it_names() {
                     let (from, to) = if older.exists() && dice.below(3) > 0 { (older, w.root()) } else { (w.root(), older) };
                     let _ = fs::remove_dir_all(&to);
                     copy_dir(&from, &to);
+                    if to == w.root() {
+                        *w.token.borrow_mut() = token_then.clone();
+                    } else {
+                        token_then = w.token.borrow().clone();
+                    }
                     w.reopen();
                 }
                 _ => {
@@ -586,7 +852,9 @@ fn reclaiming_while_a_copy_is_made_takes_nothing_away_from_it() {
             false
         };
         let out = second::update(&src, &w.copy(), &w.copy_id, &How::until(&stop)).unwrap();
-        assert!(matches!(out, Outcome::Done(_)) && asked.get() > at);
+        assert!(matches!(&out, Outcome::Done(_)) && asked.get() > at);
+        let Outcome::Done(u) = out else { panic!() };
+        *w.token.borrow_mut() = Some(u.token);
         let s = look(&w.copy(), PW);
         assert!(s.bad.is_empty());
         assert!(s.ids == before || (at == 1 && s.ids.len() == before.len() - 19), "as it was when the copy was begun");
@@ -611,13 +879,15 @@ fn only_new_parts_are_copied_and_the_first_copy_goes_on_where_it_stopped() {
     w.save();
     let total: u64 = w.live.values().map(|(_, b)| b.len() as u64).sum();
     assert!(w.v().second_source().unwrap().size().unwrap().bytes > total);
-    assert!(w.update_until(90));
+    assert!(w.update_until(100));
     assert!(!is_vault(&w.copy()));
     let rest = w.update_all();
     assert!(rest.copied > 0 && rest.copied < total * 3 / 4, "{} of {total}", rest.copied);
     assert_eq!(rest.items, w.originals().len());
     w.assert_same();
-    assert_eq!(w.update_all(), Updated { copied: 0, ..rest.clone() }, "nothing new");
+    let u = w.update_all();
+    assert!(u.token != rest.token);
+    assert_eq!(Updated { token: rest.token.clone(), ..u }, Updated { copied: 0, ..rest.clone() }, "nothing new");
     let one = w.add(ObjectKind::Media, 3000);
     w.save();
     let u = w.update_all();
@@ -630,8 +900,9 @@ fn only_new_parts_are_copied_and_the_first_copy_goes_on_where_it_stopped() {
     w.assert_same();
     // The notes are lost: found out again, nothing is copied twice.
     fs::remove_file(w.copy().join(second::STATE_FILE)).unwrap();
-    assert_eq!(w.update(&How::until(&|| false)), Outcome::Asks(Ask::Changed));
-    let Outcome::Done(u) = w.update(&How { go_on: true, ..How::until(&|| false) }) else { panic!() };
+    let a = w.asks();
+    assert_eq!((a.why, a.gone.items), (Why::Changed, 0));
+    let Outcome::Done(u) = w.update(&How { answer: Some(&a), ..How::until(&|| false) }) else { panic!() };
     assert_eq!(u.copied, 0);
     w.assert_same();
 }
@@ -691,6 +962,7 @@ fn damage_in_the_vault_never_reaches_a_good_copy_and_is_repaired_from_it() {
     assert!(w.v().verify_object(ObjectKind::Media, &ids[11]).is_err());
     let u = w.update_all();
     assert_eq!(u.copied, 0);
+    assert!(u.healed.contains(&ids[11]), "missing in the vault, and there in the copy: told");
     assert!(look(&w.copy(), PW).bad.is_empty(), "the copy keeps what it has");
 
     let r = second::repair(&w.v().second_source().unwrap(), &w.copy(), &[ids[3], ids[11], ids[4], ObjectId::random()], &How::until(&|| false)).unwrap();
@@ -780,7 +1052,7 @@ fn the_check_finds_damage_in_the_copy_and_puts_it_right() {
         w.delete(&id);
     }
     w.save();
-    assert_eq!(w.update(&How::until(&|| false)), Outcome::Asks(Ask::Unreadable));
+    assert_eq!(w.asks().why, Why::Unreadable);
 }
 
 #[test]
@@ -828,12 +1100,17 @@ fn a_vault_that_lost_a_lot_is_asked_about_and_the_copy_is_left_alone() {
     }
     w.save();
     w.reclaim();
-    let Outcome::Asks(Ask::Fewer(f)) = w.update(&How::until(&|| false)) else { panic!("not asked") };
-    assert_eq!((f.items, f.of), (30, all.len()));
+    let a = w.asks();
+    assert_eq!((a.why, a.gone.items, a.gone.of), (Why::Fewer, 30, all.len()));
     let s = look(&w.copy(), PW);
     assert!(s.bad.is_empty() && all.iter().all(|id| s.ids.contains(id)));
     drop(s);
-    let Outcome::Done(u) = w.update(&How { go_on: true, ..How::until(&|| false) }) else { panic!() };
+    // One more goes after the question was asked: that yes isn't enough.
+    w.delete(&all[30]);
+    w.save();
+    let Outcome::Asks(a) = w.update(&How { answer: Some(&a), ..How::until(&|| false) }) else { panic!("not asked again") };
+    assert_eq!(a.gone.items, 31);
+    let Outcome::Done(u) = w.update(&How { answer: Some(&a), ..How::until(&|| false) }) else { panic!() };
     assert!(u.packs_removed > 0);
     w.assert_same();
     // A newly made, empty library in the vault's place.
@@ -841,7 +1118,7 @@ fn a_vault_that_lost_a_lot_is_asked_about_and_the_copy_is_left_alone() {
         w.delete(&id);
     }
     w.save();
-    assert!(matches!(w.update(&How::until(&|| false)), Outcome::Asks(Ask::Fewer(_))));
+    assert_eq!(w.asks().why, Why::Fewer);
 }
 
 #[test]
@@ -866,7 +1143,8 @@ fn a_copy_is_not_opened_as_a_vault_by_accident() {
     // Nobody writes to a copy that is open.
     assert!(second::update(&w.v().second_source().unwrap(), &copy, &w.copy_id, &How::until(&|| false)).is_err());
     drop(v);
-    assert_eq!(w.update(&How::until(&|| false)), Outcome::Asks(Ask::Changed));
+    let a = w.asks();
+    assert_eq!((a.why, a.gone.items), (Why::Changed, 1));
     assert!(look(&copy, PW).ids.contains(&theirs), "and left as it is");
     w.add_some(3);
     w.save();
@@ -877,7 +1155,7 @@ fn a_copy_is_not_opened_as_a_vault_by_accident() {
             asked.set(asked.get() + 1);
             asked.get() > at
         };
-        let out = w.update(&How { go_on: true, ..How::until(&stop) });
+        let out = w.update(&How { answer: Some(&a), ..How::until(&stop) });
         let s = look(&copy, PW);
         assert!(s.bad.is_empty(), "after {at} steps: {:?}", s.bad);
         if matches!(out, Outcome::Done(_)) {
@@ -893,7 +1171,7 @@ fn a_copy_is_not_opened_as_a_vault_by_accident() {
     drop(v);
     drop(Vault::unlock(&copy, PW, Access::ReadWrite).unwrap());
     assert!(second::marks(&copy).is_none() && !copy.join(second::STATE_FILE).exists());
-    let r = second::update(&w.v().second_source().unwrap(), &copy, &w.copy_id, &How { go_on: true, ..How::until(&|| false) });
+    let r = second::update(&w.v().second_source().unwrap(), &copy, &w.copy_id, &How { answer: Some(&a), ..How::until(&|| false) });
     assert!(matches!(r, Err(Error::NotItsCopy(_))));
     assert!(second::begin(&copy, &w.v().header().vault_id).is_err(), "not made a copy again without being emptied");
 }
@@ -925,9 +1203,12 @@ fn a_copy_taken_over_in_the_middle_of_an_update_loses_nothing() {
     let before = w.dir.path().join("before");
     copy_dir(&w.copy(), &before);
     let mut moved = 0;
+    w.yes = true;
+    let token = w.token.borrow().clone();
     for at in 0.. {
         fs::remove_dir_all(w.copy()).unwrap();
         copy_dir(&before, &w.copy());
+        *w.token.borrow_mut() = token.clone();
         let stopped = w.update_until(at);
         moved += state(&w.copy())["moved"].as_object().unwrap().len();
         let mut v = Vault::unlock(&w.copy(), PW, Access::TakeOver).unwrap();

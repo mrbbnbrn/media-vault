@@ -68,6 +68,7 @@ export function runningText(r: SecondRunning): string {
 /** One line on how things are, with what matters most. */
 export function headline(s: SecondStatus, now = Date.now()): { text: string; tone: 'good' | 'info' | 'bad' } {
   const c = s.copy!;
+  if (c.ask?.left) return { text: 'It is left as it is, and not updated.', tone: 'info' };
   if (c.ask) return { text: 'It wasn’t updated: there is a question first.', tone: 'bad' };
   if (c.updatedAt == null) return { text: s.running ? 'The first copy is being made.' : 'The first copy isn’t finished. The next update goes on where it stopped.', tone: s.running ? 'info' : 'bad' };
   if (!c.checkOk) return { text: 'The last check found damage.', tone: 'bad' };

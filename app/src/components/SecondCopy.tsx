@@ -2,7 +2,7 @@
 // the start screen's panel for such a copy, and "Repair" beside a damage report.
 
 import { useEffect, useState } from 'react';
-import { api, onEvent, pickFolder, type SecondCopy, type SecondOffer, type SecondRunning, type SecondStatus, type SecondWhen, type VaultEntry } from '../api';
+import { api, onEvent, pickFolder, type SecondCopy, type SecondMissing, type SecondOffer, type SecondRunning, type SecondStatus, type SecondWhen, type VaultEntry } from '../api';
 import { say } from '../messages';
 import { ago, headline, roughTime, runningText } from '../secondcopy';
 import { errText } from '../text';
@@ -137,11 +137,10 @@ export function OfferCard({ offer: o, onYes, onOther }: { offer: SecondOffer; on
       {o.refused ? <div className="error">{o.refused}</div> : (
         <>
           <span className="muted">
-            {o.again ? 'The second copy of this vault is there already. Only what is new or changed gets copied.'
+            {o.again ? 'The second copy of this vault is there already. Only what is new or changed gets copied, and you are asked first if it has anything the vault lacks.'
               : `${formatBytes(o.bytes)} to copy${o.seconds != null ? `, ${roughTime(o.seconds)} the first time` : ''}${o.free != null ? ` (${formatBytes(o.free)} free there)` : ''}. Later only what is new or changed.`}
           </span>
           {!o.again && <span className="muted">It is made in the background. You can stop, lock or close the app at any time: it goes on where it stopped.</span>}
-          {o.warning && <div className="notice">{o.warning}</div>}
         </>
       )}
       <div className="row" style={{ gap: 8 }}>
@@ -157,9 +156,15 @@ export function OfferCard({ offer: o, onYes, onOther }: { offer: SecondOffer; on
   );
 }
 
+/** "1,240 files (3 only there), last updated 3 December 2026, 14:05". */
+const side = (items: number | null, only: number, what: string, at: number | null) =>
+  `${items == null ? 'number of files unknown' : plural(items, 'file')}${only ? ` (${only.toLocaleString()} only there)` : ''}${
+    at ? `, ${what} ${new Date(at).toLocaleString('en-GB', { dateStyle: 'long', timeStyle: 'short' })}` : ''}`;
+
 export function CopyCard({ status, copy: c, run }: { status: SecondStatus; copy: SecondCopy; run: (f: () => Promise<unknown>) => Promise<void> }) {
   const r = status.running;
   const h = headline(status);
+  const [over, setOver] = useState(false);
   return (
     <>
       <div className="row" style={{ gap: 8, color: h.tone === 'bad' ? 'var(--danger)' : undefined }} role="status">
@@ -174,12 +179,36 @@ export function CopyCard({ status, copy: c, run }: { status: SecondStatus; copy:
       {c.ask && (
         <div className="notice">
           <p style={{ margin: '0 0 10px' }}>{c.ask.text}</p>
-          <button type="button" className="btn btn-sm" disabled={!!r || !c.here} onClick={() => void run(() => api.secondUpdate(true))}>{c.ask.yes}</button>
+          <p style={{ margin: '0 0 10px', lineHeight: 1.6 }}>
+            The second copy: {side(c.ask.copyItems, c.ask.onlyCopy, 'last updated', c.ask.copyAt)}<br />
+            The vault: {side(c.ask.vaultItems, c.ask.onlyVault, 'last saved', c.ask.vaultAt)}
+          </p>
+          <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+            {c.ask.onlyCopy > 0 && (
+              <button type="button" className="btn btn-sm btn-primary" disabled={!!r || !c.here} onClick={() => void run(() => api.secondBring())}
+                title="What only the copy has is stored in the vault again, in the folder “Recovered”. Nothing is deleted on either side.">Bring them into the vault</button>
+            )}
+            {!c.ask.left && <button type="button" className="btn btn-sm" disabled={!!r} onClick={() => void run(() => api.secondLeave())}>Leave the copy as it is</button>}
+            <button type="button" className="btn btn-sm" disabled={!!r || !c.here} onClick={() => void run(() => api.secondUpdate(c.ask!.id))}>{c.ask.yes}</button>
+          </div>
         </div>
+      )}
+      {c.full && !c.ask && (
+        <div className="notice row-between">
+          <span>There isn’t enough room on its drive for an update beside the old copy. A bigger drive helps best. The last way out is to delete the old copy and make it anew.</span>
+          <button type="button" className="btn btn-sm" disabled={!!r || !c.here} onClick={() => setOver(true)}>Start the copy over…</button>
+        </div>
+      )}
+      {over && (
+        <ConfirmDialog title="Start the second copy over?" confirm="Delete the old copy and start" danger onClose={() => setOver(false)}
+          onConfirm={() => run(() => api.secondUpdate(null, true))}>
+          The old copy is deleted first. Until the new one is done there is <b>no second copy</b>: if the vault’s drive fails in that time, everything is lost.
+          The vault itself isn’t touched.
+        </ConfirmDialog>
       )}
       {c.repairable > 0 && (
         <div className="notice row-between">
-          <span>{c.repairable === 1 ? '1 file is' : `${c.repairable} files are`} damaged in the vault, but good in the second copy.</span>
+          <span>{c.repairable === 1 ? '1 file is' : `${c.repairable} files are`} damaged or missing in the vault, but good in the second copy.</span>
           <button type="button" className="btn btn-sm" disabled={!!r || !c.here} onClick={() => void run(() => api.secondRepair(null))}>Repair</button>
         </div>
       )}
@@ -250,6 +279,26 @@ export function RepairFromCopy({ ids }: { ids: number[] }) {
         setError(null);
         api.secondRepair(ids).catch((e) => setError(errText(e)));
       }}>Repair from it</button>
+    </div>
+  );
+}
+
+/** Beside "Items without their file": the button that takes them from the second copy, when it has them. */
+export function MissingFromCopy({ onDone }: { onDone: () => void }) {
+  const [m, setM] = useState<SecondMissing | null>(null);
+  useEffect(() => {
+    let on = true;
+    api.secondMissing().then((x) => on && setM(x), () => {});
+    return () => {
+      on = false;
+    };
+  }, []);
+  if (!m?.set || (m.here && !m.items.length)) return null;
+  return (
+    <div className="notice row-between" style={{ marginTop: 10 }}>
+      <span>{m.here ? `The second copy still has ${m.items.length === 1 ? '1 of these files' : `${m.items.length} of these files`}.`
+        : 'You have a second copy of this vault, which may still have them. Connect its drive, then open this again (Settings → Free up space).'}</span>
+      {m.here && <button type="button" className="btn btn-sm btn-primary" onClick={() => void api.secondRepair(m.items).then(onDone, (e) => say(errText(e), 'problem'))}>Get them from the second copy</button>}
     </div>
   );
 }

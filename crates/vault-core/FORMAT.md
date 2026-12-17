@@ -163,7 +163,10 @@ them when reading):
 
 ```
 second-copy.json    how far the copy has come: which library is in it, up to where
-                    each pack was copied. No secrets. While the first copy isn't
+                    each pack was copied, and a random "token" of the last update
+                    (the app notes the same one in the vault: when they differ, the
+                    vault isn't the one the copy was made from last, and the app asks
+                    before it changes anything). No secrets. While the first copy isn't
                     finished there is this file but no vault.json
 meta.db.enc.next    the vault's newer library, before it takes the place of meta.db.enc
 packs/….pack.new    a pack that will replace another one of the same name with it

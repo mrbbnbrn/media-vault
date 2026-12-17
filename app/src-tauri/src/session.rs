@@ -129,6 +129,8 @@ pub fn log_error(e: &Error) -> String {
         Error::Io(x) => format!("disk error {:?} (code {})", x.kind(), x.raw_os_error().unwrap_or(0)),
         Error::NotAVault(_) => "not a vault".into(),
         Error::AlreadyExists(_) => "already exists".into(),
+        Error::NotItsCopy(_) => "not this vault's second copy".into(),
+        Error::SecondCopy(_) => "a second copy".into(),
         Error::NoWayBack(_) => "the library from before the upgrade can't be kept, so nothing is saved over it".into(),
         other => other.to_string(),
     }
@@ -392,6 +394,12 @@ fn open_session(mut vault: Vault, needs_new_password: bool) -> Result<Session, S
 impl Session {
     pub fn vault(&self) -> RwLockReadGuard<'_, Vault> {
         self.vault.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Someone has the vault right now (locking would have to wait).
+    #[cfg(test)]
+    pub fn vault_is_held(&self) -> bool {
+        self.vault.try_write().is_err()
     }
 
     pub fn vault_mut(&self) -> RwLockWriteGuard<'_, Vault> {

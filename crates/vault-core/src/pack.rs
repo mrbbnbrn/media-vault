@@ -487,7 +487,8 @@ impl PackStore {
         locked(&self.index).contains_key(id)
     }
 
-    fn was_removed(&self, id: &ObjectId) -> bool {
+    /// Deleted for good since the vault was opened.
+    pub(crate) fn was_removed(&self, id: &ObjectId) -> bool {
         locked(&self.removed).contains(id)
     }
 

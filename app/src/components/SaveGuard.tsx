@@ -9,6 +9,7 @@ import { say } from '../messages';
 import { errText } from '../text';
 import { ConfirmDialog, Modal } from './Dialogs';
 import { WarnIcon } from './Icons';
+import { MissingFromCopy } from './SecondCopy';
 
 /** Once, in App: the bar (while the vault is open) and the questions. */
 export function SaveGuard({ app, refresh }: { app: AppState; refresh: () => Promise<unknown> }) {
@@ -124,8 +125,9 @@ export function StraysDialog({ found, onClose }: { found: Strays; onClose: () =>
           </p>
         )}
         {found.missing > 0 && (
-          <p style={{ margin: '10px 0 0' }}>They were deleted for good after that library was saved. Moved to the trash, they no longer stand in the way of giving back unused space.</p>
+          <p style={{ margin: '10px 0 0' }}>They were deleted for good after that library was saved, or one of the vault’s files was lost. Moved to the trash, they no longer stand in the way of giving back unused space.</p>
         )}
+        {found.missing > 0 && <MissingFromCopy onDone={onClose} />}
       </div>
       <div className="row" style={{ justifyContent: 'flex-end' }}>
         <button type="button" className="btn" onClick={() => {
