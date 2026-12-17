@@ -1,5 +1,6 @@
-// Settings: the folders left out of the river, Today's pick, Memories and
-// Random journey (chosen in a folder's right-click menu), each with a way back.
+// Settings: the folders left out of the river, Today's pick, Memories, Random
+// journey and the slot machine (chosen in a folder's right-click menu), each
+// with a way back.
 
 import { useEffect, useState } from 'react';
 import { api, type FolderCard } from '../api';
@@ -25,7 +26,7 @@ export function LeftOutFolders() {
       <div className="text">
         <span className="title">Folders that never come up by themselves</span>
         <span className="desc">
-          Their pictures and videos (subfolders too) stay out of the discovery river, Today’s pick, Memories and Random journey. In the folder itself, in searches and in
+          Their pictures and videos (subfolders too) stay out of the discovery river, Today’s pick, Memories, Random journey and the slot machine. In the folder itself, in searches and in
           anything you start from that folder they show as always. To add one, right-click a folder in the library and choose “{LEAVE_OUT}”.
         </span>
         {list.length ? (

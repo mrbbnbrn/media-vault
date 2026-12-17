@@ -1,8 +1,8 @@
 //! "Leave out of the river, picks and memories": folders whose things never
-//! come up by themselves (the discovery river, Today's pick, Memories and
-//! Random journey), their subfolders included. This module alone decides it;
-//! those features ask here. Opening such a folder, searching, or starting a
-//! slideshow or the river from it shows everything as always.
+//! come up by themselves (the discovery river, Today's pick, Memories, Random
+//! journey and the slot machine), their subfolders included. This module alone
+//! decides it; those features ask here. Opening such a folder, searching, or
+//! starting a slideshow or the river from it shows everything as always.
 //!
 //! Kept in the library's own table `left_out` (vault-core db.rs), so a folder
 //! deleted for good takes its entry along.
@@ -157,6 +157,21 @@ mod tests {
         l.c.execute("DELETE FROM media WHERE id = ?", [loose]).unwrap();
         assert!(extras::todays_pick(&l.c, 1).unwrap().is_none());
         assert_eq!(extras::random_journey(&l.c).unwrap(), None);
+    }
+
+    #[test]
+    fn the_slot_machine_deals_from_there_only_when_started_there() {
+        let l = lib();
+        let [top, trip, y2019, paper, bill, ann, loose] = l.pics;
+        set(&l.c, &[l.papers], true).unwrap();
+        let dealt = |folder: Option<i64>| {
+            let mut v: Vec<i64> = crate::slots::slot_data(&l.c, folder).unwrap().items.iter().map(|i| i.id).collect();
+            v.sort_unstable();
+            v
+        };
+        assert_eq!(dealt(None), [top, trip, y2019, ann, loose]);
+        assert_eq!(dealt(Some(l.photos)), [top, trip, y2019]);
+        assert_eq!(dealt(Some(l.papers)), [paper, bill]);
     }
 
     #[test]

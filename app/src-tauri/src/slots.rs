@@ -35,7 +35,8 @@ pub struct SlotData {
 }
 
 pub fn slot_data(conn: &Connection, folder: Option<i64>) -> R<SlotData> {
-    let items: Vec<Item> = library::query_items(conn, &ItemFilter { folder: Some(folder), recursive: true, ..Default::default() })?
+    // (Random, so folders left out of that stay out: leftout.rs.)
+    let items: Vec<Item> = library::query_items(conn, &ItemFilter { folder: Some(folder), recursive: true, surprise: true, ..Default::default() })?
         .into_iter()
         .filter(|i| i.thumb == "ok" && matches!(i.kind.as_str(), "image" | "gif" | "video"))
         .collect();

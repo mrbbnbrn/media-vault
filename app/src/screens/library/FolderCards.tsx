@@ -46,7 +46,7 @@ const Card = memo(function Card({ f, path, edge, preview, whole, selected, acts 
       <div className="fmeta">
         <div style={{ minWidth: 0 }}>
           <div className="fname ellipsis"><FolderMark f={f} />{f.name}
-            {f.leftOut != null && <span className="left-out" title="Stays out of the river, Today’s pick, Memories and Random journey"><LeftOutIcon size={12} /></span>}
+            {f.leftOut != null && <span className="left-out" title="Stays out of the river, Today’s pick, Memories, Random journey and the slot machine"><LeftOutIcon size={12} /></span>}
           </div>
           <div className="faint ellipsis" style={{ fontSize: 12 }}>
             {path && f.path.length > 0 ? `${f.path.map((c) => c.name).join(' › ')} · ` : ''}
