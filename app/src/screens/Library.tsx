@@ -805,6 +805,16 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
     while (c.size > 12) c.delete(c.keys().next().value as string);
   }, [items, total, folder, subfolders, trash, loading]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // What has left the page is no longer selected (moved by an undo, put back, a tag taken off in a search, an old tab's
+  // selection): Delete or Move must never reach something that isn't there to be seen.
+  useEffect(() => {
+    if (loading || loadedFor.current !== viewK) return;
+    if (!selected.size) return;
+    const here = new Set(items.map((i) => i.id));
+    const left = [...selected].filter((id) => here.has(id));
+    if (left.length !== selected.size) setSelected(new Set(left));
+  }, [items, loading]); // eslint-disable-line react-hooks/exhaustive-deps
+
   useEffect(() => {
     if (!prefsReady) return;
     let live = true;
