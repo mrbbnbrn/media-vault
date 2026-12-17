@@ -94,6 +94,7 @@ import { libraryItemMenu, trashFromViewer } from '../itemmenu';
 import { aboutTime, prep3dOf, stopPrepare3dOf, usePrep3d } from '../video3d';
 import { findTrack, onTrackChange, trackLook, type TrackIndex, type Video3dChoices } from '../track3d';
 import { Prepare3DDialog } from './Prepare3D';
+import { VIEWED_MS } from '../viewed';
 
 export interface PlayerHandle {
   setPaused: (paused: boolean) => void;
@@ -363,7 +364,7 @@ export function Player(props: PlayerProps) {
   useEffect(() => {
     if (!props.keys || item?.itemId == null || hidden) return;
     const id = item.itemId;
-    const t = setTimeout(() => api.markViewed(id).catch(() => {}), 2000);
+    const t = setTimeout(() => api.markViewed(id).catch(() => {}), VIEWED_MS);
     return () => clearTimeout(t);
   }, [item?.key, props.keys, hidden]); // eslint-disable-line react-hooks/exhaustive-deps
 

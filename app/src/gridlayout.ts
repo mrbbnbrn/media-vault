@@ -116,6 +116,26 @@ export function visibleRange(boxes: Box[], top: number, bottom: number): [number
   return [lo, end];
 }
 
+/** Day groups for Recently viewed ("Today", "Yesterday", "Monday 14 December"…); newest first. */
+export function dayGroups(dates: number[], now = new Date()): Group[] {
+  const out: Group[] = [];
+  const week = new Intl.DateTimeFormat(undefined, { weekday: 'long', day: 'numeric', month: 'long' });
+  const older = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'long', year: 'numeric' });
+  const midnight = (d: Date) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  const today = midnight(now);
+  let last: number | null = null;
+  dates.forEach((secs, i) => {
+    const d = new Date(secs * 1000);
+    const day = midnight(d);
+    if (day === last) return;
+    last = day;
+    // (Rounded: a day is 23 or 25 hours long when the clocks change.)
+    const ago = Math.round((today - day) / 86_400_000);
+    out.push({ start: i, label: ago <= 0 ? 'Today' : ago === 1 ? 'Yesterday' : ago < 7 ? week.format(d) : older.format(d) });
+  });
+  return out;
+}
+
 /** Month groups for the timeline; items must already be sorted by date. */
 export function monthGroups(dates: number[]): Group[] {
   const out: Group[] = [];

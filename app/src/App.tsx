@@ -407,7 +407,7 @@ export function App() {
       {screen.name === 'newPassword' && <NewPassword nav={nav} />}
       {screen.name === 'words' && <RecoveryWords nav={nav} words={screen.words} context={screen.context} />}
       {libraryShown && (
-        <Library nav={nav} view={tabs.view} setView={goView} frozen={screen.name !== 'library'} covered={screen.name !== 'library' && screen.name !== 'viewer'}
+        <Library nav={nav} view={tabs.view} setView={goView} refine={tabs.refine} frozen={screen.name !== 'library'} covered={screen.name !== 'library' && screen.name !== 'viewer'}
           history={{ back: tabs.back, forward: tabs.forward, canBack: tabs.canBack, canForward: tabs.canForward }}
           reveal={reveal} tabs={{ open: (v) => tabs.open(v) }} />
       )}

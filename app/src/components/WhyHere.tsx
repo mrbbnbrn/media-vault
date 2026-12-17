@@ -3,12 +3,13 @@
 // (direct or through a folder), recognised people and the filters it passed.
 
 import { errText } from '../text';
+import { searchQuery } from '../filter';
 import { useEffect, useState, type ReactNode } from 'react';
 import { api, thumbUrl, type Explanation, type Item, type Kind, type Ranges } from '../api';
 import { Modal } from './Dialogs';
 import { FaceIcon, FolderIcon, NoteIcon, SearchIcon, TagIcon } from './Icons';
 
-export type WhyQuery = { kind: 'search'; tags: string[]; names: string[]; people: number[] };
+export type WhyQuery = { kind: 'search'; tags: string[]; names: string[]; people: number[]; within?: number };
 
 /** Text with the matched parts marked (ranges count Unicode characters). */
 export function highlight(text: string, ranges: Ranges): ReactNode[] {
@@ -47,19 +48,18 @@ function Row({ ok, icon, children }: { ok: boolean; icon: ReactNode; children: R
   );
 }
 
-export function WhyHere({ item, query, kind, onClose }: { item: Item; query: WhyQuery; kind: Kind | 'any'; onClose: () => void }) {
+export function WhyHere({ item, query, kinds, onClose }: { item: Item; query: WhyQuery; kinds?: Kind[]; onClose: () => void }) {
   const [x, setX] = useState<Explanation | null>(null);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
     let live = true;
-    const kinds = kind === 'any' ? [] : [kind];
-    api.explainMatch(item.id, { tags: query.tags, names: query.names, people: query.people, kinds })
+    api.explainMatch(item.id, { ...searchQuery(query), kinds })
       .then((r) => { if (live) setX(r); })
       .catch((e) => { if (live) setError(errText(e)); });
     return () => {
       live = false;
     };
-  }, [item.id, query, kind]);
+  }, [item.id, query, kinds]);
 
   const nameRanges: Ranges = x ? x.names.flatMap((n) => n.inName) : [];
   const where = x?.folderPath.length ? x.folderPath.join(' › ') : 'Top level';

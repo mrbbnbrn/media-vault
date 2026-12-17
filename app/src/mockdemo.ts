@@ -5,7 +5,8 @@
 // opening the page with ?demo. Nothing here runs in the real app.
 
 import { fold } from './text';
-import type { Explanation, FolderCard, Item, ItemFilter, Kind, SlotData } from './api';
+import { fits } from './mocknarrow';
+import type { Explanation, FolderCard, Item, ItemFilter, Kind, SlotData, Viewed } from './api';
 
 export const NOT_DEMO = Symbol('not demo');
 
@@ -52,6 +53,8 @@ const rivervideos = typeof location !== 'undefined' && /[?&]rivervideos\b/.test(
         id, kind, name: `${w} ${String(id).padStart(3, '0')}.${kind === 'video' ? 'mp4' : kind === 'gif' ? 'gif' : 'jpg'}`, ext: kind === 'video' ? 'mp4' : 'jpg',
         size: 200_000 + ((id * 7919) % 50) * 90_000, width: 1600, height: id % 3 ? 1200 : 2000, durationMs: kind === 'video' ? 42_000 : null,
         favourite: id % 5 === 0, weight: 1, thumb: 'ok', importedAt: T0 + id * DAY, folderId: folder, takenAt: T0 + id * DAY, views: id % 4,
+        // (Looked at over the last two weeks.)
+        lastViewedAt: id % 4 ? Math.floor(Date.now() / 1000) - ((id * 37) % 330) * 3600 : null,
         // `&rivervideos`: demo videos say they have a frame strip and a tiny clip (to try the river's video previews).
         deletedAt: null, preview: kind === 'video' && rivervideos, tiny: kind === 'video' && rivervideos, copyOf: null, linked: false, note: id % 13 === 0 ? 'the sunset boat trip' : null, resumeMs: null,
         tags: [...tags, ...(id % 6 === 0 ? ['sunset'] : [])], faces: f,
@@ -88,6 +91,8 @@ const banners = new Map<number, { media: number; y: number }>([[5, { media: item
 // Chosen covers and their framing (Adjust cover…).
 const chosenCovers = new Map<number, number | null>();
 const coverFrames = new Map<number, NonNullable<FolderCard['coverPos']>>();
+/** Folders left out of the river, picks and memories. */
+const leftOut = new Set<number>([10]);
 const notes = new Map<number, string>([[5, 'Two weeks by the sea in August: boat trips, old town walks and far too much baklava.']]);
 
 const kidsOf = (id: number | null) => folders.filter((f) => f.parentId === id);
@@ -103,6 +108,8 @@ function chain(id: number | null): DFolder[] {
   }
   return out;
 }
+/** Where it was set that this folder stays out: itself, or the nearest folder around it (leftout.rs). */
+const leftOutAt = (id: number | null) => chain(id).reverse().find((f) => leftOut.has(f.id))?.id ?? null;
 const effTags = (it: DItem) => [...it.tags, ...chain(it.folderId).flatMap((f) => f.tags)].map((t) => t.toLowerCase());
 const isPerson = (it: DItem, p: number) => (it.folderId != null && below(p).includes(it.folderId)) || it.faces.includes(p);
 
@@ -118,6 +125,7 @@ function cards(): FolderCard[] {
         id: f.id, name: f.name, parentId: f.parentId, path, depth: path.length, items: inside.length,
         directItems: items.filter((i) => i.folderId === f.id).length, subfolders: kidsOf(f.id).length,
         cover, coverKind, coverPos: coverFrames.get(f.id) ?? null, tags: f.tags, pinned: f.pinned, color: null, emoji: null, person: f.person,
+        leftOut: leftOutAt(f.id),
         samples: inside.slice(1, 3).map((i) => i.id), note: notes.get(f.id) ?? null, createdAt: f.createdAt, bytes: inside.reduce((a, i) => a + i.size, 0),
       });
       walk(f.id, [...path, { id: f.id, name: f.name }]);
@@ -142,6 +150,17 @@ function query(f: ItemFilter): DItem[] {
   for (const t of f.tags ?? []) list = list.filter((i) => effTags(i).includes(t.toLowerCase()));
   for (const p of f.people ?? []) list = list.filter((i) => isPerson(i, p));
   for (const n of (f.names ?? []).map((x) => fold(x.trim())).filter(Boolean)) list = list.filter((i) => fold(`${i.name} ${i.note ?? ''}`).includes(n));
+  if (f.ids) list = list.filter((i) => f.ids!.includes(i.id));
+  if (f.surprise) {
+    const asked = [...(f.folder != null ? [f.folder] : []), ...(f.folders ?? []), ...(f.people ?? [])];
+    const inside = new Set(asked.flatMap(below));
+    list = list.filter((i) => {
+      const at = leftOutAt(i.folderId);
+      return at == null || (inside.has(i.folderId!) && (asked.includes(at) || !inside.has(at)));
+    });
+  }
+  list = list.filter((i) => fits(i, f.narrow, effTags(i).length > 0));
+  if (f.viewed) return list.filter((i) => i.lastViewedAt != null).sort((a, b) => b.lastViewedAt! - a.lastViewedAt! || b.id - a.id).slice(0, 5000);
   return [...list].sort((a, b) => b.importedAt - a.importedAt);
 }
 
@@ -211,6 +230,29 @@ export function demoCall(cmd: string, a: Record<string, unknown>): unknown {
     }
     case 'query_items':
       return query(a.filter as ItemFilter);
+    case 'count_items':
+      return query(a.filter as ItemFilter).length;
+    case 'mark_viewed':
+      for (const it of items) if (it.id === a.id) Object.assign(it, { views: it.views + 1, lastViewedAt: Math.floor(Date.now() / 1000) });
+      return;
+    case 'viewed_forget': {
+      const hit = items.filter((i) => (i.lastViewedAt != null || (a.everything && (i.views || i.resumeMs != null))) && (!a.ids || (a.ids as number[]).includes(i.id)));
+      const was = hit.map((i): Viewed => ({ id: i.id, at: i.lastViewedAt ?? null, views: a.everything ? i.views : 0, resumeMs: a.everything ? i.resumeMs : null }));
+      for (const it of hit) Object.assign(it, a.everything ? { lastViewedAt: null, views: 0, resumeMs: null } : { lastViewedAt: null });
+      return was;
+    }
+    case 'viewed_restore':
+      for (const w of a.was as Viewed[]) {
+        const it = items.find((i) => i.id === w.id);
+        if (it) Object.assign(it, { lastViewedAt: Math.max(it.lastViewedAt ?? 0, w.at ?? 0) || null, views: it.views + w.views, resumeMs: it.resumeMs ?? w.resumeMs });
+      }
+      return;
+    case 'leave_out_folders':
+      for (const id of a.folders as number[]) {
+        if (a.out) leftOut.add(id);
+        else leftOut.delete(id);
+      }
+      return;
     case 'person_item_ids':
       return (a.people as number[]).map((p) => [p, query({ people: [p] }).map((i) => i.id)]);
     // The playable copy of a phone original: same folder, same name with .jpg / .mp4.

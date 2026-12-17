@@ -1,7 +1,7 @@
 // Library statistics: totals, what takes the space, growth per month, and
 // what you watch most. The tiles and rows open what they count.
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { api, thumbUrl, type Item, type Stats } from '../api';
 import { formatBytes } from '../theme';
 import { count } from '../text';
@@ -10,12 +10,11 @@ import { GrowthChart } from './VaultGrowth';
 const KIND_NAMES: Record<string, string> = { image: 'Pictures', gif: 'GIFs', video: 'Videos', text: 'Text files', pdf: 'PDFs', audio: 'Music', file: 'Other files' };
 
 /** Where a tile or row leads. */
-export type StatsGo = 'items' | 'largest' | 'folders' | 'tags' | 'favourites' | 'trash' | { kind: string };
+export type StatsGo = 'items' | 'largest' | 'folders' | 'tags' | 'favourites' | 'never' | 'viewed' | 'trash' | { kind: string };
 
 export function StatsView(props: { onOpenFolder: (id: number | null) => void; onOpenItem: (it: Item, list: Item[]) => void; onGo: (to: StatsGo) => void }) {
   const [s, setS] = useState<Stats | null>(null);
   const [err, setErr] = useState<string | null>(null);
-  const viewed = useRef<HTMLElement>(null);
   useEffect(() => {
     api.stats().then(setS).catch((e) => setErr(String(e)));
   }, []);
@@ -30,8 +29,8 @@ export function StatsView(props: { onOpenFolder: (id: number | null) => void; on
         <Tile label="Folders" value={count(s.folders)} title="All folders" onClick={() => props.onGo('folders')} />
         <Tile label="Tags" value={count(s.tags)} title="Rename, merge, colour or delete tags" onClick={() => props.onGo('tags')} />
         <Tile label="Favourites" value={count(s.favourites)} title="Show your favourites" onClick={() => props.onGo('favourites')} />
-        <Tile label="Never opened" value={count(s.neverViewed)} />
-        <Tile label="Times viewed" value={count(s.totalViews)} title="Most viewed, further down this page" onClick={() => viewed.current?.scrollIntoView({ block: 'start', behavior: 'smooth' })} />
+        <Tile label="Never opened" value={count(s.neverViewed)} title="Show what was never opened" onClick={() => props.onGo('never')} />
+        <Tile label="Times viewed" value={count(s.totalViews)} title="Recently viewed: what you looked at, last one first" onClick={() => props.onGo('viewed')} />
         <Tile label="In the trash" value={s.trashItems ? `${count(s.trashItems)} · ${formatBytes(s.trashBytes)}` : '0'} title="Open the trash" onClick={() => props.onGo('trash')} />
       </div>
 
@@ -71,7 +70,7 @@ export function StatsView(props: { onOpenFolder: (id: number | null) => void; on
 
       <GrowthChart />
 
-      <section className="spanel" ref={viewed}>
+      <section className="spanel">
         <h2>Most viewed</h2>
         {s.mostViewed.length ? (
           <div className="most-viewed">

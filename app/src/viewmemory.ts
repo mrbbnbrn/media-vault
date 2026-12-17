@@ -1,11 +1,12 @@
 // What the library remembers about each view: scroll positions (for this
-// unlock), and — kept in the vault — each folder's own sort order, type filter
-// and items per row, plus where you left off.
+// unlock), and — kept in the vault — each folder's own sort order and items
+// per row, plus where you left off.
 
-import { api, type Kind } from './api';
+import { api } from './api';
 import { onVaultClosed } from './vaultclosed';
 import type { FolderSort } from './foldersort';
-import type { Order } from './playlist';
+import { bare } from './filter';
+import type { SortBy } from './libsort';
 import type { LibView } from './screens/Library';
 
 export const viewKey = (v: LibView) => JSON.stringify(v);
@@ -58,8 +59,7 @@ export function takeSelection(key: string): { items: number[]; folders: number[]
 // ---- per-view settings (kept in the vault) -----------------------------------------------------
 
 export interface ViewPrefs {
-  sort?: Order;
-  kind?: Kind | 'any';
+  sort?: SortBy;
   cols?: number;
   /** Scroll mode: one long column of full-width pictures. */
   scroll?: boolean;
@@ -108,7 +108,8 @@ export interface LastPlace {
 let lastTimer: ReturnType<typeof setTimeout> | null = null;
 export function rememberPlace(p: LastPlace) {
   if (lastTimer) clearTimeout(lastTimer);
-  lastTimer = setTimeout(() => api.uiSet('last', JSON.stringify(p)).catch(() => {}), 1000);
+  // (Without its filter: that ends when the vault locks.)
+  lastTimer = setTimeout(() => api.uiSet('last', JSON.stringify({ ...p, view: bare(p.view) })).catch(() => {}), 1000);
 }
 
 export async function lastPlace(): Promise<LastPlace | null> {

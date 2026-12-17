@@ -198,6 +198,8 @@ class FakeElement extends FakeNode {
   value: any = '';
   defaultValue: any = '';
   checked = false;
+  selectionStart = 0;
+  selectionEnd = 0;
   styles: any;
   constructor(tag: string) {
     super();

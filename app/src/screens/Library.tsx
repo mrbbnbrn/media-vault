@@ -5,12 +5,14 @@
 import { canMakeViewable, isPhoneOriginal, viewableText } from '../phoneoriginal';
 import { IMPORT_FILTERS, onlyShown, opensAsInfo, storedOnly, viewerList } from '../kinds';
 import { FileInfoDialog } from '../components/StoredItems';
-import { SORTS, minimapLabel, KINDS, PREVIEWS, viewTitle, NO_SEARCH, foldName, searchTitle, groupBy, saveColsLater, findAnchor } from './library/helpers';
+import { minimapLabel, PREVIEWS, viewTitle, NO_SEARCH, foldName, searchTitle, groupBy, saveColsLater, findAnchor } from './library/helpers';
 import { FolderCards } from './library/FolderCards';
 import { PinnedFolders, RailFolders, TreeFolders } from './library/FolderTree';
 import { useFolderActs, type FolderPlace } from './library/folderacts';
 import { TagItemsDialog, ArchivePasswordDialog, ImportSummary, CoverPicker } from './library/LibraryDialogs';
-import { SearchBar } from './library/SearchBars';
+import { SearchBar, type SearchValue, type SeekIn } from './library/SearchBars';
+import { FilterButton, FilterChips } from './library/FilterButton';
+import { ViewedLine } from './library/ViewedLine';
 import { count, errText } from '../text';
 import { MESSAGE_SLOT } from '../components/Messages';
 import { say } from '../messages';
@@ -21,12 +23,12 @@ import type { StatsGo } from '../components/StatsView';
 import { createPortal } from 'react-dom';
 import { open } from '@tauri-apps/plugin-dialog';
 import { gridShown } from '../firstgrid';
-import { api, DEFAULT_LOOK, inTauri, onEvent, thumbUrl, type DropSummary, type FolderCard, type ImportReport, type Item, type Kind, type AnimationDone, type ConvertDone, type CopyLinks, type ExportRequest, type FaceBox, type Merged, type Extracted, type LoginInfo, type StorageDone, type StorageInfo, type StorageProgress, type TagCount, type TrashView, type FolderBanner, takeLogin } from '../api';
+import { api, DEFAULT_LOOK, inTauri, onEvent, thumbUrl, type DropSummary, type FolderCard, type ImportReport, type Item, type Kind, type Narrow, type AnimationDone, type ConvertDone, type CopyLinks, type ExportRequest, type FaceBox, type Merged, type Extracted, type LoginInfo, type StorageDone, type StorageInfo, type StorageProgress, type TagCount, type TrashView, type FolderBanner, takeLogin } from '../api';
 import type { Nav } from '../App';
 import { ActionBar, type BarAction } from '../components/ActionBar';
 import { ConfirmDialog, ContextMenu, Dropdown, FolderPicker, Modal, PromptDialog, type MenuItem } from '../components/Dialogs';
 import { FolderLookDialog, FolderMark } from '../components/FolderLook';
-import { ChartIcon, ClockIcon, CloseIcon, DiceIcon, FolderIcon, GearIcon, GridIcon, HeartIcon, HelpIcon, ImportIcon, LeaveIcon, LockIcon, MoveIcon, PinIcon, ArrowIcon, ExportIcon, FaceIcon, PhoneIcon, PlayIcon, TwinIcon, ImagesIcon, NoteIcon, RailIcon, SortIcon, PlusIcon, RestoreIcon, SheetIcon, SparkleIcon, TagIcon, TrashIcon, UndoIcon, WeightIcon } from '../components/Icons';
+import { ChartIcon, ClockIcon, CloseIcon, DiceIcon, EyeIcon, FolderIcon, GearIcon, GridIcon, HeartIcon, HelpIcon, ImportIcon, LeaveIcon, LockIcon, MoveIcon, PinIcon, ArrowIcon, ExportIcon, FaceIcon, PhoneIcon, PlayIcon, TwinIcon, ImagesIcon, NoteIcon, RailIcon, SortIcon, PlusIcon, RestoreIcon, SheetIcon, SparkleIcon, TagIcon, TrashIcon, UndoIcon, WeightIcon } from '../components/Icons';
 import { FaceSortOffer } from '../components/FaceSort';
 import { openSortAll } from '../facesort';
 import type { RenameEntry } from '../components/RenameDialog';
@@ -66,7 +68,11 @@ import {
   getAnchor, getScroll, getSideScroll, lastPlace, setAnchor as setScrollAnchor, loadViewPrefs, prefsKey, rememberPlace, setScroll, setSideScroll, setViewPrefs, viewKey, viewPrefsFor,
   rememberSelection, takeSelection, type LastPlace,
 } from '../viewmemory';
-import { monthGroups } from '../gridlayout';
+import { dayGroups, monthGroups } from '../gridlayout';
+import { bare, canFilter, pageQuery, withFilter } from '../filter';
+import { playOrder, sortItems, sortLabel as labelOf, sortsFor, usualSort, type SortBy } from '../libsort';
+import { forgetSearches, noteSearch } from '../searches';
+import { LEAVE_OUT } from '../components/LeftOutFolders';
 import { fromItem, kickThumbnails, onItemsChanged, onThumb } from '../media';
 import { beginStep, dropStep, endStep, whenImagesShown } from '../perf';
 import { endJob } from '../jobs';
@@ -76,7 +82,6 @@ import { setFolderList } from '../folderstore';
 import { resetMarks } from '../lookmarks';
 import { animationText, convertText, resultShows } from '../toolresults';
 import { onVaultClosed } from '../vaultclosed';
-import { sorted, type Order } from '../playlist';
 import { saveAppConfig, setFaceBoxes, useFaceBoxes, useViewerPrefs } from '../prefs';
 import { formatBytes } from '../theme';
 import { clearUndo, plural, pushUndo, undoLast, useUndoTop } from '../undo';
@@ -113,17 +118,20 @@ const WhyHere = lazyPart(() => import('../components/WhyHere').then((m) => m.Why
 const StatsView = lazyPart(() => import('../components/StatsView').then((m) => m.StatsView));
 const FaceWall = lazyPart(() => import('../components/facecrops/FaceWall').then((m) => m.FaceWall));
 
-export type LibView =
+export type LibView = (
   | { kind: 'folders' }
   | { kind: 'folder'; id: number | null }
   | { kind: 'all' }
   | { kind: 'favourites' }
   | { kind: 'recent' }
+  /** What the viewer showed last, last one first. */
+  | { kind: 'viewed' }
   /** Everything by month; with `person`, only that person (person timeline). */
   | { kind: 'timeline'; person?: number }
   | { kind: 'trash' }
   | { kind: 'stats' }
-  | { kind: 'search'; tags: string[]; names: string[]; people: number[] }
+  /** `within`: only in this folder and its subfolders. */
+  | { kind: 'search'; tags: string[]; names: string[]; people: number[]; within?: number }
   | { kind: 'people' }
   /** Groups of pictures that look the same (whole library or one folder). */
   | { kind: 'lookalikes'; folder: number | null; only?: number[]; onlyLabel?: string }
@@ -132,7 +140,11 @@ export type LibView =
   /** Videos you stopped watching part-way. */
   | { kind: 'continue' }
   /** Slideshows the app puts together. */
-  | { kind: 'memories' };
+  | { kind: 'memories' }
+) & {
+  /** The Filter button's choices: part of the page, so Back and the tabs know them (filter.ts). */
+  filter?: Narrow;
+};
 
 type Dialog =
   | { t: 'newFolder'; parent: number | null }
@@ -201,8 +213,10 @@ function moving3d(list: Item[]): Want3d[] {
     .map((i) => ({ id: i.id, kind: i.kind as 'video' | 'gif', name: i.name, width: i.width, height: i.height, durationMs: i.durationMs }));
 }
 
-export function Library({ nav, view, setView, history, reveal, tabs, frozen = false, covered = false }: {
+export function Library({ nav, view, setView, refine = setView, history, reveal, tabs, frozen = false, covered = false }: {
   nav: Nav; view: LibView; setView: (v: LibView) => void;
+  /** The same page with another filter (the history doesn't fill up with each choice: tabs.ts). */
+  refine?: (v: LibView) => void;
   /** The viewer is open over the library: nothing changes, nothing plays, no keys (it stays mounted so its scroll and state are kept). */
   frozen?: boolean;
   /** Another screen (Settings, Multi-screen) is open: this one isn't drawn at all and does nothing, until it shows again. */
@@ -264,24 +278,26 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
   const setSelFolders = useCallback((s: Set<number>) => setSelFoldersRaw((was) => (sameIds(was, s) ? was : s)), []);
   const [folderAnchor, setFolderAnchor] = useState<number | null>(null);
   const [anchor, setAnchor] = useState<number | null>(null);
-  // Each view remembers its own sort, type filter and items per row (kept in the vault).
+  // Each view remembers its own sort and items per row (kept in the vault).
   const viewerPrefs = useViewerPrefs();
   const vKey = prefsKey(view);
   const vp = viewPrefsFor(vKey);
   const [, setPrefsTick] = useState(0);
-  // A sort and type that came with the page (a statistics row: "the videos", "largest first"): for this visit
-  // only, so All media isn't quietly short of things from then on.
-  const [visit, setVisit] = useState<{ key: string; sort?: Order; kind?: Kind | 'any' } | null>(null);
+  // A sort that came with the page (a statistics row: "largest first"): for this visit only.
+  const [visit, setVisit] = useState<{ key: string; sort?: SortBy } | null>(null);
   useEffect(() => setVisit((v) => (v && v.key !== vKey ? null : v)), [vKey]);
   const visitNow = visit?.key === vKey ? visit : null;
   const chosenSort = visitNow?.sort ?? vp.sort;
-  const sort: Order = chosenSort ?? (view.kind === 'recent' ? 'added' : view.kind === 'continue' ? 'listed' : 'newest');
-  const kind: Kind | 'any' = visitNow?.kind ?? vp.kind ?? 'any';
+  const sort: SortBy = chosenSort ?? usualSort(view);
   const cols = vp.cols ?? (viewerPrefs.gridColumns || 5);
   const scrollMode = !!vp.scroll;
   const setScrollMode = (on: boolean) => { setViewPrefs(vKey, { scroll: on }); setPrefsTick((t) => t + 1); };
-  const setSort = (o: Order) => { setViewPrefs(vKey, { sort: o }); setVisit((v) => v && { ...v, sort: undefined }); setPrefsTick((t) => t + 1); };
-  const setKind = (k: Kind | 'any') => { setViewPrefs(vKey, { kind: k }); setVisit((v) => v && { ...v, kind: undefined }); setPrefsTick((t) => t + 1); };
+  const setSort = (o: SortBy) => { setViewPrefs(vKey, { sort: o }); setVisit((v) => v && { ...v, sort: undefined }); setPrefsTick((t) => t + 1); };
+  const setFilter = useEvent((f: Narrow | undefined) => refine(withFilter(view, f)));
+  /** With a filter: how many things the page has without it. */
+  const [total, setTotalRaw] = useState<number | null>(null);
+  /** Ctrl+F in a folder, or "Search in here…" in its menu: the search box opens for that folder. */
+  const [seek, setSeek] = useState<SeekIn | null>(null);
   const vKeyRef = useRef(vKey);
   vKeyRef.current = vKey;
   const setCols = useCallback((n: number) => {
@@ -607,6 +623,8 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
   const cameFrom = useRef<number | null>(null);
   /** The view whose items are showing (set when its load finishes); `loadedView`: the same, for drawing. */
   const loadedFor = useRef<string | null>(null);
+  /** The same, whatever its filter. */
+  const loadedPage = useRef<string | null>(null);
   const [loadedView, setLoadedView] = useState<string | null>(null);
   const load = useCallback(async (opts?: LoadOpts) => {
     const bg = !!opts?.bg;
@@ -615,7 +633,8 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
     // things keep their objects so only what changed draws again (the order is fresh, though).
     const keep = bg || !!opts?.quiet;
     const asked = ++foldersAsked.current;
-    if (keep && (opts?.around || view.kind === 'similar' || view.kind === 'lookalikes')) {
+    // (Recently viewed: background work doesn't change it, and what you open now moves up the next time, not under the mouse.)
+    if (keep && (opts?.around || view.kind === 'similar' || view.kind === 'lookalikes' || (bg && view.kind === 'viewed'))) {
       // Only the folders and tags then. (Not a load of the items: it doesn't push one aside that is still going on.)
       const page = await api.libraryPage(null, false).catch(() => null);
       if (!page) return;
@@ -633,7 +652,13 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
     const stale = () => gen !== loadGen.current || viewKRef.current !== key;
     bgList.current = bg;
     const setSubfolders = (f: FolderCard[]) => !stale() && setSubfoldersRaw((prev) => (keep ? reuseSame(prev, f, (x) => x.id, shallowSame) : f));
-    const setItems = (f: Item[]) => !stale() && setItemsRaw((prev) => (keep ? reuseSame(prev, f, (x) => x.id, shallowSame) : f));
+    /** `all`: how many there are without the filter. */
+    const setItems = (f: Item[], all: number | null = null) => {
+      if (stale()) return;
+      if (keep && view.filter) unselectGone.current(f, !bg);
+      setItemsRaw((prev) => (keep ? reuseSame(prev, f, (x) => x.id, shallowSame) : f));
+      setTotalRaw(all);
+    };
     const setFolder = (f: FolderCard | null) => !stale() && setFolderRaw(f);
     const setTags = (t: TagCount[]) => !stale() && setTagsRaw(t);
     const setTrash = (t: TrashView | null) => !stale() && setTrashRaw(t);
@@ -642,9 +667,11 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
     try {
       // A folder's own card and its subfolders come from the full folder
       // list, so the library works out every folder's counts once, not twice.
-      const inFolder = view.kind === 'folder' ? view.id : undefined;
+      const inFolder = view.kind === 'folder';
+      const query = pageQuery(view);
+      const all = view.filter && query ? api.countItems({ ...query, narrow: undefined }).catch(() => null) : null;
       // One call for folders, tags and the folder's items (and its focus).
-      const page = await api.libraryPage(inFolder !== undefined ? { folder: inFolder } : null, inFolder !== undefined);
+      const page = await api.libraryPage(inFolder ? query : null, inFolder);
       const { tags: t, items: folderItems } = page;
       const f = applyFolders(asked, page.folders);
       setTags(t);
@@ -661,25 +688,31 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
         }
         setFolder(here);
         setSubfolders(f.filter((x) => (x.parentId ?? null) === (view.id ?? null)));
-        setItems(folderItems);
+        setItems(folderItems, await all);
         // (Background work already does this folder first: libraryPage's focusHere.)
       } else {
         setFolder(null);
         setSubfolders([]);
         if (view.kind === 'folders' || view.kind === 'stats' || view.kind === 'people') setItems([]);
         else if (view.kind === 'lookalikes') setLookTick((t) => t + 1); // the page fetches its groups
-        else if (view.kind === 'continue') setItems(await api.continueWatching());
         else if (view.kind === 'memories') setItems([]);
-        else if (view.kind === 'similar') {
-          const [me, hits] = await Promise.all([api.getItem(view.id).catch(() => null), api.similarTo(view.id)]);
-          setItems([...(me && me.deletedAt == null ? [me] : []), ...hits.map((h) => h.item)]);
-        }
-        else if (view.kind === 'timeline' && view.person != null) setItems(await api.queryItems({ people: [view.person] }));
-        else if (view.kind === 'all' || view.kind === 'timeline') setItems(await api.queryItems({}));
-        else if (view.kind === 'favourites') setItems(await api.queryItems({ favouritesOnly: true }));
-        else if (view.kind === 'recent') setItems(await api.queryItems({ recentDays: 14 }));
-        else if (view.kind === 'search') setItems(await api.queryItems({ tags: view.tags, names: view.names, people: view.people ?? [] }));
-        else if (view.kind === 'trash') {
+        else if (query) {
+          const list = await api.queryItems(query);
+          setItems(list, await all);
+        } else if (view.kind === 'continue' || view.kind === 'similar') {
+          let list: Item[];
+          if (view.kind === 'continue') list = await api.continueWatching();
+          else {
+            const [me, hits] = await Promise.all([api.getItem(view.id).catch(() => null), api.similarTo(view.id)]);
+            list = [...(me && me.deletedAt == null ? [me] : []), ...hits.map((h) => h.item)];
+          }
+          // (A list with an order of its own: the filter picks from it.)
+          if (!view.filter) setItems(list);
+          else {
+            const fits = new Set((await api.queryItems({ ids: list.map((i) => i.id), narrow: view.filter })).map((i) => i.id));
+            setItems(list.filter((i) => fits.has(i.id)), list.length);
+          }
+        } else if (view.kind === 'trash') {
           const t2 = await api.trashView();
           setTrash(t2);
           setItems(t2.items);
@@ -690,6 +723,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
     } finally {
       if (!stale()) {
         loadedFor.current = key;
+        loadedPage.current = viewKey(bare(view));
         setLoadedView(key);
         // (Whichever load is the newest: one for background work can take over from the one that said "loading…".)
         setLoading(false);
@@ -698,6 +732,23 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
       gridShown();
     }
   }, [view, applyFolders]);
+  /**
+   * With a filter on, something you did can take items off the page (a tag while "No tags" is on). What can't be
+   * seen any more must not stay selected (Delete would take it), and as after a move the next one is.
+   */
+  const unselectGone = useRef<(list: Item[], next: boolean) => void>(() => {});
+  unselectGone.current = (list, next) => {
+    const n = now.current;
+    const here = new Set(list.map((i) => i.id));
+    const gone = new Set([...n.selected].filter((id) => !here.has(id)));
+    if (!gone.size) return;
+    const left = [...n.selected].filter((id) => here.has(id));
+    const to = left.length || !next || !n.pickNext ? null : nextAfter(n.shown.map((i) => i.id).filter((id) => here.has(id) || gone.has(id)), gone);
+    setSelected(new Set(to == null ? left : [to]));
+    if (to == null) return;
+    setAnchor(to);
+    setCursor(to);
+  };
   const loadRef = useRef(load);
   loadRef.current = load;
   /** Load the page that is open now again (never the one that was open when an action started). */
@@ -711,15 +762,15 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
   // ---- the last views, shown at once (back/forward, tabs) ----
   // What each of the last few views showed is kept in memory; going back to one shows it at
   // once, and it is loaded again quietly behind (anything changed meanwhile then appears).
-  const viewCache = useRef(new Map<string, { items: Item[]; folder: FolderCard | null; subfolders: FolderCard[]; trash: TrashView | null }>());
+  const viewCache = useRef(new Map<string, { items: Item[]; total: number | null; folder: FolderCard | null; subfolders: FolderCard[]; trash: TrashView | null }>());
   useEffect(() => {
     // Only what was loaded for this very view (right after switching, the old view's items still show).
     if (loading || loadedFor.current !== viewK) return;
     const c = viewCache.current;
     c.delete(viewK);
-    c.set(viewK, { items, folder, subfolders, trash });
+    c.set(viewK, { items, total, folder, subfolders, trash });
     while (c.size > 12) c.delete(c.keys().next().value as string);
-  }, [items, folder, subfolders, trash, loading]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [items, total, folder, subfolders, trash, loading]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (!prefsReady) return;
@@ -727,9 +778,11 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
     const cached = viewCache.current.get(viewKRef.current);
     if (cached) {
       loadedFor.current = viewKRef.current;
+      loadedPage.current = viewKey(bare(view));
       setLoadedView(viewKRef.current);
       setLoading(false);
       setItemsRaw(cached.items);
+      setTotalRaw(cached.total);
       setFolderRaw(cached.folder);
       setSubfoldersRaw(cached.subfolders);
       setTrashRaw(cached.trash);
@@ -875,7 +928,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
         keyActions.current.selectNone();
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
         e.preventDefault();
-        document.getElementById('lib-search')?.focus();
+        keyActions.current.find();
       } else if (e.key.toLowerCase() === 'f' && !e.ctrlKey && !e.altKey && !e.metaKey && !hiddenSel && keyActions.current.favourite(e.repeat)) {
         // (In the folder list F still jumps to a folder starting with F.)
         e.preventDefault();
@@ -951,7 +1004,8 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
   const act = async (fn: () => Promise<unknown>, opts?: { around?: boolean }) => {
     try {
       await fn();
-      await reload({ quiet: true, around: opts?.around });
+      // (With a filter on, what changed may not belong here any more: the items are asked for again.)
+      await reload({ quiet: true, around: opts?.around && !now.current.view.filter });
     } catch (e) {
       setError(errText(e));
       // Anything shown ahead of time goes back to how it really is.
@@ -1039,7 +1093,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
     for (const [f, g] of homes) await api.moveItems(g, f);
   };
   /** Pages where the items stay on the list when they move to another folder, just with another home. */
-  const staysWhenMoved = view.kind === 'all' || view.kind === 'favourites' || view.kind === 'recent' || view.kind === 'continue' || (view.kind === 'timeline' && view.person == null);
+  const staysWhenMoved = view.kind === 'all' || view.kind === 'favourites' || view.kind === 'recent' || view.kind === 'viewed' || view.kind === 'continue' || (view.kind === 'timeline' && view.person == null);
   const moveItems = async (ids: number[], target: number | null) => {
     const before = await homesOf(ids);
     // They leave the folder on screen right away (the next picture is selected), or just change home.
@@ -1054,7 +1108,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
     bumpMoveStat(target);
     const name = target === null ? 'Top level' : folders.find((f) => f.id === target)?.name ?? 'folder';
     did(`Moved ${plural(ids.length, 'item')} to “${name}”`, () => moveBack(before));
-    await reload({ quiet: true, around: leave || staysWhenMoved });
+    await reload({ quiet: true, around: (leave || staysWhenMoved) && !view.filter });
   };
   const setFav = (ids: number[], on: boolean) => act(async () => {
     const before = groupBy(ids, (id) => !!itemById(id)?.favourite);
@@ -1079,7 +1133,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
     did(`Weight ${w} for ${plural(ids.length, 'item')}`, async () => {
       for (const [old, g] of before) await api.setWeight(g, old);
     });
-    await reload({ quiet: true, around: true });
+    await reload({ quiet: true, around: !view.filter });
   };
   /** Originals about to be deleted that have free copies (not being deleted too). */
   const originalsWithCopies = async (ids: number[]): Promise<[Item, Item[]][]> => {
@@ -1190,7 +1244,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
     selected, del: () => {}, selectAll: () => {}, selectNone: () => {}, back: () => {}, forward: () => {}, typeJump: (_k: string) => {},
     anySelected: () => false as boolean, openFolder: () => false as boolean, rename: () => {}, selectionHidden: () => false as boolean,
     cardArrow: (_k: string, _shift: boolean) => false as boolean, up: () => {},
-    clip: (_m: 'cut' | 'copy') => {}, paste: () => {}, favourite: (_held: boolean) => false as boolean,
+    clip: (_m: 'cut' | 'copy') => {}, paste: () => {}, find: () => {}, favourite: (_held: boolean) => false as boolean,
   });
   keyActions.current = {
     selected,
@@ -1232,6 +1286,8 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
     rename: () => askRename(),
     clip: (m: 'cut' | 'copy') => clipSelection(m),
     paste: () => { paste().catch((err) => setError(errText(err))); },
+    // Ctrl+F: in a folder the search stays inside it, until you take that off.
+    find: () => setSeek({ folder: view.kind === 'folder' ? view.id : null, n: Date.now() }),
     // F: the pictures selected go to the favourites (all of them there already: out again).
     favourite: (held: boolean) => {
       if (!selected.size || inTrash || inFolderList()) return false;
@@ -1377,7 +1433,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
   const timeline = view.kind === 'timeline';
   // A person's own page, their timeline or a search for just them: the face tools (face wall, Best faces, time-lapse).
   const facePerson = view.kind === 'folder' && folder?.person ? folder.id : view.kind === 'timeline' && view.person != null ? view.person
-    : view.kind === 'search' && view.people?.length === 1 && !view.tags.length && !view.names.length ? view.people[0] : null;
+    : view.kind === 'search' && view.people?.length === 1 && !view.tags.length && !view.names.length && view.within == null ? view.people[0] : null;
   const facePersonName = facePerson != null ? folders.find((f) => f.id === facePerson)?.name ?? 'Person' : '';
   const [faceWallFor, setFaceWallFor] = useState<number | null>(null);
   const faceWall = facePerson != null && faceWallFor === facePerson;
@@ -1391,28 +1447,28 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
       if (!x) deco.current.set(i, (x = { ...i, key: String(i.id), added: i.importedAt, date: i.takenAt }));
       return x;
     };
-    const k = kind === 'any' ? items : items.filter((i) => i.kind === kind);
     if (timeline) {
       const dir = sort === 'oldest' ? 1 : -1;
-      return [...k].sort((a, b) => dir * (a.takenAt - b.takenAt) || dir * (a.id - b.id)).map(d);
+      return [...items].sort((a, b) => dir * (a.takenAt - b.takenAt) || dir * (a.id - b.id)).map(d);
     }
-    if (inTrash || view.kind === 'similar') return k.map(d);
-    return sorted(k.map(d), sort);
-  }, [items, kind, sort, timeline, inTrash, view.kind]);
+    if (inTrash || view.kind === 'similar') return items.map(d);
+    return sortItems(items.map(d), sort);
+  }, [items, sort, timeline, inTrash, view.kind]);
   // After background work, what is on screen keeps its place (calm.ts).
-  const shown = useStableList(shownFresh, (x) => x.id, bgList.current, `${viewK}|${sort}|${kind}`);
-  // Something to show ("Show in its folder", back from the viewer) that this page's type filter hides: the filter
-  // goes. Something that isn't here at all is given up on, so it doesn't jump into view later.
+  const shown = useStableList(shownFresh, (x) => x.id, bgList.current, `${viewK}|${sort}`);
+  // Something to show ("Show in its folder", back from the viewer) that isn't here is given up on, so it doesn't
+  // jump into view later.
   useEffect(() => {
     const r = revealHere;
     if (!r || r.n === revealedN || loadedView !== viewK) return;
-    if (kind !== 'any' && !shown.some((i) => i.id === r.id) && items.some((i) => i.id === r.id)) setKind('any');
     const t = setTimeout(() => setRevealedN(r.n), 5000);
     return () => clearTimeout(t);
   }, [revealHere, revealedN, loadedView, viewK, shown]); // eslint-disable-line react-hooks/exhaustive-deps
   // (For actions that finish later: what is there by then.)
   now.current = { view, shown, selected, selFolders, anchor, cursor, pickNext: GRID_VIEWS(view) && !faceWall && !frozen };
-  const groups = useMemo(() => (timeline ? monthGroups(shown.map((i) => i.takenAt)) : undefined), [timeline, shown]);
+  // Headers: the timeline by month, Recently viewed by day.
+  const byDay = view.kind === 'viewed' && sort === 'listed';
+  const groups = useMemo(() => (timeline ? monthGroups(shown.map((i) => i.takenAt)) : byDay ? dayGroups(shown.map((i) => i.lastViewedAt ?? 0)) : undefined), [timeline, byDay, shown]);
   // Faces of the items shown, for face boxes and face-aware tiles.
   const wantFaces = faceBoxesOn || look.faceCrop;
   const faceKey = useMemo(() => (wantFaces ? shown.filter((i) => i.kind === 'image' || i.kind === 'gif').map((i) => i.id).join(',') : ''), [wantFaces, shown]);
@@ -1538,7 +1594,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
       title,
       auto,
       back: view,
-      order: timeline || view.kind === 'similar' ? 'listed' : sort,
+      order: timeline || view.kind === 'similar' ? 'listed' : playOrder(sort),
       fromRect,
       person: view.kind === 'folder' && folder?.person ? folder.id : view.kind === 'timeline' ? view.person
         : view.kind === 'search' && view.people?.length === 1 ? view.people[0] : null,
@@ -1612,7 +1668,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
   const randomJourney = async () => {
     try {
       const p = await api.randomJourney();
-      if (!p) return setError('Nothing to visit yet — import some pictures or videos first.');
+      if (!p) return setError('Nothing to visit yet: import some pictures or videos first (folders left out of this don’t count).');
       openInFolder({ id: p.item, folderId: p.folder } as Item, false, () => void randomJourney());
     } catch (e) {
       setError(errText(e));
@@ -1707,6 +1763,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
   // About 15 rows, the rest in submenus (Play, Appearance, Faces, 3D, Share and export).
   const folderMenu = (f: FolderCard): MenuItem[] => [
     { label: 'Open', onSelect: () => openFolder(f.id) },
+    { label: 'Search in here…', hint: 'subfolders too', onSelect: () => setSeek({ folder: f.id, n: Date.now() }) },
     ...(tabs ? [{ label: 'Open in new tab', hint: 'middle-click', onSelect: () => tabs.open({ kind: 'folder', id: f.id }) }] : []),
     group('Play', [
       { label: 'Slideshow', hint: 'Shift + middle-click', onSelect: async () => {
@@ -1767,6 +1824,9 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
           : { label: "Don't make preview clips here", hint: 'subfolders too', onSelect: () => setPreviewClips([f], true) };
     })(),
     { label: 'Delete preview clips here…', hint: 'subfolders too', onSelect: () => setDialog({ t: 'delPreviews', folders: [f] }) },
+    f.leftOut != null && f.leftOut !== f.id
+      ? { label: LEAVE_OUT, hint: `set on “${folderNames.get(f.leftOut) ?? 'the folder around it'}”`, checked: true, disabled: true, onSelect: () => {} }
+      : { label: LEAVE_OUT, hint: 'subfolders too', checked: f.leftOut === f.id, onSelect: () => setLeftOut([f], f.leftOut !== f.id) },
     // What the bottom bar can do with a selected folder, here too (mediaActions).
     group('Everything inside', menuOf(mediaActions([f], [], null).filter((x) => ['fav', 'tags', 'weight', 'convert', 'gif'].includes(x.id))).map((x) => ({ ...x, label: x.label.replace(' (everything inside)', '') })),
       { hint: 'favourite, tags, weight…' }),
@@ -1815,6 +1875,31 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
     const what = fs.length === 1 ? `“${fs[0].name}”` : plural(fs.length, 'folder');
     did(off ? `No preview clips are made in ${what} (subfolders too)` : `Preview clips are made in ${what} again`, () => change(!off));
   });
+  /** These folders never come up by themselves (the river, Today's pick, Memories, Random journey), or do again (leftout.rs). */
+  const setLeftOut = (fs: FolderCard[], out: boolean) => act(async () => {
+    const ids = fs.map((f) => f.id);
+    await api.leaveOutFolders(ids, out);
+    const what = fs.length === 1 ? `“${fs[0].name}”` : plural(fs.length, 'folder');
+    did(out ? `Left ${what} out of the river, picks and memories` : `${what} can come up by ${fs.length === 1 ? 'itself' : 'themselves'} again`, () => api.leaveOutFolders(ids, !out));
+  }, { around: true });
+  /** "Take off this list" in Recently viewed. */
+  const unview = (ids: number[]) => act(async () => {
+    const putBack = takeAway(ids);
+    const was = await api.forgetViewed(ids, false).catch((e) => {
+      putBack();
+      throw e;
+    });
+    did(`Took ${plural(ids.length, 'item')} off Recently viewed`, () => api.restoreViewed(was));
+  }, { around: true });
+  const clearViewed = async (everything: boolean) => {
+    const was = await api.forgetViewed(null, everything);
+    const searches = everything ? await forgetSearches() : null;
+    did(everything ? 'Forgot what was viewed and searched' : 'Cleared Recently viewed', async () => {
+      await api.restoreViewed(was);
+      await searches?.();
+    });
+    await reload({ quiet: true });
+  };
   const [previewsAlsoOff, setPreviewsAlsoOff] = useState(true);
   const deletePreviewClips = async (fs: FolderCard[], alsoOff: boolean) => {
     try {
@@ -2276,7 +2361,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
     if (fromViewer) {
       if (frozen) itemsStale.current = true;
       else void reload({ quiet: true });
-    } else if (!leaveDeleted(fs)) await reload({ quiet: true, around: gone && !fs.length && !linked });
+    } else if (!leaveDeleted(fs)) await reload({ quiet: true, around: gone && !fs.length && !linked && !now.current.view.filter });
     nav.refresh().catch(() => {});
   };
   const moveFolders = async (fs: FolderCard[], parent: number | null) => {
@@ -2496,9 +2581,10 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
         run: itemsOnly && one ? () => playItems(true, one.id) : onAll((list) => playList(list, true, itemsOnly ? ids[0] : undefined, oneFolder ? oneFolder.name : 'Selection')) },
       one && !(view.kind === 'folder' && view.id === one.folderId) && { id: 'showFolder', label: 'Show in its folder', run: () => showInFolder(one) },
       one && view.kind === 'search' && { id: 'why', label: 'Why is this here?', hint: 'what matched', run: () => setDialog({
-        t: 'why', item: one, query: { kind: 'search', tags: view.tags, names: view.names, people: view.people ?? [] },
+        t: 'why', item: one, query: { kind: 'search', tags: view.tags, names: view.names, people: view.people ?? [], within: view.within },
       }) },
       one && ['image', 'gif', 'video'].includes(one.kind) && { id: 'similar', label: 'Find similar', run: () => { setView({ kind: 'similar', id: one.id, name: one.name }); showItem(one.id); } },
+      itemsOnly && view.kind === 'viewed' && { id: 'unview', label: 'Take off this list', hint: 'as if not viewed', run: () => void unview(ids) },
       { id: 'fav', sepBefore: true, label: itemsOnly ? (allFav ? 'Remove from favourites' : 'Add to favourites') : 'Favourite everything inside',
         barLabel: allFav ? 'Unfavourite' : 'Favourite', icon: <HeartIcon size={14} />, bar: true,
         run: itemsOnly ? () => setFav(ids, !allFav) : onAll((list) => setFav(list.map((i) => i.id), !list.every((i) => i.favourite))) },
@@ -2568,6 +2654,8 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
       // Several folders: preview clips off / on for all of them (one folder: its own menu has it).
       nF > 1 && !nI && { id: 'previewsOff', label: "Don't make preview clips here", hint: 'subfolders too', sepBefore: true, run: () => setPreviewClips(fs, true) },
       nF > 1 && !nI && fs.some((f) => previewsOff.has(f.id)) && { id: 'previewsOn', label: 'Make preview clips here again', hint: 'subfolders too', run: () => setPreviewClips(fs, false) },
+      nF > 1 && !nI && fs.some((f) => f.leftOut == null) && { id: 'leaveOut', label: LEAVE_OUT, hint: 'subfolders too', menuOnly: true, run: () => setLeftOut(fs, true) },
+      nF > 1 && !nI && fs.some((f) => f.leftOut === f.id) && { id: 'leaveIn', label: 'Let them come up by themselves again', menuOnly: true, run: () => setLeftOut(fs, false) },
       nF > 1 && !nI && { id: 'previewsDel', label: 'Delete preview clips here…', hint: 'subfolders too', run: () => setDialog({ t: 'delPreviews', folders: fs }) },
       !keptOnly && { id: 'gif', label: 'Create GIF or video…', barLabel: 'Create GIF…', bar: true, noMenu: itemsOnly && picList.length < 2,
         run: itemsOnly && shownSel.length === nI ? () => (picList.length < 2 ? setNote({ text: 'Select at least two pictures to make a GIF or video.', at: 0 }) : setDialog({ t: 'animation', items: picList }))
@@ -2936,7 +3024,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
   const personName = useCallback((id: number) => folderNames.get(id), [folderNames]);
   const dimmed = useMemo(() => (clipboard?.mode === 'cut' ? new Set(clipboard.ids) : undefined), [clipboard]);
   const minimapSort = timeline || inTrash || view.kind === 'similar' ? null : sort;
-  const sortLabel = timeline ? (sort === 'oldest' ? 'Oldest first' : 'Newest first') : sort === 'listed' ? 'Last watched first' : SORTS.find((x) => x.id === sort)?.label ?? '';
+  const sortLabel = timeline ? (sort === 'oldest' ? 'Oldest first' : 'Newest first') : labelOf(view, sort);
   const gridMinimapLabel = useMemo(() => minimapLabel(minimapSort), [minimapSort]);
 
   // The folder being opened, from the full folder list (known at once), so the title and the
@@ -2966,10 +3054,18 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
   /** A statistics tile or row was clicked: open what it counts. */
   const statsGo = (to: StatsGo) => {
     if (to === 'tags') return setDialog({ t: 'tags' });
-    if (to === 'folders' || to === 'favourites' || to === 'trash') return setView({ kind: to });
-    // Everything, largest first or of one type (for this visit).
-    setVisit({ key: prefsKey({ kind: 'all' }), kind: typeof to === 'object' ? to.kind as Kind : 'any', sort: to === 'largest' ? 'largest' : undefined });
-    setView({ kind: 'all' });
+    if (to === 'folders' || to === 'favourites' || to === 'trash' || to === 'viewed') return setView({ kind: to });
+    // Everything: largest first (for this visit), of one type, or what was never opened.
+    setVisit(to === 'largest' ? { key: prefsKey({ kind: 'all' }), sort: 'largest' } : null);
+    setView(withFilter({ kind: 'all' }, typeof to === 'object' ? { kinds: [to.kind as Kind] } : to === 'never' ? { opened: false } : undefined));
+  };
+  /** The search box: another search, or none left (back to the folder it was in). */
+  const searchFor = (v: SearchValue) => {
+    if (!v.tags.length && !v.names.length && !v.people.length) return setView(v.within != null ? { kind: 'folder', id: v.within } : { kind: 'folders' });
+    void noteSearch(v);
+    // Searching on from a page keeps its filter.
+    const from = view.kind === 'search' || (view.kind === 'folder' && v.within != null && view.id === v.within) ? view.filter : undefined;
+    setView(withFilter({ kind: 'search', tags: v.tags, names: v.names, people: v.people, ...(v.within != null ? { within: v.within } : {}) }, from));
   };
   // The sidebar follows the folder you're in: its parents unfold and its row scrolls into view.
   const followId = headFolder?.id ?? null;
@@ -2992,11 +3088,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
     return () => clearTimeout(t);
   }, [followId]); // eslint-disable-line react-hooks/exhaustive-deps
   /** A view is loading and nothing of it is known yet: what still shows is dimmed. */
-  const switching = loading && loadedFor.current !== viewK;
-  /** The type filter in words ("videos"), and how many things it hides on this page. */
-  const kindLabel = KINDS.find((x) => x.id === kind)?.label ?? '';
-  const kindWord = kind === 'gif' || kind === 'pdf' ? kindLabel : kindLabel.toLowerCase();
-  const hiddenByKind = kind === 'any' ? 0 : items.length - shown.length;
+  const switching = loading && loadedFor.current !== viewK && loadedPage.current !== viewKey(bare(view));
   const heading = view.kind === 'search' ? `Search: ${searchTitle({ ...view, people: view.people ?? [] }, folders)}`
     : view.kind === 'timeline' && view.person != null ? `${folders.find((f) => f.id === view.person)?.name ?? 'Person'} · timeline`
     : viewTitle(view, headFolder);
@@ -3016,7 +3108,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
           <span>{s.name}</span>
         </div>
         <SearchBar tags={tags} folders={folders} value={view.kind === 'search' ? { ...view, people: view.people ?? [] } : NO_SEARCH}
-          onChange={(v) => setView(v.tags.length || v.names.length || v.people.length ? { kind: 'search', ...v } : { kind: 'folders' })}
+          onChange={searchFor} here={view.kind === 'folder' ? view.id : null} seek={seek}
           onOpenFolder={openFolder}
           onEscape={() => {
             if (view.kind === 'search') {
@@ -3062,6 +3154,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
           {sideView({ kind: 'all' }, 'All media', s.items, rail ? <ImagesIcon size={16} /> : undefined)}
           {sideView({ kind: 'favourites' }, 'Favourites', undefined, rail ? <HeartIcon size={16} /> : undefined)}
           {sideView({ kind: 'recent' }, 'Recently added', undefined, rail ? <ImportIcon size={16} /> : undefined)}
+          {sideView({ kind: 'viewed' }, 'Recently viewed', undefined, rail ? <EyeIcon size={16} /> : undefined)}
           {sideView({ kind: 'continue' }, 'Continue watching', undefined, <PlayIcon size={rail ? 16 : 13} />)}
           {sideView({ kind: 'timeline' }, 'Timeline', undefined, <ClockIcon size={rail ? 16 : 14} />)}
           {sideView({ kind: 'memories' }, 'Memories', undefined, <SparkleIcon size={rail ? 16 : 14} />)}
@@ -3172,15 +3265,9 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
               {view.kind === 'folders' ? `${cards.length} folders`
                 : view.kind === 'stats' || view.kind === 'people' || looks || view.kind === 'memories' ? ''
                 : inTrash && trash ? (trash.totalItems ? `${plural(trash.totalItems, 'item')} · ${formatBytes(trash.totalBytes)}` : 'empty')
-                : `${count(shown.length)} items`}
+                : `${count(shown.length)}${view.filter && total != null ? ` of ${count(total)}` : ''} items`}
               {loading && ' · loading…'}
             </span>
-            {gridView && kind !== 'any' && (
-              <span className="chip accent" title={hiddenByKind ? `${plural(hiddenByKind, 'item')} of another type ${hiddenByKind === 1 ? 'is' : 'are'} hidden here` : 'Only this type shows here'}>
-                {kindLabel} only
-                <button type="button" aria-label="Show every type" title="Show every type" onClick={() => setKind('any')}><CloseIcon size={11} /></button>
-              </span>
-            )}
             {folder && (
               <div className="row" style={{ gap: 6 }}>
                 {folder.tags.map((t) => (
@@ -3238,18 +3325,17 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
                       <RiverIcon /> River
                     </button>
                   )}
-                  {/* Sort, what to show, layout and size in one menu. */}
-                  <Dropdown label="View ▾" title={`${sortLabel} · ${KINDS.find((x) => x.id === kind)?.label} · ${faceWall ? 'face wall' : scrollMode ? 'scroll' : shape ? 'true shape' : 'tiles'}${!scrollMode && !faceWall ? ` · ${cols} per row` : ''}`}
+                  {canFilter(view) && !faceWall && <FilterButton filter={view.filter} page={view.kind} shown={shown.length} total={view.filter ? total : null} onChange={setFilter} />}
+                  {/* Sort, layout and size in one menu. */}
+                  <Dropdown label="View ▾" title={`${sortLabel} · ${faceWall ? 'face wall' : scrollMode ? 'scroll' : shape ? 'true shape' : 'tiles'}${!scrollMode && !faceWall ? ` · ${cols} per row` : ''}`}
                     items={() => [
                       ...(view.kind !== 'similar' ? [group(`Sort: ${sortLabel.toLowerCase()}`, [
-                        ...(view.kind === 'continue' ? [{ label: 'Last watched first', checked: sort === 'listed', onSelect: () => setSort('listed') }] : []),
-                        ...(timeline ? SORTS.slice(0, 2) : SORTS).map((o) => ({ label: o.label, checked: o.id === sort, onSelect: () => setSort(o.id) })),
+                        ...sortsFor(view, shown, sort).map((o) => ({ label: o.label, sepBefore: o.sepBefore, checked: o.id === sort, onSelect: () => setSort(o.id) })),
                         // Inside a folder the same menu sorts its subfolder cards.
                         ...(view.kind === 'folder' && cards.length > 0 ? FOLDER_SORTS.map((o, k) => ({
                           label: `Folders: ${o.label.charAt(0).toLowerCase()}${o.label.slice(1)}`, sepBefore: k === 0, checked: o.id === cardSort, onSelect: () => (o.id === cardSort ? setResort((r) => r + 1) : setCardSort(o.id)),
                         })) : []),
                       ])] : []),
-                      group(`Show: ${(KINDS.find((x) => x.id === kind)?.label ?? '').toLowerCase()}`, KINDS.map((o) => ({ label: o.label, checked: o.id === kind, onSelect: () => setKind(o.id) }))),
                       { label: 'Tiles', hint: 'edges cropped', sepBefore: true, checked: !shape && !scrollMode && !faceWall, onSelect: () => { setFaceWallFor(null); setScrollMode(false); saveCfg({ gridShape: false }); } },
                       { label: 'True shape', hint: 'nothing cropped', checked: shape && !scrollMode && !faceWall, onSelect: () => { setFaceWallFor(null); setScrollMode(false); saveCfg({ gridShape: true }); } },
                       { label: 'Scroll mode', hint: 'one long column', checked: scrollMode && !faceWall, onSelect: () => { setFaceWallFor(null); setScrollMode(!scrollMode); } },
@@ -3271,8 +3357,10 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
                 </>
               )}
             </div>
+            {gridView && <FilterChips filter={view.filter} onChange={setFilter} />}
           </div>
 
+          {view.kind === 'viewed' && <ViewedLine any={!!(total ?? items.length)} onForget={clearViewed} />}
           {view.kind === 'people' && (
             <PeopleView folders={folders} onChanged={() => { void reload({ quiet: true }); nav.refresh().catch(() => {}); }} onOpenItem={(it) => openInFolder(it, true)} onTimeline={(id) => setView({ kind: 'timeline', person: id })}
               onOpenTab={tabs ? (v) => tabs.open(v) : undefined} onOpenFolder={(id) => setView({ kind: 'folder', id })} />
@@ -3362,7 +3450,8 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
                 onDropOnFolder={inTrash ? undefined : gridDrop} />
               </div>
             ) : !loading && !(inTrash && trash?.folders.length) && (
-              <EmptyPage view={view} hidden={hiddenByKind} word={kindWord} onShowAll={() => setKind('any')} />
+              <EmptyPage view={view} hidden={total} onShowAll={() => setFilter(undefined)}
+                onEverywhere={view.kind === 'search' && view.within != null ? () => searchFor({ ...view, within: undefined }) : undefined} />
             )
           )}
           {view.kind === 'folders' && !folders.length && !loading && (
@@ -3654,7 +3743,7 @@ export function Library({ nav, view, setView, history, reveal, tabs, frozen = fa
         <SlotMachine folder={dialog.folder} onClose={() => setDialog(null)}
           onPlay={(list, title) => { setDialog(null); playList(list, true, undefined, title); }} />
       )}
-      {dialog?.t === 'why' && <WhyHere item={dialog.item} query={dialog.query} kind={kind} onClose={() => setDialog(null)} />}
+      {dialog?.t === 'why' && <WhyHere item={dialog.item} query={dialog.query} kinds={view.filter?.kinds} onClose={() => setDialog(null)} />}
       {!covered && <MuseumHost nav={nav} view={view} onShowFolder={showInFolder} onShowPerson={everythingOf} onOpenPerson={tabs ? openPersonTab : undefined} />}
       {!covered && <FaceToolsHost nav={nav} onChanged={() => { void reload({ quiet: true }); nav.refresh().catch(() => {}); }} />}
       {!covered && <RiverHost nav={nav} onShowFolder={showInFolder} onShowPerson={everythingOf} onOpenPerson={tabs ? openPersonTab : undefined} />}

@@ -728,6 +728,8 @@ export interface Item {
   /** Best known date taken (seconds). */
   takenAt: number;
   views: number;
+  /** When it was last looked at (seconds), if ever. */
+  lastViewedAt?: number | null;
   /** In the trash since (ms). */
   deletedAt: number | null;
   /** Videos: a small preview clip (frame strip) exists. */
@@ -781,6 +783,8 @@ export interface FolderCard {
   coverFace?: [number, number, number, number] | null;
   /** The hand-set framing of the cover ("Adjust cover…", coverframe.ts); null = automatic. */
   coverPos?: CoverPos | null;
+  /** Left out of the river, Today's pick, Memories and Random journey (leftout.rs): the folder that was chosen for, this one or one around it. */
+  leftOut?: number | null;
 }
 
 /** A folder's banner: one item shown wide at the top of the folder (banner.rs). */
@@ -814,7 +818,43 @@ export interface ItemFilter {
   trash?: boolean;
   /** Person folders: in the folder or confirmed by face recognition. */
   people?: number[];
+  /** Only among these. */
+  ids?: number[];
+  /** What was looked at, last first (the last 5,000). */
+  viewed?: boolean;
+  /** For things that come up by themselves (the river, Memories): without the folders left out of that. */
+  surprise?: boolean;
+  /** The Filter button's choices. */
+  narrow?: Narrow;
 }
+
+/** From (that one too), up to (that one not any more); null: no limit on that side. */
+export type Span = [number | null, number | null];
+
+/** The Filter button's choices (narrow.rs, filter.ts). */
+export interface Narrow {
+  /** Any of these. */
+  kinds?: Kind[];
+  /** Only favourites, or only the others. */
+  favourite?: boolean;
+  /** No tag of its own and none from its folders. */
+  untagged?: boolean;
+  /** Opened before, or never. */
+  opened?: boolean;
+  /** The item's date (seconds). */
+  taken?: Span;
+  shape?: 'upright' | 'sideways' | 'square';
+  /** How long it plays (ms). */
+  length?: Span;
+  /** Bytes. */
+  size?: Span;
+  /** 0, under 1, 1, over 1. */
+  weight?: 'never' | 'less' | 'usual' | 'more';
+  noted?: boolean;
+}
+
+/** What "Clear this list" took away from an item (extras.rs), to put it back. */
+export interface Viewed { id: number; at: number | null; views: number; resumeMs: number | null }
 
 export interface Extracted {
   parent: number | null;

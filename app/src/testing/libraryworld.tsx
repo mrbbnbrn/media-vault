@@ -4,10 +4,13 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
 import { event, makePage, page } from './fakepage';
+import { fits } from '../mocknarrow';
 import type { LibView } from '../screens/Library';
 import type { FoldersProtected, Item, Kind } from '../api';
 
 makePage();
+// (As in the app: keys only go to what is on top.)
+await import('../keyguard');
 const React = await import('react');
 const { createRoot } = await import('react-dom/client');
 const { mock, mockEmit } = await import('../apimock');
@@ -23,6 +26,10 @@ export const world = {
   folders: [] as FakeFolder[],
   items: [] as Item[],
   trash: new Set<number>(),
+  /** Items with a tag, and folders left out of the river. */
+  tagged: new Set<number>(),
+  leftOut: new Set<number>(),
+  ui: {} as Record<string, string>,
   /** Commands called, with what was asked. */
   log: [] as [string, any][],
   /** How long (ms) a command takes; 2 when it isn't here. */
@@ -66,10 +73,18 @@ function cards() {
     return {
       ...f, path, depth: path.length, items, directItems: items, subfolders: world.folders.filter((x) => x.parentId === f.id).length, cover: null, coverKind: null,
       tags: [], pinned: false, color: null, emoji: null, person: false, samples: [], note: null, createdAt: 1, bytes: 1, newest: 1, oldest: 1, coverFace: null, coverPos: null,
+      leftOut: [f.id, ...path.map((p) => p.id).reverse()].find((x) => world.leftOut.has(x)) ?? null,
     };
   });
 }
-const query = (f: any) => world.items.filter((i) => alive(i) && (f?.folder === undefined || i.folderId === f.folder) && (!f?.favouritesOnly || i.favourite));
+const below = (id: number): number[] => [id, ...world.folders.filter((f) => f.parentId === id).flatMap((f) => below(f.id))];
+const isOut = (id: number | null): boolean => id != null && (world.leftOut.has(id) || isOut(world.folders.find((f) => f.id === id)?.parentId ?? null));
+const query = (f: any) => {
+  const list = world.items.filter((i) => alive(i) && (f?.folder === undefined || i.folderId === f.folder || (f.recursive && below(f.folder).includes(i.folderId!)))
+    && (!f?.favouritesOnly || i.favourite) && (!f?.ids || f.ids.includes(i.id)) && (!f?.viewed || i.lastViewedAt != null) && (!f?.surprise || !isOut(i.folderId))
+    && (f?.names ?? []).every((n: string) => i.name.includes(n)) && fits(i, f?.narrow, world.tagged.has(i.id)));
+  return f?.viewed ? list.sort((a, b) => b.lastViewedAt! - a.lastViewedAt!) : list;
+};
 const set = (ids: number[], patch: Partial<Item>) => world.items.forEach((i) => { if (ids.includes(i.id)) Object.assign(i, patch); });
 
 /** Calls not answered yet. */
@@ -89,6 +104,18 @@ mock.call = async (cmd: string, a: any) => {
       case 'library_page': return { folders: cards(), tags: [], items: a.filter ? query(a.filter) : null };
       case 'library_folders': return cards();
       case 'query_items': return query(a.filter);
+      case 'count_items': return query(a.filter).length;
+      case 'viewed_forget': {
+        const hit = world.items.filter((i) => i.lastViewedAt != null && (!a.ids || a.ids.includes(i.id)));
+        const was = hit.map((i) => ({ id: i.id, at: i.lastViewedAt, views: 0, resumeMs: null }));
+        hit.forEach((i) => { i.lastViewedAt = null; });
+        return was;
+      }
+      case 'viewed_restore': a.was.forEach((w: any) => set([w.id], { lastViewedAt: w.at })); return null;
+      case 'leave_out_folders': a.folders.forEach((x: number) => (a.out ? world.leftOut.add(x) : world.leftOut.delete(x))); return null;
+      case 'set_weight': set(a.ids, { weight: a.weight }); return null;
+      case 'ui_get': return world.ui[a.key] ?? null;
+      case 'ui_set': world.ui[a.key] = a.value; return null;
       case 'continue_watching': return world.items.filter((i) => i.resumeMs != null).sort((x, y) => y.views - x.views);
       case 'get_item': return world.items.find((i) => i.id === a.id);
       case 'move_items': set(a.ids, { folderId: a.folder }); return a.ids.length;
@@ -103,7 +130,11 @@ mock.call = async (cmd: string, a: any) => {
       }
       case 'delete_folder': world.folders = world.folders.filter((f) => f.id !== a.id); return 0;
       case 'folders_protected': return world.protected;
-      case 'tag_items': return a.tags.map((t: string) => [t, a.ids]);
+      case 'tag_items': a.ids.forEach((x: number) => world.tagged.add(x)); return a.tags.map((t: string) => [t, a.ids]);
+      case 'library_stats': return {
+        items: 1, bytes: 1, folders: 1, tags: 0, favourites: 0, neverViewed: 2, totalViews: 3, trashItems: 0, trashBytes: 0,
+        byKind: [{ kind: 'video', items: 1, bytes: 1 }], byFolder: [], byMonth: [], mostViewed: [],
+      };
       case 'storage_info': return { files: 1, totalBytes: 1, packFiles: 1, reclaimableBytes: 0, looseObjects: 0 };
       case 'get_state': return app;
       case 'faces_off_folders': case 'previews_off_folders': case 'faces_of_many': case 'free_copies_of': case 'suggest_folders': return [];
@@ -171,7 +202,8 @@ export function closeLibrary() {
   forgetVault();
   for (let id = 0; id < 500; id++) dismiss(id);
   Object.assign(world, { folders: [], items: [], log: [], wait: {}, fails: {}, protected: { favourites: 0, copies: 0, originals: 0, total: 0 } });
-  world.trash.clear();
+  for (const s of [world.trash, world.tagged, world.leftOut]) s.clear();
+  world.ui = {};
 }
 
 // ---- looking and doing ----------------------------------------------------------------------

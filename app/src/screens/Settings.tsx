@@ -19,6 +19,7 @@ import { say } from '../messages';
 import { ACCENTS, applyAccent, formatBytes } from '../theme';
 import { STYLES } from '../look';
 import { GrowthSpark } from '../components/VaultGrowth';
+import { LeftOutFolders } from '../components/LeftOutFolders';
 import { setNotifyWhenDone } from '../jobs';
 import { setFaceBoxes, useFaceBoxes, useAppConfig, saveAppConfig } from '../prefs';
 import { useLayer } from '../keylayers';
@@ -219,6 +220,7 @@ export function Settings({ nav, page, at }: { nav: Nav; page?: SettingsPage; at?
                 <h2>After unlocking</h2>
                 <Toggle title="Show Today's pick" desc="Once a day, one of your pictures or videos pops up after you unlock. Turn off if you'd rather go straight to the library."
                   on={cfg.todaysPick !== false} set={(v) => update({ ...cfg, todaysPick: v })} />
+                <LeftOutFolders />
               </section>
             </>
           )}

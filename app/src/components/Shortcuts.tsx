@@ -22,7 +22,7 @@ export const shortcuts = (seek: number, big: number): { group: string; keys: [st
       ['Type letters in the folder list', 'Jump to the first folder starting with them (click the list first)'],
       ['Backspace / Alt+←', 'Back (also the mouse back button)'],
       ['Alt+→', 'Forward (also the mouse forward button)'],
-      ['Ctrl+F', 'Search (Esc clears, Esc again leaves the search)'],
+      ['Ctrl+F', 'Search; in a folder only inside it and its subfolders (× on “in …” searches everywhere; Esc clears, Esc again leaves the search)'],
       ['Middle-click a folder', 'Open it in a new tab (in the background)'],
       ['Shift + middle-click a folder', 'Play it as a slideshow'],
       ['Folders and items together', 'Select both (Ctrl + click); the bar at the bottom acts on all of them — favourite, tag, play… apply to everything inside the folders'],

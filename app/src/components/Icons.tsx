@@ -390,6 +390,25 @@ export const NoteIcon = ({ size = 16 }: P) => (
     <path d="M9 12h6M9 16h4" />
   </svg>
 );
+/** A funnel: the Filter button. */
+export const FilterIcon = ({ size = 16 }: P) => (
+  <svg {...base(size)}>
+    <path d="M4 5h16l-6 7.5V19l-4-2v-4.5z" />
+  </svg>
+);
+/** An eye with a line through it: never comes up by itself. */
+export const LeftOutIcon = ({ size = 14 }: P) => (
+  <svg {...base(size)}>
+    <path d="M3 12c2.5-4 5.5-6 9-6s6.5 2 9 6c-2.5 4-5.5 6-9 6s-6.5-2-9-6z" />
+    <path d="M4 20L20 4" />
+  </svg>
+);
+export const EyeIcon = ({ size = 16 }: P) => (
+  <svg {...base(size)}>
+    <path d="M3 12c2.5-4 5.5-6 9-6s6.5 2 9 6c-2.5 4-5.5 6-9 6s-6.5-2-9-6z" />
+    <circle cx="12" cy="12" r="2.5" />
+  </svg>
+);
 export const SortIcon = ({ size = 16 }: P) => (
   <svg {...base(size)}>
     <path d="M4 6h10M4 12h7M4 18h4" />

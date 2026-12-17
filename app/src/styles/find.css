@@ -1,0 +1,27 @@
+/* Finding things: the Filter panel and its chips, Recently viewed, searching
+   inside a folder, folders left out of the river. */
+.filter-panel { width: min(560px, calc(100vw - 32px)); padding: 14px 16px; gap: 12px; max-height: min(70vh, 620px); cursor: default; }
+.filter-row { display: grid; grid-template-columns: 58px 1fr; gap: 10px; align-items: baseline; font-size: var(--fs-sm); }
+.filter-choices { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.filter-pick { min-height: 28px; padding: 0 10px; border-radius: 14px; border: 1px solid var(--line-2); background: transparent; color: var(--text-2); font-size: var(--fs-sm); cursor: pointer; }
+.filter-pick:hover { border-color: var(--accent-border); }
+.filter-pick.on { background: var(--accent-soft); border-color: var(--accent); color: var(--accent-text); }
+.filter-dates { display: inline-flex; align-items: center; gap: 6px; }
+.filter-date { min-height: 28px; padding: 0 6px; border-radius: 8px; border: 1px solid var(--line-2); background: #15171b; color: var(--text-2); font: inherit; font-size: var(--fs-sm); }
+.filter-foot { display: flex; align-items: center; gap: 12px; padding-top: 10px; border-top: 1px solid var(--line); font-size: var(--fs-sm); }
+.filter-foot .btn { margin-left: auto; }
+/* A line of its own under the title, so the Filter button never moves away from its open panel. */
+.filter-chips { flex: 1 0 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; font-size: var(--fs-sm); }
+
+.viewed-line { margin: 0 0 12px; font-size: var(--fs-md); }
+.viewed-all { display: flex; align-items: flex-start; gap: 10px; margin-top: 14px; cursor: pointer; }
+.viewed-all input { margin-top: 4px; accent-color: var(--accent); }
+
+.search .chip.dashed { font: inherit; font-size: var(--fs-sm); }
+.search .chip.within { max-width: 260px; }
+.menu-item .past { overflow: hidden; text-overflow: ellipsis; }
+
+.left-out { display: inline-flex; vertical-align: -1px; margin-left: 6px; color: var(--faint); }
+.left-out-list { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.left-out-list li { display: flex; align-items: center; gap: 8px; font-size: var(--fs-md); }
+.left-out-list .btn { margin-left: auto; flex-shrink: 0; }

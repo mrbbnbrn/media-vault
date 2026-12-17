@@ -7,7 +7,7 @@ import type { FolderCard } from '../../api';
 import { leaveCard, setHoveredCard } from '../../components/CoverImg';
 import { Dropdown } from '../../components/Dialogs';
 import { FolderMark } from '../../components/FolderLook';
-import { PinIcon } from '../../components/Icons';
+import { LeftOutIcon, PinIcon } from '../../components/Icons';
 import { useMember, type MemberStore } from '../../selection';
 import { count } from '../../text';
 import { middleButton, type FolderActs } from './folderacts';
@@ -45,7 +45,9 @@ const Card = memo(function Card({ f, path, edge, preview, whole, selected, acts 
       </button>
       <div className="fmeta">
         <div style={{ minWidth: 0 }}>
-          <div className="fname ellipsis"><FolderMark f={f} />{f.name}</div>
+          <div className="fname ellipsis"><FolderMark f={f} />{f.name}
+            {f.leftOut != null && <span className="left-out" title="Stays out of the river, Today’s pick, Memories and Random journey"><LeftOutIcon size={12} /></span>}
+          </div>
           <div className="faint ellipsis" style={{ fontSize: 12 }}>
             {path && f.path.length > 0 ? `${f.path.map((c) => c.name).join(' › ')} · ` : ''}
             {count(f.items)} items{f.subfolders ? ` · ${f.subfolders} subfolder${f.subfolders > 1 ? 's' : ''}` : ''}

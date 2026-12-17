@@ -96,9 +96,9 @@ describe('dragging', () => {
     await openLibrary(A);
     world.log.length = 0;
     await drag(tile(11), $('.side-row[data-order="2"]'));
+    await until(() => $('.side-row[data-order="2"] .count').textContent === '3');
     await sleep(40);
     expect(calls('library_page').map(([, a]) => a.filter)).toEqual([null]);
-    expect($('.side-row[data-order="2"] .count').textContent).toBe('3');
   });
 });
 
@@ -243,12 +243,10 @@ describe('showing one item', () => {
     expect(r.top >= 0 && r.bottom <= 900).toBe(true);
   });
 
-  it('a type filter that would hide it goes', async () => {
+  it('a filter that would hide it is not on', async () => {
     await openLibrary(A);
-    await click(button('View'));
-    button('Show: all types').dispatchEvent(event('click'));
-    await sleep(10);
-    await click($$('.menu-item').find((b) => b.textContent.includes('Videos')));
+    await click(button('Filter'));
+    await click(button('Videos'));
     await until(() => !tiles().length);
     expect(main().textContent).toContain('601 other items are hidden');
     await goTo({ kind: 'favourites' });
@@ -276,10 +274,11 @@ describe('deleting a folder', () => {
   const go = () => $$('[role=dialog] button').find((b) => b.textContent.includes('Move to trash'));
 
   it('asks at once, and waits for the favourites check before it can be confirmed', async () => {
-    world.wait.folders_protected = 80;
+    world.wait.folders_protected = 600;
     world.protected = { favourites: 1, copies: 0, originals: 0, total: 1 };
     await ask();
-    expect(go()?.hasAttribute('disabled')).toBe(true);
+    await until(() => go());
+    expect(go().hasAttribute('disabled')).toBe(true);
     await click(go());
     await until(() => button('Keep them'), 'the question offers to keep the favourite');
     expect(calls('delete_folders')).toEqual([]);

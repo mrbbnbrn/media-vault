@@ -1,26 +1,16 @@
-// Plain helpers for the library screen: sort and type choices, titles of
-// views and searches, grouping, and where the grid is scrolled to.
+// Plain helpers for the library screen: titles of views and searches, grouping, and where the grid is scrolled to.
 
 import { type SearchValue } from './SearchBars';
-import { type FolderCard, type Item, type Kind } from '../../api';
+import { type FolderCard, type Item } from '../../api';
 import type { ScrollAnchor } from '../../viewmemory';
-import { type Order } from '../../playlist';
+import { type SortBy } from '../../libsort';
 import { saveViewerPrefs } from '../../prefs';
 import type { LibView } from '../Library';
-
-export const SORTS: { id: Order; label: string }[] = [
-  { id: 'newest', label: 'Newest first' },
-  { id: 'oldest', label: 'Oldest first' },
-  { id: 'added', label: 'Recently added' },
-  { id: 'nameAsc', label: 'Name A–Z' },
-  { id: 'nameDesc', label: 'Name Z–A' },
-  { id: 'largest', label: 'Largest first' },
-];
 
 /** What the minimap preview says at an item: its month when sorted by date, its first letter when by name. */
 export const monthFmt = new Intl.DateTimeFormat(undefined, { month: 'long', year: 'numeric' });
 
-export function minimapLabel(sort: Order | null): ((it: Item) => string | null) | undefined {
+export function minimapLabel(sort: SortBy | null): ((it: Item) => string | null) | undefined {
   if (sort === 'newest' || sort === 'oldest') return (it) => monthFmt.format(new Date(it.takenAt * 1000));
   if (sort === 'added') return (it) => `Added ${monthFmt.format(new Date(it.importedAt * 1000))}`;
   if (sort === 'nameAsc' || sort === 'nameDesc') return (it) => {
@@ -29,17 +19,6 @@ export function minimapLabel(sort: Order | null): ((it: Item) => string | null) 
   };
   return undefined;
 }
-
-export const KINDS: { id: Kind | 'any'; label: string }[] = [
-  { id: 'any', label: 'All types' },
-  { id: 'image', label: 'Pictures' },
-  { id: 'gif', label: 'GIFs' },
-  { id: 'video', label: 'Videos' },
-  { id: 'text', label: 'Text files' },
-  { id: 'pdf', label: 'PDFs' },
-  { id: 'audio', label: 'Music' },
-  { id: 'file', label: 'Other files' },
-];
 
 export const PREVIEWS: { id: 'all' | 'hover' | 'off'; label: string; hint: string }[] = [
   { id: 'all', label: 'Play everything on screen', hint: 'muted' },
@@ -54,6 +33,7 @@ export function viewTitle(v: LibView, folder: FolderCard | null): string {
     case 'all': return 'All media';
     case 'favourites': return 'Favourites';
     case 'recent': return 'Recently added';
+    case 'viewed': return 'Recently viewed';
     case 'timeline': return 'Timeline';
     case 'trash': return 'Trash';
     case 'stats': return 'Statistics';
@@ -77,7 +57,7 @@ export function searchTitle(v: SearchValue, folders: FolderCard[]) {
     ...v.tags.map((t) => `tagged “${t}”`),
     ...v.names.map((n) => `name contains “${n}”`),
   ];
-  return parts.join(' + ');
+  return parts.join(' + ') + (v.within != null ? ` in “${folders.find((f) => f.id === v.within)?.name ?? 'a folder'}”` : '');
 }
 
 /** Group ids by a value, e.g. previous folder or previous weight (for undo). */

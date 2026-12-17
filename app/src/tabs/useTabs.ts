@@ -13,7 +13,7 @@ import type { LibView } from '../screens/Library';
 import { armSelectionRestore, setMemoryScope } from '../viewmemory';
 import {
   activate, activeTab, closeOthers, closeTab, closeToRight, cycle, duplicateTab, goBack, goForward, HOME, initialTabs, jumpTo, moveTab, navigate,
-  openTab, reopenClosed, replaceView, restoreTabs, serializeTabs, tabLook, type FolderName, type TabIconKind, type TabsState,
+  openTab, refine, reopenClosed, replaceView, restoreTabs, serializeTabs, tabLook, type FolderName, type TabIconKind, type TabsState,
 } from './tabs';
 import { noLayerOpen } from '../keylayers';
 
@@ -38,6 +38,8 @@ export interface LibraryTabs {
   canReopen: boolean;
   navigate: (v: LibView) => void;
   replace: (v: LibView) => void;
+  /** The same page with another filter. */
+  refine: (v: LibView) => void;
   back: () => boolean;
   forward: () => boolean;
   open: (v: LibView, background?: boolean) => void;
@@ -148,6 +150,7 @@ export function useLibraryTabs(vault: string | null): LibraryTabs {
     canReopen: state.closed.length > 0,
     navigate: (v) => void update((s) => navigate(s, v)),
     replace: (v) => void update((s) => replaceView(s, v)),
+    refine: (v) => void update((s) => refine(s, v)),
     // Back and Forward put back what was selected there too (as switching tabs does).
     back: () => update((s) => {
       const n = goBack(s);

@@ -6,6 +6,7 @@
 // What tabs show can name private folders, so the saved form goes into the
 // encrypted vault (api.uiSet), never into the plain config file.
 
+import { bare } from '../filter';
 import type { LibView } from '../screens/Library';
 
 export interface Tab {
@@ -58,6 +59,17 @@ function patchActive(s: TabsState, fn: (t: Tab) => Tab): TabsState {
 export function navigate(s: TabsState, view: LibView): TabsState {
   if (same(view, activeTab(s).view)) return s;
   return patchActive(s, (t) => ({ ...t, view, back: [...t.back, t.view].slice(-MAX_HISTORY), fwd: [] }));
+}
+
+/**
+ * The same page with another filter (filter.ts): the first choice is a step of its own, so Back takes the
+ * filter off; trying out more choices doesn't fill the history.
+ */
+export function refine(s: TabsState, view: LibView): TabsState {
+  const t = activeTab(s);
+  if (!t.view.filter || same(view, t.view)) return navigate(s, view);
+  const before = t.back[t.back.length - 1];
+  return patchActive(s, () => ({ ...t, view, back: before && same(before, view) ? t.back.slice(0, -1) : t.back, fwd: [] }));
 }
 
 /** Show a view in the active tab without adding a history step (coming back from the viewer). */
@@ -199,13 +211,18 @@ export function serializeTabs(s: TabsState): string {
   const saved: SavedTabs = {
     v: 1,
     active: Math.max(0, tabs.findIndex((t) => t.id === s.active)),
-    tabs: tabs.map((t) => ({ view: t.view, back: t.back.slice(-SAVED_HISTORY), fwd: t.fwd.slice(-SAVED_HISTORY) })),
+    // (Without filters: those end when the vault locks. A step that only took one off goes too.)
+    tabs: tabs.map((t) => {
+      const view = bare(t.view);
+      const steps = (l: LibView[]) => l.map(bare).filter((v, i, all) => !same(v, all[i + 1] ?? view)).slice(-SAVED_HISTORY);
+      return { view, back: steps(t.back), fwd: steps(t.fwd) };
+    }),
   };
   return JSON.stringify(saved);
 }
 
 const KINDS = new Set([
-  'folders', 'folder', 'all', 'favourites', 'recent', 'timeline', 'trash', 'stats', 'search', 'people', 'lookalikes', 'similar', 'continue', 'memories',
+  'folders', 'folder', 'all', 'favourites', 'recent', 'viewed', 'timeline', 'trash', 'stats', 'search', 'people', 'lookalikes', 'similar', 'continue', 'memories',
 ]);
 const isId = (x: unknown) => typeof x === 'number' && Number.isSafeInteger(x);
 const isStrings = (x: unknown) => Array.isArray(x) && x.every((y) => typeof y === 'string');
@@ -221,7 +238,7 @@ export function cleanView(x: unknown): LibView | null {
     case 'search': {
       const people = v.people ?? [];
       return isStrings(v.tags) && isStrings(v.names) && Array.isArray(people) && people.every(isId)
-        ? { kind: 'search', tags: v.tags as string[], names: v.names as string[], people: people as number[] } : null;
+        ? { kind: 'search', tags: v.tags as string[], names: v.names as string[], people: people as number[], ...(isId(v.within) ? { within: v.within as number } : {}) } : null;
     }
     case 'lookalikes': return v.folder === null || isId(v.folder) ? { kind: 'lookalikes', folder: v.folder as number | null } : null;
     case 'similar': return isId(v.id) && typeof v.name === 'string' ? { kind: 'similar', id: v.id as number, name: v.name } : null;
@@ -294,6 +311,7 @@ export function tabLook(v: LibView, folders: Map<number, FolderName>): { title: 
     case 'all': return { title: 'All media', icon: 'images', path: 'All media' };
     case 'favourites': return { title: 'Favourites', icon: 'heart', path: 'Favourites' };
     case 'recent': return { title: 'Recently added', icon: 'recent', path: 'Recently added' };
+    case 'viewed': return { title: 'Recently viewed', icon: 'recent', path: 'Recently viewed' };
     case 'timeline': {
       if (v.person == null) return { title: 'Timeline', icon: 'clock', path: 'Timeline' };
       const t = `${name(v.person, 'Person')} · timeline`;
@@ -307,7 +325,7 @@ export function tabLook(v: LibView, folders: Map<number, FolderName>): { title: 
         ...v.tags.map((t) => `#${t}`),
         ...v.names.map((n) => `“${n}”`),
       ];
-      const t = parts.join(' + ') || 'Search';
+      const t = (parts.join(' + ') || 'Search') + (v.within != null ? ` in “${name(v.within, 'folder')}”` : '');
       return { title: t, icon: v.people?.length && !v.tags.length && !v.names.length ? 'person' : 'search', path: `Search: ${t}` };
     }
     case 'people': return { title: 'People', icon: 'face', path: 'People' };

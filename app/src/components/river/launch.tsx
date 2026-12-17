@@ -105,19 +105,19 @@ export function openRiver(title: string, kicker: string, items: Item[], note?: (
   set({ title, kicker, items: list, drifting: list.map(toRiver), viewing: null, viewList: null, changes: NO_CHANGES, changed: new Set() });
 }
 
-/** Everything in the vault. */
+/** Everything in the vault, except folders left out of it (`surprise`: leftout.rs). */
 export async function openVaultRiver(note?: (text: string) => void) {
   try {
-    openRiver('The whole vault', 'Discovery river', await api.queryItems({}), note);
+    openRiver('The whole vault', 'Discovery river', await api.queryItems({ surprise: true }), note);
   } catch (e) {
     note?.(errText(e));
   }
 }
 
-/** A folder's river (everything inside it; a person: everyone tagged too). */
+/** A folder's river (everything inside it, except folders further in that are left out; a person: everyone tagged too). */
 export async function openFolderRiver(f: FolderCard, note?: (text: string) => void) {
   try {
-    const items = f.person ? await api.queryItems({ people: [f.id] }) : await api.queryItems({ folder: f.id, recursive: true });
+    const items = f.person ? await api.queryItems({ people: [f.id], surprise: true }) : await api.queryItems({ folder: f.id, recursive: true, surprise: true });
     openRiver(f.name, 'Discovery river', items, note);
   } catch (e) {
     note?.(errText(e));

@@ -355,8 +355,11 @@ export const mock = {
         throw new Error('Preview: saving the rotation works in the real app.');
       case 'rotate_undo':
         return;
+      case 'count_items':
+        return ((await this.call('query_items', a)) as Item[]).length;
       case 'library_folders':
       case 'query_items':
+      case 'viewed_forget':
       case 'all_tags':
       case 'thumbs_needed':
         return [];

@@ -7,7 +7,7 @@ import { noteCall, noteEvent } from './perf';
 import { open, save } from '@tauri-apps/plugin-dialog';
 export * from './apitypes';
 import type { CoverPos } from './coverframe';
-import type { Copied, FoldersProtected, KeptTrash, ViewableAsked } from './apitypes';
+import type { Copied, FoldersProtected, KeptTrash, ViewableAsked, Viewed } from './apitypes';
 import type { RiverFace } from './riverplay';
 import { lockListeners, mockListeners, mockUpscaleListeners } from './mockbus';
 // The browser preview's stand-in for the backend: loaded only outside the app.
@@ -110,6 +110,7 @@ export const api = {
     call<{ folders: FolderCard[]; tags: TagCount[]; items: Item[] | null }>('library_page', { filter, focusHere }),
   folderView: (folder: number | null) => call<FolderView>('folder_view', { folder }),
   queryItems: (filter: ItemFilter) => call<Item[]>('query_items', { filter }),
+  countItems: (filter: ItemFilter) => call<number>('count_items', { filter }),
   getItem: (id: number) => call<Item>('get_item', { id }),
   createFolder: (parent: number | null, name: string) => call<number>('create_folder', { parent, name }),
   renameFolder: (id: number, name: string) => call<void>('rename_folder', { id, name }),
@@ -149,6 +150,11 @@ export const api = {
   setFolderLook: (id: number, color: string | null, emoji: string | null) => call<void>('set_folder_look', { id, color, emoji }),
   stats: () => call<Stats>('library_stats'),
   markViewed: (id: number) => call<void>('mark_viewed', { id }),
+  /** Recently viewed forgets these (null: everything); `everything`: also how often, and where videos were left off. Returns what was there. */
+  forgetViewed: (ids: number[] | null, everything: boolean) => call<Viewed[]>('viewed_forget', { ids, everything }),
+  restoreViewed: (was: Viewed[]) => call<void>('viewed_restore', { was }),
+  /** Folders (with their subfolders) stay out of the river, Today's pick, Memories and Random journey, or come back. */
+  leaveOutFolders: (folders: number[], out: boolean) => call<void>('leave_out_folders', { folders, out }),
   randomJourney: () => call<{ folder: number | null; item: number } | null>('random_journey'),
   todaysPick: (day: number) => call<Item | null>('todays_pick', { day }),
   folderSamples: (folder: number, n: number) => call<number[]>('folder_samples', { folder, n }),

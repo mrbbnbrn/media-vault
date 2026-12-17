@@ -91,12 +91,14 @@ export function makeMemories(all: Item[], people: { folder: FolderCard; items: I
 
 export function MemoriesView(props: { folders: FolderCard[]; onPlay: (m: Memory) => void }) {
   const [list, setList] = useState<Memory[] | null>(null);
+  const leftOut = props.folders.filter((f) => f.leftOut === f.id).map((f) => f.id).join();
   useEffect(() => {
     let live = true;
     (async () => {
       // Memories play as slideshows: music and other files stay out (kinds.ts).
-      const all = onlyShown(await api.queryItems({}));
-      const persons = props.folders.filter((f) => f.person).slice(0, 8);
+      // Folders left out of this (leftout.rs) aren't in it, and a person left out gets no memories of their own.
+      const all = onlyShown(await api.queryItems({ surprise: true }));
+      const persons = props.folders.filter((f) => f.person && f.leftOut == null).slice(0, 8);
       // Who is in what: ids only, in one call (the items themselves are in `all`).
       const byId = new Map(all.map((i) => [i.id, i]));
       const lists = new Map(persons.length ? await api.personItemIds(persons.map((p) => p.id)).catch(() => []) : []);
@@ -106,7 +108,7 @@ export function MemoriesView(props: { folders: FolderCard[]; onPlay: (m: Memory)
     return () => {
       live = false;
     };
-  }, [props.folders.length]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [props.folders.length, leftOut]); // eslint-disable-line react-hooks/exhaustive-deps
   if (!list) return <span className="faint">Putting your memories together…</span>;
   if (!list.length) {
     return (
