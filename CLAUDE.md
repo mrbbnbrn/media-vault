@@ -366,7 +366,7 @@ How to record changes:
   build only after "go" (small bug fixes right away); ask questions directly; push once per finished batch.
 
 ### Recent changes
-- 2026-12-21 (Claude Code on the user's PC): **the big review, round 2** (as-built notes: `docs/review-2026-12.md`, second part):
+- 2026-12-22 (Claude Code on the user's PC): **the big review, round 2, released as build-118** (as-built notes: `docs/review-2026-12.md`, second part):
   - **Library schema 23** (one-way): fingerprints 517 instead of 2,048 bytes, smart-search data emptied. A copy `…-before-upgrade` must exist
     before the upgraded library is saved (else the red bar asks); kept about 4 weeks. Going back: packaging/README.txt.
   - **Second copy of the vault** (Settings > Second copy): encrypted, on another drive, kept up to date, checks and repairs; asks
@@ -376,7 +376,7 @@ How to record changes:
     a long job; multi-screen comes back as it was; 3D preparing goes on after an unlock; plainer words everywhere.
   - An action on the selection reaches only what is on the page.
   - New model packs are made without ONNX Runtime: they need MediaVault-runtime-windows.zip once.
-- 2026-12-17 (Claude Code on the user's PC; the user: "work on all of them"): **the big review, round 1** (a read-only review of
+- 2026-12-17 (Claude Code on the user's PC; the user: "work on all of them"): **the big review, round 1, released as build-117** (a read-only review of
   the whole app found 130 points; nine builders, three independent reviewers, then this release). What was built, by area
   (as-built notes: `docs/review-2026-12.md`):
   - **Faces:** "Scan for faces" always starts, puts what was asked first, shows one progress line and a result, survives
