@@ -496,6 +496,22 @@ pub fn have(conn: &Connection, kind: &str, model: &str) -> Result<Vec<i64>, Stri
     Ok(ids)
 }
 
+/// The pieces of an item's prepared 3D that are really there under this tag, as the index
+/// numbers them (a list that names deleted ones must not count as finished).
+pub fn pieces(conn: &Connection, item: i64, tag: &str) -> Result<Vec<u32>, String> {
+    check_model(tag)?;
+    let mut st = conn
+        .prepare(
+            "SELECT substr(d.model, length(?2) + 3) FROM derived d JOIN media m ON m.id = d.media_id \
+             WHERE d.media_id = ?1 AND d.kind = 'track' AND substr(d.model, 1, length(?2) + 2) = ?2 || '.s' AND d.source = m.object_id",
+        )
+        .map_err(e)?;
+    let names = st.query_map(params![item, tag], |r| r.get::<_, String>(0)).map_err(e)?.collect::<rusqlite::Result<Vec<_>>>().map_err(e)?;
+    let mut out: Vec<u32> = names.iter().filter_map(|n| n.parse().ok()).collect();
+    out.sort_unstable();
+    Ok(out)
+}
+
 /// How many maps are saved and the space they take.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -539,6 +555,8 @@ pub fn stats(conn: &Connection) -> Result<DerivedStats, String> {
 
 #[derive(Debug, Deserialize)]
 struct PutArgs {
+    /// The opening of the vault it was worked out for (SessionInfo.serial).
+    session: u64,
     item: i64,
     kind: String,
     #[serde(default)]
@@ -554,20 +572,23 @@ pub async fn derived_get(state: State<'_, crate::Shared>, item: i64, kind: Strin
     Ok(tauri::ipc::Response::new(bytes.map(|b| b.to_vec()).unwrap_or_default()))
 }
 
-/// Save a map. Raw body: 4 bytes JSON length (LE), {item, kind, model}, then the
-/// map exactly as the estimate command returned it.
+/// Save a map. Raw body: 4 bytes JSON length (LE), {session, item, kind, model}, then the
+/// map exactly as the estimate command returned it. Refused when it was made for another
+/// opening of a vault (locked, and maybe another one opened, while a model was still at it).
 #[tauri::command]
 pub async fn derived_put(state: State<'_, crate::Shared>, request: tauri::ipc::Request<'_>) -> Result<(), String> {
-    let s = crate::sess(&state)?;
     let (args, bytes): (PutArgs, &[u8]) = crate::binbody::request(&request)?;
+    let s = crate::sess(&state)?;
+    s.is_still(args.session)?;
     let bytes = Zeroizing::new(bytes.to_vec());
     tauri::async_runtime::spawn_blocking(move || put(&s, args.item, &args.kind, &args.model, &bytes)).await.map_err(|x| x.to_string())?
 }
 
 /// Remove the saved maps (of one kind: "depth" or "outline"; none = all). Returns how many.
 #[tauri::command]
-pub async fn derived_clear(state: State<'_, crate::Shared>, kind: Option<String>) -> Result<u64, String> {
+pub async fn derived_clear(state: State<'_, crate::Shared>, session: u64, kind: Option<String>) -> Result<u64, String> {
     let s = crate::sess(&state)?;
+    s.is_still(session)?;
     let s2 = s.clone();
     let n = tauri::async_runtime::spawn_blocking(move || clear(&s, kind.as_deref())).await.map_err(|x| x.to_string())??;
     if n > 0 {
@@ -599,14 +620,22 @@ pub async fn derived_summary(state: State<'_, crate::Shared>, items: Vec<i64>) -
 
 /// Remove these items' saved maps of the chosen kinds and models; the space is then reclaimed (when that's on).
 #[tauri::command]
-pub async fn derived_remove(state: State<'_, crate::Shared>, items: Vec<i64>, which: Vec<(String, String)>) -> Result<u64, String> {
+pub async fn derived_remove(state: State<'_, crate::Shared>, session: u64, items: Vec<i64>, which: Vec<(String, String)>) -> Result<u64, String> {
     let s = crate::sess(&state)?;
+    s.is_still(session)?;
     let s2 = s.clone();
     let n = tauri::async_runtime::spawn_blocking(move || remove(&s, &items, &which)).await.map_err(|x| x.to_string())??;
     if n > 0 {
         crate::cmd_library::reclaim_soon(state.inner().clone(), s2);
     }
     Ok(n)
+}
+
+/// Which pieces of this item's prepared 3D are there (`<tag>.s<n>`: the n).
+#[tauri::command]
+pub async fn derived_pieces(state: State<'_, crate::Shared>, item: i64, tag: String) -> Result<Vec<u32>, String> {
+    let s = crate::sess(&state)?;
+    tauri::async_runtime::spawn_blocking(move || pieces(&s.db(), item, &tag)).await.map_err(|x| x.to_string())?
 }
 
 /// Which items already have a saved map of this kind for this model (so background work can skip them).
@@ -723,9 +752,15 @@ mod tests {
         let sum = summary(&s.db(), &[vid, gif, pic]).unwrap();
         let tr: Vec<_> = sum.iter().filter(|g| g.kind == "track").map(|g| (g.model.as_str(), g.count)).collect();
         assert_eq!(tr, vec![("other", 1), (tag, 2)]);
+        // The pieces that are there, whatever the index says.
+        put(&s, vid, "track", &format!("{tag}.s10"), &piece(3)).unwrap();
+        assert_eq!(pieces(&s.db(), vid, tag).unwrap(), vec![0, 1, 10]);
+        assert_eq!(pieces(&s.db(), gif, tag).unwrap(), vec![0]);
+        assert!(pieces(&s.db(), pic, tag).unwrap().is_empty() && pieces(&s.db(), vid, "A B").is_err());
+        assert_eq!(remove(&s, &[vid], &[("track".into(), format!("{tag}.s10"))]).unwrap(), 0, "a piece isn't a tag");
         // Removing a tag takes all its pieces (not another tag that starts the same way).
         put(&s, vid, "track", &format!("{tag}x.s0"), &piece(4)).unwrap();
-        assert_eq!(remove(&s, &[vid], &[("track".into(), tag.into())]).unwrap(), 3);
+        assert_eq!(remove(&s, &[vid], &[("track".into(), tag.into())]).unwrap(), 4);
         assert!(get(&s, gif, "track", &format!("{tag}.s0")).unwrap().is_some(), "other items keep theirs");
         assert!(get(&s, vid, "track", &format!("{tag}x.s0")).unwrap().is_some());
         // The pictures' clear leaves tracks; the tracks' clear leaves pictures.
@@ -734,6 +769,20 @@ mod tests {
         assert_eq!(clear(&s, Some("track")).unwrap(), 3);
         assert_eq!(stats(&s.db()).unwrap(), DerivedStats::default());
         assert_eq!(track_tag("a~0.5_e0.70.s12"), "a~0.5_e0.70");
+    }
+
+    #[test]
+    fn what_was_made_for_a_closed_vault_is_refused_by_the_next_one() {
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let first = vault(a.path());
+        let made_for = first.info().serial;
+        assert!(made_for > 0 && first.is_still(made_for).is_ok());
+        first.close();
+        assert!(first.is_still(made_for).is_err(), "locked");
+        let next = vault(b.path());
+        assert!(next.is_still(made_for).unwrap_err().contains("closed meanwhile"));
+        assert!(next.is_still(0).is_err());
+        assert!(next.is_still(next.info().serial).is_ok());
     }
 
     #[test]
