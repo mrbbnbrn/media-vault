@@ -264,6 +264,7 @@ fn ask(s: &Session, ids: &[i64], tool: bool) -> R<(Asked, Vec<i64>)> {
                 params![id, k],
             )
             .map_err(e)?;
+            crate::facescan::look_again();
             if playable::window_cant_show(&ext, k) {
                 let _ = playable::mark_unshowable(&db, id);
             } else {

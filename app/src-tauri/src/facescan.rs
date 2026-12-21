@@ -99,7 +99,12 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 fn condition(conn: &Connection, f: &First) -> R<String> {
     let mut parts = Vec::new();
     if !f.folders.is_empty() {
-        parts.push(format!("IFNULL(folder_id, -1) IN ({})", crate::util::id_list(&library::descendants(conn, &f.folders)?)));
+        // (Folders inside them where face search is off aren't meant, see `faces::queue`.)
+        let mut inside = std::collections::BTreeSet::new();
+        for &one in &f.folders {
+            inside.extend(faces::scan_tree(conn, one)?);
+        }
+        parts.push(format!("IFNULL(folder_id, -1) IN ({})", crate::util::id_list(&inside.into_iter().collect::<Vec<_>>())));
     }
     if !f.ids.is_empty() {
         parts.push(format!("id IN ({})", crate::util::id_list(&f.ids)));
@@ -157,7 +162,7 @@ fn count(conn: &Connection) -> R<(i64, i64)> {
         // (The index holds just the waiting ones; left to itself SQLite reads every item.)
         &format!(
             "SELECT COUNT(*), IFNULL(SUM({asked}), 0) FROM media INDEXED BY media_faces_queued WHERE faces_state = 2 AND deleted_at IS NULL{}",
-            faces::off_sql()
+            faces::waits_sql()
         ),
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
@@ -270,6 +275,65 @@ pub fn take_found() -> bool {
 /// The queue may have changed (an import, a folder with face search off).
 pub fn recount() {
     *lock(&COUNTED) = None;
+}
+
+// ---- new items ------------------------------------------------------------------------------------
+
+/// Items that were there already may have become pictures (viewable.rs): look at all of them again.
+static LOOK_AGAIN: AtomicBool = AtomicBool::new(false);
+
+pub fn look_again() {
+    LOOK_AGAIN.store(true, Ordering::SeqCst);
+}
+
+/// Puts everything new in the scan queue, whatever way it came in: at the
+/// first look (after unlocking) everything never scanned, then only what has
+/// a higher number than the last time, so asking often costs nothing.
+#[derive(Default)]
+pub struct Newcomers {
+    /// Every item up to this number was looked at.
+    upto: i64,
+    /// Face search wasn't in use with this one as the newest item.
+    not_in_use: Option<i64>,
+}
+
+impl Newcomers {
+    /// Items looked at while the library is held.
+    const PART: i64 = 2000;
+
+    /// Returns how many joined the queue.
+    pub fn queue(&mut self, s: &Session) -> R<usize> {
+        if LOOK_AGAIN.swap(false, Ordering::SeqCst) {
+            self.upto = 0;
+        }
+        let newest = {
+            let c = s.db();
+            let newest = faces::newest(&c)?;
+            // (The last ones were deleted for good: their numbers are used again.)
+            self.upto = self.upto.min(newest);
+            if self.upto == newest || (self.not_in_use == Some(newest) && !faces::found_or_waiting(&c)?) {
+                return Ok(0);
+            }
+            if !faces::ready_for_new(&c)? {
+                self.not_in_use = Some(newest);
+                return Ok(0);
+            }
+            newest
+        };
+        let mut n = 0;
+        while self.upto < newest && !s.is_closed() {
+            let to = (self.upto + Self::PART).min(newest);
+            n += faces::queue_new(&s.db(), self.upto, to)?;
+            self.upto = to;
+            // The window gets its turn in a big library.
+            std::thread::sleep(Duration::from_millis(if to < newest { 5 } else { 0 }));
+        }
+        if n > 0 {
+            s.mark_dirty_bg();
+            recount();
+        }
+        Ok(n)
+    }
 }
 
 /// Waiting, and of those asked for. `fresh`: count now.
@@ -575,6 +639,40 @@ mod tests {
         assert_eq!(asked_sql(), "");
         drop(c);
         assert!(ended(&s).unwrap().is_none());
+        forget();
+    }
+
+    #[test]
+    fn newcomers_are_queued_once_and_a_first_time_backlog_too() {
+        let _turn = lock(&TEST_TURN);
+        forget();
+        focus::set(None);
+        let (_t, s) = vault();
+        let mut new = Newcomers::default();
+        assert_eq!(new.queue(&s).unwrap(), 0);
+        let old: Vec<i64> = (0..Newcomers::PART * 2 + 5).map(|_| add(&s.db(), None)).collect();
+        assert_eq!(new.queue(&s).unwrap(), 0, "face search isn't in use");
+        assert_eq!(new.queue(&s).unwrap(), 0);
+        // The first scan by hand: from now on it is, and the rest follows, after what you asked for.
+        ask(&s.db(), &ScanRequest { ids: vec![old[7]], ..Default::default() }).unwrap();
+        assert_eq!(new.queue(&s).unwrap(), old.len() - 1);
+        assert_eq!(order_of(&s.db())[0], old[7]);
+        assert_eq!(new.queue(&s).unwrap(), 0);
+        // One picture from the phone.
+        let one = add(&s.db(), None);
+        assert_eq!(new.queue(&s).unwrap(), 1);
+        // Deleted for good, and another one with the same number.
+        s.db().execute("DELETE FROM media WHERE id = ?", [one]).unwrap();
+        assert_eq!(new.queue(&s).unwrap(), 0);
+        assert_eq!(add(&s.db(), None), one);
+        assert_eq!(new.queue(&s).unwrap(), 1);
+        // Stopped: looking through all of them again (the next unlock) changes nothing.
+        faces::stop(&s.db()).unwrap();
+        stopped(&s.db()).unwrap();
+        faces::save(&s.db(), old[0], &[], faces::ARCFACE).unwrap();
+        look_again();
+        assert_eq!(new.queue(&s).unwrap(), 0);
+        assert_eq!(Newcomers::default().queue(&s).unwrap(), 0);
         forget();
     }
 

@@ -260,6 +260,8 @@ pub fn delete_data(s: &Session, what: &str) -> Result<String, String> {
                  UPDATE media SET faces_state = 0, faces_model = 0; VACUUM;",
             )
             .map_err(e)?;
+            // (Nothing is scanned again by itself.)
+            crate::faces::leave_unscanned(&db, "1")?;
             drop(db);
             // Not even the look-alike graph kept in memory survives (it would be saved again).
             crate::faces::forget_cache();
