@@ -2179,7 +2179,8 @@ mod tests {
         assert_eq!((r2.imported, r2.duplicates), (31 - r.imported, r.imported));
         let count: i64 = s.db().query_row("SELECT COUNT(*) FROM media", [], |r| r.get(0)).unwrap();
         assert_eq!(count, 31);
-        let sub = library::find_child(&s.db(), library::find_child(&s.db(), None, "Cam").unwrap(), "sub").unwrap();
+        let cam = library::find_child(&s.db(), None, "Cam").unwrap();
+        let sub = library::find_child(&s.db(), cam, "sub").unwrap();
         assert_eq!(names(&s, sub), vec!["zz.jpg"]);
         assert_eq!(listed(&s).len(), 20);
         // Finished: nothing is offered any more.
