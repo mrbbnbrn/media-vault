@@ -85,6 +85,7 @@ import { resetMarks } from '../lookmarks';
 import { animationText, convertText, resultShows } from '../toolresults';
 import { onVaultClosed } from '../vaultclosed';
 import { saveAppConfig, setFaceBoxes, useFaceBoxes, useViewerPrefs } from '../prefs';
+import { panicKeyNow } from '../panickey';
 import { formatBytes } from '../theme';
 import { arrivedIds, setArrivedHost, showAction } from '../arrived';
 import { openLibraryView } from '../folderlink';
@@ -3031,8 +3032,8 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
     help: { label: 'Shortcuts', node: <button type="button" className="btn btn-icon btn-sm" aria-label="Shortcuts" title="Keyboard and mouse shortcuts (?)" onClick={showHelp}><HelpIcon /></button> },
     settings: { label: 'Settings', node: <button type="button" className="btn btn-icon btn-sm" aria-label="Settings" onClick={() => nav.go({ name: 'settings' })}><GearIcon /></button> },
     lock: nav.app.session?.hasPassword === false
-      ? { label: 'Close vault', node: <button type="button" className="btn btn-icon btn-sm" aria-label="Close vault" title="Close the vault, back to the vault list (Ctrl+Shift+L)" onClick={() => requestLock()}><LeaveIcon size={16} /></button> }
-      : { label: 'Lock', node: <button type="button" className="btn btn-icon btn-sm" aria-label="Lock vault" title="Lock (Ctrl+Shift+L)" onClick={() => requestLock()}><LockIcon size={16} /></button> },
+      ? { label: 'Close vault', node: <button type="button" className="btn btn-icon btn-sm" aria-label="Close vault" title={`Close the vault, back to the vault list (${panicKeyNow()})`} onClick={() => requestLock()}><LeaveIcon size={16} /></button> }
+      : { label: 'Lock', node: <button type="button" className="btn btn-icon btn-sm" aria-label="Lock vault" title={`Lock (${panicKeyNow()})`} onClick={() => requestLock()}><LockIcon size={16} /></button> },
   };
   const TOP_DEFAULT = ['dice', 'faces', 'preview', 'slideshow', 'multi', 'import', 'stats', 'help', 'settings', 'lock'];
   const savedTop = (look.topBar ?? []).filter((k) => topButtons[k]);

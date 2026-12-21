@@ -9,6 +9,14 @@ export interface LockSettings {
   onSystemLock: boolean;
   onMinimize: boolean;
   safetyNetMinutes: number;
+  /** The combination that locks from anywhere, like "Ctrl+Shift+L" (panickey.ts). */
+  panicKey: string;
+}
+
+/** The panic key; `everywhere` false: another program has it, so it only works in this window. */
+export interface PanicKeyState {
+  key: string;
+  everywhere: boolean;
 }
 
 export interface ViewerSettings {

@@ -43,7 +43,7 @@ export const mock = {
   state: {
     config: {
       accent: '#2ec4b6',
-      lock: { idleMinutes: 15, onSystemLock: true, onMinimize: false, safetyNetMinutes: 0 },
+      lock: { idleMinutes: 15, onSystemLock: true, onMinimize: false, safetyNetMinutes: 0, panicKey: 'Ctrl+Shift+L' },
       fullscreenControlsOnMouse: true,
       preview: 'hover',
       wholeOnHover: false,
@@ -228,6 +228,12 @@ export const mock = {
       case 'lock_vault':
         s.session = null;
         lockListeners.forEach((l) => l('manual'));
+        return;
+      case 'panic_key':
+        return { key: s.config.lock.panicKey, everywhere: true };
+      case 'panic_key_pressed':
+        s.session = null;
+        lockListeners.forEach((l) => l('panicKey'));
         return;
       case 'forget_vault':
         s.vaults = s.vaults.filter((v) => v.path !== a.path);

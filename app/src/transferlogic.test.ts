@@ -56,7 +56,7 @@ describe('phone transfer words', () => {
     });
     expect(doneMessage(done({ dir: 'send', stopped: 'x', waiting: 1 }), null).text)
       .toBe('Nothing was sent to your phone. The connection broke off: 1 is left and goes by itself when the phone is back.');
-    expect(waitingText(1)).toMatch(/^1 item waits for your phone and goes as soon as it connects\. .*Locking this vault forgets it\.$/);
+    expect(waitingText(1)).toMatch(/^1 item waits for your phone and goes as soon as it connects, also after this vault was locked and opened again\. /);
   });
 
   it('pressing Stop is no problem either', () => {

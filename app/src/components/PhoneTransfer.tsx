@@ -56,7 +56,7 @@ export function PhoneTransferSection() {
   const pairing = status.pairing;
   const waiting = status.connected ? 0 : status.waiting ?? 0;
   const line = waiting
-    ? `${waitingShort(waiting)}: ${waiting === 1 ? 'it goes' : 'they go'} as soon as it connects, until you lock this vault`
+    ? `${waitingShort(waiting)}: ${waiting === 1 ? 'it goes' : 'they go'} as soon as it connects (this vault has to be open)`
     : status.connected
     ? progress ? `Connected to ${status.connected} · ${progressText(progress)}` : `Connected to ${status.connected}`
     : status.listening ? 'Waiting for your phone' : peers.length ? 'Not listening (unlock the vault to receive)' : null;

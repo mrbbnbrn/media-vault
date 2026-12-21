@@ -4,6 +4,7 @@ import { useEffect } from 'react';
 import { useViewerPrefs } from '../prefs';
 import { Modal } from './Dialogs';
 import { noLayerOpen } from '../keylayers';
+import { panicKeyNow } from '../panickey';
 
 export const shortcuts = (seek: number, big: number): { group: string; keys: [string, string][] }[] => [
   {
@@ -152,7 +153,7 @@ export const shortcuts = (seek: number, big: number): { group: string; keys: [st
   },
   {
     group: 'Anywhere',
-    keys: [['Ctrl+Shift+L', 'Lock the vault now (panic key; a vault without a password just closes)']],
+    keys: [[panicKeyNow(), 'Lock the vault now (panic key; a vault without a password just closes)']],
   },
 ];
 

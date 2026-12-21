@@ -24,6 +24,8 @@ import { LeftOutFolders } from '../components/LeftOutFolders';
 import { UpdateSection } from '../components/UpdateSection';
 import { setNotifyWhenDone, useJobs } from '../jobs';
 import { setFaceBoxes, useFaceBoxes, useAppConfig, saveAppConfig } from '../prefs';
+import { PanicKeyRow } from '../components/PanicKey';
+import { keyText, USUAL_PANIC_KEY } from '../panickey';
 import { useLayer } from '../keylayers';
 import type { SettingsPage } from '../settingslink';
 import { cleanSideWidth, SIDE_DEFAULT } from '../sidebarwidth';
@@ -316,7 +318,7 @@ export function Settings({ nav, page, at }: { nav: Nav; page?: SettingsPage; at?
                 {nav.app.session && !autoLocks(nav.app.session) && (
                   <div className="info" role="note">
                     This vault has no password, so it never locks by itself; these settings apply to vaults with a password.
-                    You can still lock it by hand with the Lock button or Ctrl + Shift + L.
+                    You can still lock it by hand with the Lock button or {keyText(cfg.lock.panicKey || USUAL_PANIC_KEY)}.
                   </div>
                 )}
                 <div className="setting">
@@ -342,13 +344,7 @@ export function Settings({ nav, page, at }: { nav: Nav; page?: SettingsPage; at?
                   on={cfg.lock.onMinimize} set={(v) => setLock({ onMinimize: v })} />
                 <Toggle title="Lock after 1 hour without input, even while playing" desc="A safety net in case you fall asleep watching."
                   on={cfg.lock.safetyNetMinutes > 0} set={(v) => setLock({ safetyNetMinutes: v ? 60 : 0 })} />
-                <div className="setting">
-                  <div className="text">
-                    <span className="title">Panic key</span>
-                    <span className="desc">Locks instantly and minimises the window, even mid-video. Works while the app is in the background.</span>
-                  </div>
-                  <span className="kbd">Ctrl + Shift + L</span>
-                </div>
+                <PanicKeyRow value={cfg.lock.panicKey || USUAL_PANIC_KEY} onChange={(panicKey) => void setLock({ panicKey })} />
               </section>
 
               <div className="divider" />
