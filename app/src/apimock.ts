@@ -504,6 +504,8 @@ export const mock = {
         return null;
       case 'playable_copy':
         return null;
+      case 'suggest_folders':
+        return [];
       case 'clipboard_number':
         return 0;
       case 'make_viewable':
