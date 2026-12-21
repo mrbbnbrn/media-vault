@@ -396,7 +396,8 @@ impl Walk {
             }
         }
         if self.rng.one_in(5) {
-            let backups = std::fs::read_dir(self.root.join("meta-backups")).unwrap().count();
+            // (No folder: no backup was made so far.)
+            let backups = std::fs::read_dir(self.root.join("meta-backups")).map_or(0, |d| d.count());
             if self.rng.one_in(3) && backups > 0 {
                 self.replace_library(NO_LIBRARY);
                 closed = Closed::Damaged;
