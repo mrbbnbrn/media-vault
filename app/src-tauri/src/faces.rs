@@ -3387,7 +3387,9 @@ mod tests {
             save(&c, photo, &[arc(0, 50, 0.1), arc(1, 51, 0.4), arc(2, 52, 0.7)], ARCFACE).unwrap();
             alone = photo_of(&c, None, 0, 60).0;
         }
-        let offers = |ids: Option<&[i64]>| -> HashMap<i64, (Vec<i64>, Vec<(i64, String)>)> {
+        type Offered = (Vec<i64>, Vec<(i64, String)>);
+        let offers = |ids: Option<&[i64]>| -> HashMap<i64, Offered> {
+            refresh(&l).unwrap(); // (who is sure gets their name)
             let o = match ids {
                 Some(ids) => sort_scoped(&l, ids, None),
                 None => sort_all(&l),

@@ -296,7 +296,7 @@ mod tests {
         let files: Vec<String> = ids.iter().map(|i| object(&s, *i)).collect();
         assert_eq!(files.iter().collect::<HashSet<_>>().len(), 3);
 
-        let r = once(&s, &[ids.clone()]);
+        let r = once(&s, std::slice::from_ref(&ids));
         assert_eq!(r, Once { items: 3, bytes: 6_000_000, left: 0, stopped: false }, "two of them and the one in the trash");
         assert_eq!(ids.iter().map(|i| all_of(&s, *i)).collect::<Vec<_>>(), before);
         assert!(ids.iter().chain([&gone]).all(|i| object(&s, *i) == files[0]));
@@ -306,7 +306,7 @@ mod tests {
         assert!(ids.iter().all(|i| rotate::read_item(&s, *i).unwrap()[..] == bytes[..]));
         assert_eq!(files.iter().map(|f| storage::original_is_there(&s, f).unwrap()).collect::<Vec<_>>(), vec![true, false, false]);
         // Nothing left to do; deleting one for good leaves the picture to the others.
-        assert_eq!(once(&s, &[ids.clone()]), Once::default());
+        assert_eq!(once(&s, std::slice::from_ref(&ids)), Once::default());
         library::trash_items(&s.db(), &ids[..1]).unwrap();
         cmd_library::delete_for_good(&s, |c| library::delete_forever(c, &ids[..1])).unwrap();
         assert!(rotate::read_item(&s, ids[2]).unwrap()[..] == bytes[..]);
