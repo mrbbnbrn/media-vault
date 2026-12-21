@@ -3089,7 +3089,7 @@ mod tests {
             eprintln!("group of {} photos: {photos:?}", u.photos);
         }
         // Accepting the group names all four, so Ayşe = Biden's page has them all.
-        let (ayse, _) = new_person(&l.conn(), "Ayşe", None, &biden.face_ids).unwrap();
+        let (ayse, _) = new_person(&l.conn(), "Ayşe", None, &biden.face_ids, false).unwrap();
         let found = library::query_items(&l.conn(), &library::ItemFilter { people: vec![ayse, baran], ..Default::default() }).unwrap();
         let both: HashSet<i64> = found.iter().map(|i| i.id).collect();
         assert_eq!(both, HashSet::from([ids["examples_two_people.jpg"], ids["test_obama_and_biden.jpg"]]), "the two of them together");
@@ -3187,7 +3187,7 @@ mod tests {
 
         // Named by you, a poor face counts: it isn't poor any more and teaches the app.
         assert!(face_matches(&l.conn(), good_kit).unwrap().is_empty(), "nobody known looks like Kit yet");
-        let (kit, _) = new_person(&l.conn(), "Kit", None, &[small_kit]).unwrap();
+        let (kit, _) = new_person(&l.conn(), "Kit", None, &[small_kit], false).unwrap();
         assert!(!faces_of_with(&l.conn(), m_small, false).unwrap()[0].poor);
         assert_eq!(face_matches(&l.conn(), good_kit).unwrap().first().map(|x| x.0), Some(kit));
         let r = review(&l, &ReviewRequest::default()).unwrap();

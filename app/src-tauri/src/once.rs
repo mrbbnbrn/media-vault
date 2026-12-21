@@ -355,7 +355,7 @@ mod tests {
     #[test]
     fn an_older_library_finds_the_file_it_misses_in_the_other_folder() {
         let (_t, s) = vault();
-        let a = import::add_bytes(&s, None, "a.jpg", &[3u8; 7000]).unwrap();
+        import::add_bytes(&s, None, "a.jpg", &[3u8; 7000]).unwrap();
         let f = library::create_folder(&s.db(), None, "F").unwrap();
         let b = import::add_bytes(&s, Some(f), "b.jpg", &[3u8; 7000]).unwrap();
         let alone = import::add_bytes(&s, None, "alone.jpg", &[4u8; 7000]).unwrap();

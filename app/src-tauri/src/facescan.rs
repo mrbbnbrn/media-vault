@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-use crate::library::{self, R};
+use crate::library::R;
 use crate::session::Session;
 use crate::userbusy::Work;
 use crate::util::sql_err as e;
@@ -524,6 +524,7 @@ pub(crate) static TEST_TURN: Mutex<()> = Mutex::new(());
 mod tests {
     use super::*;
     use crate::faces::ScanRequest;
+    use crate::library;
     use crate::userbusy::Using;
 
     fn vault() -> (tempfile::TempDir, Session) {
