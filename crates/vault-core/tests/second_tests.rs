@@ -685,6 +685,51 @@ fn the_copy_is_started_over_when_only_that_helps() {
     w.assert_same();
 }
 
+/// Unused space inside the packs is copied too: it counts before the old copy goes.
+#[test]
+fn starting_over_counts_the_unused_space_in_packs() {
+    let mut w = World::new();
+    let ids: Vec<ObjectId> = (0..24).map(|_| w.add(ObjectKind::Media, 5000)).collect();
+    w.save();
+    w.update_all();
+    for (_, id) in ids.iter().enumerate().filter(|(i, _)| i % 4 != 3) {
+        w.delete(id);
+    }
+    w.add(ObjectKind::Media, 5000);
+    w.save();
+    let token = w.token.borrow().clone();
+    let src = w.v().second_source().unwrap();
+    let library = fs::metadata(w.root().join("meta.db.enc")).unwrap().len();
+    let there: u64 = fs::read_dir(w.copy().join("packs")).unwrap().flatten().map(|e| e.metadata().unwrap().len()).sum();
+    // Enough for what is used, too little for the packs as they are.
+    let all = (16 << 20) + 2 * library + 60_000;
+    let free = |_: &Path| Some(all - there);
+    let before = tree(&w.copy());
+    let r = second::update(&src, &w.copy(), &w.copy_id, &How { token: token.as_deref(), free: &free, start_over: true, ..How::until(&|| false) });
+    assert!(matches!(r, Err(Error::NoSpace { .. })), "{r:?}");
+    assert!(tree(&w.copy()) == before, "the only copy is still there");
+}
+
+/// A file that went bad in the vault unnoticed, good in the copy only: the copy isn't deleted.
+#[test]
+fn starting_over_looks_for_damage_first() {
+    let mut w = World::new();
+    let ids: Vec<ObjectId> = (0..6).map(|_| w.add(ObjectKind::Media, 40_000)).collect();
+    w.save();
+    w.update_all();
+    hurt(w.v(), ObjectKind::Media, &ids[1]);
+    w.add(ObjectKind::Media, 40_000);
+    w.save();
+    let token = w.token.borrow().clone();
+    let src = w.v().second_source().unwrap();
+    let library = fs::metadata(w.root().join("meta.db.enc")).unwrap().len();
+    let free = |_: &Path| Some((16 << 20) + 2 * library + 20_000);
+    let before = tree(&w.copy());
+    let r = second::update(&src, &w.copy(), &w.copy_id, &How { token: token.as_deref(), free: &free, start_over: true, ..How::until(&|| false) });
+    assert!(matches!(&r, Err(Error::Invalid(m)) if m.contains("damaged in the vault")), "{r:?}");
+    assert!(tree(&w.copy()) == before, "the good one is still there");
+}
+
 /// The encryption was taken off and put on again: another key, every object
 /// anew. The copy opens with the old password until it is whole again.
 #[test]
@@ -966,7 +1011,7 @@ fn damage_in_the_vault_never_reaches_a_good_copy_and_is_repaired_from_it() {
     assert!(look(&w.copy(), PW).bad.is_empty(), "the copy keeps what it has");
 
     let r = second::repair(&w.v().second_source().unwrap(), &w.copy(), &[ids[3], ids[11], ids[4], ObjectId::random()], &How::until(&|| false)).unwrap();
-    assert_eq!((r.put_right, r.fine, r.not.len(), r.stopped), (vec![ids[3], ids[11]], 1, 1, false));
+    assert_eq!((r.put_right, r.fine, r.not.len(), r.stopped), (vec![ids[3], ids[11]], vec![ids[4]], 1, false));
     w.save();
     w.reopen();
     for id in w.originals() {

@@ -724,10 +724,10 @@ impl Job<'_> {
         let saved = s.save();
         let r = r?;
         saved?;
-        diaglog::note(&format!("second copy: {} originals put right from it, {} were fine, {} not good there either", r.put_right.len(), r.fine, r.not.len()));
+        diaglog::note(&format!("second copy: {} originals put right from it, {} were fine, {} not good there either, {} couldn't be read", r.put_right.len(), r.fine.len(), r.not.len(), r.unreadable.len()));
         let right: Vec<String> = r.put_right.iter().map(|id| id.to_hex()).collect();
         // Whatever was looked at is good now, or can't be helped.
-        let left: Vec<String> = if r.stopped { self.st.healed.iter().filter(|h| !right.contains(h)).cloned().collect() } else { Vec::new() };
+        let left: Vec<String> = if r.stopped { self.st.healed.iter().filter(|h| !right.contains(h)).cloned().collect() } else { r.unreadable.iter().map(|id| id.to_hex()).collect() };
         note(s, |st| st.healed.retain(|h| left.contains(h) || !hexes.contains(h)));
         let repaired = items_of(s, &right)?;
         if r.stopped && right.is_empty() {
@@ -740,7 +740,8 @@ impl Job<'_> {
         if !r.not.is_empty() {
             text.push_str(&format!(" {} damaged or missing in the second copy too.", is_are(r.not.len())));
         }
-        let said = if r.not.is_empty() { Said::ok(text) } else { Said::error(text) };
+        text.push_str(&couldnt_read(&r));
+        let said = if r.not.is_empty() && r.unreadable.is_empty() { Said::ok(text) } else { Said::error(text) };
         Ok(End::Done(Said { repaired, ..said }))
     }
 
@@ -774,20 +775,33 @@ impl Job<'_> {
         s.mark_dirty();
         s.save()?;
         let r = r?;
-        let back = strays::bring_back(s, &r.put_right)?;
-        diaglog::note(&format!("second copy: {} originals brought into the vault from it, {} not good there", r.put_right.len(), r.not.len()));
+        // (Some are still in the vault's packs, although their items were deleted for good.)
+        let here: Vec<ObjectId> = r.put_right.iter().chain(&r.fine).copied().collect();
+        let back = strays::bring_back(s, &here)?;
+        diaglog::note(&format!("second copy: {} originals brought into the vault from it, {} were still there, {} not good there, {} couldn't be read", r.put_right.len(), r.fine.len(), r.not.len(), r.unreadable.len()));
         if r.stopped {
             return Ok(End::Stopped);
         }
-        // What is left of the question?
-        if let Ok(End::Asks(a)) = self.update(None, false) {
+        // What is left of the question? (Not while the copy may have something that couldn't be read just now.)
+        if r.unreadable.is_empty()
+            && let Ok(End::Asks(a)) = self.update(None, false)
+        {
             ask(s, a);
         }
-        let mut text = format!("{} back in the vault{}.", is_are(r.put_right.len()), if back > 0 { ", in the folder “Recovered”" } else { "" });
+        let mut text = format!("{} back in the vault{}.", is_are(here.len()), if back > 0 { ", in the folder “Recovered”" } else { "" });
         if !r.not.is_empty() {
             text.push_str(&format!(" {} damaged in the second copy.", is_are(r.not.len())));
         }
-        Ok(End::Done(if r.not.is_empty() { Said::ok(text) } else { Said::error(text) }))
+        text.push_str(&couldnt_read(&r));
+        Ok(End::Done(if r.not.is_empty() && r.unreadable.is_empty() { Said::ok(text) } else { Said::error(text) }))
+    }
+}
+
+/// What to say about those the copy's drive didn't give this time.
+fn couldnt_read(r: &second::Repaired) -> String {
+    match r.unreadable.len() {
+        0 => String::new(),
+        n => format!(" {n} couldn't be read from the second copy this time: try again."),
     }
 }
 
@@ -1323,7 +1337,10 @@ pub fn rescue_trash(s: &Session, cutoff: i64) -> Result<usize, String> {
     let gone: Vec<i64> = {
         let v = s.vault();
         let sizes = v.packs().sizes().map_err(friendly)?;
-        old.iter().filter(|(_, o)| !v.packs().in_place(o, &sizes) && !matches!(v.packs().open(ObjectKind::Media, o), Ok(Some(_)))).map(|o| o.0).collect()
+        if v.writes_plain() {
+            return Ok(0); // (Without encryption the copy isn't kept up any more.)
+        }
+        old.iter().filter(|(_, o)| !v.has_original(o, &sizes) && !matches!(v.packs().open(ObjectKind::Media, o), Ok(Some(_)))).map(|o| o.0).collect()
     };
     if gone.is_empty() {
         return Ok(0);
@@ -1349,6 +1366,10 @@ pub fn rescue_trash(s: &Session, cutoff: i64) -> Result<usize, String> {
         Ok((items, r)) => {
             let right: Vec<String> = r.put_right.iter().map(|id| id.to_hex()).collect();
             let back: Vec<i64> = items_of(s, &right)?.into_iter().filter(|i| items.contains(i)).collect();
+            // One bad moment of the drive doesn't make a file gone.
+            let later: Vec<String> = r.unreadable.iter().map(|id| id.to_hex()).collect();
+            let later: Vec<i64> = items_of(s, &later)?.into_iter().filter(|i| items.contains(i)).collect();
+            until(&later, cutoff + DAY_MS)?;
             until(&back, util::now_ms())?;
             if !back.is_empty() {
                 diaglog::note(&format!("second copy: {} originals of old trash were missing in the vault and came back from it", back.len()));

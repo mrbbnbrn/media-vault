@@ -942,7 +942,9 @@ impl Job<'_> {
             && free < need
         {
             if had && self.how.start_over {
-                let size = new.index.iter().map(|(_, l)| l.len + ENTRY_HEADER_LEN).sum::<u64>() + 2 * bytes.len() as u64 + (16 << 20);
+                // (Packs are copied up to their last object, with the unused space between.)
+                let packs = new.index.chunk_by(|a, b| (a.1.kind, a.1.pack) == (b.1.kind, b.1.pack));
+                let size = packs.map(|live| live.last().map_or(0, |(_, l)| end_of(l))).sum::<u64>() + 2 * bytes.len() as u64 + (16 << 20);
                 self.wipe(&new, size, free)?;
                 return self.update();
             }
@@ -1046,6 +1048,29 @@ impl Job<'_> {
         let there: u64 = all_packs()?.iter().filter_map(|p| fs::metadata(p).ok()).map(|m| m.len()).sum();
         if free + there < size {
             return Err(Error::NoSpace { need: size, free: free + there }.into());
+        }
+        // Damage nobody has noticed yet: the copy may have the only good one.
+        let originals: Vec<&Place> = new.index.iter().filter(|(_, l)| l.kind == ObjectKind::Media).collect();
+        let total: u64 = originals.iter().map(|(_, l)| l.len).sum();
+        let mut done = 0;
+        for (id, l) in originals {
+            self.step()?;
+            (self.how.between)();
+            (self.how.progress)(done, total);
+            done += l.len;
+            match self.src.look(l.kind, id, self.how.stop) {
+                Look::Good => {}
+                Look::Stopped => return Err(End::Stopped),
+                Look::Unreadable(e) => return Err(e.into()),
+                // (Bad in the copy too: nothing is lost with it.)
+                Look::Bad => match self.old_one(l.kind, id).map(|s| look_at(s, &self.src.master, l.kind, *id, self.how.stop)) {
+                    None | Some(Look::Bad) => {}
+                    Some(Look::Stopped) => return Err(End::Stopped),
+                    Some(Look::Good | Look::Unreadable(_)) => {
+                        return Err(Error::Invalid("some files are damaged in the vault and may be good in the second copy only. Check the vault for damage and repair them from it first".into()).into());
+                    }
+                },
+            }
         }
         self.state = State::new(&self.src.header.vault_id, &self.state.copy_id);
         self.save_state()?;
@@ -1727,9 +1752,11 @@ pub struct Repaired {
     /// Good in the vault again (save the library: they have a new place).
     pub put_right: Vec<ObjectId>,
     /// There was nothing wrong with these.
-    pub fine: usize,
+    pub fine: Vec<ObjectId>,
     /// Not good in the copy either.
     pub not: Vec<ObjectId>,
+    /// Couldn't be read this time: nothing is known about them.
+    pub unreadable: Vec<ObjectId>,
     pub stopped: bool,
 }
 
@@ -1756,7 +1783,7 @@ pub fn repair(src: &Source, dir: &Path, ids: &[ObjectId], how: &How) -> Result<R
         }
         match src.look(ObjectKind::Media, id, how.stop) {
             Look::Good => {
-                out.fine += 1;
+                out.fine.push(*id);
                 continue;
             }
             Look::Stopped => {
@@ -1779,6 +1806,7 @@ pub fn repair(src: &Source, dir: &Path, ids: &[ObjectId], how: &How) -> Result<R
             }
             // The vault can't be written to (its drive is full), or one of the drives is gone: no use going on.
             Err(Error::Io(e)) if e.kind() == io::ErrorKind::StorageFull || !dir.join(DB_FILE).is_file() || !src.answers() => return Err(e.into()),
+            Err(Error::Io(e)) if !matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::UnexpectedEof) => out.unreadable.push(*id),
             _ => out.not.push(*id),
         }
     }
