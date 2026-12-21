@@ -161,7 +161,7 @@ export function LookAlikes(props: {
 
       {groups && groups.length > 0 && (
         <p className="faint" style={{ margin: 0, fontSize: 13 }}>
-          {plural(groups.length, 'group')} · {plural(props.marked.size, 'picture')} marked ({formatBytes(markedBytes)}).
+          {plural(groups.length, 'group')} · {plural(props.marked.size, 'picture')} marked{props.marked.size > 0 && ` (${formatBytes(markedBytes)})`}.
           ★ = the best of each group (favourite, sharpest, biggest, most viewed, oldest). Click a picture to mark or unmark it; double-click to open.
           {level === 'loose' && ' Nothing is marked by itself on “Loose”: some of these only look alike by chance.'}
         </p>
