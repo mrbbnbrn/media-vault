@@ -184,7 +184,7 @@ async fn delete_and_clean(
 pub(crate) fn purge_old_trash(s: &session::Session) -> Result<bool, String> {
     /// Items deleted for good in one go.
     const PART: usize = 100;
-    let cutoff = library::purge_cutoff();
+    let cutoff = strays::purge_cutoff(&s.db());
     let mut any = false;
     if !strays::trash_is_held(&s.db()) {
         crate::second::rescue_trash(s, cutoff)?;
