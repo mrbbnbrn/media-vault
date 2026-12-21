@@ -6,7 +6,7 @@
 // "lub-dub", and the slideshow can move on every 4 or 8 beats. With no music
 // it simply breathes on its own timer. Double-click a frame to watch it alone.
 
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type SyntheticEvent } from 'react';
 import { api, type BeatEvent } from '../api';
 import { BeatCounter, useBeatSync } from '../beats';
 import {
@@ -19,6 +19,7 @@ import { BeatStatusLine } from './BeatStatus';
 import { BlurBackdrop } from './BlurBackdrop';
 import { Dropdown } from './Dialogs';
 import { HeartIcon, MuteIcon, SoundIcon } from './Icons';
+import { useBad } from './gridmedia';
 import { pickWeighted } from './Wall';
 import './breathe.css';
 
@@ -69,6 +70,10 @@ export function BreatheShow(props: {
   const [hidden, setHidden] = useState(() => typeof document !== 'undefined' && document.hidden);
   const stopped = props.paused || hidden;
   const gen = useRef(1);
+  const { usable, bad } = useBad(props.items, (key) => setFrames((cur) => {
+    const it = pickWeighted(usable(), new Set(cur.map((f) => f.cur?.item.key ?? '')));
+    return it ? cur.map((f) => (f.cur?.item.key === key ? { cur: { gen: gen.current++, item: it }, prev: null } : f)) : cur;
+  }));
   const since = useRef<number[]>([]);
   const frameEls = useRef<(HTMLDivElement | null)[]>([]);
   const glowEls = useRef<(HTMLDivElement | null)[]>([]);
@@ -98,7 +103,7 @@ export function BreatheShow(props: {
     const shown = new Set<string>();
     const next: Frame[] = [];
     for (let i = 0; i < count; i++) {
-      const it = pickWeighted(props.items, shown);
+      const it = pickWeighted(usable(), shown);
       if (it) shown.add(it.key);
       next.push({ cur: it ? { gen: gen.current++, item: it } : null, prev: null });
     }
@@ -113,7 +118,7 @@ export function BreatheShow(props: {
     setFrames((cur) => {
       if (!cur.length) return cur;
       const i = oldestFrame(since.current);
-      const it = pickWeighted(props.items, new Set(cur.map((f) => f.cur?.item.key ?? '')));
+      const it = pickWeighted(usable(), new Set(cur.map((f) => f.cur?.item.key ?? '')));
       if (!it) return cur;
       since.current[i] = Date.now();
       return cur.map((f, j) => (j === i ? { cur: { gen: gen.current++, item: it }, prev: f.cur } : f));
@@ -213,7 +218,7 @@ export function BreatheShow(props: {
             title={f.cur ? `${f.cur.item.name} — double-click to watch it alone` : undefined}
             onPointerEnter={() => setHover(i)} onDoubleClick={() => f.cur && props.onOpen(f.cur.item)}>
             {[f.prev, f.cur].map((sl, k) => sl && (
-              <SlideView key={sl.gen} slide={sl} entering={k === 1 && !!f.prev} play={playing.has(i) || k === 0}
+              <SlideView key={sl.gen} slide={sl} onError={bad(sl.item)} entering={k === 1 && !!f.prev} play={playing.has(i) || k === 0}
                 muted={soundFrame !== i || k === 0 || stopped} volume={props.volume} stopped={stopped} />
             ))}
           </div>,
@@ -229,7 +234,7 @@ export function BreatheShow(props: {
   );
 }
 
-function SlideView(props: { slide: Slide; entering: boolean; play: boolean; muted: boolean; volume: number; stopped: boolean }) {
+function SlideView(props: { slide: Slide; onError: (e: SyntheticEvent) => void; entering: boolean; play: boolean; muted: boolean; volume: number; stopped: boolean }) {
   const v = useRef<HTMLVideoElement>(null);
   const vRef = useMemo(() => videoInto(v), []);
   const it = props.slide.item;
@@ -238,14 +243,14 @@ function SlideView(props: { slide: Slide; entering: boolean; play: boolean; mute
   let media: ReactNode;
   if (video && !still)
     media = props.play ? (
-      <video ref={vRef} data-play src={it.src} loop autoPlay={!props.stopped} playsInline preload="auto" muted={props.muted}
+      <video ref={vRef} onError={props.onError} data-play src={it.src} loop autoPlay={!props.stopped} playsInline preload="auto" muted={props.muted}
         onLoadedMetadata={(e) => {
           const el = e.currentTarget;
           el.volume = Math.max(0, Math.min(1, props.volume));
           if (Number.isFinite(el.duration) && el.duration > 8) el.currentTime = Math.random() * (el.duration - 6);
         }} />
-    ) : <video ref={vRef} src={it.src} muted playsInline preload="metadata" />;
-  else media = <img src={still ? it.thumb! : it.src} alt="" draggable={false} />;
+    ) : <video ref={vRef} onError={props.onError} src={it.src} muted playsInline preload="metadata" />;
+  else media = <img src={still ? it.thumb! : it.src} alt="" draggable={false} onError={props.onError} />;
   useEffect(() => {
     if (v.current) v.current.volume = Math.max(0, Math.min(1, props.volume));
   }, [props.volume]);

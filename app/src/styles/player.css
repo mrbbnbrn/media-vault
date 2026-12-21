@@ -9,6 +9,7 @@
 @keyframes fadein { from { opacity: 0; } to { opacity: 1; } }
 .media-failed { display: flex; flex-direction: column; align-items: center; gap: 10px; color: var(--faint); font-size: var(--fs-base); text-align: center; padding: 24px; }
 .phone-orig-view { max-width: 420px; line-height: 1.45; pointer-events: auto; }
+.zoom-layer > .media-failed { position: absolute; inset: 0; margin: auto; height: fit-content; }
 .zoom-layer > .phone-orig-view { position: absolute; inset: 0; margin: auto; height: fit-content; }
 .phone-orig-view .phone-orig-type { font-size: var(--fs-md); padding: 4px 12px; }
 

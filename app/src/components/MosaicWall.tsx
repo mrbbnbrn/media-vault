@@ -9,6 +9,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { PlayItem } from '../media';
 import { emptyWhenGone } from '../videopool';
 import { pickWeighted } from './Wall';
+import { useBad } from './gridmedia';
 import {
   chooseMosaic, MOSAIC_MAX_VIDEOS, MOSAIC_SPEEDS, mosaicPace, mosaicRows, orderByColour, packMosaic, polish, swapPiece,
   type Box, type Chooser, type MosaicSettings,
@@ -91,10 +92,15 @@ export function MosaicWall(props: {
   // Colour flow (read through a ref, so turning it on or off re-sorts what is there instead of starting over).
   const colourOn = useRef(props.settings.colour);
   colourOn.current = props.settings.colour;
+  const { usable, bad } = useBad(props.items, (key) => setPieces((cur) => {
+    const i = cur.findIndex((p) => p.item.key === key);
+    const keep = new Set([...lockedRef.current].filter((k) => k !== key));
+    return i < 0 || !size.w ? cur : wrap(swapPiece(cur.map((p) => p.item), i, chooser, size.w, size.h, rows, keep), cur);
+  }));
   const chooser = useMemo<Chooser<PlayItem>>(() => ({
     key: (i) => i.key,
     aspect: aspectOf,
-    pick: (ex) => pickWeighted(props.items, ex),
+    pick: (ex) => pickWeighted(usable(), ex),
     get colour() {
       return colourOn.current ? (i: PlayItem) => rainbowOf(i.key) : undefined;
     },
@@ -243,19 +249,19 @@ export function MosaicWall(props: {
         return (
           <video data-play src={it.src} loop autoPlay={!stopped} playsInline preload="auto"
             muted={!(props.settings.sound && hover === p.uid && !stopped)}
-            ref={emptyWhenGone}
+            ref={emptyWhenGone} onError={bad(it)}
             onLoadedMetadata={(e) => {
               const v = e.currentTarget;
               learnShape(it, v.videoWidth, v.videoHeight);
               if (Number.isFinite(v.duration) && v.duration > 6) v.currentTime = Math.random() * (v.duration - 5);
             }} />
         );
-      if (it.thumb) return <img src={it.thumb} alt="" draggable={false} />;
+      if (it.thumb) return <img src={it.thumb} alt="" draggable={false} onError={bad(it)} />;
       // No thumbnail (files on this PC): the video's own first frame.
-      return <video ref={emptyWhenGone} src={it.src} muted playsInline preload="metadata" onLoadedMetadata={(e) => learnShape(it, e.currentTarget.videoWidth, e.currentTarget.videoHeight)} />;
+      return <video ref={emptyWhenGone} onError={bad(it)} src={it.src} muted playsInline preload="metadata" onLoadedMetadata={(e) => learnShape(it, e.currentTarget.videoWidth, e.currentTarget.videoHeight)} />;
     }
-    if (useThumb && it.kind === 'image' && it.thumb) return <img src={it.thumb} alt="" draggable={false} />;
-    return <img src={it.src} alt="" draggable={false} onLoad={(e) => learnShape(it, e.currentTarget.naturalWidth, e.currentTarget.naturalHeight)} />;
+    if (useThumb && it.kind === 'image' && it.thumb) return <img src={it.thumb} alt="" draggable={false} onError={bad(it)} />;
+    return <img src={it.src} alt="" draggable={false} onError={bad(it)} onLoad={(e) => learnShape(it, e.currentTarget.naturalWidth, e.currentTarget.naturalHeight)} />;
   };
 
   const style = (b: Box) => ({ width: b.w, height: b.h, transform: `translate(${b.x}px, ${b.y}px)` });

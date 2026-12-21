@@ -5,12 +5,21 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { setPlaying } from '../activity';
 import { api } from '../api';
-import type { PlayItem } from '../media';
+import { noteItemsChanged, type PlayItem } from '../media';
+import { say } from '../messages';
+import { isPhoneOriginal } from '../phoneoriginal';
+import { errText } from '../text';
+import { peekUndo, undoLast, type UndoEntry } from '../undo';
+import { favouriteWithUndo } from '../vieweractions';
+import { useHidden } from './gridmedia';
 import { clampSpeed, SPEED_MAX, SPEED_MIN } from '../viewerlogic';
 import { BackIcon, HeartIcon, NextIcon, PauseIcon, PlayIcon, PrevIcon } from './Icons';
 
+/** A picture that never comes can't hold the round longer than this (ms). */
+const LOAD_WAIT_MS = 10_000;
+
 export function SpeedRound(props: { items: PlayItem[]; title: string; onClose: () => void }) {
-  const list = useMemo(() => props.items.filter((i) => (i.kind === 'image' || i.kind === 'gif') && i.itemId != null), [props.items]);
+  const list = useMemo(() => props.items.filter((i) => (i.kind === 'image' || i.kind === 'gif') && i.itemId != null && !isPhoneOriginal(i)), [props.items]);
   const [index, setIndex] = useState(0);
   const [seconds, setSeconds] = useState(1);
   const [paused, setPaused] = useState(false);
@@ -20,6 +29,12 @@ export function SpeedRound(props: { items: PlayItem[]; title: string; onClose: (
   const [added, setAdded] = useState<Set<number>>(new Set());
   const [favs, setFavs] = useState<Set<number>>(() => new Set(list.filter((i) => i.favourite).map((i) => i.itemId!)));
   const seen = useRef(new Set<number>());
+  /** What Ctrl+Z would take back of this round, and the hearts still on their way. */
+  const mine = useRef(new Map<UndoEntry, number>());
+  const saving = useRef<Promise<void>>(Promise.resolve());
+  const hidden = useHidden();
+  /** The picture that has loaded: its time starts then (a big photo could be gone before it was seen). */
+  const [loaded, setLoaded] = useState<string | null>(null);
   const [undone, setUndone] = useState(false);
   const cur = list[index] ?? null;
 
@@ -38,31 +53,67 @@ export function SpeedRound(props: { items: PlayItem[]; title: string; onClose: (
     return () => ahead.forEach((img) => (img.src = ''));
   }, [index, list]);
 
+  const here = !!cur && loaded === cur.key;
   useEffect(() => {
-    if (done || paused || !cur) return;
+    if (done || paused || hidden || !cur) return;
+    if (!here) {
+      const t = setTimeout(() => setLoaded(cur.key), LOAD_WAIT_MS);
+      return () => clearTimeout(t);
+    }
     const t = setTimeout(() => {
       if (index + 1 >= list.length) setDone(true);
       else setIndex(index + 1);
     }, seconds * 1000);
     return () => clearTimeout(t);
-  }, [index, seconds, paused, done, cur, list.length]);
+  }, [index, seconds, paused, hidden, here, done, cur, list.length]);
 
   // Counts as playing for auto-lock while it runs.
   useEffect(() => {
-    setPlaying('speed-round', !done && !paused);
+    setPlaying('speed-round', !done && !paused && !hidden);
     return () => setPlaying('speed-round', false);
-  }, [done, paused]);
+  }, [done, paused, hidden]);
 
+  /** The heart of `id` is gone again. */
+  const noHeart = useCallback((id: number) => {
+    const without = (s: Set<number>) => new Set([...s].filter((x) => x !== id));
+    setFavs(without);
+    setAdded(without);
+    list.forEach((i) => {
+      if (i.itemId === id) i.favourite = false;
+    });
+  }, [list]);
   const favourite = useCallback(() => {
     if (!cur || cur.itemId == null || done) return;
+    const it = cur;
     const id = cur.itemId;
     setBursts((b) => [...b, Date.now()]);
     if (favs.has(id)) return;
     setFavs((f) => new Set(f).add(id));
     setAdded((a) => new Set(a).add(id));
     cur.favourite = true;
-    api.setFavourite([id], true).catch(() => {});
-  }, [cur, done, favs]);
+    // Saved the same way as in the viewer: Ctrl+Z undoes it, and the library shows it.
+    saving.current = saving.current.then(async () => {
+      try {
+        await favouriteWithUndo(it, true);
+        const e = peekUndo();
+        if (e) mine.current.set(e, id);
+      } catch (e) {
+        noHeart(id);
+        say(`Couldn't make “${it.name}” a favourite: ${errText(e)}`, 'problem');
+      }
+    });
+  }, [cur, done, favs, noHeart]);
+  /** Ctrl+Z: the last heart of this round (never something done before it). False: there is none. */
+  const undoOne = async (): Promise<boolean> => {
+    await saving.current;
+    const e = peekUndo();
+    const id = e ? mine.current.get(e) : undefined;
+    if (!e || id == null) return false;
+    await undoLast();
+    mine.current.delete(e);
+    noHeart(id);
+    return true;
+  };
 
   const step = (d: number) => {
     setIndex((i) => Math.max(0, Math.min(list.length - 1, i + d)));
@@ -72,6 +123,11 @@ export function SpeedRound(props: { items: PlayItem[]; title: string; onClose: (
     const onKey = (e: KeyboardEvent) => {
       if ((e.target as HTMLElement).closest('input, textarea, select')) return;
       const k = e.key.toLowerCase();
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && k === 'z') {
+        e.preventDefault();
+        if (!e.repeat && !undone) void undoOne().then((did) => did && say('Undone: that one is no longer a favourite', 'done'), (x) => say(`Couldn't undo: ${errText(x)}`, 'problem'));
+        return;
+      }
       if (done) {
         if (k === 'escape') {
           e.preventDefault();
@@ -79,7 +135,7 @@ export function SpeedRound(props: { items: PlayItem[]; title: string; onClose: (
         }
         return;
       }
-      if (k === 'f') favourite();
+      if (k === 'f' && !e.ctrlKey && !e.altKey && !e.metaKey) favourite();
       else if (k === ' ') {
         e.preventDefault();
         setPaused((p) => !p);
@@ -102,12 +158,22 @@ export function SpeedRound(props: { items: PlayItem[]; title: string; onClose: (
   }, [bursts]);
 
   const undoAll = async () => {
-    const ids = [...added];
-    if (ids.length) await api.setFavourite(ids, false).catch(() => {});
-    list.forEach((i) => {
-      if (i.itemId != null && added.has(i.itemId)) i.favourite = false;
-    });
-    setUndone(true);
+    const left = new Set(added);
+    try {
+      await saving.current;
+      // One by one from the top, so Ctrl+Z in the library later is about what came before the round.
+      for (let e = peekUndo(); e && mine.current.has(e); e = peekUndo()) {
+        const id = mine.current.get(e)!;
+        await undoOne();
+        left.delete(id);
+      }
+      if (left.size) await api.setFavourite([...left], false);
+      left.forEach(noHeart);
+      noteItemsChanged();
+      setUndone(true);
+    } catch (e) {
+      say(`Couldn't undo all of them: ${errText(e)}`, 'problem');
+    }
   };
 
   if (!list.length) {
@@ -125,7 +191,8 @@ export function SpeedRound(props: { items: PlayItem[]; title: string; onClose: (
   const isFav = cur?.itemId != null && favs.has(cur.itemId);
   return (
     <div className="speed-round">
-      {cur && <img key={cur.key} className="speed-pic" src={cur.src} alt={cur.name} draggable={false} />}
+      {cur && <img key={cur.key} className="speed-pic" src={cur.src} alt={cur.name} draggable={false}
+        onLoad={() => setLoaded(cur.key)} onError={() => setLoaded(cur.key)} />}
       {bursts.map((b) => (
         <span key={b} className="heart-burst" aria-hidden="true"><HeartIcon filled size={120} /></span>
       ))}
@@ -138,7 +205,7 @@ export function SpeedRound(props: { items: PlayItem[]; title: string; onClose: (
             <span className="speed-count"><HeartIcon filled size={14} /> {added.size}</span>
           </div>
           <div className="speed-progress" aria-hidden="true">
-            {!paused && <span key={`${index}-${seconds}`} style={{ animationDuration: `${seconds}s` }} />}
+            {!paused && !hidden && here && <span key={`${index}-${seconds}`} style={{ animationDuration: `${seconds}s` }} />}
           </div>
           <div className="speed-bar">
             <button type="button" className="pbtn lg" aria-label="Previous" title="Previous (←)" onClick={() => step(-1)}><PrevIcon /></button>

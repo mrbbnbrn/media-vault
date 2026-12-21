@@ -7,9 +7,9 @@
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { PlayItem } from '../media';
-import { pickWeighted } from './Wall';
+import { pickWeighted, swapKey } from './Wall';
 import { approach, BREATH_SPEEDS, BREATH_STRENGTHS, lensShares, trackAt, wanderAt, type BreathingSettings } from '../breathing';
-import { GRID_MAX_VIDEOS, GridMedia, useHidden, usePauseVideos } from './gridmedia';
+import { GRID_MAX_VIDEOS, GridMedia, useBad, useHidden, usePauseVideos } from './gridmedia';
 
 interface Tile { item: PlayItem; gen: number }
 
@@ -24,6 +24,7 @@ export function BreathingGrid(props: { items: PlayItem[]; settings: BreathingSet
   const stopped = props.paused || hidden;
   const [tiles, setTiles] = useState<Tile[]>([]);
   const gen = useRef(0);
+  const { usable, bad } = useBad(props.items, (key) => setTiles((cur) => swapKey(cur, key, usable(), () => gen.current++)));
   const [focus, setFocus] = useState(0);
   const [hover, setHover] = useState<number | null>(null);
   const hoverRef = useRef<number | null>(null);
@@ -34,7 +35,7 @@ export function BreathingGrid(props: { items: PlayItem[]; settings: BreathingSet
     const shown = new Set<string>();
     const t: Tile[] = [];
     for (let i = 0; i < n * n; i++) {
-      const it = pickWeighted(props.items, shown);
+      const it = pickWeighted(usable(), shown);
       if (!it) break;
       shown.add(it.key);
       t.push({ item: it, gen: gen.current++ });
@@ -52,7 +53,7 @@ export function BreathingGrid(props: { items: PlayItem[]; settings: BreathingSet
         if (!cur.length) return cur;
         let i = Math.floor(Math.random() * cur.length);
         if (i === hoverRef.current) i = (i + 1) % cur.length;
-        const it = pickWeighted(props.items, new Set(cur.map((x) => x.item.key)));
+        const it = pickWeighted(usable(), new Set(cur.map((x) => x.item.key)));
         if (!it) return cur;
         const next = [...cur];
         next[i] = { item: it, gen: gen.current++ };
@@ -127,7 +128,7 @@ export function BreathingGrid(props: { items: PlayItem[]; settings: BreathingSet
         <button key={i} type="button" className={`grid-tile${focus === i ? ' lens' : ''}`} title={`${t.item.name} — double-click to watch it alone`}
           onPointerEnter={() => setHover(i)} onDoubleClick={() => props.onOpen(t.item)}>
           <div key={t.gen} className="grid-media">
-            <GridMedia item={t.item} play={playing.has(i)} stopped={stopped} big={n <= 4 || focus === i} />
+            <GridMedia item={t.item} onError={bad(t.item)} play={playing.has(i)} stopped={stopped} big={n <= 4 || focus === i} />
           </div>
         </button>
       ))}
