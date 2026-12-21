@@ -83,7 +83,9 @@ export function SubjectModelChoice(props: { value?: ViewerSettings; onChange?: (
           const ok = ready(m);
           const speed = lastSubjectSpeed(m.id);
           const zip = m.zip ?? SUBJECT_ZIPS[m.id];
-          const fellBack = choice === m.id && inUse?.model && inUse.model !== m.id;
+          /** Its half-size twin is there and does the work (the same result). */
+          const byTwin = choice === m.id && !!inUse?.model && inUse.model !== m.id && inUse.savedAs === m.id;
+          const fellBack = choice === m.id && inUse?.model && inUse.model !== m.id && !byTwin;
           return (
             <label key={m.id} className={`depth-model${choice === m.id ? ' on' : ''}${ok ? '' : ' off'}`} title={m.folder ? `Folder: ${m.folder}` : undefined}>
               <input type="radio" name="subject-model" disabled={!ok} checked={choice === m.id} onChange={() => save({ subjectModel: m.id })} />
@@ -98,7 +100,8 @@ export function SubjectModelChoice(props: { value?: ViewerSettings; onChange?: (
                   <span className="depth-model-problem">{m.problem}</span>
                 ) : null}
                 {ok && <FitTime fit={fit} model={m.id} />}
-                {ok && <FitWarning fit={fit} model={m.id} show={choice === m.id || (choice === '' && inUse?.model === m.id)}
+                {byTwin && <span className="faint">{current?.name ?? 'Its half-size version'} does the work: the same result in about half the graphics card's memory.</span>}
+                {ok && !byTwin && <FitWarning fit={fit} model={m.id} show={choice === m.id || (choice === '' && inUse?.model === m.id)}
                   models={models} onPick={(id) => save({ subjectModel: id })} />}
                 {fellBack && <span className="depth-model-problem">Can't be used right now, so {current?.name ?? 'another model'} is used instead.</span>}
                 {speedTests && ok && (speed || speedErr[m.id]) && (

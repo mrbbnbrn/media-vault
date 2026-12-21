@@ -92,7 +92,9 @@ export function DepthModelChoice(props: { value?: ViewerSettings; onChange?: (pa
           const ok = ready(m);
           const speed: SpeedResult | undefined = lastSpeed(m.id, detailFor(m));
           const zip = m.zip ?? DEPTH_ZIPS[m.id];
-          const fellBack = choice.model === m.id && inUse?.model && inUse.model !== m.id;
+          /** Its half-size twin is there and does the work (the same result). */
+          const byTwin = choice.model === m.id && !!inUse?.model && inUse.model !== m.id && inUse.savedAs === m.id;
+          const fellBack = choice.model === m.id && inUse?.model && inUse.model !== m.id && !byTwin;
           return (
             <label key={m.id} className={`depth-model${choice.model === m.id ? ' on' : ''}${ok ? '' : ' off'}`}
               title={m.folder ? `Folder: ${m.folder}` : undefined}>
@@ -108,7 +110,8 @@ export function DepthModelChoice(props: { value?: ViewerSettings; onChange?: (pa
                   <span className="depth-model-problem">{m.problem}</span>
                 ) : null}
                 {ok && <FitTime fit={fit} model={m.id} />}
-                {ok && <FitWarning fit={fit} model={m.id} show={choice.model === m.id || (!choice.model && inUse?.model === m.id)}
+                {byTwin && <span className="faint">{current?.name ?? 'Its half-size version'} does the work: the same result in about half the graphics card's memory.</span>}
+                {ok && !byTwin && <FitWarning fit={fit} model={m.id} show={choice.model === m.id || (!choice.model && inUse?.model === m.id)}
                   models={models.filter((x) => !x.video)} onPick={(id) => save({ depthModel: id })} />}
                 {fellBack && <span className="depth-model-problem">Can't be used right now, so {current?.name ?? 'another model'} is used instead.</span>}
                 {speedTests && ok && (speed || speedErr[m.id]) && (
