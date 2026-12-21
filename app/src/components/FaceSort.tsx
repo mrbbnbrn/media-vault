@@ -3,8 +3,9 @@
 
 import { errText } from '../text';
 import { inFolderName, noSpaceCopies } from '../words';
+import { say } from '../messages';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { api, thumbUrl, type Item } from '../api';
+import { api, thumbUrl } from '../api';
 import { dismissOffer, openSortAll, openUnreadable, useSortAllOpen, useSortOffers, useSortScope, useUnreadable, watchImports, type Offer, type SortScope } from '../facesort';
 import { askFaceScan, faceScan, onFaceScanDone, useFaceScan } from '../ml/facescan';
 import { FaceUnreadableDialog } from './FaceUnreadable';
@@ -41,7 +42,7 @@ export function FaceSortOffer(props: {
     setBusy(true);
     setErr(null);
     try {
-      await placeInFolder(o.items, o.folder, o.name, how, props.did);
+      await placeInFolder(ids, o.folder, o.name, how, props.did);
       dismissOffer(o.folder);
       props.onChanged();
     } catch (e) {
@@ -61,7 +62,7 @@ export function FaceSortOffer(props: {
       <div className="faces">
         {o.items.slice(0, 6).map((it) => <img key={it.id} src={thumbUrl(it.id)} alt="" loading="lazy" />)}
       </div>
-      <span className="faint">Put them in {o.name}'s folder? They're already on {o.name}'s page either way.</span>
+      <span className="faint">Put them in {o.name}'s folder? They're already on {o.name}'s page either way.{(o.elsewhere?.length ?? 0) > 0 && ` ${stays(o.elsewhere!.length, o.elsewhere!)}`}</span>
       {err && <span className="error" style={{ margin: 0 }}>{err}</span>}
       <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
         <button type="button" className="btn btn-sm btn-primary" disabled={busy} onClick={() => run('move')}>Move them</button>
@@ -77,22 +78,43 @@ export function FaceSortOffer(props: {
   );
 }
 
-/** Moves (or free-copies) items into a person's folder, undoably. */
-async function placeInFolder(items: Item[], folder: number, name: string, how: 'move' | 'copy', did: Did) {
-  const ids = items.map((i) => i.id);
-  if (how === 'move') {
-    const before = new Map<number | null, number[]>();
-    for (const it of items) before.set(it.folderId, [...(before.get(it.folderId) ?? []), it.id]);
-    await api.moveItems(ids, folder);
-    did(`Moved ${plural(ids.length, 'item')} to “${name}”`, async () => {
-      for (const [f, g] of before) await api.moveItems(g, f);
-    }, () => api.moveItems(ids, folder));
-  } else {
-    const made = await api.freeCopy(ids, folder);
-    did(`Made ${noSpaceCopies(made.length)} ${inFolderName(name)}`, async () => {
-      await api.deleteItems(made);
-      await api.deleteForever(made);
-    });
+/** "2 of them are in Baran's folder: they stay there and are copied (that takes no space)." */
+function stays(n: number, elsewhere: [number, string][]): string {
+  const names = [...new Set(elsewhere.map((x) => x[1]))];
+  const whose = names.length === 1 ? `${names[0]}'s folder` : "other people's folders";
+  return `${n.toLocaleString()} of them ${n === 1 ? 'is' : 'are'} in ${whose}: ${n === 1 ? 'it stays there and is' : 'they stay there and are'} copied (that takes no space).`;
+}
+
+/** Puts items in a person's folder, undoably: 'move' moves them, but those in
+ *  another person's folder stay there and are free-copied; 'copy' copies all. */
+export async function placeInFolder(asked: number[], folder: number, name: string, how: 'move' | 'copy', did: Did) {
+  // As things are now: since the list was made, some may have been moved for somebody else, or copied here already.
+  const now = (await api.facesSortAll({ ids: asked })).offers.find((o) => o.folder === folder);
+  if (!now?.items.length) return void say(`They are in ${name}'s folder already.`, 'note');
+  const theirs = new Set(now.elsewhere?.map((x) => x[0]));
+  const copy = now.items.filter((i) => how === 'copy' || theirs.has(i.id)).map((i) => i.id);
+  const move = now.items.filter((i) => !copy.includes(i.id));
+  const made = copy.length ? await api.freeCopy(copy, folder) : [];
+  const ids = move.map((i) => i.id);
+  const before = new Map<number | null, number[]>();
+  for (const it of move) before.set(it.folderId, [...(before.get(it.folderId) ?? []), it.id]);
+  let moved = 0;
+  try {
+    if (ids.length) await api.moveItems(ids, folder);
+    moved = ids.length;
+  } finally {
+    // (Also when the moving failed: the copies can be undone.)
+    if (moved || made.length) {
+      did(!made.length ? `Moved ${plural(moved, 'item')} to “${name}”`
+        : !moved ? `Made ${noSpaceCopies(made.length)} ${inFolderName(name)}`
+          : `Moved ${plural(moved, 'item')} to “${name}” and made ${noSpaceCopies(made.length)} there`, async () => {
+        if (moved) for (const [f, g] of before) await api.moveItems(g, f);
+        if (made.length) {
+          await api.deleteItems(made);
+          await api.deleteForever(made);
+        }
+      }, made.length ? undefined : () => api.moveItems(ids, folder));
+    }
   }
 }
 
@@ -178,12 +200,16 @@ export function SortAllDialog(props: { scope?: SortScope | null; did: Did; onCha
   const o = left[0];
   const total = list ? list.length : 0;
   const ticked = o ? o.items.filter((i) => !unticked.has(i.id)) : [];
+  // Whose folder a photo is in already: it stays there, and is copied.
+  const theirs = new Map(o?.elsewhere ?? []);
+  const nCopy = ticked.filter((i) => theirs.has(i.id)).length;
+  const nMove = ticked.length - nCopy;
   const act = async (how: 'move' | 'copy') => {
     if (!o || !ticked.length) return;
     setBusy(true);
     setErr(null);
     try {
-      await placeInFolder(ticked, o.folder, o.name, how, props.did);
+      await placeInFolder(ticked.map((i) => i.id), o.folder, o.name, how, props.did);
       setDone((d) => d + 1);
       setSkipped((s) => new Set(s).add(o.folder));
       setUnticked(new Set());
@@ -222,16 +248,17 @@ export function SortAllDialog(props: { scope?: SortScope | null; did: Did; onCha
           </div>
           <p className="muted" style={{ margin: 0, fontSize: 13 }}>
             {plural(o.items.length, 'photo shows', 'photos show')} {o.name} but {o.items.length === 1 ? "isn't" : "aren't"} in {o.name}'s folder.
-            Untick any you want to leave where they are. Photos with several people: copy them, and they are in both places (a copy takes no space).
+            Untick any you want to leave where they are.{theirs.size > 0 && ` ${stays(theirs.size, [...theirs])}`}
           </p>
           <div className="sortall-grid">
             {o.items.map((it) => {
               const on = !unticked.has(it.id);
               return (
-                <button key={it.id} type="button" className={`sortall-tile${on ? ' on' : ''}`} aria-pressed={on} title={it.name}
+                <button key={it.id} type="button" className={`sortall-tile${on ? ' on' : ''}`} aria-pressed={on} title={theirs.has(it.id) ? `${it.name} · in ${theirs.get(it.id)}'s folder: it stays there and is copied` : it.name}
                   onClick={() => setUnticked((u) => { const n = new Set(u); if (n.has(it.id)) n.delete(it.id); else n.add(it.id); return n; })}>
                   <img src={thumbUrl(it.id)} alt="" loading="lazy" draggable={false} />
                   {on && <span className="tick" aria-hidden="true">✓</span>}
+                  {theirs.has(it.id) && <span className="sortall-at">{theirs.get(it.id)}</span>}
                 </button>
               );
             })}
@@ -240,8 +267,10 @@ export function SortAllDialog(props: { scope?: SortScope | null; did: Did; onCha
           <div className="row" style={{ gap: 8, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
             <span className="faint" style={{ marginRight: 'auto', fontSize: 12 }}>{ticked.length} of {o.items.length} ticked · Ctrl+Z undoes</span>
             <button type="button" className="btn ghost" disabled={busy} onClick={skip}>Skip {o.name}</button>
-            <button type="button" className="btn" disabled={busy || !ticked.length} title="They stay here too; a copy takes no space" onClick={() => act('copy')}>Copy {plural(ticked.length, 'photo')}</button>
-            <button type="button" className="btn btn-primary" disabled={busy || !ticked.length} onClick={() => act('move')}>Move {plural(ticked.length, 'photo')}</button>
+            {(nMove > 0 || !ticked.length) && <button type="button" className="btn" disabled={busy || !ticked.length} title="They stay here too; a copy takes no space" onClick={() => act('copy')}>Copy {plural(ticked.length, 'photo')}</button>}
+            <button type="button" className="btn btn-primary" disabled={busy || !ticked.length} onClick={() => act('move')}>
+              {!nCopy ? `Move ${plural(ticked.length, 'photo')}` : !nMove ? `Copy ${plural(nCopy, 'photo')}` : `Move ${nMove.toLocaleString()}, copy ${nCopy.toLocaleString()}`}
+            </button>
           </div>
         </>
       )}

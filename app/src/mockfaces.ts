@@ -194,12 +194,14 @@ export function facesAnswer(cmd: string, a: Record<string, unknown>): unknown {
     case 'faces_sort_all':
       return {
         waiting: state.stopped ? 0 : 928, unscanned: 14, failed: 2, people: 3,
-        offers: [{ folder: 1, name: 'Baran', items: [10, 11, 16, 17, 22].map(item) }, { folder: 2, name: 'Ayşe', items: [34, 35].map(item) }],
+        offers: [{ folder: 1, name: 'Baran', items: [10, 11, 16, 17, 22].map(item) }, { folder: 2, name: 'Ayşe', items: [34, 35].map(item), elsewhere: [[35, 'Baran']] }],
       } satisfies SortOffers;
     case 'faces_find_owner': {
       const faces = facesOf('baran', 6, () => true, 0).map((s, k) => ({ ...s, confidence: 95 - ((k * 3) % 30) }));
       return { person: a.person as number, name: 'Baran', faces } satisfies OwnerProposal;
     }
+    case 'faces_group':
+      return ['rose', 'alex', 'c1', 'c2', 'c3', 'lin', 'x1'].flatMap((w) => facesOf(w, 3)).filter((s) => (a.faceIds as number[]).includes(s.faceId)).slice(a.skip as number, (a.skip as number) + (a.take as number));
     case 'faces_accept':
     case 'faces_reject':
       (a.faceIds as number[]).forEach((f) => state.gone.add(f));

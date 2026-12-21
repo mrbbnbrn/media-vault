@@ -81,7 +81,7 @@ import { endJob } from '../jobs';
 import { calmly, reuseSame, shallowSame, useSameList, useStableList } from '../calm';
 import { useEvent } from '../useevent';
 import { setFolderList } from '../folderstore';
-import { resetMarks } from '../lookmarks';
+import { markedNote, resetMarks, stillThere } from '../lookmarks';
 import { animationText, convertText, resultShows } from '../toolresults';
 import { onVaultClosed } from '../vaultclosed';
 import { saveAppConfig, setFaceBoxes, useFaceBoxes, useViewerPrefs } from '../prefs';
@@ -1688,7 +1688,9 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
   }, [folders, sideSort, fprefs.pins, fprefs.opened, tree])); // eslint-disable-line react-hooks/exhaustive-deps
   const selIds = [...selected];
   const allSelected = shown.length > 0 && shown.every((i) => selected.has(i.id));
-  /** Look-alikes: everything but the best of each group marked again, also what you unmarked by hand. */
+  /** The look-alike groups on the page (for the question before deleting). */
+  const lookGroups = useRef<Item[][]>([]);
+  /** Look-alikes: what each group starts out with is marked again, also what you unmarked by hand. */
   const markAgain = () => {
     resetMarks();
     setLookTick((t) => t + 1);
@@ -1926,7 +1928,12 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
     { label: 'Note…', hint: f.note ? 'has a note' : undefined, onSelect: () => setDialog({ t: 'note', folder: true, id: f.id, name: f.name, note: f.note }) },
     group('Faces', [
       { label: 'Person folder', hint: 'face recognition', checked: f.person, onSelect: () => setPersonFolder(f, !f.person) },
-      ...(facesOff.has(f.id)
+      ...(!facesOff.has(f.id) && f.path.some((c) => facesOff.has(c.id))
+        ? [
+            { label: 'Scan for faces', hint: 'this once', onSelect: () => scanFaces({ folder: f.id }, `“${f.name}”`) },
+            { label: 'Face search is off here', hint: `set on “${f.path.find((c) => facesOff.has(c.id))!.name}”`, disabled: true, onSelect: () => {} },
+          ]
+        : facesOff.has(f.id)
         ? [{ label: 'Enable face search for this folder', hint: 'subfolders too', onSelect: () => setFaceSearch(f, false) }]
         : [
             { label: 'Scan for faces', onSelect: () => scanFaces({ folder: f.id }, `“${f.name}”`) },
@@ -3061,7 +3068,7 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
             { key: 'trash', label: `Move ${plural(nI, 'marked picture')} to the trash`, icon: <TrashIcon />, danger: true, pinned: true,
               title: 'Asks first · Ctrl+Z undoes it', onClick: () => setDialog({ t: 'deleteMany', folders: [], items: selIds }) },
           ] : []}
-          end={<button type="button" className="link" onClick={markAgain} title="Mark everything but the best of each group again">Reset marks</button>} />
+          end={<button type="button" className="link" onClick={markAgain} title="Back to what was marked at the start">Reset marks</button>} />
       );
     }
     if (!nF && !nI) {
@@ -3569,7 +3576,7 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
           {view.kind === 'lookalikes' && (
             <LookAlikes folder={view.folder} folderName={folders.find((f) => f.id === view.folder)?.name ?? null} only={view.only} onlyLabel={view.onlyLabel}
               tick={lookTick} here={items} marked={selected} setMarked={setSelected}
-              onGroups={(g) => setItems(g.flat())}
+              onGroups={(g) => { lookGroups.current = g; setItems(g.flat()); }} folderNameOf={personName}
               onOpen={(g, id) => playList(g, false, id, 'Look-alikes')}
               onAllFolders={() => setView({ kind: 'lookalikes', folder: null })} />
           )}
@@ -3872,6 +3879,10 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
             onConfirm={() => askTrash(dialog.folders, dialog.items)}>
             {dialog.unsure && <div className="notice" style={{ marginBottom: 10 }}>{KEEP_UNSURE}</div>}
             {dialog.folders.length > 0 && <>{dialog.folders.slice(0, 6).map((f) => `“${f.name}”`).join(', ')}{dialog.folders.length > 6 ? ' …' : ''}. </>}
+            {looks && (() => {
+              const note = markedNote(stillThere(lookGroups.current, new Set(items.map((i) => i.id))), new Set(dialog.items));
+              return note && <div className="notice" style={{ marginBottom: 10 }}>Of these, {note}.</div>;
+            })()}
             Everything goes to the trash, where you can restore it for 30 days, or press Ctrl+Z right away.
             {dialog.folders.length > 0 && <NamedElsewhere folders={dialog.folders.map((f) => f.id)} />}
           </ConfirmDialog>

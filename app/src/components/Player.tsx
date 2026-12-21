@@ -33,6 +33,7 @@ import { BlurBackdrop } from './BlurBackdrop';
 import { lookMenuItems, MediaLooks } from './MediaLooks';
 import { echoLook, lookArea, mirrorLook } from '../looks';
 import { askFaceScan, kickFaceScanner } from '../ml/facescan';
+import { onFacesPutBack, undoable } from '../facesaid';
 import { viewerIsOpen } from '../modelsrest';
 import { saveWay, turn, turnBox, turnedRect, turnedSize, turnedStyle, turnLabel, type Quarter } from '../rotation';
 import { RotateNote, saveRotation, savedText } from '../rotatesave';
@@ -1162,6 +1163,8 @@ export function Player(props: PlayerProps) {
     return () => clearTimeout(t);
   }, [faceFlash, faceReload, faceAsking]);
   const what = isVideo ? 'video' : 'picture';
+  // Ctrl+Z put faces back.
+  useEffect(() => onFacesPutBack(() => setFaceReload((n) => n + 1)), []);
   const flashFaces = async () => {
     if (item?.itemId == null) return;
     const id = item.itemId;
@@ -1181,7 +1184,10 @@ export function Player(props: PlayerProps) {
     const token = ++scanToken.current;
     try {
       if (reset) {
-        await api.facesReset([id]);
+        await undoable(`Reset the faces in this ${what}`, () => api.facesReset([id]), (before) => {
+          scanToken.current += 1; // what is found meanwhile isn't told any more
+          return api.facesResetUndo(before);
+        });
         setFaces([]);
       }
       // (A pause that was on is over: you asked for this one.)
@@ -2480,7 +2486,7 @@ export function Player(props: PlayerProps) {
             scanFaces(true);
           }}>
           Every face found in this {what} is forgotten — who they are, “not important”, “this isn't…” — and the {what} is
-          scanned again, so you can mark them all again. Other pictures and the person folders don't change.
+          scanned again, so you can mark them all again. Other pictures and the person folders don't change. Ctrl+Z puts them back.
         </ConfirmDialog>
       )}
       {miniControls}

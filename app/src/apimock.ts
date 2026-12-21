@@ -412,6 +412,7 @@ export const mock = {
       case 'faces_unreadable':
       case 'faces_said':
       case 'similar_needed':
+      case 'faces_reset_undo':
       case 'faces_of':
       case 'river_faces':
         return [];

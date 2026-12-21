@@ -639,7 +639,31 @@ export interface SortOffers {
   failed?: number;
   /** How many people you confirmed faces of (0: there is nobody to sort by yet). */
   people?: number;
-  offers: { folder: number; name: string; items: Item[] }[];
+  /** `elsewhere`: items of it that are in another person's folder, with that person's name (they are copied, not moved). */
+  offers: { folder: number; name: string; items: Item[]; elsewhere?: [number, string][] }[];
+}
+
+/** `unsure`: faces of a group less like the rest: named for now, the app doesn't learn from them and checks them again. */
+export interface FacesAccepted {
+  named?: number;
+  unsure?: number;
+  moved: number;
+  tagged: number;
+}
+
+/** An item's faces before "Reset faces", for undo (faces.rs `FacesBefore`; only handed back). */
+export interface FacesBefore {
+  media: number;
+}
+
+/** What "Keep in every folder, store once" did (once.rs). */
+export interface StoredOnce {
+  /** Items that share another one's file now. */
+  items: number;
+  bytes: number;
+  /** Files left alone: unreadable, or not the same after all. */
+  left: number;
+  stopped: boolean;
 }
 
 /** Why the face scan waits or goes slowly now (facescan.rs). */
