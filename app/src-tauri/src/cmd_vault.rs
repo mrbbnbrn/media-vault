@@ -96,6 +96,9 @@ pub(crate) fn save_config(
     config::save(&state.config_dir, &next).map_err(|e| format!("Couldn't save settings: {e}"))?;
     nocapture::apply_all(&app, next.block_capture);
     poorfaces::set_rule(&next.poor_faces); // poor faces re-sorted at once
+    if next.lock.panic_key != cfg.lock.panic_key {
+        crate::panickey::set(&app, &next.lock.panic_key);
+    }
     *cfg = next.clone();
     Ok(next)
 }
