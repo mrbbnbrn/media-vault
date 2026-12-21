@@ -2,7 +2,7 @@
 //!
 //! The phone is told "stored" for every file, but the library (names, folders,
 //! dates, tags) is only written every now and then. So what belongs to a file
-//! is first noted here, on the drive, one short sealed record after another in
+//! is first noted here, one short sealed record after another in
 //! `incoming/received.notes`. After a power cut the app reads the notes and
 //! gives the files their place back; after a save they aren't needed any more
 //! and the file goes. Nothing else depends on it: a program that doesn't know
@@ -86,8 +86,8 @@ impl Vault {
         (out, at as u64)
     }
 
-    /// Write a note down; it is on the drive when this returns. Hold what is
-    /// returned until the item is in the library.
+    /// Write a note down ([`Vault::flush_notes`] makes sure of it). Hold what
+    /// is returned until the item is in the library.
     pub fn note_received(&self, text: &[u8]) -> Result<NoteTurn> {
         self.require_write()?;
         let nonce = crypto::random_bytes::<NONCE_LEN>();
@@ -120,7 +120,7 @@ impl Vault {
         }
         let Some((f, end)) = n.file.as_mut() else { return Err(Error::Invalid("the notes aren't open".into())) };
         let at = *end;
-        let wrote = f.seek(SeekFrom::Start(at)).and_then(|_| f.write_all(&record)).and_then(|()| f.sync_all());
+        let wrote = f.seek(SeekFrom::Start(at)).and_then(|_| f.write_all(&record));
         if let Err(e) = wrote {
             // As if it never was (the next one opens the file afresh).
             let _ = f.set_len(at);
@@ -131,6 +131,16 @@ impl Vault {
         n.busy += 1;
         n.count += 1;
         Ok(NoteTurn(self.notes.clone()))
+    }
+
+    /// The notes written so far are on the drive when this returns (removed
+    /// ones aren't needed any more).
+    pub fn flush_notes(&self) -> Result<()> {
+        let file = match &locked(&self.notes).file {
+            Some((f, _)) => f.try_clone()?,
+            None => return Ok(()),
+        };
+        Ok(file.sync_all()?)
     }
 
     /// Notes from before this start, oldest first (none: everything was saved).

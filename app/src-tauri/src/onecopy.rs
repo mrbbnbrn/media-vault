@@ -190,6 +190,31 @@ mod tests {
         assert!(take(t.path()).unwrap().is_some());
     }
 
+    /// With the real events: the one that runs answers, one that closes doesn't.
+    #[cfg(windows)]
+    #[test]
+    fn the_two_hear_each_other() {
+        let t = tempfile::tempdir().unwrap();
+        let first = take(t.path()).unwrap().unwrap();
+        let (show, done) = (win::Event::new(t.path(), "show"), win::Event::new(t.path(), "done"));
+        let (heard, asked) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for answer in [true, false] {
+                show.wait();
+                if answer {
+                    done.set();
+                }
+                let _ = heard.send(());
+            }
+            drop(first); // it has saved and is gone
+        });
+        assert!(matches!(start(t.path(), false), Start::Shown));
+        asked.recv().unwrap();
+        assert!(matches!(start(t.path(), false), Start::Open(Some(_))));
+        // Another settings folder is another app.
+        assert!(matches!(start(tempfile::tempdir().unwrap().path(), false), Start::Open(Some(_))));
+    }
+
     /// The first one is closing and still saving: no answer, and then it is gone.
     #[test]
     fn a_start_during_closing_waits_and_then_opens() {

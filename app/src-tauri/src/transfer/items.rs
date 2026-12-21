@@ -415,7 +415,7 @@ impl Tree {
     }
 }
 
-/// What belongs to a received file, noted on the drive before the phone hears
+/// What belongs to a received file, noted beside the library before the phone hears
 /// "stored" (`Vault::note_received`): enough to do `place` and `insert_received` again.
 #[derive(Serialize, Deserialize)]
 pub struct Note {
@@ -426,6 +426,13 @@ pub struct Note {
     /// The offer's folders above it.
     folders: Vec<OfferFolder>,
     item: OfferItem,
+}
+
+impl Note {
+    /// The stored file, and its SHA-256.
+    pub fn about(&self) -> (&str, &str) {
+        (&self.object, &self.item.sha256)
+    }
 }
 
 impl Tree {

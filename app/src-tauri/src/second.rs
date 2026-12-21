@@ -418,9 +418,11 @@ fn look(s: &Session, chosen: &Path, measure: bool) -> Result<Offer, String> {
     if let Some(why) = not_possible(s) {
         return Err(why);
     }
-    storage::pack_apart(s)?;
     let root = s.vault().root().to_path_buf();
-    let src = s.vault().second_source().map_err(friendly)?;
+    let src = s.vault().second_source().map_err(|e| match e {
+        Error::Invalid(_) => "Files that just came from your phone are still being put in their place. Try again in a moment.".into(),
+        e => friendly(e),
+    })?;
     let size = src.size().map_err(friendly)?;
     let mut o = Offer { bytes: size.bytes, free: diskspace::free_bytes(chosen), ..Offer::default() };
     match place(&root, src.vault_id(), chosen) {

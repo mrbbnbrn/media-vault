@@ -337,9 +337,10 @@ pub fn on_lock() {
     rt.stopped.store(true, Ordering::SeqCst);
     rt.keep_list_for_lock();
     lock(&rt.waiting).clear();
-    lock(&rt.senders).clear();
     lock(&rt.copies).cancel.store(true, Ordering::SeqCst);
     let conn = rt.conn.lock().unwrap_or_else(|e| e.into_inner()).take();
+    // (After that: a handshake adds to these while it holds `conn`.)
+    lock(&rt.senders).clear();
     if let Some(c) = conn {
         c.bye(true, Some("This vault locked.".into()));
     }

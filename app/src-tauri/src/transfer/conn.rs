@@ -662,8 +662,8 @@ impl Conn {
             prog.current = items::clean_item_name(&it.name);
             match self.receive_one(&s, &rx, it, &mut prog, &mut batch) {
                 One::Stored(object_id, sha_hex) => {
-                    // On the drive with everything that belongs to it, before the phone hears "stored".
-                    let put = keep(&s, &tree, it, &object_id).and_then(|_turn| {
+                    // Noted with everything that belongs to it, before the phone hears "stored".
+                    let put = keep(&s, &tree, it, &object_id, &mut batch, left.len() == 1).and_then(|_turn| {
                         let db = s.db();
                         tree.place(&db, it.folder)
                             .and_then(|f| items::insert_received(&db, f, &object_id, it, &sha_hex, it.size).map(|id| (id, f)))
@@ -1242,13 +1242,35 @@ impl Conn {
     }
 }
 
-/// A file from the phone is in the vault: make sure of that, and note what
-/// belongs to it (the library itself is only saved every now and then).
-fn keep(s: &Session, tree: &Tree, it: &OfferItem, object_id: &str) -> Result<vault_core::vault::NoteTurn, String> {
+/// A file from the phone is in the vault: note what belongs to it (the library
+/// itself is only saved every now and then), and make sure that both are on
+/// the drive. That takes some 20 ms, so it goes on while the next file already
+/// arrives, which is only confirmed once this one is safe; the `last` one is
+/// waited for. At most the file sent just then can miss a power cut.
+fn keep(s: &Arc<Session>, tree: &Tree, it: &OfferItem, object_id: &str, batch: &mut Batch, last: bool) -> Result<vault_core::vault::NoteTurn, String> {
+    fn flush(s: &Session, id: &ObjectId) -> Result<(), String> {
+        let v = s.vault();
+        v.flush_object(id).and_then(|()| v.flush_notes()).map_err(|e| e.to_string())
+    }
     let id = ObjectId::from_hex(object_id).map_err(|e| e.to_string())?;
     let note = Zeroizing::new(serde_json::to_vec(&tree.note(object_id, it)).map_err(|e| e.to_string())?);
-    let v = s.vault();
-    v.flush_object(&id).and_then(|()| v.note_received(&note)).map_err(|e| e.to_string())
+    // (An error, or its thread is gone: the drive doesn't take it any more, and this file isn't taken either.)
+    if let Some(before) = batch.flushing.take() {
+        before.recv().map_err(|e| e.to_string())??;
+    }
+    let turn = s.vault().note_received(&note).map_err(|e| e.to_string())?;
+    if last {
+        flush(s, &id)?;
+    } else {
+        let (tx, rx) = mpsc::channel();
+        let s = s.clone();
+        let started = std::thread::Builder::new().name("transfer-flush".into()).spawn(move || {
+            let _ = tx.send(flush(&s, &id));
+        });
+        started.map_err(|e| e.to_string())?;
+        batch.flushing = Some(rx);
+    }
+    Ok(turn)
 }
 
 /// How far a job is.
@@ -1309,6 +1331,8 @@ struct Batch {
     pack_wait: Duration,
     /// Some were stored beside the packs.
     apart: bool,
+    /// The file before this one is being written out to the drive (see `keep`).
+    flushing: Option<Receiver<Result<(), String>>>,
 }
 
 impl Batch {
@@ -1325,6 +1349,7 @@ impl Batch {
             taken_back: Vec::new(),
             pack_wait: PACK_WAIT,
             apart: false,
+            flushing: None,
         }
     }
 

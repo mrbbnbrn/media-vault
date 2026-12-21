@@ -321,7 +321,7 @@ fn put_in_folder(s: &Session, ids: Vec<ObjectId>, cancel: &AtomicBool, progress:
 }
 
 /// Size, SHA-256 and the first bytes. None: stopped.
-fn read_whole(s: &Session, id: &ObjectId, stop: &dyn Fn() -> bool) -> vault_core::Result<Option<(u64, String, Vec<u8>)>> {
+pub(crate) fn read_whole(s: &Session, id: &ObjectId, stop: &dyn Fn() -> bool) -> vault_core::Result<Option<(u64, String, Vec<u8>)>> {
     let mut r = s.vault().open_object(ObjectKind::Media, id)?;
     r.verify_until(stop)?;
     let (mut sha, mut head, mut size) = (Sha256::new(), Vec::new(), 0u64);

@@ -1171,6 +1171,18 @@ fn a_power_cut_right_after_stored_loses_nothing() {
     drop(s2);
     assert!(stored(&open(&cut), "sea.jpg").is_some());
 
+    // Its last bytes never reached the drive: it isn't given out as fine.
+    let cut = as_after_a_power_cut(&s);
+    let packs = cut.path().join("packs");
+    let pack = std::fs::read_dir(&packs).unwrap().flatten().map(|e| e.path()).find(|p| p.to_string_lossy().contains("media-")).unwrap();
+    let mut b2 = std::fs::read(&pack).unwrap();
+    let end = b2.len();
+    b2[end - 9_000..].fill(0);
+    std::fs::write(&pack, b2).unwrap();
+    let s2 = open(&cut);
+    assert!(stored(&s2, "sea.jpg").is_none());
+    drop(s2);
+
     // Deleted for good in this vault, then a crash: it doesn't come back.
     let gone = stored(&s, "sea.jpg").unwrap().0;
     crate::library::trash_items(&s.db(), &[gone]).unwrap();
@@ -1221,11 +1233,12 @@ fn a_big_import_doesnt_keep_the_phone_waiting() {
     let cut = as_after_a_power_cut(&s);
     let s3 = open(&cut);
     assert!(same(&s3));
-    crate::storage::pack_apart(&s3).unwrap();
-    assert!(same(&s3) && !cut.path().join("media").exists());
     go.send(()).unwrap();
     import.join().unwrap();
     wait_for("all in the pack", || apart() == 0);
+    // (One vault at a time: this waited for the other one's import too.)
+    crate::storage::pack_apart(&s3).unwrap();
+    assert!(same(&s3) && !cut.path().join("media").exists());
     assert!(same(&s) && s.vault().second_source().is_ok());
     server::on_lock();
 }

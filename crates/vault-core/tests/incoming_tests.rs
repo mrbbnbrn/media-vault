@@ -222,6 +222,7 @@ fn notes_about_received_files_stay_until_the_library_is_saved() {
     let (v, _) = Vault::create(&root, PW, KdfParams::TEST_ONLY).unwrap();
     assert_eq!(v.notes_so_far(), None);
     let turn = v.note_received(b"summer in the mountains").unwrap();
+    v.flush_notes().unwrap();
     assert!(!fs::read(&notes).unwrap().windows(6).any(|w| w == b"summer"), "sealed");
     assert_eq!(v.notes_so_far(), None, "its item isn't in the library yet");
     drop(turn);

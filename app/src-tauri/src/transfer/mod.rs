@@ -14,6 +14,7 @@ pub mod store;
 #[cfg(test)]
 mod tests_e2e;
 
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -61,7 +62,19 @@ pub(crate) fn bring_back(s: &Arc<Session>) {
         if notes.is_empty() {
             return Ok(Vec::new());
         }
-        let mut lost = crate::strays::unused(s)?.iter().map(|id| id.to_hex()).collect();
+        // Read once: of the very last one, only a part may have reached the drive (it stays for "Recovered").
+        let noted: HashMap<&str, &str> = notes.iter().map(items::Note::about).collect();
+        let mut lost = HashSet::new();
+        for id in crate::strays::unused(s)? {
+            let hex = id.to_hex();
+            let Some(sha) = noted.get(hex.as_str()) else { continue };
+            if matches!(crate::strays::read_whole(s, &id, &|| s.is_closed()), Ok(Some((_, ours, _))) if ours.eq_ignore_ascii_case(sha)) {
+                lost.insert(hex);
+            }
+        }
+        if s.is_closed() {
+            return Err("the vault was locked".into());
+        }
         let ids = items::bring_back(&s.db(), &notes, &mut lost);
         crate::diaglog::note(&format!("transfer: {} files that came from the phone before the last save, {} put back in their place", notes.len(), ids.len()));
         Ok(ids)
