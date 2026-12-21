@@ -56,15 +56,16 @@ it('going on: the new picture comes before what was wanted ahead', async () => {
 });
 
 it('an outline whose depth takes long does not hold up the one on screen', async () => {
+  let come: () => void = () => {};
   setDepthCompute(async (src) => {
-    await nap(src === 'slow' ? 200 : 1);
+    if (src === 'slow') await new Promise<void>((r) => (come = r));
     return map();
   });
   depthAhead(['slow'], 1);
   subjectAhead(['slow'], 1);
   await nap(5);
-  const t = Date.now();
-  await subjectOf('ready', true);
-  expect(Date.now() - t).toBeLessThan(150);
+  await subjectOf('ready', true); // (would never come while the queue waited for the other's depth)
+  expect(order).toEqual(['outline ready on screen']);
+  come();
   await subjectOf('slow');
 });
