@@ -51,6 +51,37 @@ pub fn start(inner: &Shared, s: Arc<Session>) {
     );
 }
 
+/// After a crash or a power cut: files that had come from the phone since the
+/// last save are in the vault, but not in the library. Their notes put them
+/// back where they were; nobody is asked anything.
+pub(crate) fn bring_back(s: &Arc<Session>) {
+    let found = (|| -> Result<Vec<i64>, String> {
+        let texts = s.vault().unread_notes().map_err(|e| crate::session::log_error(&e))?;
+        let notes: Vec<items::Note> = texts.iter().filter_map(|t| serde_json::from_slice(t).ok()).collect();
+        if notes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut lost = crate::strays::unused(s)?.iter().map(|id| id.to_hex()).collect();
+        let ids = items::bring_back(&s.db(), &notes, &mut lost);
+        crate::diaglog::note(&format!("transfer: {} files that came from the phone before the last save, {} put back in their place", notes.len(), ids.len()));
+        Ok(ids)
+    })();
+    match found {
+        Ok(ids) => {
+            // Saved first, then the notes go (`Vault::forget_notes`).
+            s.vault().notes_are_read();
+            if !ids.is_empty() {
+                s.mark_dirty();
+                let _ = s.save();
+                crate::closing::tell("transfer-arrived", serde_json::json!({ "items": ids.len() }));
+                server::copies_for(s, ids);
+            }
+        }
+        // (Read again after the next unlock.)
+        Err(e) => crate::diaglog::note(&format!("transfer: the notes about files from the phone couldn't be used yet: {e}")),
+    }
+}
+
 /// The vault is locking. Returns at once, also when a send to the phone is stuck.
 pub fn stop() {
     server::on_lock();

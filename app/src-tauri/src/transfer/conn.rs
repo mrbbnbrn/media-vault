@@ -46,6 +46,12 @@ const TELL_EVERY: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 
 /// The phone may send its next offer right after the last ITEM_OK (r2): an
 /// offer that arrives while the receiver is still wrapping up waits this long.
 const OFFER_GRACE: Duration = Duration::from_secs(3);
+/// How long an arrived file waits for its turn at the vault's pack, which an
+/// import can hold for many minutes (one very big file); the phone gives up
+/// after two. Then it is stored beside the packs, and so are the ones after
+/// it, with hardly any waiting, until the pack is free again.
+const PACK_WAIT: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 5_000 });
+const PACK_WAIT_AGAIN: Duration = Duration::from_millis(50);
 /// Files up to this size are collected in memory and stored in one go; bigger
 /// ones wait in an (encrypted) file of their own. Either way the packs are
 /// free for everything else while the file is still on its way.
@@ -117,6 +123,8 @@ struct Sending {
     queue: VecDeque<Job>,
     /// To the sender thread, while it runs.
     tx: Option<Sender<Tx>>,
+    /// Items of the job the sender is at that aren't over yet.
+    doing: VecDeque<i64>,
 }
 
 pub struct Conn {
@@ -175,7 +183,7 @@ impl Conn {
             recv_busy: AtomicBool::new(false),
             finishing: AtomicUsize::new(0),
             dropped: Mutex::new(HashSet::new()),
-            sending: Mutex::new(Sending { queue: VecDeque::new(), tx: None }),
+            sending: Mutex::new(Sending { queue: VecDeque::new(), tx: None, doing: VecDeque::new() }),
             send_busy: AtomicBool::new(false),
             stops: AtomicU64::new(0),
             stopped_by_phone: AtomicBool::new(false),
@@ -654,11 +662,12 @@ impl Conn {
             prog.current = items::clean_item_name(&it.name);
             match self.receive_one(&s, &rx, it, &mut prog, &mut batch) {
                 One::Stored(object_id, sha_hex) => {
-                    let put = {
+                    // On the drive with everything that belongs to it, before the phone hears "stored".
+                    let put = keep(&s, &tree, it, &object_id).and_then(|_turn| {
                         let db = s.db();
                         tree.place(&db, it.folder)
                             .and_then(|f| items::insert_received(&db, f, &object_id, it, &sha_hex, it.size).map(|id| (id, f)))
-                    };
+                    });
                     match put {
                         Ok((id, folder)) => {
                             // Saved by this receive itself (every 20 s and at the end), not for every file.
@@ -672,8 +681,9 @@ impl Conn {
                             if let Ok(oid) = ObjectId::from_hex(&object_id) {
                                 let _ = s.vault().delete_object(ObjectKind::Media, &oid);
                             }
-                            done.fail(it.name.clone(), e, fail::WRITE_ERROR);
-                            self.reply_failed(r, fail::WRITE_ERROR);
+                            let One::Failed { code, why, .. } = One::not_written(e, false) else { unreachable!() };
+                            done.fail(it.name.clone(), why, code);
+                            self.reply_failed(r, code);
                         }
                     }
                 }
@@ -725,6 +735,9 @@ impl Conn {
         done.ids = batch.ids.clone();
         self.finishing.fetch_sub(1, Ordering::SeqCst);
         self.rt.emit_done(&done);
+        if batch.apart {
+            crate::storage::pack_apart_soon(s.clone());
+        }
         // Playable copies of formats this app can't show (the original stays): a job of their own.
         self.rt.queue_copies(batch.ids);
     }
@@ -778,10 +791,16 @@ impl Conn {
             Ok(_) => return One::damaged(),
             Err(one) => return one,
         }
+        let wait = p.batch.pack_wait;
         let stored = match held {
-            Held::Memory(v) => s.vault().add_object(ObjectKind::Media, &v[..]),
-            Held::Aside(w) => s.vault().add_incoming(*w, &|| self.rt.is_stopped()),
+            Held::Memory(v) => s.vault().add_received(&v, wait),
+            Held::Aside(w) => s.vault().add_incoming(*w, wait, &|| self.rt.is_stopped()),
         };
+        if let Ok((id, _)) = &stored {
+            let apart = s.vault().is_apart(id);
+            p.batch.apart |= apart;
+            p.batch.pack_wait = if apart { PACK_WAIT_AGAIN } else { PACK_WAIT };
+        }
         match stored {
             Ok((id, w)) if w.sha256_hex == offered && w.plaintext_len == it.size => One::Stored(id.to_hex(), offered),
             Ok((id, _)) => {
@@ -851,6 +870,7 @@ impl Conn {
             // It closed a moment ago: they go when the phone is back.
             self.rt.keep_for_later(Some(&self.peer_id), ids, breaks);
         }
+        self.rt.keep_list();
         Ok((n, skipped))
     }
 
@@ -898,6 +918,7 @@ impl Conn {
     fn stop_sending(&self, who: Who) {
         let mut q = lock(&self.sending);
         q.queue.clear();
+        q.doing.clear();
         self.stopped_by_phone.store(who == Who::Phone, Ordering::SeqCst);
         self.stops.fetch_add(1, Ordering::SeqCst);
         if let Some(tx) = &q.tx {
@@ -905,12 +926,21 @@ impl Conn {
         }
     }
 
+    /// What is queued or on its way and not over yet.
+    pub fn unsent(&self) -> Vec<i64> {
+        let q = lock(&self.sending);
+        q.doing.iter().copied().chain(q.queue.iter().flat_map(|j| j.items.iter().map(|o| o.media_id))).collect()
+    }
+
     fn send_all(self: &Arc<Self>, rx: Receiver<Tx>) {
         loop {
             let job = {
                 let mut q = lock(&self.sending);
                 match q.queue.pop_front() {
-                    Some(job) => job,
+                    Some(job) => {
+                        q.doing = job.items.iter().map(|o| o.media_id).collect();
+                        job
+                    }
                     None => {
                         q.tx = None;
                         self.send_busy.store(false, Ordering::SeqCst);
@@ -929,8 +959,12 @@ impl Conn {
                     None
                 }
                 Err(Cut::Locked) => {
+                    // What isn't sent stays listed: `server::on_lock` keeps it for the next time.
                     done.stopped = Some(LOCKED.into());
-                    None
+                    self.rt.emit_done(&done);
+                    lock(&self.sending).tx = None;
+                    self.send_busy.store(false, Ordering::SeqCst);
+                    break;
                 }
                 Err(Cut::Lost) => Some(self.why_ended()),
                 // Still there but silent about this: start afresh, as the phone does too.
@@ -945,13 +979,14 @@ impl Conn {
                 break;
             }
             self.rt.emit_done(&done);
+            self.rt.keep_list();
         }
         self.rt.status_changed();
         // The phone may be back already (a new connection while this one was ending).
         self.rt.send_waiting_soon();
     }
 
-    /// The connection broke off: what isn't sent yet waits in memory for this phone.
+    /// The connection broke off: what isn't sent yet waits for this phone.
     fn keep_rest(&self, job: Job, at: At, done: &mut Done, why: String) {
         let mut breaks = job.breaks;
         let mut rest: Vec<i64> = Vec::new();
@@ -971,13 +1006,20 @@ impl Conn {
             let mut q = lock(&self.sending);
             q.tx = None;
             self.send_busy.store(false, Ordering::SeqCst);
-            for j in q.queue.drain(..) {
+            for j in &q.queue {
                 rest.extend(j.items.iter().map(|o| o.media_id));
-                breaks.extend(j.breaks);
+                breaks.extend(j.breaks.iter().map(|(k, v)| (*k, *v)));
             }
         }
         done.stopped = Some(why);
         done.waiting = self.rt.keep_for_later(Some(&self.peer_id), rest, breaks);
+        // Only now, and not while locking (`Rt::unsent` looks at both places).
+        if !self.rt.is_stopped() {
+            let mut q = lock(&self.sending);
+            q.queue.clear();
+            q.doing.clear();
+        }
+        self.rt.keep_list();
     }
 
     /// Stop pressed, or the vault locked, since this job was queued?
@@ -1083,6 +1125,7 @@ impl Conn {
                 }
                 at.finished += 1;
                 at.started = false;
+                lock(&self.sending).doing.pop_front();
                 prog.done += 1;
                 prog.bytes = from + it.size;
                 if want {
@@ -1199,6 +1242,15 @@ impl Conn {
     }
 }
 
+/// A file from the phone is in the vault: make sure of that, and note what
+/// belongs to it (the library itself is only saved every now and then).
+fn keep(s: &Session, tree: &Tree, it: &OfferItem, object_id: &str) -> Result<vault_core::vault::NoteTurn, String> {
+    let id = ObjectId::from_hex(object_id).map_err(|e| e.to_string())?;
+    let note = Zeroizing::new(serde_json::to_vec(&tree.note(object_id, it)).map_err(|e| e.to_string())?);
+    let v = s.vault();
+    v.flush_object(&id).and_then(|()| v.note_received(&note)).map_err(|e| e.to_string())
+}
+
 /// How far a job is.
 #[derive(Default)]
 struct At {
@@ -1253,6 +1305,10 @@ struct Batch {
     told_at: Instant,
     /// Items the phone took back before they started.
     taken_back: Vec<u32>,
+    /// How long the next file waits for the pack.
+    pack_wait: Duration,
+    /// Some were stored beside the packs.
+    apart: bool,
 }
 
 impl Batch {
@@ -1267,6 +1323,8 @@ impl Batch {
             untold: false,
             told_at: now,
             taken_back: Vec::new(),
+            pack_wait: PACK_WAIT,
+            apart: false,
         }
     }
 

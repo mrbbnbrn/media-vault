@@ -202,6 +202,8 @@ fn not_possible(s: &Session) -> Option<String> {
     }
     match v.second_source() {
         Ok(_) => None,
+        // (Just come from the phone: they go into a pack before the copy is updated.)
+        Err(Error::Invalid(_)) if v.header().version >= 2 => None,
         Err(Error::Invalid(_)) => Some("Some items of this old vault are still stored one file each. Move them into pack files first (Settings > Storage).".into()),
         Err(e) => Some(friendly(e)),
     }
@@ -416,6 +418,7 @@ fn look(s: &Session, chosen: &Path, measure: bool) -> Result<Offer, String> {
     if let Some(why) = not_possible(s) {
         return Err(why);
     }
+    storage::pack_apart(s)?;
     let root = s.vault().root().to_path_buf();
     let src = s.vault().second_source().map_err(friendly)?;
     let size = src.size().map_err(friendly)?;
@@ -587,6 +590,7 @@ impl Job<'_> {
         if s.vault().packs().needs_mending() {
             storage::mend(s)?;
         }
+        storage::pack_apart(s)?;
         if s.is_dirty() {
             s.save()?;
         }

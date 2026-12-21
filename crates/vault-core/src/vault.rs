@@ -23,6 +23,10 @@ use crate::stream::{
 #[path = "incoming.rs"]
 mod incoming;
 pub use incoming::{INCOMING_DIR, Incoming};
+// Notes about files that came from the phone since the last save.
+#[path = "received.rs"]
+mod received;
+pub use received::NoteTurn;
 
 pub const FORMAT_NAME: &str = "media-vault";
 /// The newest format this program reads.
@@ -366,6 +370,8 @@ pub struct Vault {
     write_plain: AtomicBool,
     /// The ordinary media files (vault without encryption), from the database.
     files: std::sync::RwLock<std::collections::HashMap<ObjectId, PlainFile>>,
+    /// What came from the phone since the last save (received.rs).
+    notes: Arc<Mutex<received::Notes>>,
 }
 
 fn now_secs() -> u64 {
@@ -718,6 +724,7 @@ impl Vault {
             stored_now: Default::default(),
             write_plain: AtomicBool::new(plain),
             files: Default::default(),
+            notes: Default::default(),
         };
         vault.write_header()?;
         vault.acquire_lock()?;
@@ -801,6 +808,7 @@ impl Vault {
             stored_now: Default::default(),
             write_plain: AtomicBool::new(plain),
             files: Default::default(),
+            notes: Default::default(),
         };
         if access == Access::ReadWrite {
             v.acquire_lock()?;
@@ -809,6 +817,7 @@ impl Vault {
                 crate::second::settle(root, &v.master)?;
             }
             incoming::clear_leftovers(root);
+            v.look_for_notes();
             v.tidy();
         }
         Ok(v)
@@ -894,6 +903,7 @@ impl Vault {
         self.access = Access::ReadOnly;
         // Before the lock: whoever opens the vault next finds no write under way.
         self.packs.close();
+        self.close_notes();
         self._lock = None;
     }
 
@@ -1869,18 +1879,53 @@ impl Vault {
             if stop() {
                 return Ok(i);
             }
-            let f = File::open(self.object_path(kind, &id))?;
-            self.packs.append_raw(kind, id, f)?;
-            // Make sure the packed copy is complete and decrypts.
-            self.open_object(kind, &id)?.verify_all()?;
+            if !self.pack_loose_object(kind, &id, stop)? {
+                return Ok(i);
+            }
             progress(i + 1, total);
         }
         Ok(total)
     }
 
+    /// Copy one object that is a file of its own into a pack. The file stays
+    /// until [`Vault::drop_packed_loose`]. False: stopped; only the file counts then.
+    pub fn pack_loose_object(&self, kind: ObjectKind, id: &ObjectId, stop: &dyn Fn() -> bool) -> Result<bool> {
+        let path = self.object_path(kind, id);
+        let copied = File::open(&path)
+            .map_err(Error::from)
+            .and_then(|f| self.packs.append_raw(kind, *id, incoming::Until { inner: f, stop }))
+            // Make sure the packed copy is complete and decrypts.
+            .and_then(|_| self.open_object(kind, id)?.verify_until(stop));
+        // (No file any more: it was deleted for good while it was being copied.)
+        if !matches!(copied, Ok(true)) || !path.is_file() {
+            self.packs.remove(id);
+        }
+        match copied {
+            Err(_) if stop() => Ok(false),
+            r => r,
+        }
+    }
+
+    /// Whether this original is a file of its own at the moment (it came from
+    /// the phone while the pack was busy, see [`Vault::add_received`]).
+    pub fn is_apart(&self, id: &ObjectId) -> bool {
+        self.object_path(ObjectKind::Media, id).is_file()
+    }
+
     /// Step 2: delete loose files whose packed copy exists (after the database
     /// recording the packed locations has been saved). Marks the vault as format 2.
     pub fn remove_packed_loose_files(&mut self) -> Result<usize> {
+        let removed = self.drop_packed_loose()?;
+        if self.header.version < 2 && !self.has_loose_objects()? {
+            let mut h = self.header.clone();
+            h.version = 2;
+            self.change_header(h)?;
+        }
+        Ok(removed)
+    }
+
+    /// Delete the files whose copy in a pack the saved library knows.
+    pub fn drop_packed_loose(&self) -> Result<usize> {
         self.require_write()?;
         let mut removed = 0;
         for kind in [ObjectKind::Media, ObjectKind::Thumbnail] {
@@ -1901,11 +1946,6 @@ impl Vault {
                 }
             }
             let _ = fs::remove_dir(&dir);
-        }
-        if self.header.version < 2 && !self.has_loose_objects()? {
-            let mut h = self.header.clone();
-            h.version = 2;
-            self.change_header(h)?;
         }
         Ok(removed)
     }
