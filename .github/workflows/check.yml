@@ -65,6 +65,12 @@ jobs:
           if [ "$RUNNER_OS" = Linux ]; then
             step "rust tests" cargo test --workspace --locked --no-fail-fast
           fi
+          if [ "$RUNNER_OS" = Windows ]; then
+            step "windows: vault-core" cargo test -p vault-core --locked --test incoming_tests --test pack_tests
+            step "windows: app" cargo test -p media-vault-app --lib --locked -- onecopy:: panickey:: transfer:: strays:: closing::
+            step "windows: build" cargo build -p media-vault-app --locked
+            step "windows: started twice" pwsh tools/tmp-twice.ps1
+          fi
           echo "bad=$bad" >> "$GITHUB_OUTPUT"
       - name: Send the log back
         if: always()
