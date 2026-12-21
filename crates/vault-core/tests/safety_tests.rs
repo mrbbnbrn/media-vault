@@ -458,6 +458,148 @@ fn a_vault_that_was_let_go_is_not_written_to_by_a_job_that_still_runs() {
     assert!(reads(&v, &id, 1), "reading still works");
 }
 
+// ---- the copies made while reclaiming --------------------------------------------------------
+
+/// Change one byte of a file on the drive.
+fn flip(path: &Path, at: u64) {
+    let mut f = fs::OpenOptions::new().read(true).write(true).open(path).unwrap();
+    let mut b = [0u8; 1];
+    f.seek(SeekFrom::Start(at)).unwrap();
+    f.read_exact(&mut b).unwrap();
+    f.seek(SeekFrom::Start(at)).unwrap();
+    f.write_all(&[!b[0]]).unwrap();
+}
+
+/// The drive doesn't keep a copy as it was written: what it was made from stays.
+#[test]
+fn a_copy_that_went_wrong_never_costs_the_good_one() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("v");
+    let (v, _) = Vault::create(&root, PW, KdfParams::TEST_ONLY).unwrap();
+    let conn = db::create_empty().unwrap();
+    let ids: Vec<ObjectId> = (0..3).map(|i| add(&v, i)).collect();
+    save(&v, &conn);
+    v.delete_object(ObjectKind::Media, &ids[0]).unwrap();
+    save(&v, &conn);
+    let old = v.object_location(ObjectKind::Media, &ids[1]).unwrap().0;
+    let new = root.join("packs").join("media-000002.pack");
+    // Both are copied, and not looked at yet.
+    let hurt = Cell::new(false);
+    let plan = v
+        .compact_until(1e-9, &|| {
+            if !hurt.get() && fs::metadata(&new).is_ok_and(|m| m.len() > 120_000) {
+                flip(&new, 40_000);
+                hurt.set(true);
+            }
+            false
+        })
+        .unwrap();
+    assert!(hurt.get());
+    assert_eq!((plan.bad_copies, plan.moved, plan.retired.len()), (1, 0, 0));
+    assert!(v.packs().take_notes().iter().any(|n| n.contains("something else than was written")));
+    save(&v, &conn);
+    v.finish_compact(&plan).unwrap();
+    assert!(old.is_file());
+    drop(v);
+    let (v, lib) = open(&root);
+    assert!(reads(&v, &ids[1], 1) && reads(&v, &ids[2], 2));
+    // The next time it works, and the copy that went wrong goes with the rest.
+    let conn = lib.conn;
+    reclaim(&v, &conn);
+    assert!(!old.is_file() && !new.is_file());
+    assert!(reads(&v, &ids[1], 1) && reads(&v, &ids[2], 2));
+}
+
+#[test]
+fn what_is_damaged_already_is_carried_over_as_it_is() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("v");
+    let (v, _) = Vault::create(&root, PW, KdfParams::TEST_ONLY).unwrap();
+    let conn = db::create_empty().unwrap();
+    let ids: Vec<ObjectId> = (0..4).map(|i| add(&v, i)).collect();
+    save(&v, &conn);
+    let stored = |id: &ObjectId| {
+        let (path, at, len) = v.object_location(ObjectKind::Media, id).unwrap();
+        fs::read(&path).unwrap()[at as usize..(at + len) as usize].to_vec()
+    };
+    let old = v.object_location(ObjectKind::Media, &ids[1]).unwrap();
+    // One inside, one at its first bytes.
+    flip(&old.0, old.1 + 30_000);
+    flip(&old.0, v.object_location(ObjectKind::Media, &ids[2]).unwrap().1);
+    let before = [stored(&ids[1]), stored(&ids[2])];
+    v.delete_object(ObjectKind::Media, &ids[0]).unwrap();
+    save(&v, &conn);
+    let plan = v.compact(1e-9).unwrap();
+    assert_eq!((plan.damaged, plan.moved, plan.bad_copies), (2, 3, 0));
+    assert!(v.packs().take_notes().iter().any(|n| n.contains("2 files in it were damaged already")));
+    save(&v, &conn);
+    v.finish_compact(&plan).unwrap();
+    assert!(!old.0.is_file());
+    assert!([stored(&ids[1]), stored(&ids[2])] == before, "byte for byte");
+    assert!(reads(&v, &ids[3], 3) && !reads(&v, &ids[1], 1));
+}
+
+// ---- the clock was wrong for a while ---------------------------------------------------------
+
+#[test]
+fn a_backup_from_the_future_does_not_stop_new_ones_nor_make_the_library_an_old_one() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("v");
+    let (v, _) = Vault::create(&root, PW, KdfParams::TEST_ONLY).unwrap();
+    let conn = db::create_empty().unwrap();
+    add(&v, 1);
+    save(&v, &conn);
+    let year = Duration::from_secs(365 * 86_400);
+    let ahead = SystemTime::now() + year;
+    let ms = ahead.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis();
+    let future = root.join("meta-backups").join(format!("meta-{ms:015}.db.enc"));
+    fs::copy(root.join("meta.db.enc"), &future).unwrap();
+    fs::OpenOptions::new().write(true).open(&future).unwrap().set_modified(ahead).unwrap();
+    drop(v);
+    let (v, lib) = open(&root);
+    assert!(!lib.index.older && !v.packs().is_older());
+    // Backups go on, dated now, and the newest one is really the newest.
+    for b in v.db_backups().unwrap().iter().filter(|b| **b != future) {
+        fs::remove_file(b).unwrap();
+    }
+    tag(&lib.conn, "new");
+    let bytes = db::serialize(&lib.conn).unwrap();
+    assert_eq!(v.save_db_with(&bytes, Some(Duration::from_secs(600))).unwrap(), BackupMade::Made);
+    assert_eq!(v.save_db_with(&bytes, Some(Duration::from_secs(600))).unwrap(), BackupMade::NotDue);
+    let list = v.db_backups().unwrap();
+    assert_eq!((list.len(), &list[0]), (2, &future));
+    assert!(u128::from(vault_core::vault::backup_ms(&list[1]).unwrap()) < ms - 86_400_000);
+    let made = v.back_up_now().unwrap();
+    assert!(u128::from(made) < ms - 86_400_000);
+    assert!(future.is_file(), "it goes when its time has come, not before");
+}
+
+#[test]
+fn thinning_out_backups_for_room_keeps_the_way_back_and_the_held_ones() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("v");
+    let (v, _) = Vault::create(&root, PW, KdfParams::TEST_ONLY).unwrap();
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis() as u64;
+    let day = 86_400_000;
+    let dir = root.join("meta-backups");
+    let file = |back: u64, what: &str| dir.join(format!("meta-{:015}{what}.db.enc", now - back * day));
+    let way_back = file(20, "-before-upgrade");
+    let held = file(12, "");
+    let old: Vec<PathBuf> = [9, 8, 6, 5, 4, 3].into_iter().map(|d| file(d, "")).collect();
+    for p in old.iter().chain([&way_back, &held]) {
+        fs::copy(root.join("meta.db.enc"), p).unwrap();
+    }
+    v.hold_backups(vec![(now - 12 * day, now + day)]);
+    let before = v.db_backups().unwrap();
+    let gone = v.thin_backups();
+    assert!(gone >= 3, "{gone}");
+    let left = v.db_backups().unwrap();
+    assert_eq!(left.len(), before.len() - gone);
+    assert!(way_back.is_file() && held.is_file());
+    assert_eq!(left[left.len() - 2..], before[before.len() - 2..], "the newest two");
+    assert_eq!(v.thin_backups(), 0, "once is enough");
+}
+
 // ---- the library file and its backups --------------------------------------------------------
 
 fn tag(conn: &db::Connection, name: &str) {
