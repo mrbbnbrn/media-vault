@@ -6,6 +6,7 @@
 import { useSyncExternalStore } from 'react';
 import { api, onEvent, type EncryptionLeft, type SessionInfo } from './api';
 import { beginJob, endJob, updateJob } from './jobs';
+import { onVaultClosed } from './vaultclosed';
 
 export interface EncryptionState {
   /** "plain" (removing encryption) or "encrypted" (adding it) while running. */
@@ -22,6 +23,8 @@ const set = (p: Partial<EncryptionState>) => {
   state = { ...state, ...p };
   subs.forEach((f) => f());
 };
+// (It may name files.)
+onVaultClosed(() => set({ to: null, done: 0, total: 0, result: null }));
 const JOB = 'encryption';
 const label = (to: string) => (to === 'plain' ? 'Removing encryption' : 'Encrypting the vault');
 
