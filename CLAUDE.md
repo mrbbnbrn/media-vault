@@ -81,7 +81,7 @@ Main features:
 | Rust | **1.97.0**, pinned in `rust-toolchain.toml`; edition 2024; Cargo workspace, `Cargo.lock` committed |
 | App shell | **Tauri 2.12.3** (wry 0.57), plugins dialog, notification 2.5.0, global-shortcut |
 | Web engine | **Microsoft WebView2**. The full package ships its own copy in `WebView2\`; falls back to Windows' own |
-| Window UI | **React 19.3**, **TypeScript 5.9.3**, **Vite 7.3.7**, **Vitest 3.2.7**, Node **22** |
+| Window UI | **React 19.3**, **TypeScript 5.9.3**, **Vite 7.3.8**, **Vitest 5.1.2**, Node **22** |
 | Window libs | three 0.186.1, pdfjs-dist 6.4.299, gifenc 1.0.3, IBM Plex fonts (bundled) |
 | Database | SQLite through **rusqlite 0.40.2** (bundled), held in memory, saved as one encrypted object |
 | Crypto (vault) | RustCrypto: aes-gcm 0.11, argon2 0.6, hkdf 0.13, sha2 0.11, bip39 3.0, zeroize |
@@ -104,6 +104,8 @@ crates/vault-core/       the vault: crypto, packs, encrypted objects, SQLite sch
   src/known.rs           which pack files the library has seen (an older library never costs files)
   src/incoming.rs        big files that arrive slowly: sealed in incoming/<id>.part, then into a pack in one go
   src/stream.rs          chunked (1 MiB) streaming encryption, random-access reading
+  src/prints.rs          face and look-alike fingerprints as 517 bytes (schema 23)
+  src/second.rs          the second copy: update, check, repair, taking it over
   src/db.rs              library schema (SCHEMA_VERSION = 23) and in-place upgrades
   src/export.rs          list and export items (used by vault-export)
   src/multipart.rs       reading split archives as one stream
@@ -138,6 +140,8 @@ app/src-tauri/           Rust backend (crate media-vault-app, binary MediaVault)
   src/protocol.rs        vault:// and local:// URL schemes: decrypted media streamed to the window, Range support
   src/config.rs          app settings (config.json), cleaned on load
   src/update.rs, update/ installing a downloaded zip (app or packs), going back to the version before
+  src/second.rs          the second copy's schedule, questions and commands
+  src/mappack.rs         depth maps and outlines stored as PNG; stores old ones again once
   src/viewable.rs        viewable JPG/MP4 copies of MOV, HEIC… added on the PC
   src/util.rs            Step / whole (several changes or none), quietly (a write no list depends on)
   src/storage.rs         reclaiming space, compaction, storage reports
@@ -175,6 +179,10 @@ app/src/                 React window
   track3d.ts, trackformat.ts   prepared 3D: saved format, finding it, TrackPlayer (frame-exact decoding)
   components/Prepare3D.tsx     "Prepare 3D" dialog + Settings → AI & 3D → Videos and GIFs
   (plan and as-built notes: docs/video-3d-plan.md)
+  settingsindex.ts       what the settings search looks through; written by a test: after any change of a settings text run
+                         `npx vitest run -u src/screens/Settings.test.tsx`. New page: SETTINGS_PAGES + settingslink.ts
+  libsort.ts, view.filter   sorts and the Filter panel; words.ts = the app's words; undo.ts = undo and redo
+  secondcopy.ts, asked3d.ts, resume3d.ts, multiscreenmemory.ts   second copy, 3D preparing that goes on, multi-screen set-up
   vaultclosed.ts         onVaultClosed(fn): every cache that remembers something about the vault joins it
   locking.ts             lockVault() (never api.lock() directly), what couldn't be saved
   ml/facescan.ts, facesaid.ts, facesort.ts   asking for a face scan, its progress and offers
@@ -358,6 +366,16 @@ How to record changes:
   build only after "go" (small bug fixes right away); ask questions directly; push once per finished batch.
 
 ### Recent changes
+- 2026-12-21 (Claude Code on the user's PC): **the big review, round 2** (as-built notes: `docs/review-2026-12.md`, second part):
+  - **Library schema 23** (one-way): fingerprints 517 instead of 2,048 bytes, smart-search data emptied. A copy `…-before-upgrade` must exist
+    before the upgraded library is saved (else the red bar asks); kept about 4 weeks. Going back: packaging/README.txt.
+  - **Second copy of the vault** (Settings > Second copy): encrypted, on another drive, kept up to date, checks and repairs; asks
+    before anything goes from it when it doesn't match what this vault put there.
+  - Filter panel and more sorts, search inside a folder, Recently viewed, folders left out of the river and picks; Move / Copy and tag
+    windows; "Just added" after an import; info panel that edits; redo (Ctrl+Y); Free up space page; settings search; closing asks during
+    a long job; multi-screen comes back as it was; 3D preparing goes on after an unlock; plainer words everywhere.
+  - An action on the selection reaches only what is on the page.
+  - New model packs are made without ONNX Runtime: they need MediaVault-runtime-windows.zip once.
 - 2026-12-17 (Claude Code on the user's PC; the user: "work on all of them"): **the big review, round 1** (a read-only review of
   the whole app found 130 points; nine builders, three independent reviewers, then this release). What was built, by area
   (as-built notes: `docs/review-2026-12.md`):
