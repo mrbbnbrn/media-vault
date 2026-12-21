@@ -1,6 +1,6 @@
 // Small rules used by the viewer, kept apart so they can be tested.
 
-import type { FaceBox } from './api';
+import type { FaceBox, Item } from './api';
 import { frameTimes } from './previews';
 
 // ---- continue watching ------------------------------------------------------------------
@@ -101,6 +101,9 @@ export interface Rated {
 }
 
 export const pairKey = (a: number, b: number) => (a < b ? `${a}-${b}` : `${b}-${a}`);
+
+/** What can be in a duel: pictures and videos, except those set to never come up. */
+export const duelPool = (items: Item[]): Item[] => items.filter((i) => (i.kind === 'image' || i.kind === 'gif' || i.kind === 'video') && i.weight > 0);
 
 /**
  * Two items for the next duel: one of those with the fewest duels, against
