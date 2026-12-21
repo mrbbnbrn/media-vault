@@ -3,7 +3,7 @@
 // open it; hold and move one around and flick it (it carries on with the
 // mouse's speed); right-click while holding to freeze it there; middle-click
 // for the mini player; F makes the one under the mouse a favourite; wheel or
-// ←/→ for a faster or slower current; Space pauses; Esc leaves. Speed, flow amount and layers: the bar that appears at
+// ←/→ for a faster or slower current; Space pauses; F11 full screen; Esc leaves. Speed, flow amount and layers: the bar that appears at
 // the bottom when the mouse is there. The drawing is engine.ts, the maths river.ts.
 //
 // The bar also switches to the faces river: round bubbles of the faces of
@@ -16,7 +16,8 @@ import { bigEnough, FACE_MIN_MAX, faceCountText, ofKind, peopleText, riverKinds,
 import { api, type FolderCard } from '../../api';
 import { knownFolders } from '../../folderstore';
 import { saveViewerPrefs, viewerPrefs } from '../../prefs';
-import { CloseIcon } from '../Icons';
+import { useCleanFullscreen } from '../../fullscreen';
+import { CloseIcon, FullscreenIcon } from '../Icons';
 import { RoundCover } from '../RoundCover';
 import { grainTile, RiverEngine, type RiverItem, type Sources } from './engine';
 import './river.css';
@@ -213,18 +214,31 @@ export default function River(props: {
     return () => window.clearTimeout(t);
   }, []);
 
+  // Full screen (F11). Esc and "back" leave it first, then the river, like everywhere.
+  const [full, toggleFull] = useCleanFullscreen();
+  const fullRef = useRef(full);
+  fullRef.current = full;
+  const back = () => (fullRef.current ? toggleFull() : p.current.onClose());
+
   // Keys, ahead of the library underneath (not while the viewer is on top).
   // A layer (keylayers.ts): the library gets no keys (Enter no longer opens a tile under it); back leaves.
-  const layer = useLayer(true, { name: 'discovery river', onBack: () => p.current.onClose() });
+  const layer = useLayer(true, { name: 'discovery river', onBack: back });
   useEffect(() => {
     if (props.covered) return;
     const onKey = (e: KeyboardEvent) => {
-      if (!layer.mine() || (e.target as HTMLElement).closest?.('input, textarea, select, [role=dialog]')) return;
+      const at = e.target as HTMLElement;
+      if (!layer.mine() || at.closest?.('textarea, select, [role=dialog]')) return;
+      // A slider that was just used keeps its own keys (the arrows…), not the river's.
+      const input = at.closest?.('input') as HTMLInputElement | null;
+      if (input && (input.type !== 'range' || !['Escape', 'Backspace', ' ', 'f', 'F', 'F11'].includes(e.key))) return;
       const en = engine.current;
       if (!en) return;
       const k = e.key;
       if (k === 'Escape' && pickerRef.current) setPicker(false);
-      else if (k === 'Escape' || k === 'Backspace') p.current.onClose();
+      else if (k === 'Escape' || k === 'Backspace') back();
+      else if (k === 'F11') {
+        if (!e.repeat) toggleFull();
+      }
       else if ((k === 'f' || k === 'F') && !e.ctrlKey && !e.altKey && !e.metaKey && !e.repeat) favouriteRef.current();
       else if (k === ' ') en.togglePause();
       else if (k === 'ArrowRight' || k === 'ArrowUp') en.faster(1);
@@ -242,6 +256,7 @@ export default function River(props: {
     const el = root.current;
     if (!el) return;
     const onWheel = (e: WheelEvent) => {
+      if ((e.target as HTMLElement).closest?.('.rv-pop')) return; // the people list scrolls itself
       e.preventDefault();
       if (!p.current.covered) engine.current?.wheel(e.deltaY * (e.deltaMode === 1 ? 30 : 1));
     };
@@ -312,9 +327,15 @@ export default function River(props: {
           <span className="rv-kicker">{mode === 'faces' ? 'Faces river' : props.kicker}</span>
           <b>{mode === 'faces' ? peopleText(people, names) : props.title}</b>
         </div>
-        <button type="button" className="btn btn-sm rv-leave" onClick={props.onClose} title="Leave the river (Esc)">
-          <CloseIcon size={14} /> Leave
-        </button>
+        <span className="row" style={{ gap: 8 }}>
+          <button type="button" className="btn btn-icon btn-sm rv-leave" onClick={toggleFull} aria-pressed={full}
+            aria-label={full ? 'Leave full screen (F11)' : 'Full screen (F11)'} title={full ? 'Leave full screen (F11)' : 'Full screen (F11)'}>
+            <FullscreenIcon size={14} />
+          </button>
+          <button type="button" className="btn btn-sm rv-leave" onClick={props.onClose} title="Leave the river (Esc)">
+            <CloseIcon size={14} /> Leave
+          </button>
+        </span>
       </div>
       {note && <div key={note.at} className="rv-note" role="status">{note.text}</div>}
       {mode === 'faces' && faces && persons && !faceItems.length && (
@@ -328,7 +349,7 @@ export default function River(props: {
         <div className="rv-empty" role="status">There are no {kinds === 'videos' ? 'videos' : 'pictures'} here. Choose Both at the bottom to see everything.</div>
       )}
       <div className={`rv-hint${hint && !bar ? ' on' : ''}`}>
-        Click to open · F: favourite · hold and flick · right-click while holding freezes · middle-click: mini player · settings at the bottom · Esc leaves
+        Click to open · F: favourite · hold and flick · right-click while holding freezes · middle-click: mini player · settings at the bottom · F11 full screen · Esc leaves
       </div>
       <div className={`rv-bar${bar ? ' on' : ''}`} role="group" aria-label="River settings"
         onPointerEnter={() => {

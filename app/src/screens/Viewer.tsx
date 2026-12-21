@@ -25,7 +25,7 @@ import { folderKeeps, loadShows, peekShows, resumeAt, updateShow, type FolderSho
 import { DEFAULT_PLAYBACK, depthToCarryOver, normalize, type PlaybackSettings } from '../presets';
 import { TRANSITIONS } from '../transitions';
 import { saveViewerPrefs, useViewerPrefs, viewerPrefs, withSound } from '../prefs';
-import { setCleanFullscreen } from '../fullscreen';
+import { isCleanFullscreen, setCleanFullscreen } from '../fullscreen';
 import { useLayer } from '../keylayers';
 
 /** The timing settings last used: this run's, else the ones saved last time (every change is saved). */
@@ -225,7 +225,9 @@ export function Viewer(props: {
   const [presets, setPresets] = useState<Named<PlaybackSettings>[]>([]);
   const [presetName, setPresetName] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
-  const [clean, setClean] = useState(false);
+  // (Opened over a river or a museum in full screen: it stays in it, and so does what is underneath afterwards.)
+  const [overFull] = useState(isCleanFullscreen);
+  const [clean, setClean] = useState(overFull);
 
   useEffect(() => {
     if (vault) api.listNamed<PlaybackSettings>('preset').then((list) => {
@@ -254,7 +256,9 @@ export function Viewer(props: {
       else void saveViewerPrefs({ lastPlayback: keep });
     }, 500);
   }, [settings]); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => () => void setCleanFullscreen(false), []);
+  useEffect(() => () => {
+    if (!overFull) void setCleanFullscreen(false);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   const toggleClean = async () => {
     const next = !clean;

@@ -135,7 +135,8 @@ export const shortcuts = (seek: number, big: number): { group: string; keys: [st
       ['Mouse wheel  /  ← →', 'Slower or faster current'],
       ['Mouse at the bottom', 'Speed, flow amount and layers'],
       ['Space', 'Pause / carry on'],
-      ['Esc', 'Leave the river'],
+      ['F11', 'Clean full screen (in the museum too)'],
+      ['Esc', 'Leave full screen, then the river'],
     ],
   },
   {

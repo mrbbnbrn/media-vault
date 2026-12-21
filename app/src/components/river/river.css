@@ -101,7 +101,7 @@
 .rv-set { display: flex; flex-direction: column; gap: 4px; min-width: 190px; font-size: var(--fs-sm); color: rgba(233, 251, 248, 0.78); cursor: default; }
 .rv-set b { color: var(--accent-text, #9de2da); font-weight: 600; font-family: var(--mono); margin-left: 4px; }
 .rv-set input[type=range] { width: 100%; accent-color: var(--accent, #2ec4b6); cursor: pointer; }
-.rv-ends { display: flex; justify-content: space-between; font-size: var(--fs-2xs); color: rgba(233, 251, 248, 0.45); }
+.rv-ends { display: flex; justify-content: space-between; font-size: var(--fs-2xs); color: rgba(233, 251, 248, 0.66); }
 .rv-ends i { font-style: normal; }
 .river.rv-idle .rv-bar:not(:hover) { opacity: 0; pointer-events: none; }
 
