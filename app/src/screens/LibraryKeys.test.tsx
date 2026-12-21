@@ -161,7 +161,10 @@ describe('quick sort', () => {
   };
   const send = async (to: string) => {
     await type(to);
+    await until(() => $('.qsort-results .menu-item'));
+    const was = calls('move_items').length;
     await press('Enter');
+    await until(() => calls('move_items').length > was && !$('.qsort-results'), 'it is sent');
   };
   const name = () => $('.qsort-name')?.textContent;
   const openIt = async () => {
@@ -180,28 +183,45 @@ describe('quick sort', () => {
     await press('ArrowRight');
     await press('ArrowRight');
     await press('Delete');
+    await until(() => name() === 'item 14.jpg');
     await send('beta'); // (the last one)
     expect([name(), $('.qsort-head').textContent.includes('1 of 2')]).toEqual(['item 11.jpg', true]);
     expect($('.qsort-note').textContent).toContain('now the 2 you skipped');
     await send('beta');
     expect(name()).toBe('item 12.jpg');
     await press('Delete');
-    expect($('.qsort-stage').textContent).toContain('All sorted');
+    await until(() => $('.qsort-stage').textContent.includes('All sorted'));
   });
 
   it('Enter alone: the same folder again, but not for a picture that has only just appeared', async () => {
     await pickAll();
     await press('Enter');
     expect(calls('move_items')).toHaveLength(0);
-    await send('beta');
-    await press('Enter');
+    await type('beta');
+    await until(() => $('.qsort-results .menu-item'));
+    const enter = () => box().dispatchEvent(event('keydown', { key: 'Enter' }));
+    enter();
+    // (Again as soon as the next one is there, however slow this PC is now.)
+    while (name() !== 'item 12.jpg') await sleep(1);
+    enter();
+    await sleep(100);
     expect(calls('move_items')).toHaveLength(1);
     expect(box().getAttribute('placeholder')).toContain('“Beta” again');
     await sleep(400);
     await press('Enter');
+    await until(() => name() === 'item 13.jpg');
     expect([inFolder(11), inFolder(12), inFolder(13)]).toEqual([2, 2, 1]);
+    await sleep(400);
+    await type('#sea');
+    enter();
+    while (!world.tags.sea || $('.qsort-results')) await sleep(1);
+    enter(); // (pressed twice: it is tagged, not sent on)
+    await sleep(100);
+    expect(name()).toBe('item 13.jpg');
     await press('z', { ctrlKey: true });
-    await until(() => inFolder(12) === 1);
+    await until(() => !world.tags.sea);
+    await press('z', { ctrlKey: true });
+    await until(() => name() === 'item 12.jpg');
     await sleep(400);
     await press('Enter');
     expect(inFolder(12)).toBe(1);
@@ -214,10 +234,12 @@ describe('quick sort', () => {
     const chips = () => $$('.qchip').map((b) => b.textContent);
     expect(chips()).toEqual(['1 Gamma', '2 Beta']);
     await press('2', { ctrlKey: true, code: 'Digit2' });
+    await until(() => name() === 'item 12.jpg');
     expect(inFolder(11)).toBe(2);
     await send('Summer');
     expect(chips()).toEqual(['1 Gamma', '2 Beta', '3 Summer']);
     await press('3', { ctrlKey: true, code: 'Digit3' });
+    await until(() => name() === 'item 14.jpg');
     expect(inFolder(13)).toBe(world.folders.find((f) => f.name === 'Summer')!.id);
   });
 
@@ -231,6 +253,7 @@ describe('quick sort', () => {
     await type('Summer');
     expect($('.qsort-results').textContent).toContain('in Alpha');
     await press('Enter');
+    await until(() => world.folders.some((f) => f.name === 'Summer'));
     expect(world.folders.find((f) => f.name === 'Summer')!.parentId).toBe(1);
   });
 

@@ -103,6 +103,7 @@ export function QuickSort(props: {
   };
   /** The folder the last one went to: Enter in the empty box is that one again. */
   const [again, setAgain] = useState<number | null>(null);
+  /** When this picture showed up, or was tagged. */
   const shownAt = useRef(0);
 
   // Load the queue; start where you stopped last time.
@@ -225,6 +226,7 @@ export function QuickSort(props: {
       note1({ kind: 'tag', item, index, label: name });
       changed.current = true;
     }
+    shownAt.current = performance.now();
     void tagsUsed([name]);
     setNote(real ? `Tagged #${name}` : `Already tagged #${name}`);
     setText('');
