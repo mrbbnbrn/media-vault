@@ -35,8 +35,8 @@
   --mono: 'IBM Plex Mono', ui-monospace, monospace;
   color-scheme: dark;
   /* Text sizes (larger titles keep their own). */
-  --fs-2xs: 10px;
-  --fs-xs: 11px;
+  --fs-2xs: 11px;
+  --fs-xs: 12px;
   --fs-sm: 12px;
   --fs-md: 13px;
   --fs-base: 14px;
@@ -191,6 +191,9 @@ select.input { min-height: 42px; font-size: var(--fs-base); width: auto; }
 .swatch input[type='color'] { position: absolute; inset: 0; opacity: 0; cursor: pointer; width: 100%; height: 100%; }
 .setting { display: flex; align-items: center; gap: 14px; padding: 14px 18px; border-radius: 12px; background: var(--card); border: 1px solid var(--line-mid); }
 .setting .text { display: flex; flex-direction: column; gap: 4px; flex: 1; }
+.setting .text.switches { cursor: pointer; }
+.setting.off { opacity: 0.55; }
+.setting.off .text, .setting.off .toggle { cursor: default; }
 .setting .title { font-size: var(--fs-lg); font-weight: 500; }
 .setting .desc { font-size: var(--fs-md); color: var(--muted); line-height: 1.5; }
 /* Free up space (components/FreeSpace.tsx): the size, then its button. */

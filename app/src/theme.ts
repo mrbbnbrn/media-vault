@@ -41,8 +41,29 @@ export function onAccent(hex: string): string {
   return luminance(hex) > 0.18 ? '#0a1214' : '#ffffff';
 }
 
-export function accentVars(accent: string): Record<string, string> {
+/** The lightest background links, switches and buttons are drawn on (the cards of the Graphite style). */
+const LIGHTEST = '#222327';
+/** How much an accent has to stand out from it, at least. */
+const STAND_OUT = 3;
+
+/** How well two colours can be told apart (WCAG: 1 = the same, 21 = black and white). */
+export function contrast(a: string, b: string): number {
+  const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+  return (hi + 0.05) / (lo + 0.05);
+}
+
+/** The accent as it is used: a colour too dark to see on the background gets lighter until it stands out. */
+export function visibleAccent(accent: string): string {
   const a = isHex(accent) ? accent.toLowerCase() : DEFAULT_ACCENT;
+  for (let t = 1; t > 0; t -= 0.02) {
+    const c = mix(a, '#ffffff', t);
+    if (contrast(c, LIGHTEST) >= STAND_OUT) return c;
+  }
+  return DEFAULT_ACCENT;
+}
+
+export function accentVars(accent: string): Record<string, string> {
+  const a = visibleAccent(accent);
   return {
     '--accent': a,
     '--on-accent': onAccent(a),

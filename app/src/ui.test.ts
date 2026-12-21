@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { accentVars, formatBytes, isHex, luminance, mix, onAccent } from './theme';
+import { ACCENTS, accentVars, contrast, formatBytes, isHex, luminance, mix, onAccent, visibleAccent } from './theme';
 import { shouldSend } from './activity';
 import { countWords } from './screens/Recover';
 
@@ -19,6 +19,15 @@ describe('theme', () => {
     }
     expect(onAccent('#1a237e')).toBe('#ffffff');
     expect(luminance('#ffffff')).toBeCloseTo(1);
+  });
+  it('makes an accent that is too dark lighter until it stands out, and leaves the others alone', () => {
+    for (const { hex } of ACCENTS) expect(visibleAccent(hex)).toBe(hex);
+    for (const hex of ['#000000', '#1a1a40', '#7a0000', '#0000ff', '#404040']) {
+      expect(contrast(hex, '#222327')).toBeLessThan(3);
+      const a = accentVars(hex)['--accent'];
+      for (const ground of ['#000000', '#0d0e10', '#15171b', '#222327', '#141a28']) expect(contrast(a, ground), `${hex} on ${ground}`).toBeGreaterThanOrEqual(3);
+      expect(contrast(a, onAccent(a))).toBeGreaterThan(4.4);
+    }
   });
   it('validates hex', () => {
     expect(isHex('#a1b2c3')).toBe(true);
