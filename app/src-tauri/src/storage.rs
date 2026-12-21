@@ -500,6 +500,10 @@ pub struct ReclaimReport {
     pub skipped_for_space: usize,
     /// Packs left as they are because a file in them can't be read.
     pub unreadable: usize,
+    /// Stored files that were damaged already (carried over as they are).
+    pub damaged: usize,
+    /// Copies the drive didn't give back as they were written (what they were made from stays).
+    pub bad_copies: usize,
 }
 
 /// Who a reclaim steps aside for.
@@ -567,19 +571,26 @@ fn reclaim_auto_with(s: &Session, all: bool, how: Manners) -> Result<ReclaimRepo
 /// anything to do: by then the first pages are shown.
 pub const AFTER_UNLOCK: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// What the two settings ask for: nothing by itself (None), or whether every
+/// pack holding anything deleted is rewritten. "Remove deleted files' bytes
+/// right away" does that on its own, also with the other one off.
+fn reclaims_by_itself(auto: bool, all: bool) -> Option<bool> {
+    (auto || all).then_some(all)
+}
+
 /// With "Reclaim space automatically" on: `after` from now, packs that are
 /// mostly unused space are rewritten in the background; every pack holding
 /// anything deleted with "Remove deleted files' bytes right away" on. Steps
 /// aside for imports and while the window is used. Asked for several times
 /// (several deletions in a row): one reclaim, at the earliest time asked for.
 pub(crate) fn reclaim_soon(inner: crate::Shared, s: std::sync::Arc<Session>, after: std::time::Duration) {
-    let (auto, all) = {
+    let all = {
         let c = inner.config.lock().unwrap_or_else(|e| e.into_inner());
-        (c.auto_reclaim, c.reclaim_all)
+        match reclaims_by_itself(c.auto_reclaim, c.reclaim_all) {
+            Some(all) => all,
+            None => return,
+        }
     };
-    if !auto {
-        return;
-    }
     {
         let at = std::time::Instant::now() + after;
         let mut due = s.reclaim_due.lock().unwrap_or_else(|e| e.into_inner());
@@ -664,6 +675,12 @@ fn reclaim_over(s: &Session, min_waste: f64, cancel: &AtomicBool, how: Manners, 
     if rep.unreadable > 0 {
         line.push_str(&format!("; {} packs left as they are: a file in them can't be read", rep.unreadable));
     }
+    if rep.damaged > 0 {
+        line.push_str(&format!("; {} files were damaged already, carried over as they are", rep.damaged));
+    }
+    if rep.bad_copies > 0 {
+        line.push_str("; THE DRIVE GAVE BACK SOMETHING ELSE THAN WAS WRITTEN: stopped, the old pack stays");
+    }
     if result.is_err() {
         // (The reason may name an item: it is only shown in the window.)
         line.push_str("; stopped by an error");
@@ -711,8 +728,10 @@ fn reclaim_rounds(s: &Session, min_waste: f64, cancel: &AtomicBool, how: Manners
         let plan = packs.compact_paced(min_waste, room, &|| stop() || waiting(), &between).map_err(|e| e.to_string())?;
         rep.skipped_for_space = plan.skipped;
         rep.unreadable = plan.unreadable;
+        rep.damaged += plan.damaged;
+        rep.bad_copies += plan.bad_copies;
         if plan.moved == 0 && plan.retired.is_empty() {
-            if waiting() && !stop() {
+            if waiting() && !stop() && plan.bad_copies == 0 {
                 continue; // nothing done yet: an import came first
             }
             break;
@@ -734,7 +753,8 @@ fn reclaim_rounds(s: &Session, min_waste: f64, cancel: &AtomicBool, how: Manners
         rep.packs_left = left.len();
         // No pack deleted this round (stopped part way, or the old packs are
         // held open by another program): stop, the next reclaim goes on.
-        if removed == 0 && !waiting() {
+        // Nor on a drive that doesn't keep what is written.
+        if rep.bad_copies > 0 || (removed == 0 && !waiting()) {
             break;
         }
     }
@@ -996,6 +1016,14 @@ mod tests {
         let o = library::delete_forever(&s.db(), &[id]).unwrap();
         s.save().unwrap();
         import::remove_objects(s, &o).unwrap();
+    }
+
+    #[test]
+    fn removing_deleted_bytes_right_away_works_on_its_own() {
+        assert_eq!(reclaims_by_itself(false, false), None);
+        assert_eq!(reclaims_by_itself(true, false), Some(false));
+        assert_eq!(reclaims_by_itself(true, true), Some(true));
+        assert_eq!(reclaims_by_itself(false, true), Some(true), "also with the other one off");
     }
 
     #[test]
