@@ -718,6 +718,8 @@ fn starting_over_looks_for_damage_first() {
     w.save();
     w.update_all();
     hurt(w.v(), ObjectKind::Media, &ids[1]);
+    // (Enough room without the old copy, too little beside it.)
+    w.delete(&ids[5]);
     w.add(ObjectKind::Media, 40_000);
     w.save();
     let token = w.token.borrow().clone();
