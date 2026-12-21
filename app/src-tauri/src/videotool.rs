@@ -1089,7 +1089,8 @@ pub fn convert_unsaved(
             }
         };
         progress(&ToolProgress { task: "convert", done: i, total, name: row.name.clone(), fraction: i as f64 / total.max(1) as f64 });
-        let res = (|| -> Result<(i64, bool, Option<(u32, u32)>), String> {
+        type Made = (i64, bool, Option<(u32, u32)>); // (the item, new?, its size)
+        let res = (|| -> Result<Made, String> {
             let url = serve_row(&server, s, &row, i)?;
             let args = convert_args(&tool, &row, req.target, &url, false)?;
             let dur = row.duration_ms.filter(|d| *d > 0).map(|d| d as f64 / 1000.0);
@@ -1877,7 +1878,7 @@ pub(crate) fn spawn_frames(s: &Arc<Session>, tool_path: &Path, item: i64, w: u32
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session;
+    use crate::{library, session};
 
     #[test]
     fn frames_for_prepared_3d() {

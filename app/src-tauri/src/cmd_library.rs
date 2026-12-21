@@ -523,7 +523,7 @@ pub(crate) async fn restore_links(state: State<'_, Shared>, links: organize::Lin
 static COPY_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Real copies (Ctrl+C / Ctrl+V): the task "copy", which can be stopped.
-/// "copy-progress" (organize.rs) while it works, then "copy-done": did it fail?
+/// "copy-progress" (organize.rs) while it works, then "copy-done" {failed, cancelled}.
 #[tauri::command]
 pub(crate) async fn copy_into(
     app: AppHandle,
@@ -544,7 +544,8 @@ pub(crate) async fn copy_into(
             }
         });
         inner.tasks.lock().unwrap_or_else(|e| e.into_inner()).remove("copy");
-        let _ = app.emit("copy-done", !out.as_ref().is_ok_and(|c| c.error.is_none()));
+        let (failed, cancelled) = out.as_ref().map_or((true, false), |c| (c.error.is_some(), c.cancelled));
+        let _ = app.emit("copy-done", serde_json::json!({ "failed": failed, "cancelled": cancelled }));
         let out = out?;
         s.save_soon();
         Ok(out)
