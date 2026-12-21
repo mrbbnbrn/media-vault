@@ -310,9 +310,11 @@ impl Walk {
     }
 
     fn open(&mut self, closed: Closed) {
-        if closed != Closed::Saved {
-            self.dying.clear();
+        if closed == Closed::Saved {
+            // The saved library is without them, whatever becomes of the next saves.
+            self.dead.extend(self.dying.drain());
         }
+        self.dying.clear();
         let s = Arc::new(session::unlock(self.root.to_str().unwrap(), PW).unwrap_or_else(|e| self.no(format!("it doesn't open: {e}"))));
         s.vault_mut().set_pack_limit(PACK);
         self.s = Some(s.clone());
@@ -365,7 +367,7 @@ impl Walk {
     /// old one may be a backup as well, under another name.)
     fn replace_library(&self, with: &[u8]) -> PathBuf {
         let main = self.root.join("meta.db.enc");
-        std::fs::remove_file(&main).unwrap();
+        let _ = std::fs::remove_file(&main); // (it may be put aside)
         std::fs::write(&main, with).unwrap();
         main
     }
@@ -388,16 +390,16 @@ impl Walk {
             let full = self.rng.one_in(2);
             self.tight(full);
             self.tell(format!("{}{}", if older { "an older build used it; " } else { "" }, if full { "the drive is nearly full" } else { "there is room" }));
-            let now = std::fs::read(self.root.join("meta.db.enc")).unwrap();
+            // (None: a damaged one was put aside, and the save after that failed.)
+            let now = std::fs::read(self.root.join("meta.db.enc")).ok();
             if older && self.rng.one_in(3) {
-                self.old.push(now);
-            } else if now == NO_LIBRARY {
+                self.old.push(now.unwrap());
+            } else if now.is_none_or(|b| b == NO_LIBRARY) {
                 closed = Closed::Damaged; // still
             }
         }
         if self.rng.one_in(5) {
-            // (No folder: no backup was made so far.)
-            let backups = std::fs::read_dir(self.root.join("meta-backups")).map_or(0, |d| d.count());
+            let backups = std::fs::read_dir(self.root.join("meta-backups")).unwrap().count();
             if self.rng.one_in(3) && backups > 0 {
                 self.replace_library(NO_LIBRARY);
                 closed = Closed::Damaged;
