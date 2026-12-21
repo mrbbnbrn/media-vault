@@ -9,6 +9,8 @@ export interface LockSettings {
   onSystemLock: boolean;
   onMinimize: boolean;
   safetyNetMinutes: number;
+  /** What counts as input for both: any program on this PC (true), or only this window (also when missing). */
+  idleWholePc?: boolean;
 }
 
 export interface ViewerSettings {

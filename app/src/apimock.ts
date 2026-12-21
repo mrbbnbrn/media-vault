@@ -43,7 +43,7 @@ export const mock = {
   state: {
     config: {
       accent: '#2ec4b6',
-      lock: { idleMinutes: 15, onSystemLock: true, onMinimize: false, safetyNetMinutes: 0 },
+      lock: { idleMinutes: 15, onSystemLock: true, onMinimize: false, safetyNetMinutes: 0, idleWholePc: false },
       fullscreenControlsOnMouse: true,
       preview: 'hover',
       wholeOnHover: false,

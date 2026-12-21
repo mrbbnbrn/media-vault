@@ -3,7 +3,8 @@
 //! The rule the user asked for: only lock when *truly* idle, meaning no
 //! mouse or keyboard use AND nothing playing. The UI reports two kinds of
 //! activity: `Input` (mouse/keyboard) and `Playing` (sent regularly while a
-//! slideshow, video or multi-screen session is running).
+//! slideshow, video or multi-screen session is running). With "Count: the
+//! whole PC" (`idle_whole_pc`) input in any program counts as input too.
 
 use std::time::{Duration, Instant, SystemTime};
 
@@ -58,6 +59,15 @@ impl Activity {
 
     pub fn input(&mut self, now: Instant) {
         self.last_input = now;
+    }
+
+    /// Somebody used the keyboard or the mouse of this PC `ago`, in any program.
+    pub fn pc_input(&mut self, now: Instant, ago: Duration) {
+        if let Some(at) = now.checked_sub(ago)
+            && at > self.last_input
+        {
+            self.last_input = at;
+        }
     }
 
     pub fn playing(&mut self, now: Instant) {
@@ -175,6 +185,25 @@ mod tests {
         let s = settings(5, 0);
         a.input(t0 + Duration::from_secs(4 * 60));
         assert_eq!(a.check(t0 + Duration::from_secs(8 * 60), &s), None);
+    }
+
+    #[test]
+    fn input_in_other_programs_counts_only_when_told() {
+        let t0 = Instant::now();
+        let s = settings(5, 60);
+        let min = |m: u64| t0 + Duration::from_secs(m * 60);
+        let mut a = Activity::new(t0);
+        // Used elsewhere one minute before now: idle for one minute.
+        a.pc_input(min(9), Duration::from_secs(60));
+        assert_eq!(a.check(min(12), &s), None);
+        assert_eq!(a.check(min(13), &s), Some(LockReason::Idle));
+        // An older time never takes newer input in this window away.
+        a.input(min(20));
+        a.pc_input(min(21), Duration::from_secs(600));
+        assert_eq!(a.check(min(24), &s), None);
+        // Nobody at the PC: it locks as ever.
+        a.pc_input(min(25), Duration::from_secs(300));
+        assert_eq!(a.check(min(25), &s), Some(LockReason::Idle));
     }
 
     #[test]
