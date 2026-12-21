@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use rusqlite::params;
+use rusqlite::{Connection, params};
 use serde::Serialize;
 use sevenz_rust2::{ArchiveReader, EncoderMethod, Password};
 use vault_core::multipart::{MultiPartReader, find_parts};
@@ -19,6 +19,8 @@ use vault_core::{ObjectId, ObjectKind};
 use crate::library::{self, now_secs};
 use crate::session::Session;
 use crate::transfer::playable;
+use crate::unfinished::{self, Unfinished};
+use crate::viewable;
 
 /// Pictures the web engine shows itself.
 pub const IMAGE_EXT: &[&str] = &["jpg", "jpeg", "jpe", "jfif", "png", "apng", "webp", "avif", "bmp"];
@@ -392,8 +394,10 @@ pub struct Report {
     /// How many folders the new items are in (not in a folder counts as one), and which it is when it is only one.
     pub folders: usize,
     pub folder: Option<i64>,
-    /// New items the window can't show itself (HEIC, MOV…): a viewable copy of
-    /// each is made after the import (viewable.rs).
+    /// The folders it made, each after the one it is in (for Ctrl+Z).
+    pub new_folders: Vec<i64>,
+    /// Items the window can't show itself (HEIC, MOV…), new or there already
+    /// without one: a viewable copy of each is made after the import (viewable.rs).
     #[serde(skip)]
     pub need_copy: Vec<i64>,
 }
@@ -409,8 +413,20 @@ pub struct Job {
     pub keep_archives: bool,
 }
 
+/// What the window's own imports have beside the job.
+#[derive(Default)]
+pub struct Extra {
+    /// Put what needs a viewable copy on the list for it (viewable.rs).
+    pub copies: bool,
+    /// Its number in the notes about unfinished imports (unfinished.rs).
+    pub noted: Option<i64>,
+    /// It goes on with this one, which was cut short.
+    pub before: Option<Unfinished>,
+}
+
 struct Ctx<'a> {
     s: &'a Session,
+    extra: &'a Extra,
     cancel: &'a AtomicBool,
     bytes: &'a AtomicU64,
     report: Report,
@@ -473,9 +489,31 @@ impl Ctx<'_> {
         }
     }
 
+    /// This file's turn came already before the import was cut short. (They come in the same order again.)
+    fn had_its_turn(&self) -> bool {
+        self.extra.before.as_ref().is_some_and(|b| self.done < b.done)
+    }
+
+    /// The folder `name` in `parent`, made if it isn't there.
+    fn folder(&mut self, parent: Option<i64>, name: &str) -> Result<i64, String> {
+        let db = self.s.db();
+        let last: i64 = db.query_row("SELECT IFNULL(MAX(id), 0) FROM folders", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+        let id = library::get_or_create_folder(&db, parent, name)?;
+        drop(db);
+        if id > last {
+            self.report.new_folders.push(id);
+        }
+        self.s.mark_dirty();
+        Ok(id)
+    }
+
     fn emit(&mut self, current: &str, force: bool) {
         if force || self.last_emit.elapsed() >= crate::throttle::GAP {
             self.last_emit = Instant::now();
+            if let Some(id) = self.extra.noted {
+                let done = self.done.max(self.extra.before.as_ref().map_or(0, |b| b.done));
+                unfinished::far(&self.s.db(), id, done, self.total.max(done));
+            }
             (self.progress)(&Progress {
                 job: self.report.job,
                 done: self.done,
@@ -539,7 +577,8 @@ impl<R: Read> Read for Tap<'_, R> {
 enum Added {
     /// The new item; `copy`: the window can't show it itself (it gets a viewable copy).
     New { id: i64, copy: bool },
-    Duplicate,
+    /// The one that is there already.
+    Duplicate(i64),
 }
 
 /// Encrypt one file into the vault and record it in `folder`.
@@ -563,9 +602,9 @@ fn add_one(
             .add_object(ObjectKind::Media, &mut tap)
             .map_err(|e| e.to_string())?
     };
-    if is_duplicate(ctx, folder, name, &tap.head, &written.sha256_hex) {
+    if let Some(there) = duplicate(ctx, folder, name, &tap.head, &written.sha256_hex) {
         let _ = ctx.s.vault().delete_object(ObjectKind::Media, &id);
-        return Ok(Added::Duplicate);
+        return Ok(Added::Duplicate(there));
     }
     insert_item(ctx, folder, name, mtime, id, &written, &tap.head).inspect_err(|_| {
         // Not recorded: the stored file isn't left behind.
@@ -576,17 +615,25 @@ fn add_one(
 /// The same file (same SHA-256) already in this folder? For ordinary files
 /// and text, and for empty files, only with the same name too: a folder of
 /// documents can well hold the same one under two names, and both matter.
-fn is_duplicate(ctx: &Ctx, folder: Option<i64>, name: &str, head: &[u8], sha256_hex: &str) -> bool {
+///
+/// Going on with an import: what it had added before it was cut short counts
+/// wherever it is now, also in the trash (you may have sorted it meanwhile).
+fn duplicate(ctx: &Ctx, folder: Option<i64>, name: &str, head: &[u8], sha256_hex: &str) -> Option<i64> {
     let by_name = head.is_empty() || matches!(kind_for(name, head), "file" | "text");
     ctx.s
         .db()
         .query_row(
-            "SELECT 1 FROM media WHERE sha256 = ?1 AND IFNULL(folder_id, 0) = IFNULL(?2, 0) AND deleted_at IS NULL \
-             AND (?3 IS NULL OR original_name = ?3 COLLATE NOCASE)",
-            params![sha256_hex, folder, by_name.then(|| display_name(name))],
-            |_| Ok(()),
+            "SELECT id FROM media WHERE sha256 = ?1 AND ((IFNULL(folder_id, 0) = IFNULL(?2, 0) AND deleted_at IS NULL) OR imported_at >= ?4) \
+             AND (?3 IS NULL OR original_name = ?3 COLLATE NOCASE) ORDER BY deleted_at IS NOT NULL LIMIT 1",
+            params![sha256_hex, folder, by_name.then(|| display_name(name)), added_since(ctx)],
+            |r| r.get(0),
         )
-        .is_ok()
+        .ok()
+}
+
+/// What was imported from then on (seconds) was added by the import that goes on here. (Else: never.)
+fn added_since(ctx: &Ctx) -> i64 {
+    ctx.extra.before.as_ref().filter(|_| ctx.had_its_turn()).map_or(i64::MAX, |b| b.since)
 }
 
 /// A file's own name, without folders before it.
@@ -632,6 +679,10 @@ fn insert_item(
     if cant_show {
         // (It is recorded already: if this fails, thumbnails are only tried in vain.)
         let _ = playable::mark_unshowable(&db, new);
+        // On the list together with the item: an import that is cut short doesn't leave it without a copy.
+        if ctx.extra.copies {
+            let _ = viewable::note(&db, new);
+        }
     }
     drop(db);
     ctx.s.mark_dirty();
@@ -647,8 +698,12 @@ fn record(ctx: &mut Ctx, name: &str, r: Result<Added, String>) {
                 ctx.report.need_copy.push(id);
             }
         }
-        Ok(Added::Duplicate) => {
+        Ok(Added::Duplicate(id)) => {
             ctx.report.duplicates += 1;
+            if ctx.extra.copies && viewable::note(&ctx.s.db(), id).unwrap_or(false) {
+                ctx.report.need_copy.push(id);
+                ctx.s.mark_dirty_bg();
+            }
             if ctx.report.duplicate_names.len() < 50 {
                 ctx.report.duplicate_names.push(name.to_string());
             }
@@ -663,7 +718,7 @@ fn record(ctx: &mut Ctx, name: &str, r: Result<Added, String>) {
 
 /// Folder for a relative path like "a/b" under `base`, creating it if needed.
 fn folder_for(
-    ctx: &Ctx,
+    ctx: &mut Ctx,
     base: Option<i64>,
     rel_dirs: &[String],
     cache: &mut HashMap<Vec<String>, Option<i64>>,
@@ -679,9 +734,7 @@ fn folder_for(
             cur = *id;
             continue;
         }
-        let id = library::get_or_create_folder(&ctx.s.db(), cur, d)?;
-        ctx.s.mark_dirty();
-        cur = Some(id);
+        cur = Some(ctx.folder(cur, d)?);
         cache.insert(key.clone(), cur);
     }
     Ok(cur)
@@ -800,9 +853,9 @@ fn commit(ctx: &mut Ctx, job: &FileJob, p: Prepared) {
         Prepared::Failed(e) => Err(e),
         Prepared::Big => add_big(ctx, job),
         Prepared::Ready(enc, head) => {
-            if is_duplicate(ctx, job.folder, &job.name, &head, &enc.written().sha256_hex) {
+            if let Some(there) = duplicate(ctx, job.folder, &job.name, &head, &enc.written().sha256_hex) {
                 // Never stored at all.
-                Ok(Added::Duplicate)
+                Ok(Added::Duplicate(there))
             } else {
                 let stored = ctx.s.vault().add_encrypted(&enc).map_err(|e| e.to_string());
                 stored.and_then(|()| {
@@ -832,17 +885,17 @@ fn add_big(ctx: &mut Ctx, job: &FileJob) -> Result<Added, String> {
     let same_size = ctx
         .s
         .db()
-        .prepare_cached("SELECT 1 FROM media WHERE size = ?1 AND IFNULL(folder_id, 0) = IFNULL(?2, 0) AND deleted_at IS NULL LIMIT 1")
-        .and_then(|mut st| st.exists(params![job.size as i64, job.folder]))
+        .prepare_cached("SELECT 1 FROM media WHERE size = ?1 AND ((IFNULL(folder_id, 0) = IFNULL(?2, 0) AND deleted_at IS NULL) OR imported_at >= ?3) LIMIT 1")
+        .and_then(|mut st| st.exists(params![job.size as i64, job.folder, added_since(ctx)]))
         .unwrap_or(false);
     if same_size {
         let counted = AtomicU64::new(0);
         let f = File::open(&job.path).map_err(|e| e.to_string())?;
         let mut tap = Tap { inner: f, head: Vec::new(), bytes: &counted, cancel: ctx.cancel, s: ctx.s };
         let (hash, _) = vault_core::stream::sha256_of(&mut tap).map_err(|e| e.to_string())?;
-        if is_duplicate(ctx, job.folder, &job.name, &tap.head, &hash) {
+        if let Some(there) = duplicate(ctx, job.folder, &job.name, &tap.head, &hash) {
             ctx.bytes.fetch_add(job.size, Ordering::Relaxed);
-            return Ok(Added::Duplicate);
+            return Ok(Added::Duplicate(there));
         }
     }
     let mut f = File::open(&job.path).map_err(|e| e.to_string())?;
@@ -917,14 +970,13 @@ fn import_dir(ctx: &mut Ctx, target: Option<i64>, dir: &Path) {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "Imported".into());
-    let base = match library::get_or_create_folder(&ctx.s.db(), target, &dir_name) {
+    let base = match ctx.folder(target, &dir_name) {
         Ok(id) => Some(id),
         Err(e) => {
             ctx.report.failed.push((dir_name, e));
             return;
         }
     };
-    ctx.s.mark_dirty();
     let mut cache = HashMap::new();
     let mut jobs = Vec::new();
     let (files, left_out) = walk_files(dir);
@@ -983,7 +1035,7 @@ fn import_archive(
         return;
     }
     let base = if own_folder {
-        match library::get_or_create_folder(&ctx.s.db(), target, &archive_stem(&shown)) {
+        match ctx.folder(target, &archive_stem(&shown)) {
             Ok(id) => Some(id),
             Err(e) => {
                 ctx.report.failed.push((shown, e));
@@ -1083,11 +1135,22 @@ pub fn run(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(&Progress),
 ) -> Report {
+    run_with(s, job, &Extra::default(), cancel, progress)
+}
+
+pub fn run_with(
+    s: &Session,
+    job: &Job,
+    extra: &Extra,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(&Progress),
+) -> Report {
     let started = Instant::now();
     let (sources, errors) = classify(&job.paths, job.keep_archives);
     let bytes = AtomicU64::new(0);
     let mut ctx = Ctx {
         s,
+        extra,
         cancel,
         bytes: &bytes,
         report: Report {
@@ -1189,12 +1252,63 @@ pub fn run(
     ctx.report.seconds = started.elapsed().as_secs_f64();
     ctx.emit("", true);
     if !s.is_closed() {
+        // Ended, or stopped by hand. (Locked: the note stays, and it is offered again.)
+        if let Some(id) = extra.noted {
+            let _ = unfinished::end(&s.db(), id);
+        }
         let _ = s.save();
         let homes = library::homes_of(&s.db(), &ctx.report.ids).unwrap_or_default();
         ctx.report.folders = homes.len();
         ctx.report.folder = if let [(one, _)] = homes[..] { one } else { None };
     }
     ctx.report
+}
+
+/// What Ctrl+Z after an import put in the trash (for doing it again).
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TakenBack {
+    pub items: Vec<i64>,
+    pub folders: Vec<i64>,
+}
+
+/// Undo an import: its items go to the trash, with the viewable copies made of
+/// them since, and so do the folders it made that hold nothing else.
+pub fn take_back(conn: &Connection, ids: &[i64], folders: &[i64]) -> Result<TakenBack, String> {
+    let e = crate::util::sql_err;
+    crate::util::whole(conn, |c| {
+        let mut all = ids.to_vec();
+        for id in ids {
+            // (Only one made after it: an older one was yours before.)
+            all.extend(playable::linked_copy(c, *id).map_err(e)?.filter(|copy| copy > id));
+        }
+        let (list, args) = library::id_list(&all);
+        let items: Vec<i64> = c
+            .prepare(&format!("SELECT id FROM media WHERE deleted_at IS NULL AND id IN ({list}) ORDER BY id"))
+            .map_err(e)?
+            .query_map(rusqlite::params_from_iter(args), |r| r.get(0))
+            .map_err(e)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(e)?;
+        library::trash_items(c, &items)?;
+        let mut gone = Vec::new();
+        // The inner ones first.
+        for &f in folders.iter().rev() {
+            let used: bool = c
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM media WHERE folder_id = ?1 AND deleted_at IS NULL) \
+                     OR EXISTS(SELECT 1 FROM folders WHERE parent_id = ?1 AND deleted_at IS NULL)",
+                    [f],
+                    |r| r.get(0),
+                )
+                .map_err(e)?;
+            if !used && library::folder_exists(c, f)? {
+                library::trash_folder(c, f)?;
+                gone.insert(0, f);
+            }
+        }
+        Ok(TakenBack { items, folders: gone })
+    })
 }
 
 /// Add a file made inside the app (a saved video frame, a GIF made from a
@@ -2009,6 +2123,142 @@ mod tests {
             ("mov", None), ("heic", None), ("tif", None), ("mkv", None)] {
             assert_eq!(kind_by_ext(&format!("x.{ext}")), kind, "{ext}");
         }
+    }
+
+    #[test]
+    fn an_import_cut_short_goes_on_where_it_was() {
+        let t = tempfile::tempdir().unwrap();
+        let s = vault(t.path());
+        let src = t.path().join("Cam");
+        fs::create_dir_all(src.join("sub")).unwrap();
+        for i in 0..30 {
+            fs::write(src.join(format!("{i:02}.{}", ["jpg", "heic", "mov"][i % 3])), format!("file {i}")).unwrap();
+        }
+        // The very same file twice in what is imported: both belong in the vault.
+        fs::write(src.join("sub/zz.jpg"), "file 0").unwrap();
+        let mut j = job(vec![src.display().to_string()], Some("pw"));
+        let noted = unfinished::begin(&s, &j, None).unwrap();
+        assert!(unfinished::left(&s.db()).unwrap().is_empty(), "it is running");
+        // Windows locks in the middle.
+        let copies = |noted, before| Extra { copies: true, noted, before };
+        let r = run_with(&s, &j, &copies(Some(noted), None), &AtomicBool::new(false), &mut |_| {
+            std::thread::sleep(crate::throttle::GAP * 2); // (so that it is called after every file)
+            let n: i64 = s.db().query_row("SELECT COUNT(*) FROM media", [], |r| r.get(0)).unwrap();
+            if n >= 9 {
+                s.close();
+            }
+        });
+        unfinished::stopped(noted);
+        assert!(r.cancelled && (9..30).contains(&r.imported), "{}", r.imported);
+        s.save().unwrap();
+        let path = s.info().path;
+        drop(s);
+
+        let s = session::unlock(&path, "long enough pw").unwrap();
+        let left = unfinished::left(&s.db()).unwrap();
+        assert_eq!(left.len(), 1);
+        let u = left[0].clone();
+        assert!(u.password && u.paths == j.paths && u.total == 31 && u.done >= 1 && u.done <= r.imported, "{u:?}");
+        // What was in already has its place on the list for viewable copies.
+        let listed = |s: &Session| -> Vec<i64> {
+            let v: String = s.db().query_row("SELECT value FROM settings WHERE key = 'viewable:pending'", [], |r| r.get(0)).unwrap();
+            serde_json::from_str(&v).unwrap()
+        };
+        assert_eq!(listed(&s), r.need_copy);
+        // Meanwhile one was sorted elsewhere and one deleted: neither comes back.
+        let other = library::create_folder(&s.db(), None, "Sorted").unwrap();
+        library::move_items(&s.db(), &r.ids[..1], Some(other)).unwrap();
+        s.db().execute("UPDATE settings SET value = ?1 WHERE key = ?2", params![format!("{}/31", r.imported), format!("import:far:{noted}")]).unwrap();
+        library::trash_items(&s.db(), &r.ids[1..2]).unwrap();
+        let before = unfinished::find(&s.db(), noted);
+        assert_eq!(before.as_ref().map(|b| b.done), Some(r.imported));
+        j.password = None;
+        let again = unfinished::begin(&s, &j, before.as_ref()).unwrap();
+        let r2 = run_with(&s, &j, &copies(Some(again), before), &AtomicBool::new(false), &mut |_| {});
+        unfinished::stopped(again);
+        assert_eq!((r2.imported, r2.duplicates), (31 - r.imported, r.imported));
+        let count: i64 = s.db().query_row("SELECT COUNT(*) FROM media", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 31);
+        let sub = library::find_child(&s.db(), library::find_child(&s.db(), None, "Cam").unwrap(), "sub").unwrap();
+        assert_eq!(names(&s, sub), vec!["zz.jpg"]);
+        assert_eq!(listed(&s).len(), 20);
+        // Finished: nothing is offered any more.
+        assert!(unfinished::left(&s.db()).unwrap().is_empty());
+        let notes: i64 = s.db().query_row("SELECT COUNT(*) FROM settings WHERE key LIKE 'import:%'", [], |r| r.get(0)).unwrap();
+        assert_eq!(notes, 0);
+        // An ordinary import of the same folder fills it up again, as always.
+        assert_eq!(run(&s, &j, &AtomicBool::new(false), &mut |_| {}).imported, 2);
+        // Its folder went meanwhile: not offered.
+        let j = Job { target: Some(other), ..j };
+        let id = unfinished::begin(&s, &j, None).unwrap();
+        unfinished::stopped(id);
+        assert_eq!(unfinished::left(&s.db()).unwrap().len(), 1);
+        library::trash_folder(&s.db(), other).unwrap();
+        assert!(unfinished::left(&s.db()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_file_there_already_without_a_viewable_copy_gets_one() {
+        let t = tempfile::tempdir().unwrap();
+        let s = vault(t.path());
+        let (a, b) = (t.path().join("a.heic"), t.path().join("b.heic"));
+        fs::write(&a, b"heic a").unwrap();
+        fs::write(&b, b"heic b").unwrap();
+        let j = job(vec![a.display().to_string(), b.display().to_string()], None);
+        let first = run(&s, &j, &AtomicBool::new(false), &mut |_| {});
+        assert_eq!(first.imported, 2);
+        // b has its copy.
+        add_bytes(&s, None, "b.jpg", b"\xff\xd8\xff b").unwrap();
+        let extra = Extra { copies: true, ..Default::default() };
+        let r = run_with(&s, &j, &extra, &AtomicBool::new(false), &mut |_| {});
+        assert_eq!((r.duplicates, r.need_copy), (2, vec![first.ids[0]]));
+    }
+
+    #[test]
+    fn undoing_an_import_takes_only_what_it_brought() {
+        let t = tempfile::tempdir().unwrap();
+        let s = vault(t.path());
+        let src = t.path().join("Trip");
+        fs::create_dir_all(src.join("day 1/morning")).unwrap();
+        fs::create_dir_all(src.join("day 2")).unwrap();
+        fs::write(src.join("day 1/morning/a.heic"), b"a").unwrap();
+        fs::write(src.join("day 2/b.jpg"), b"b").unwrap();
+        // "Trip" was there before, with a picture; "day 1" and "day 2" are new.
+        let trip = library::create_folder(&s.db(), None, "Trip").unwrap();
+        let mine = add_bytes(&s, Some(trip), "mine.jpg", b"mine").unwrap();
+        let r = run(&s, &job(vec![src.display().to_string()], None), &AtomicBool::new(false), &mut |_| {});
+        assert_eq!((r.imported, r.new_folders.len()), (2, 3));
+        let db = s.db();
+        let day = |n: &str| library::find_child(&db, Some(trip), n).unwrap();
+        let (one, two) = (day("day 1").unwrap(), day("day 2").unwrap());
+        let morning = library::find_child(&db, Some(one), "morning").unwrap().unwrap();
+        // A viewable copy was made since; an older picture counts as the copy of the other one (not ours to take).
+        db.execute("INSERT INTO media(object_id, folder_id, kind, original_name, ext, size, sha256, imported_at) VALUES ('c', ?, 'image', 'a.jpg', 'jpg', 1, 'c', 1)", [morning]).unwrap();
+        let copy = db.last_insert_rowid();
+        playable::link_copy(&db, r.ids[0], copy).unwrap();
+        playable::link_copy(&db, r.ids[1], mine).unwrap();
+        // And something of yours was put in "day 2" meanwhile.
+        db.execute("INSERT INTO media(object_id, folder_id, kind, original_name, ext, size, sha256, imported_at) VALUES ('d', ?, 'image', 'd.jpg', 'jpg', 1, 'd', 1)", [two]).unwrap();
+        let back = take_back(&db, &r.ids, &r.new_folders).unwrap();
+        assert_eq!(back, TakenBack { items: vec![r.ids[0], r.ids[1], copy], folders: vec![one, morning] });
+        assert_eq!((day("day 1"), day("day 2")), (None, Some(two)));
+        let live: Vec<String> = db
+            .prepare("SELECT original_name FROM media WHERE deleted_at IS NULL ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(live, vec!["mine.jpg", "d.jpg"]);
+        // Again (Ctrl+Y): folders first, then the items, all where they were.
+        for f in &back.folders {
+            library::restore_folder(&db, *f).unwrap();
+        }
+        assert_eq!(library::restore_items(&db, &back.items).unwrap(), 0);
+        assert_eq!(library::find_child(&db, Some(one), "morning").unwrap(), Some(morning));
+        // Nothing left to take: nothing happens.
+        take_back(&db, &r.ids, &r.new_folders).unwrap();
+        assert_eq!(take_back(&db, &r.ids, &r.new_folders).unwrap(), TakenBack::default());
     }
 
     #[test]
