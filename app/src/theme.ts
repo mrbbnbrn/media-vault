@@ -55,9 +55,14 @@ export function contrast(a: string, b: string): number {
 /** The accent as it is used: a colour too dark to see on the background gets lighter until it stands out. */
 export function visibleAccent(accent: string): string {
   const a = isHex(accent) ? accent.toLowerCase() : DEFAULT_ACCENT;
-  for (let t = 1; t > 0; t -= 0.02) {
-    const c = mix(a, '#ffffff', t);
-    if (contrast(c, LIGHTEST) >= STAND_OUT) return c;
+  // First as bright as this colour gets (still the same colour), then paler.
+  const most = Math.max(...rgb(a));
+  const bright = '#' + rgb(a).map((v) => (most ? Math.round((v / most) * 255) : 255).toString(16).padStart(2, '0')).join('');
+  for (const [from, to] of [[a, bright], [bright, '#ffffff']]) {
+    for (let t = 0; t <= 50; t++) {
+      const c = mix(to, from, t / 50);
+      if (contrast(c, LIGHTEST) >= STAND_OUT) return c;
+    }
   }
   return DEFAULT_ACCENT;
 }
