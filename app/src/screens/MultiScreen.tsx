@@ -279,7 +279,13 @@ export function MultiScreen({ nav, onBack, vault, from }: { nav: Nav; onBack: ()
   const early = useRef<{ layout?: string; all?: boolean }>({});
   /** Deleted while watching one wall tile alone: they leave the wall when it shows again (the player there keeps its place meanwhile). */
   const wallGone = useRef(new Set<string>());
+  /** The vault has closed (this screen goes in a moment): nothing is remembered from now on, not even what was still loading. */
+  const shut = useRef(false);
+  useEffect(() => onVaultClosed(() => {
+    shut.current = true;
+  }), []);
   useEffect(() => {
+    if (vault && shut.current) return;
     if (restored || !vault) remembered = { vault: vaultPath, layout, panels, master, wall };
   }, [restored, layout, panels, master, wall]); // eslint-disable-line react-hooks/exhaustive-deps
   /** Where each panel is now (by its id). */
@@ -513,9 +519,7 @@ export function MultiScreen({ nav, onBack, vault, from }: { nav: Nav; onBack: ()
         return;
       }
       if (k === ' ') { e.preventDefault(); togglePause(); }
-      else if (/^[1-9]$/.test(k) && Number(k) <= n) {
-        if (solo == null) setFocus(Number(k) - 1);
-      }
+      else if (solo == null && /^[1-9]$/.test(k) && Number(k) <= n) setFocus(Number(k) - 1);
       else if (k === 'arrowright') handles.current[focus]?.next();
       else if (k === 'arrowleft') handles.current[focus]?.prev();
       else if (k === 'm') handles.current[focus]?.toggleMute();
@@ -559,14 +563,13 @@ export function MultiScreen({ nav, onBack, vault, from }: { nav: Nav; onBack: ()
   });
   // Every change is the last set-up from now on (kept in the vault).
   useEffect(() => {
-    if (vault && restored) rememberSetup(setupNow(true));
+    if (vault && restored && !shut.current) rememberSetup(setupNow(true));
   }, [vault, restored, layout, panels, master, wall, mosaic, breathe, grids]); // eslint-disable-line react-hooks/exhaustive-deps
   // …with where each panel is: now and then while it plays, and when you leave.
   const noteSpots = useRef(() => {});
   const noted = useRef('');
   noteSpots.current = () => {
-    // (`remembered` is forgotten when the vault closes: nothing goes into the next one.)
-    if (!vault || !restored || !n || !remembered) return;
+    if (!vault || !restored || !n || shut.current) return;
     const spots = panels.slice(0, n).map(spotOf).join();
     if (spots === noted.current) return;
     noted.current = spots;
@@ -686,7 +689,10 @@ export function MultiScreen({ nav, onBack, vault, from }: { nav: Nav; onBack: ()
     const patch = pickSettings(src.settings, parts);
     // The same things to show, as this panel found them (the library isn't asked again for every window).
     const show = parts.includes('source') && src.source;
-    if (show) panels.forEach((_, j) => j < n && j !== from && asked.current.delete(j)); // (what was still on its way for them doesn't come any more)
+    if (show) {
+      if (solo != null) exitSolo(); // (the windows it gives it to start playing)
+      panels.forEach((_, j) => j < n && j !== from && asked.current.delete(j)); // (what was still on its way for them doesn't come any more)
+    }
     setPanels((all) => {
       const same: Panel[] = [all[from]];
       return all.map((p, j) => {
