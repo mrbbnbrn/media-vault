@@ -7,7 +7,7 @@ import { noteCall, noteEvent } from './perf';
 import { open, save } from '@tauri-apps/plugin-dialog';
 export * from './apitypes';
 import type { CoverPos } from './coverframe';
-import type { Copied, FoldersProtected, KeptTrash, TagsOn, ViewableAsked, Viewed } from './apitypes';
+import type { Copied, FoldersProtected, KeptTrash, TagsOn, UnfinishedImport, ViewableAsked, Viewed } from './apitypes';
 import type { RiverFace } from './riverplay';
 import { lockListeners, mockListeners, mockUpscaleListeners } from './mockbus';
 // The browser preview's stand-in for the backend: loaded only outside the app.
@@ -197,7 +197,7 @@ export const api = {
   freeCopiesOf: (ids: number[]) => call<[number, Item[]][]>('free_copies_of', { ids }),
   promoteCopy: (old: number, next: number) => call<CopyLinks>('promote_copy', { old, new: next }),
   restoreLinks: (links: CopyLinks) => call<void>('restore_links', { links }),
-  /** Real copies; 'copy-progress' [done, total] while it works. */
+  /** Real copies (one paste after the other); 'copy-progress' while it works, then 'copy-done'. Stop it with task "copy". */
   copyInto: (ids: number[], folders: number[], target: number | null) => call<Copied>('copy_into', { ids, folders, target }),
   mergePlan: (target: number, sources: number[]) => call<Item[][]>('merge_plan', { target, sources }),
   mergeFolders: (target: number, sources: number[], trash: number[]) => call<Merged>('merge_folders', { target, sources, trash }),
@@ -251,9 +251,14 @@ export const api = {
   inspectDrop: (paths: string[]) => call<DropSummary>('inspect_drop', { paths }),
   checkArchivePassword: (path: string, password: string) => call<void>('check_archive_password', { path, password }),
   /** `keepArchives`: .7z archives are stored as they are (one file each) instead of unpacked. */
-  startImport: (paths: string[], target: number | null, password: string | null, archiveFolder = true, keepArchives = false) =>
-    call<number>('start_import', { paths, target, password, archiveFolder, keepArchives }),
+  startImport: (paths: string[], target: number | null, password: string | null, archiveFolder = true, keepArchives = false, rest: number | null = null) =>
+    call<number>('start_import', { paths, target, password, archiveFolder, keepArchives, rest }),
   cancelImport: (job: number) => call<void>('cancel_import', { job }),
+  /** Ctrl+Z after an import: its items to the trash, and the folders it made that hold nothing else. Returns which. */
+  importUndo: (ids: number[], folders: number[]) => call<{ items: number[]; folders: number[] }>('import_undo', { ids, folders }),
+  /** Imports a lock or a closed app cut short; `startImport` with its number as `rest` goes on with one. */
+  importsUnfinished: () => call<UnfinishedImport[]>('imports_unfinished'),
+  importsForget: (ids: number[]) => call<void>('imports_forget', { ids }),
 
   // storage housekeeping
   storageInfo: () => call<StorageInfo>('storage_info'),
@@ -316,7 +321,7 @@ export const api = {
   // safety
   checkDamage: () => call<void>('check_damage'),
   lastCheck: () => call<LastCheck | null>('last_check'),
-  cancelTask: (task: 'storage' | 'check' | 'second' | 'export' | 'share' | 'convert' | 'animation' | 'viewable' | 'update') => call<void>('cancel_task', { task }),
+  cancelTask: (task: 'storage' | 'check' | 'second' | 'export' | 'share' | 'convert' | 'animation' | 'viewable' | 'update' | 'copy') => call<void>('cancel_task', { task }),
   /** Wi-Fi transfer with the phone (transfer.ts keeps the shared state; events: transfer-status / -progress / -done). */
   transferStatus: () => call<TransferStatus>('transfer_status'),
   /** Pairing mode on for 2 minutes (starts listening if needed). */
@@ -447,6 +452,9 @@ export const api = {
   videoToolInfo: () => call<VideoToolInfo | undefined>('video_tool_info'),
   /** Runs in the background: 'convert-progress' events, then 'convert-done'. */
   convertStart: (request: ConvertRequest) => call<void>('convert_start', { request }),
+  /** Ctrl+Z and Ctrl+Y after converting: `swaps` and `made` as 'convert-done' gave them (doing it again gives new swaps). */
+  convertUndo: (swaps: ConvertSwap[], made: number[]) => call<void>('convert_undo', { swaps, made }),
+  convertRedo: (swaps: ConvertSwap[], made: number[]) => call<ConvertSwap[]>('convert_redo', { swaps, made }),
   /** Runs in the background: 'animation-progress' events, then 'animation-done'. */
   animationStart: (request: AnimationRequest) => call<void>('animation_start', { request }),
   cancelVideoTask: (task: VideoTask) => call<void>('cancel_task', { task }),
@@ -688,10 +696,16 @@ export interface VideoToolProgress {
   fraction: number;
 }
 
+/** An original and what took its place (takeplace.rs). Only handed back as it is. */
+export interface ConvertSwap { old: number; new: number; made: boolean; covers: number[]; banners: number[]; viewableFor: number[]; links: [number, number | null][] }
+
 /** Payload of 'convert-done'. */
 export interface ConvertDone {
   converted: number;
   created: number[];
+  /** The new ones that replaced nothing, and what took whose place (for Ctrl+Z). */
+  made?: number[];
+  swaps?: ConvertSwap[];
   replaced: number;
   failed: [string, string][];
   cancelled: boolean;
@@ -922,7 +936,8 @@ export interface Merged {
   leftOut?: number[];
 }
 export interface TagInfo { name: string; color: string | null; items: number; folders: number }
-export interface TagUse { name: string; color: string | null; items: number[]; folders: number[] }
+/** `both…`: who had the tag it was merged into already. */
+export interface TagUse { name: string; color: string | null; items: number[]; folders: number[]; bothItems?: number[]; bothFolders?: number[] }
 
 // ---- background jobs, vault growth (Rust: lib.rs, growth.rs) ---------------------------
 

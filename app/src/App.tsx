@@ -47,6 +47,7 @@ import { startNativeAnalyser } from './ml/native';
 import { setPreviewStopper, startPreviewMaker } from './previews';
 import { startFingerprinter } from './fingerprint';
 import { startResume3d } from './resume3d';
+import { noteCutShort, startCutShort } from './cutshort';
 import type { PlayItem } from './media';
 import type { Order } from './playlist';
 import { backTopLayer, noLayerOpen, screenStep } from './keylayers';
@@ -140,7 +141,12 @@ export function App() {
   const [perfOpen, setPerfOpen] = useState(false);
   /** Whether the open vault has a password (a vault without one is "closed", not "locked"). */
   const hadPassword = useRef(true);
-  if (app?.session) hadPassword.current = app.session.hasPassword !== false;
+  /** The vault open now, or last (for what a lock cut short). */
+  const vaultPath = useRef<string | null>(null);
+  if (app?.session) {
+    hadPassword.current = app.session.hasPassword !== false;
+    vaultPath.current = app.session.path;
+  }
   /** A new number for each viewer opened, so expanding the mini player keeps the same one. */
   const viewerIds = useRef(new WeakMap<ViewerRoute, number>());
   const nextViewerId = useRef(1);
@@ -266,6 +272,7 @@ export function App() {
     const unlisten = onLocked((reason) => {
       stopAllPlaying();
       clearUndo();
+      if (reason !== 'manual') noteCutShort(vaultPath.current);
       if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
       setScreen((cur) => (cur.name === 'player' ? cur : { name: 'start' }));
       setMini(null);
@@ -335,6 +342,8 @@ export function App() {
   useEffect(() => (open ? whenGridShown(startFingerprinter) : undefined), [open]);
   // 3D preparing that wasn't finished last time goes on.
   useEffect(() => (open ? whenGridShown(startResume3d) : undefined), [open]);
+  // What the last lock cut short is said, and an import offered to go on.
+  useEffect(() => (open ? whenGridShown(() => startCutShort(vaultPath.current ?? '')) : undefined), [open]);
 
 
   if (fatal) return <div className="empty"><h1>Media Vault couldn't start</h1><p className="muted">{fatal}</p></div>;

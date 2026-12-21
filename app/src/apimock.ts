@@ -507,7 +507,13 @@ export const mock = {
       case 'make_viewable':
         return { copying: (a.ids as number[]).length, shown: 0, already: 0, noTool: false };
       case 'copy_into':
-        return { items: a.ids, folders: a.folders, error: null };
+        return { items: a.ids, folders: a.folders, error: null, cancelled: false };
+      case 'imports_unfinished':
+        return [];
+      case 'import_undo':
+        return { items: a.ids, folders: a.folders };
+      case 'convert_redo':
+        return a.swaps;
       case 'faces_folder_off':
       case 'faces_stop':
       case 'faces_delete_folder':

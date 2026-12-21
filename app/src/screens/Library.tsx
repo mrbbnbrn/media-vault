@@ -15,9 +15,9 @@ import { FilterButton, FilterChips } from './library/FilterButton';
 import { ViewedLine } from './library/ViewedLine';
 import { count, errText } from '../text';
 import { MESSAGE_SLOT } from '../components/Messages';
-import { say } from '../messages';
+import { dismiss, say } from '../messages';
 import { onTransferArrived, sendHint, sendTitle, sendToPhone, usePhoneLink } from '../transfer';
-import { importAsked } from '../jobs';
+import { importAsked, jobList } from '../jobs';
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { StatsGo } from '../components/StatsView';
 import { createPortal } from 'react-dom';
@@ -77,7 +77,6 @@ import { forgetSearches, noteSearch } from '../searches';
 import { LEAVE_OUT } from '../components/LeftOutFolders';
 import { fromItem, kickThumbnails, onItemsChanged, onThumb } from '../media';
 import { beginStep, dropStep, endStep, whenImagesShown } from '../perf';
-import { endJob } from '../jobs';
 import { calmly, reuseSame, shallowSame, useSameList, useStableList } from '../calm';
 import { useEvent } from '../useevent';
 import { setFolderList } from '../folderstore';
@@ -102,7 +101,7 @@ import { loadShows } from '../slideshowmemory';
 import { cleanSideWidth, SIDE_DEFAULT, SIDE_MAX, SIDE_RAIL, sideDrag, sideStep } from '../sidebarwidth';
 import { keptText } from '../folderkeep';
 import { FolderKeepDialog } from '../components/FolderKeepDialog';
-import type { FoldersProtected, ViewableDone } from '../api';
+import type { FoldersProtected, UnfinishedImport, ViewableDone } from '../api';
 
 // Views and dialogs that load when first opened (lazypart.tsx).
 const ContactSheet = lazyPart(() => import('../components/ContactSheet').then((m) => m.ContactSheet));
@@ -168,7 +167,7 @@ type Dialog =
   | { t: 'moveItems'; ids: number[] }
   | { t: 'tagItems'; ids: number[] }
   | { t: 'weight'; ids: number[]; current: number }
-  | { t: 'archivePassword'; paths: string[]; target: number | null; summary: DropSummary }
+  | { t: 'archivePassword'; paths: string[]; target: number | null; summary: DropSummary; rest?: UnfinishedImport }
   | { t: 'cover'; folder: FolderCard }
   | { t: 'coverFrame'; folder: number }
   | { t: 'banner'; folder: FolderCard }
@@ -208,6 +207,9 @@ onVaultClosed(() => {
 });
 
 /** Pages that show the picture grid. */
+/** From here on, pasting offers copies that take no space. */
+const BIG_COPY = 200e6;
+
 const GRID_VIEWS = (v: LibView) => !['folders', 'stats', 'people', 'lookalikes', 'memories'].includes(v.kind);
 
 interface LoadOpts {
@@ -436,7 +438,7 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
   const phone = usePhoneLink();
   // Cut / copy inside the library (Ctrl+X / Ctrl+C, then Ctrl+V).
   // `from`: the folder each cut item was in (another folder is open by the time it is pasted).
-  const [clipboard, setClipboard] = useState<{ mode: 'cut' | 'copy'; ids: number[]; folders: number[]; from: ReadonlyMap<number, number | null> } | null>(null);
+  const [clipboard, setClipboard] = useState<{ mode: 'cut' | 'copy'; ids: number[]; folders: number[]; from: ReadonlyMap<number, number | null>; bytes: number } | null>(null);
   // How often each folder was a destination: "Move to" submenu and quick sort.
   const moveStats = useRef<Record<number, number>>({});
   /** …and the last ones, newest first: on top in the Move window. */
@@ -622,6 +624,27 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
         setDialog({ t: 'tagItems', ids });
       },
       sort: (ids) => setDialog({ t: 'quickSort', folder: null, only: { ids, name: 'just added' } }),
+      move: (ids) => {
+        if (wasCovered.current) openLibraryView(null);
+        setDialog({ t: 'moveItems', ids });
+      },
+      goOn: async (left) => {
+        try {
+          for (const u of left) {
+            const summary = await api.inspectDrop(u.paths);
+            if (!summary.files && !summary.archives.length) {
+              say('The files of that import aren’t there now (is their drive plugged in?). It is offered again after the next unlock.', 'problem');
+            } else if (!u.keepArchives && summary.archives.some((a) => a.needsPassword)) {
+              // (The password isn't kept, so it is asked for again.)
+              setDialog({ t: 'archivePassword', paths: u.paths, target: u.target, summary, rest: u });
+            } else {
+              importAsked(await api.startImport(u.paths, u.target, null, u.archiveFolder, u.keepArchives, u.id));
+            }
+          }
+        } catch (e) {
+          setError(errText(e));
+        }
+      },
     });
     return () => setArrivedHost(null);
   }, []);
@@ -1509,6 +1532,15 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
     // Progress shows in the background-jobs ring (jobs.ts); the summary card here.
     const b = onEvent<ImportReport>('import-done', (r) => {
       setReports((rs) => [...rs, r]);
+      const ids = r.ids ?? [];
+      if (ids.length) {
+        // (The card says what came in; Ctrl+Z takes it back.)
+        let taken = { items: ids, folders: r.newFolders ?? [] };
+        pushUndo(`Imported ${plural(ids.length, 'item')}`, async () => { taken = await api.importUndo(ids, r.newFolders ?? []); }, async () => {
+          if (taken.folders.length) await api.restoreFolders(taken.folders);
+          await api.restoreItems(taken.items);
+        });
+      }
       kickThumbnails();
       // Once you pause, in place (calm.ts).
       reloadCalmly();
@@ -1532,6 +1564,11 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
     };
     const c = onEvent<ConvertDone>('convert-done', (d) => {
       if (d.created.length || d.replaced) arrived();
+      const made = d.made ?? [];
+      let swaps = d.swaps ?? [];
+      if (made.length || swaps.length) {
+        pushUndo(`Converted ${plural(made.length + swaps.length, 'item')}`, () => api.convertUndo(swaps, made), async () => { swaps = await api.convertRedo(swaps, made); });
+      }
       if (!resultShows('convert')) say(...convertText(d), showAction(d.created));
     });
     const an = onEvent<AnimationDone>('animation-done', (d) => {
@@ -2277,11 +2314,13 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
     if (inTrash || looks) return;
     if (!fs.length && !ids.length) return;
     const from = new Map<number, number | null>();
+    let bytes = 0;
     for (const id of ids) {
       const it = itemIndex.get(id);
       if (it) from.set(id, it.folderId ?? null);
+      bytes += it?.size ?? 0;
     }
-    setClipboard({ mode, ids, folders: fs, from });
+    setClipboard({ mode, ids, folders: fs, from, bytes });
     const what = [fs.length ? plural(fs.length, 'folder') : '', ids.length ? plural(ids.length, 'item') : ''].filter(Boolean).join(' and ');
     setNote({ text: mode === 'cut' ? `Cut ${what}: right-click a folder and choose Paste here (or open it and press Ctrl+V)` : `Copied ${what}: Paste here (right-click a folder) or Ctrl+V puts copies in another folder, or on the desktop`, at: 0 });
     if (mode === 'copy' && inTauri) copyOut(ids, fs).catch(() => {});
@@ -2328,19 +2367,38 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
       setClipboard(null);
       return;
     }
-    setNote({ text: 'Copying…', at: 0 });
+    // A lot to copy: copies that take no space may be what is wanted. (Not while another copy runs: Stop would stop that one.)
+    let noSpace = false;
+    const offer = !clipboard.folders.length && clipboard.bytes >= BIG_COPY && !jobList().some((j) => j.id === 'copy' && !j.endedAt)
+      ? say(`Copying ${plural(clipboard.ids.length, 'item')} (${formatBytes(clipboard.bytes)})…`, 'note', {
+        label: 'Make copies that take no space instead',
+        run: () => {
+          noSpace = true;
+          api.cancelTask('copy').catch(() => {});
+        },
+      }) : null;
+    if (offer == null) setNote({ text: 'Copying…', at: 0 });
     const r = await api.copyInto(clipboard.ids, clipboard.folders, t).catch((e) => {
       setNote(null);
-      endJob('copy', { failed: true });
       throw e;
-    });
-    // Stopped part way: what was copied stays and can be undone.
-    if (r.error) {
-      endJob('copy', { failed: true });
-      setError(`The copy stopped: ${r.error}`);
+    }).finally(() => { if (offer != null) dismiss(offer); });
+    if (noSpace && !r.error) {
+      // (The big copies made until then were made just now and nothing else knows them.)
+      if (r.items.length) {
+        await api.deleteItems(r.items);
+        await api.deleteForever(r.items);
+      }
+      await freeCopyTo(clipboard.ids, t);
+      return;
     }
+    // Stopped part way: what was copied stays and can be undone.
+    if (r.error) setError(`The copy stopped: ${r.error}`);
     const what = [r.folders.length ? plural(r.folders.length, 'folder') : '', r.items.length ? plural(r.items.length, 'item') : ''].filter(Boolean).join(' and ');
-    did(`Copied ${what || 'nothing'}`, async () => {
+    if (!what) {
+      setNote({ text: 'Nothing was copied.', at: 0 });
+      return;
+    }
+    did(`Copied ${what}${r.cancelled ? ', then stopped' : ''}`, async () => {
       if (r.items.length) await api.deleteItems(r.items);
       await api.deleteFolders(r.folders);
     }, async () => {
@@ -3988,7 +4046,7 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
       {ctx && <ContextMenu x={ctx.x} y={ctx.y} title={ctx.title} items={ctx.items} onClose={() => setCtx(null)} />}
       {dialog?.t === 'archivePassword' && (
         <ArchivePasswordDialog summary={dialog.summary} onClose={() => setDialog(null)}
-          onImport={async (pw) => importAsked(await api.startImport(dialog.paths, dialog.target, pw))} />
+          onImport={async (pw) => importAsked(await api.startImport(dialog.paths, dialog.target, pw, dialog.rest?.archiveFolder, false, dialog.rest?.id))} />
       )}
     </div>
   );

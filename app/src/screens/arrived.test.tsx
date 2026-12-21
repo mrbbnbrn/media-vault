@@ -1,10 +1,11 @@
 // After an import, or when things came from the phone: "Show them", "Tag them", "Quick sort" (arrived.ts).
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { $, $$, button, calls, click, closeLibrary, cover, folder, goToSoon, heading, inFolder, item, mockEmit, openLibrary, tiles, until, viewNow, world } from '../testing/libraryworld';
+import { $, $$, button, calls, click, closeLibrary, cover, folder, goTo, goToSoon, heading, inFolder, item, key, mockEmit, openLibrary, problems, tile, tiles, until, viewNow, world } from '../testing/libraryworld';
 import { event } from '../testing/fakepage';
 import { setFolderOpener, setViewOpener } from '../folderlink';
 import { listenForTransfer } from '../transfer';
+import { goOnImport } from '../arrived';
 import { rememberPlace } from '../viewmemory';
 import { cleanView } from '../tabs/tabs';
 
@@ -105,7 +106,113 @@ describe('after an import', () => {
   });
 });
 
+describe('taking an import back', () => {
+  const twelve = [12, 21];
+  it('Ctrl+Z after an import undoes the import, Ctrl+Y brings it back', async () => {
+    await openLibrary({ kind: 'folder', id: 1 });
+    imported({ newFolders: [2] });
+    await until(card);
+    await key('z', { ctrlKey: true });
+    await until(() => !tiles().includes(12));
+    expect(calls('import_undo')[0][1]).toEqual({ ids: twelve, folders: [2] });
+    expect([...world.trash].sort()).toEqual(twelve);
+    await key('y', { ctrlKey: true });
+    await until(() => tiles().includes(12));
+    expect(calls('restore_folder').length + calls('restore_folders').length).toBeGreaterThan(0);
+    expect(world.trash.size).toBe(0);
+  });
+
+  it('“Move them to…” on the card moves all of them', async () => {
+    await openLibrary({ kind: 'folder', id: 1 });
+    imported();
+    await until(card);
+    await click(button('Move them to…'));
+    await until(() => $('[role=dialog] h2'));
+    expect($('[role=dialog] h2').textContent).toBe('Move 2 items to…');
+  });
+
+  it('an import that brought nothing leaves Ctrl+Z as it was', async () => {
+    await openLibrary({ kind: 'folder', id: 1 });
+    imported({ imported: 0, ids: [], newFolders: [] });
+    await until(card);
+    await key('z', { ctrlKey: true });
+    expect(calls('import_undo')).toEqual([]);
+  });
+});
+
+describe('an import that a lock cut short', () => {
+  const left = { id: 5, paths: ['D:\\a'], target: 2, archiveFolder: true, keepArchives: false, password: false, since: 1, done: 3, total: 9 };
+  it('goes on where it was, with the same choices', async () => {
+    await openLibrary({ kind: 'folders' });
+    goOnImport([left, { ...left, id: 6, keepArchives: true }]);
+    await until(() => calls('start_import').length === 2);
+    expect(calls('start_import').map(([, a]) => a)).toEqual([
+      { paths: ['D:\\a'], target: 2, password: null, archiveFolder: true, keepArchives: false, rest: 5 },
+      { paths: ['D:\\a'], target: 2, password: null, archiveFolder: true, keepArchives: true, rest: 6 },
+    ]);
+  });
+
+  it('asks for an archive’s password again, and says when the files are gone', async () => {
+    world.dropped = { files: 0, folders: 0, unsupported: 0, archives: [{ path: 'D:\\a', name: 'a.7z', parts: 1, needsPassword: true, media: 1, error: null }] };
+    await openLibrary({ kind: 'folders' });
+    goOnImport([{ ...left, password: true }]);
+    await until(() => $('#arch-pw'));
+    expect(calls('start_import')).toEqual([]);
+    world.dropped = { files: 0, folders: 0, archives: [], unsupported: 1 };
+    goOnImport([left]);
+    await until(() => problems());
+    expect(problems()).toContain('aren’t there now');
+    expect([calls('start_import'), calls('imports_forget')]).toEqual([[], []]);
+  });
+});
+
+describe('pasting copies', () => {
+  it('a big one offers copies that take no space: what was copied until then goes', async () => {
+    world.items = [item(11, 1, { size: 3e9 }), item(12, 1), item(90, 2)];
+    world.wait.copy_into = 2500;
+    world.copied = { items: [90], folders: [], error: null, cancelled: true };
+    await openLibrary({ kind: 'folder', id: 1 });
+    await click(tile(11));
+    await key('c', { ctrlKey: true });
+    await goTo({ kind: 'folder', id: 3 });
+    await key('v', { ctrlKey: true });
+    const instead = () => button('take no space instead');
+    await until(instead);
+    await click(instead());
+    await until(() => calls('free_copy').length);
+    expect(calls('cancel_task').map(([, a]) => a)).toEqual([{ task: 'copy' }]);
+    expect(calls('delete_forever')[0][1]).toEqual({ ids: [90] });
+    expect(calls('free_copy')[0][1]).toEqual({ ids: [11], folder: 3 });
+  });
+
+  it('stopped with Stop: what is there stays, and Ctrl+Z takes it away', async () => {
+    world.copied = { items: [21], folders: [], error: null, cancelled: true };
+    await openLibrary({ kind: 'folder', id: 1 });
+    await click(tile(11));
+    await key('c', { ctrlKey: true });
+    await goTo({ kind: 'folder', id: 2 });
+    await key('v', { ctrlKey: true });
+    await until(() => $('.undo-toast')?.textContent.includes('then stopped'));
+    expect(button('take no space instead')).toBeUndefined();
+    await key('z', { ctrlKey: true });
+    await until(() => world.trash.has(21));
+  });
+});
+
 describe('made by the app', () => {
+  it('converting: Ctrl+Z puts the originals back, Ctrl+Y the new ones', async () => {
+    await openLibrary({ kind: 'folder', id: 1 });
+    world.trash.add(12);
+    const swaps = [{ old: 12, new: 13, made: true, covers: [], banners: [], viewableFor: [], links: [] }];
+    mockEmit('convert-done', { error: null, cancelled: false, failed: [], replaced: 1, converted: 1, created: [13], made: [], swaps });
+    await until(() => !tiles().includes(12));
+    await key('z', { ctrlKey: true });
+    await until(() => tiles().includes(12) && !tiles().includes(13));
+    await key('y', { ctrlKey: true });
+    await until(() => tiles().includes(13) && !tiles().includes(12));
+    expect(calls('convert_undo')[0][1]).toEqual({ swaps, made: [] });
+  });
+
   it('converting: “Show” opens the folder of the new one, or a page with all of them', async () => {
     const opened: unknown[] = [];
     setFolderOpener((id, one) => opened.push([id, one]));

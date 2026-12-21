@@ -1015,6 +1015,23 @@ export interface ImportReport {
   /** How many folders they are in (not in a folder counts as one), and which it is when it is only one (null: not in a folder). */
   folders?: number;
   folder?: number | null;
+  /** The folders it made, each after the one it is in. */
+  newFolders?: number[];
+}
+
+/** An import that a lock or a closed app cut short (unfinished.rs). */
+export interface UnfinishedImport {
+  id: number;
+  paths: string[];
+  target: number | null;
+  archiveFolder: boolean;
+  keepArchives: boolean;
+  /** It was given an archive password. */
+  password: boolean;
+  /** When it began (seconds). */
+  since: number;
+  done: number;
+  total: number;
 }
 
 /** What "Make a viewable copy" did with the chosen items (viewable.rs). */
@@ -1049,6 +1066,16 @@ export interface Copied {
   items: number[];
   folders: number[];
   error: string | null;
+  /** Stopped with the Stop button. */
+  cancelled: boolean;
+}
+
+/** "copy-progress" */
+export interface CopyProgress {
+  done: number;
+  total: number;
+  bytes: number;
+  totalBytes: number;
 }
 
 export interface LocalItem {

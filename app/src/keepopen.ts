@@ -16,7 +16,7 @@ import { onVaultClosed } from './vaultclosed';
 const IN_3D = /^(video3d|prepare-3d)/;
 /** The jobs that keep the vault open (by their id in jobs.ts), and what becomes of each when the vault closes. Background analysis isn't one. */
 const LONG: [RegExp, string][] = [
-  [/^import-/, "What's in already stays. The rest isn't added: add the same files again later, the ones already there are skipped."],
+  [/^import-/, "What's in already stays. The rest isn't added now: after the next unlock you can go on with it."],
   [/^transfer-copies/, "The copies made so far stay. The originals are in the vault; right-click one for “Make a viewable copy”."],
   [/^viewable/, "The copies made so far stay. The originals are in the vault; right-click one for “Make a viewable copy”."],
   [/^transfer-/, 'What has arrived stays. Send the rest again later: what is already there is skipped.'],

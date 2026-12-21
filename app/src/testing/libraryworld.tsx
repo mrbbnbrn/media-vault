@@ -6,7 +6,7 @@
 import { event, makePage, page } from './fakepage';
 import { fits } from '../mocknarrow';
 import type { LibView } from '../screens/Library';
-import type { FoldersProtected, Item, Kind } from '../api';
+import type { Copied, DropSummary, FoldersProtected, Item, Kind } from '../api';
 
 makePage();
 // (As in the app: keys only go to what is on top.)
@@ -37,6 +37,9 @@ export const world = {
   fails: {} as Record<string, string>,
   protected: { favourites: 0, copies: 0, originals: 0, total: 0 } as FoldersProtected,
   /** Tags: their colour, the items and the folders that have them. */
+  /** What `copy_into` and `inspect_drop` answer. */
+  copied: { items: [], folders: [], error: null, cancelled: false } as Copied,
+  dropped: { files: 1, folders: 0, archives: [], unsupported: 0 } as DropSummary,
   tags: {} as Record<string, { color: string | null; items: number[]; folders: number[] }>,
 };
 /** Tags nothing has any more are forgotten, with their colour (like in the vault). */
@@ -130,6 +133,20 @@ mock.call = async (cmd: string, a: any) => {
       case 'set_favourite': set(a.ids, { favourite: a.favourite ?? a.on }); return null;
       case 'delete_items': a.ids.forEach((x: number) => world.trash.add(x)); return null;
       case 'restore_items': a.ids.forEach((x: number) => world.trash.delete(x)); return a.ids.length;
+      case 'import_undo': case 'copy_into': {
+        if (cmd === 'copy_into') return world.copied;
+        const items = a.ids.filter((x: number) => !world.trash.has(x));
+        items.forEach((x: number) => world.trash.add(x));
+        return { items, folders: a.folders };
+      }
+      case 'inspect_drop': return world.dropped;
+      case 'start_import': return 77;
+      case 'convert_undo': case 'convert_redo':
+        for (const s of a.swaps) {
+          world.trash.delete(cmd === 'convert_undo' ? s.old : s.new);
+          world.trash.add(cmd === 'convert_undo' ? s.new : s.old);
+        }
+        return a.swaps;
       case 'move_folders': for (const [id, p] of a.moves) world.folders.find((f) => f.id === id)!.parentId = p; return { done: a.moves.length, error: null };
       case 'create_folder': {
         const id = 1 + Math.max(0, ...world.folders.map((f) => f.id));
@@ -245,7 +262,8 @@ export function closeLibrary() {
   undo.clearUndo();
   forgetVault();
   for (let id = 0; id < 500; id++) dismiss(id);
-  Object.assign(world, { folders: [], items: [], log: [], wait: {}, fails: {}, protected: { favourites: 0, copies: 0, originals: 0, total: 0 }, tags: {}, ui: {} });
+  Object.assign(world, { folders: [], items: [], log: [], wait: {}, fails: {}, protected: { favourites: 0, copies: 0, originals: 0, total: 0 }, tags: {}, ui: {},
+    copied: { items: [], folders: [], error: null, cancelled: false }, dropped: { files: 1, folders: 0, archives: [], unsupported: 0 } });
   for (const s of [world.trash, world.leftOut]) s.clear();
 }
 
