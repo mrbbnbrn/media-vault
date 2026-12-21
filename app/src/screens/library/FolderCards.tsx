@@ -44,7 +44,7 @@ const Card = memo(function Card({ f, path, edge, preview, whole, selected, acts 
         <span className="drop-label">Drop here</span>
       </button>
       <div className="fmeta">
-        <div style={{ minWidth: 0 }}>
+        <div style={{ flex: 1, minWidth: 0 }}>
           <div className="fname ellipsis"><FolderMark f={f} />{f.name}
             {f.leftOut != null && <span className="left-out" title="Stays out of the river, Today’s pick, Memories, Random journey and the slot machine"><LeftOutIcon size={12} /></span>}
           </div>

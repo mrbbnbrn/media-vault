@@ -1,7 +1,7 @@
 // Undo and redo (Ctrl+Z, Ctrl+Y): what can be done again, in which order, and when that is forgotten.
 
 import { beforeEach, expect, it } from 'vitest';
-import { clearRedo, clearUndo, isRedoKey, peekRedo, peekUndo, pushUndo, redoLast, redoText, undoLast } from './undo';
+import { CantUndo, clearRedo, clearUndo, isRedoKey, peekRedo, peekUndo, pushUndo, redoLast, redoText, undoLast, UndoNote } from './undo';
 
 /** What was done and undone, in order. */
 let log: string[] = [];
@@ -84,6 +84,7 @@ it('a step that fails is said, and nothing after it is done again', async () => 
   await undoLast();
   await expect(undoLast()).rejects.toThrow('no');
   expect(await redoLast()).toBeNull();
+  clearUndo();
   pushUndo('bad redo', async () => log.push('-bad redo'), () => Promise.reject(new Error('full')));
   step('after');
   await undoLast();
@@ -95,6 +96,52 @@ it('a step that fails is said, and nothing after it is done again', async () => 
   expect(await undoLast()).toBe('bad redo');
   expect(log).toEqual(['-bad redo']);
   expect(peekUndo()).toBeNull();
+});
+
+it('an undo that failed is still there, in its place, and works the next time', async () => {
+  let busy = true;
+  let free = () => {};
+  step('before');
+  pushUndo('moved', async () => {
+    if (!busy) return log.push('-moved');
+    await new Promise<void>((r) => { free = r; });
+    throw new Error('The library is busy');
+  }, async () => log.push('+moved'));
+  const p = undoLast();
+  await new Promise((r) => setTimeout(r, 0));
+  step('done meanwhile');
+  free();
+  await expect(p).rejects.toThrow('busy');
+  busy = false;
+  expect([await undoLast(), await undoLast(), await undoLast()]).toEqual(['done meanwhile', 'moved', 'before']);
+  await redoLast();
+  expect(await redoLast()).toEqual({ label: 'moved', done: true });
+});
+
+it('one that keeps failing doesn’t stand in the way for ever; one that can’t work at all goes at once', async () => {
+  step('before');
+  pushUndo('bad', () => Promise.reject(new Error('no')));
+  await expect(undoLast()).rejects.toThrow(/^no$/);
+  await expect(undoLast()).rejects.toThrow(/^no$/);
+  await expect(undoLast()).rejects.toThrow('the step before it');
+  expect(peekUndo()?.label).toBe('before');
+  pushUndo('gone', () => Promise.reject(new CantUndo('deleted for good')));
+  await expect(undoLast()).rejects.toThrow('deleted for good');
+  expect(peekUndo()?.label).toBe('before');
+});
+
+it('locked while an undo was at work: it doesn’t come back into the next vault', async () => {
+  pushUndo('a', async () => {
+    clearUndo();
+    throw new Error('locked');
+  });
+  await expect(undoLast()).rejects.toThrow('locked');
+  expect(peekUndo()).toBeNull();
+});
+
+it('says what did not go back', async () => {
+  pushUndo('Moved 3 items', async () => new UndoNote('1 item stays'));
+  expect(await undoLast()).toBe('Moved 3 items · 1 item stays');
 });
 
 it('locking forgets both, deleting for good forgets what could be done again', async () => {

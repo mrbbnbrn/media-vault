@@ -73,13 +73,14 @@ span.cframe > img, .fcover span.cframe > img, span.cframe .vslot video { positio
 .minimap-shot { position: relative; overflow: hidden; border-radius: 6px; background: #0e1013; }
 .minimap-shot img, .minimap-shot span { position: absolute; object-fit: cover; border-radius: 2px; background: #1a1d22; }
 
-/* A wider scrollbar for the library (easier to grab). */
+/* The same slim dark scrollbar everywhere; the library's own is a little wider (easier to grab). */
+::-webkit-scrollbar { width: 10px; height: 10px; }
 .lib-main::-webkit-scrollbar { width: 14px; height: 14px; }
-.lib-main::-webkit-scrollbar-track { background: transparent; }
-.lib-main::-webkit-scrollbar-thumb { min-height: 48px; border-radius: 7px; border: 2px solid transparent; background: #343a43 padding-box; }
-.lib-main::-webkit-scrollbar-thumb:hover { background: #4a525d padding-box; }
-.lib-main::-webkit-scrollbar-thumb:active { background: color-mix(in srgb, var(--accent) 70%, transparent) padding-box; }
-.lib-main::-webkit-scrollbar-corner { background: transparent; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { min-height: 48px; border-radius: 7px; border: 2px solid transparent; background: #343a43 padding-box; }
+::-webkit-scrollbar-thumb:hover { background: #4a525d padding-box; }
+::-webkit-scrollbar-thumb:active { background: color-mix(in srgb, var(--accent) 70%, transparent) padding-box; }
+::-webkit-scrollbar-corner { background: transparent; }
 
 /* Hold Alt over a tile: its picture grows in place, uncropped, at full resolution. */
 .alt-enlarge { position: fixed; z-index: var(--z-enlarge); overflow: hidden; pointer-events: none; border-radius: 8px; background: #0b0c0e;

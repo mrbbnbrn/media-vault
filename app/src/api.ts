@@ -7,7 +7,7 @@ import { noteCall, noteEvent } from './perf';
 import { open, save } from '@tauri-apps/plugin-dialog';
 export * from './apitypes';
 import type { CoverPos } from './coverframe';
-import type { Copied, FoldersProtected, KeptTrash, TagsOn, ViewableAsked, Viewed } from './apitypes';
+import type { Copied, FoldersProtected, KeptTrash, Restored, TagsOn, ViewableAsked, Viewed } from './apitypes';
 import type { RiverFace } from './riverplay';
 import { lockListeners, mockListeners, mockUpscaleListeners } from './mockbus';
 // The browser preview's stand-in for the backend: loaded only outside the app.
@@ -137,9 +137,10 @@ export const api = {
   deleteFolders: (ids: number[]) => (ids.length ? call<number>('delete_folders', { ids }) : Promise.resolve(0)),
   /** Moves to the trash. */
   deleteItems: (ids: number[]) => call<number>('delete_items', { ids }),
-  restoreItems: (ids: number[]) => call<number>('restore_items', { ids }),
+  restoreItems: (ids: number[]) => call<Restored>('restore_items', { ids }),
   restoreFolder: (id: number) => call<void>('restore_folder', { id }),
-  restoreFolders: (ids: number[]) => (ids.length ? call<void>('restore_folders', { ids }) : Promise.resolve()),
+  /** How many of them are there now (the others were deleted for good). */
+  restoreFolders: (ids: number[]) => (ids.length ? call<number>('restore_folders', { ids }) : Promise.resolve(0)),
   /** How many favourites and free copies these folders hold, subfolders included (asked before deleting them). */
   foldersProtected: (ids: number[]) => call<FoldersProtected>('folders_protected', { ids }),
   /** Delete these folders but keep their favourites and free copies (and the folders holding them), one stamp. */
@@ -902,6 +903,8 @@ export const winshell = {
   clipboardClearOurs: () => call<void>('clipboard_clear_ours'),
   /** What is on the clipboard (undefined in the browser preview). */
   clipboardRead: () => call<ClipboardContent | undefined>('clipboard_read'),
+  /** Changes each time anything is put on the Windows clipboard (0: not known). */
+  clipboardNumber: () => call<number | undefined>('clipboard_number'),
   /** Save a pasted picture as a new item (the same path as saving a video frame). */
   importImageBytes: (folder: number | null, name: string, bytes: Uint8Array) => api.addFileBytes(folder, name, bytes),
 };

@@ -231,6 +231,21 @@ describe('searching inside a folder', () => {
     expect(viewNow()).toEqual({ kind: 'search', tags: [], names: ['item'], people: [] });
   });
 
+  it('two words find names with both, in any order; in quotes only as they stand', async () => {
+    world.items[0].name = '2019 at the beach.jpg';
+    world.items[1].name = 'beach 2019.jpg';
+    await openLibrary({ kind: 'all' });
+    await type('beach 2019');
+    await enter();
+    await until(() => tiles().length === 2);
+    expect(viewNow()).toEqual({ kind: 'search', tags: [], names: ['beach', '2019'], people: [] });
+    await goTo({ kind: 'all' });
+    await type('"beach 2019"');
+    await enter();
+    await until(() => tiles().length === 1);
+    expect(viewNow()).toMatchObject({ names: ['beach 2019'] });
+  });
+
   it('a click in the box still searches everywhere, and offers the folder', async () => {
     await openLibrary(A);
     $('#lib-search').focus();

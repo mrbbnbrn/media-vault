@@ -426,7 +426,7 @@ export function demoCall(cmd: string, a: Record<string, unknown>): unknown {
       const ids = a.ids as number[];
       const hit = items.filter((i) => ids.includes(i.id));
       for (const it of hit) it.deletedAt = cmd === 'delete_items' ? Date.now() : null;
-      return hit.length;
+      return cmd === 'delete_items' ? hit.length : { there: hit.length, homeless: 0 };
     }
     case 'folder_banner': {
       const b = banners.get(a.folder as number);

@@ -6,6 +6,7 @@ import { beginJob, clearJobs, endJob, importAsked, jobList, listenForJobs } from
 import { noteMark, onlyVisible, resetMarks, startMarks, stillThere } from './lookmarks';
 import { PlaySlots } from './playslots';
 import { groupBy } from './screens/library/helpers';
+import { sortAgain, sortItems } from './libsort';
 import { nextAfter, sameIds } from './selection';
 import { initialTabs, replaceView } from './tabs/tabs';
 import { convertText, resultShows, showsResult } from './toolresults';
@@ -27,6 +28,33 @@ describe('what is selected when things leave', () => {
     expect(sameIds(new Set([1, 2]), new Set([2, 1]))).toBe(true);
     expect(sameIds(new Set([1, 2]), new Set([1, 3]))).toBe(false);
     expect(sameIds(new Set([1]), new Set([1, 2]))).toBe(false);
+  });
+});
+
+describe('a page sorted by name, after a change', () => {
+  type One = Parameters<typeof sortItems>[0][number] & { fav?: boolean };
+  const one = (key: string, name: string, more: Partial<One> = {}): One => ({ key, name, added: 0, size: 1, durationMs: null, views: 0, lastViewedAt: null, ...more });
+  const page = Array.from({ length: 20_000 }, (_, i) => one(String(i), `Picture ${(i * 7919) % 20_000} é.jpg`));
+  const was = { by: 'nameAsc' as const, list: sortItems(page, 'nameAsc') };
+
+  it('keeps its order when things leave it or change without a new name, and that is quick', () => {
+    const next = page.filter((x) => x.key !== '5').map((x) => (x.key === '7' ? { ...x, fav: true } : x));
+    const t = performance.now();
+    const again = sortAgain(next, 'nameAsc', was);
+    const quick = performance.now() - t;
+    const t2 = performance.now();
+    const fresh = sortItems(next, 'nameAsc');
+    expect(quick).toBeLessThan(performance.now() - t2);
+    expect(again).toEqual(fresh);
+    expect(again.find((x) => x.key === '7')?.fav).toBe(true);
+  });
+  it('is sorted anew when one got another name, came in, or the sort is another', () => {
+    const few = [one('1', 'a'), one('2', 'b'), one('3', 'c')];
+    const w = { by: 'nameAsc' as const, list: few };
+    const names = (l: One[]) => l.map((x) => x.name).join('');
+    expect(names(sortAgain([few[0], { ...few[1], name: 'z' }, few[2]], 'nameAsc', w))).toBe('acz');
+    expect(names(sortAgain([few[2], one('4', 'aa'), few[0]], 'nameAsc', w))).toBe('aaac');
+    expect(names(sortAgain(few, 'nameDesc', w))).toBe('cba');
   });
 });
 
