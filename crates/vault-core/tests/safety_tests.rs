@@ -292,6 +292,100 @@ fn a_damaged_entry_header_costs_nothing() {
     assert!(reads(&v, &later, 9));
 }
 
+/// Files behind the damage in a pack an older library never saw can't be
+/// listed, so the pack must never count as empty: not now, not next time.
+#[test]
+fn a_pack_damaged_before_an_older_library_saw_it_is_never_deleted() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("v");
+    let (mut v, _) = Vault::create(&root, PW, KdfParams::TEST_ONLY).unwrap();
+    v.set_pack_limit(100_000); // two files in each pack
+    let conn = db::create_empty().unwrap();
+    let a = add(&v, 0);
+    save(&v, &conn);
+    let old_library = fs::read(root.join("meta.db.enc")).unwrap();
+    let new: Vec<ObjectId> = (1..6).map(|i| add(&v, i)).collect();
+    save(&v, &conn);
+    hurt_entry(&v, &new[1]); // the first one in its pack; new[2] is behind it
+    let pack = v.object_location(ObjectKind::Media, &new[2]).unwrap().0;
+    drop(v);
+
+    put_back(&root, &old_library, Duration::from_secs(60));
+    for round in 0..2 {
+        let (mut v, lib) = open(&root);
+        v.set_pack_limit(100_000);
+        let m = v.packs().mend(&|| false).unwrap();
+        assert_eq!(m.map(|m| m.strangers), (round == 0).then_some(3));
+        save(&v, &lib.conn);
+        // Something of each pack goes, and space is reclaimed.
+        v.delete_object(ObjectKind::Media, &new[if round == 0 { 0 } else { 3 }]).unwrap();
+        save(&v, &lib.conn);
+        reclaim(&v, &lib.conn);
+        assert!(pack.is_file(), "round {round}");
+        assert!(reads(&v, &a, 0) && reads(&v, &new[4], 5));
+    }
+}
+
+/// The first unlock with a build that notes how far the packs go, and the
+/// last pack ends in a write that never finished: what is written over it and
+/// then isn't saved (a crash) is new, not deleted.
+#[test]
+fn a_library_that_noted_nothing_does_not_count_an_unfinished_write_as_known() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("v");
+    let (v, _) = Vault::create(&root, PW, KdfParams::TEST_ONLY).unwrap();
+    let conn = db::create_empty().unwrap();
+    let a = add(&v, 1);
+    // Saved as an older build does: nothing noted.
+    db::apply_index_changes(&conn, &v.drain_index_changes()).unwrap();
+    v.save_db(&db::serialize(&conn).unwrap()).unwrap();
+    drop(v);
+    let mut f = fs::OpenOptions::new().append(true).open(root.join("packs/media-000001.pack")).unwrap();
+    f.write_all(b"MVPE").unwrap();
+    f.write_all(&[7u8; 16]).unwrap();
+    f.write_all(&9_000_000u64.to_le_bytes()).unwrap();
+    f.write_all(&[1u8; 500_000]).unwrap();
+    drop(f);
+
+    let (v, lib) = open(&root);
+    assert!(!lib.index.needs_mending, "all it lists is there");
+    save(&v, &lib.conn);
+    let b = add(&v, 2);
+    drop(v); // the app died
+    let (v, lib) = open(&root);
+    assert!(lib.index.grown);
+    assert_eq!(v.packs().mend(&|| false).unwrap().unwrap().strangers, 1);
+    save(&v, &lib.conn);
+    reclaim(&v, &lib.conn);
+    assert!(reads(&v, &a, 1) && reads(&v, &b, 2));
+}
+
+/// Mending while files are being added: a file that is just being written
+/// isn't damage.
+#[test]
+fn a_pack_that_is_written_to_meanwhile_is_not_taken_for_a_damaged_one() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("v");
+    let (v, _) = Vault::create(&root, PW, KdfParams::TEST_ONLY).unwrap();
+    let conn = db::create_empty().unwrap();
+    save(&v, &conn);
+    add(&v, 1);
+    drop(v); // (never saved)
+    let (v, lib) = open(&root);
+    let packs = v.packs();
+    std::thread::scope(|s| {
+        let adding = s.spawn(|| (0..300).map(|i| v.add_object(ObjectKind::Media, &data(i, 3000)[..]).unwrap().0).collect::<Vec<_>>());
+        assert!(packs.mend(&|| false).unwrap().is_some());
+        for _ in 0..30 {
+            packs.scan_all().unwrap();
+        }
+        adding.join().unwrap();
+    });
+    assert!(v.known_packs().unwrap().doubtful.is_empty());
+    save(&v, &lib.conn);
+    assert!(known::load(&lib.conn).unwrap().doubtful.is_empty());
+}
+
 #[test]
 fn a_pack_whose_first_bytes_are_damaged_is_left_alone() {
     let t = tempfile::tempdir().unwrap();
@@ -488,6 +582,161 @@ fn half_made_backups_and_an_old_format_description_are_tidied_at_unlock() {
     assert!(!part.exists());
     assert_eq!(v.db_backups().unwrap().len(), n, "real backups stay");
     assert_eq!(fs::read(&doc).unwrap(), text);
+}
+
+#[test]
+fn a_held_backup_stays_until_its_time() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("v");
+    let (v, _) = Vault::create(&root, PW, KdfParams::TEST_ONLY).unwrap();
+    let conn = db::create_empty().unwrap();
+    save(&v, &conn);
+    v.back_up_now().unwrap();
+    let held = v.back_up_now().unwrap();
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis() as u64;
+    let more = |v: &Vault| {
+        for _ in 0..6 {
+            v.back_up_now().unwrap();
+        }
+    };
+    let there = |v: &Vault| v.db_backups().unwrap().iter().any(|p| vault_core::vault::backup_ms(p) == Some(held));
+    // Told by the library, so also after locking.
+    known::hold_backups(&conn, &[(held, now + 600_000)]).unwrap();
+    save(&v, &conn);
+    v.hold_backups(known::held_backups(&conn));
+    more(&v);
+    assert!(there(&v));
+    drop(v);
+    let (v, _) = open(&root);
+    more(&v);
+    assert!(there(&v));
+    v.hold_backups(vec![(held, now)]);
+    more(&v);
+    assert!(!there(&v), "its time is over");
+}
+
+/// The first backup of a day is made when the vault is opened: a held one
+/// isn't pushed out by that either.
+#[test]
+fn a_held_backup_stays_when_the_next_one_is_made_at_unlock() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("v");
+    let (v, _) = Vault::create(&root, PW, KdfParams::TEST_ONLY).unwrap();
+    let conn = db::create_empty().unwrap();
+    let hour = 3_600_000u64;
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis() as u64;
+    // Yesterday's, all within a moment: only the first one and the newest are kept by the usual rule.
+    let day = (now / (24 * hour) - 1) * 24 * hour + 12 * hour;
+    let held = day + 1;
+    known::hold_backups(&conn, &[(held, now + 24 * hour)]).unwrap();
+    save(&v, &conn);
+    let dir = root.join("meta-backups");
+    let file = |ms: u64| dir.join(format!("meta-{ms:015}.db.enc"));
+    for p in v.db_backups().unwrap() {
+        fs::remove_file(p).unwrap();
+    }
+    for i in 0..6 {
+        fs::copy(root.join("meta.db.enc"), file(day + i)).unwrap();
+    }
+    drop(v);
+    let (v, lib) = open(&root);
+    assert_eq!(lib.kept, BackupMade::Made);
+    assert!(!file(day + 2).exists(), "the usual rule");
+    assert!(file(held).exists());
+    drop(v);
+}
+
+// ---- vault.json ------------------------------------------------------------------------------
+
+fn opens(root: &Path, password: &str) -> bool {
+    Vault::unlock(root, password, Access::ReadOnly).is_ok()
+}
+
+fn opens_with(root: &Path, words: &str) -> bool {
+    Vault::unlock_with_recovery(root, words, Access::ReadOnly).is_ok()
+}
+
+/// A change of the password or the words that couldn't be written never comes
+/// into effect later, whatever is written afterwards.
+#[test]
+fn a_header_change_that_failed_stays_failed() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("v");
+    let (mut v, words) = Vault::create(&root, PW, KdfParams::TEST_ONLY).unwrap();
+    let conn = db::create_empty().unwrap();
+    save(&v, &conn);
+    let in_the_way = root.join("vault.json.tmp");
+    fs::create_dir(&in_the_way).unwrap();
+    assert!(v.change_password("another password").is_err());
+    assert!(v.turn_password_off().is_err());
+    assert!(v.reset_recovery().is_err());
+    assert!(v.begin_plain().is_err() && v.conversion().is_none());
+    fs::remove_dir(&in_the_way).unwrap();
+    // What writes it again: "Check for damage", and a save that finds it gone.
+    assert_eq!(v.mend_header_files().unwrap(), 0);
+    fs::remove_file(root.join("vault.json")).unwrap();
+    fs::remove_file(root.join("vault.json.bak")).unwrap();
+    save(&v, &conn);
+    drop(v);
+    assert!(opens(&root, PW) && opens_with(&root, words.as_str()));
+    assert!(!opens(&root, "another password"));
+    assert!(Vault::open_without_password(&root, Access::ReadOnly).is_err());
+}
+
+/// Only the copy of vault.json can't be written: the change counts (so the
+/// words are shown), and the copy follows with the next save.
+#[test]
+fn new_words_are_shown_when_only_the_copy_failed() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("v");
+    let (mut v, old) = Vault::create(&root, PW, KdfParams::TEST_ONLY).unwrap();
+    let conn = db::create_empty().unwrap();
+    save(&v, &conn);
+    let in_the_way = root.join("vault.json.bak.tmp");
+    fs::create_dir(&in_the_way).unwrap();
+    let new = v.reset_recovery().unwrap();
+    assert!(v.header_is_behind());
+    assert!(opens_with(&root, new.as_str()) && !opens_with(&root, old.as_str()));
+    fs::remove_dir(&in_the_way).unwrap();
+    save(&v, &conn);
+    assert!(!v.header_is_behind());
+    assert_eq!(fs::read(root.join("vault.json")).unwrap(), fs::read(root.join("vault.json.bak")).unwrap());
+}
+
+/// The drive stops answering in the middle of it: it can't be told which
+/// header is there. New words are shown then, and the next save decides it.
+#[test]
+fn when_it_cannot_be_told_whether_the_words_arrived_they_are_shown() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("v");
+    let (mut v, old) = Vault::create(&root, PW, KdfParams::TEST_ONLY).unwrap();
+    let conn = db::create_empty().unwrap();
+    save(&v, &conn);
+    // Neither replaced nor read: as good as a drive that doesn't answer.
+    let main = root.join("vault.json");
+    let stuck = |yes: bool| {
+        if yes {
+            fs::remove_file(&main).unwrap();
+            fs::create_dir(&main).unwrap();
+            fs::write(main.join("x"), b"").unwrap();
+        } else {
+            fs::remove_dir_all(&main).unwrap();
+        }
+    };
+    stuck(true);
+    let new = v.reset_recovery().unwrap();
+    assert!(v.header_is_behind());
+    stuck(false);
+    save(&v, &conn);
+    assert!(!v.header_is_behind());
+    assert!(opens_with(&root, new.as_str()) && !opens_with(&root, old.as_str()));
+    // A password is known to whoever chose it: it doesn't count, and that is settled too.
+    stuck(true);
+    assert!(matches!(v.change_password("another password"), Err(Error::HeaderUnsure(_))));
+    stuck(false);
+    save(&v, &conn);
+    drop(v);
+    assert!(opens(&root, PW) && !opens(&root, "another password"));
 }
 
 // ---- the vault's folder ------------------------------------------------------------------------

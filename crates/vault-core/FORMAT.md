@@ -23,7 +23,8 @@ meta.db.enc               the library database (encrypted object, kind 3)
 meta-backups/             earlier versions of meta.db.enc (same format), named after
                           when each was put there (milliseconds since 1970): the newest
                           few, one from each of the last days, one from each of the last
-                          weeks (fewer when the drive is short of space). One named
+                          weeks (fewer when the drive is short of space), and for two
+                          weeks the one from just before another was put back. One named
                           meta-<ms>-before-upgrade.db.enc is the library as it was right
                           before a newer version of the app changed its schema; it stays
                           for some weeks
@@ -350,6 +351,8 @@ Decrypting `meta.db.enc` gives a normal SQLite 3 database file. Save it as
   says how far the packs went when the library was saved (the highest pack of each kind and
   where it ended): what is stored beyond that place came after it, so an object there that
   isn't in `objects` is unknown to this library, not deleted by it
+  (`doubtful` in it: packs that were damaged part way before that, which are never deleted).
+  `backups:held`: files in `meta-backups/` that stay for a while whatever their age
 
 Nothing in these tables is needed to get your files back; they can all be
 rebuilt by the app.

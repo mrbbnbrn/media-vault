@@ -342,6 +342,15 @@ fn without_room_for_a_backup_the_upgraded_library_still_opens() {
     assert!(matches!(v.save_db_with(&bytes, None), Err(Error::NoWayBack(_))));
     assert!(v.misses_way_back());
     assert_eq!(fs::read(root.join("meta.db.enc")).unwrap(), file);
+    // What is left to write of vault.json doesn't wait for that.
+    let mut v = v;
+    fs::create_dir(root.join("vault.json.bak.tmp")).unwrap();
+    v.change_password("another long password").unwrap();
+    assert!(v.header_is_behind());
+    fs::remove_dir(root.join("vault.json.bak.tmp")).unwrap();
+    assert!(matches!(v.save_db(&bytes), Err(Error::NoWayBack(_))));
+    assert!(!v.header_is_behind());
+    assert_eq!(fs::read(root.join("vault.json")).unwrap(), fs::read(root.join("vault.json.bak")).unwrap());
     // It can be made after all: first the copy, then the save.
     fs::remove_file(root.join("meta-backups")).unwrap();
     v.save_db_with(&bytes, None).unwrap();

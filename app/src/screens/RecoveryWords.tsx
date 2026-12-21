@@ -4,8 +4,11 @@ import { TopBar } from '../components/Chrome';
 import { WarnIcon } from '../components/Icons';
 import { useHiddenFromCapture } from '../secretscreen';
 
+/** 'unsure': new words, but the drive stopped answering while they were being saved. */
+export type WordsContext = 'create' | 'reset' | 'unsure' | 'encrypt';
+
 /** Shows the 24 recovery words exactly once. */
-export function RecoveryWords({ nav, words, context }: { nav: Nav; words: string[]; context: 'create' | 'reset' | 'encrypt' }) {
+export function RecoveryWords({ nav, words, context }: { nav: Nav; words: string[]; context: WordsContext }) {
   const [confirmed, setConfirmed] = useState(false);
   useHiddenFromCapture();
   const vaultName = nav.app.session?.name ?? '';
@@ -21,6 +24,7 @@ export function RecoveryWords({ nav, words, context }: { nav: Nav; words: string
               If you forget your password, these 24 words are the only way back in. This is the only time they are shown.
               They are not saved anywhere on this PC.
               {context === 'reset' && ' Your old recovery words no longer work.'}
+              {context === 'unsure' && ' The drive stopped answering while they were being saved: keep your old words too. These take their place with the next change that is saved.'}
               {context === 'encrypt' && ' The vault is being encrypted in the background meanwhile.'}
             </p>
           </div>

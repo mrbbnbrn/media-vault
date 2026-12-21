@@ -63,6 +63,10 @@ pub struct Started {
 pub fn run(s: &Session, gate: &std::sync::Mutex<()>, mut progress: impl FnMut(usize, usize)) -> Result<Option<usize>, String> {
     let to = s.vault().conversion().map(str::to_string);
     let Some(to) = to else { return Ok(Some(0)) };
+    if s.waits_for_yes() {
+        // Nothing can be saved yet, and finishing removes the library backups: not before that is settled.
+        s.save()?;
+    }
     let mut done_before = 0;
     loop {
         let turn = gate.lock().unwrap_or_else(|e| e.into_inner());
@@ -346,7 +350,7 @@ mod tests {
         assert_eq!(s.vault().read_object(ObjectKind::Media, &ObjectId::from_hex(&obj).unwrap()).unwrap()[..], vec![3u8; 70_000][..]);
         // Deleted for good: its file goes.
         let o = library::delete_forever(&s.db(), &[id_of("a.jpg")]).unwrap();
-        crate::import::remove_objects(&s, &o);
+        crate::import::remove_objects(&s, &o).unwrap();
         crate::plainfiles::arrange(&s).unwrap();
         assert_eq!(files_under(&files), vec!["Holiday/Day 1/b (2).png", "Holiday/Day 1/b.png"]);
         // On again, without a password.
@@ -358,6 +362,31 @@ mod tests {
         assert_eq!(s.vault().read_object(ObjectKind::Media, &ObjectId::from_hex(&obj).unwrap()).unwrap()[..], vec![3u8; 70_000][..]);
         let n: i64 = s.db().query_row("SELECT COUNT(*) FROM plain_files", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 0);
+    }
+
+    /// Finishing removes the library backups, so it waits until the library
+    /// from before an upgrade is kept (or nobody wants it).
+    #[test]
+    fn nothing_is_finished_while_the_library_before_an_upgrade_is_not_kept() {
+        let t = tempfile::tempdir().unwrap();
+        let (s, _) = session::create(t.path().to_str().unwrap(), "V", "long enough pw", vault_core::KdfParams::TEST_ONLY).unwrap();
+        s.db().pragma_update(None, "user_version", 22).unwrap();
+        s.save().unwrap();
+        let root = s.vault().root().to_path_buf();
+        s.vault_mut().begin_plain().unwrap();
+        s.close();
+        s.release();
+        crate::diskspace::set_test_free(&root, Some(50 << 20));
+        let s = session::unlock(root.to_str().unwrap(), "long enough pw").unwrap();
+        let gate = std::sync::Mutex::new(());
+        let before = s.vault().db_backups().unwrap();
+        let r = run(&s, &gate, |_, _| {});
+        let after = s.vault().db_backups().unwrap();
+        crate::diskspace::set_test_free(&root, None);
+        assert!(r.is_err() && s.vault().conversion().is_some());
+        assert_eq!((before.is_empty(), &after), (false, &before));
+        assert_eq!(run(&s, &gate, |_, _| {}), Ok(Some(0)));
+        assert!(s.vault().header().is_plain());
     }
 
     #[test]

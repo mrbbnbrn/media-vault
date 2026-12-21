@@ -91,7 +91,8 @@ struct PhonePairing {
 
 /// The phone's side of pairing (§5). The test plays the user on both sides.
 fn pair(phone_says: bool, pc_says: bool) -> Result<PhonePairing, String> {
-    server::pair_start().unwrap();
+    // (The pairing before may still be closing.)
+    wait_for("pairing to start", || server::pair_start().is_ok());
     let (tcp, udp) = server::test_ports().expect("listening while pairing");
     let udp = udp.expect("udp port");
     // §5.1: find the PC.

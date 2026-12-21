@@ -472,9 +472,9 @@ function VaultSection({ nav }: { nav: Nav }) {
     setBusy('rk');
     setRkError(null);
     try {
-      const words = await api.resetRecovery(rkCurrent);
+      const r = await api.resetRecovery(rkCurrent);
       setRkCurrent('');
-      nav.go({ name: 'words', words, context: 'reset' });
+      nav.go({ name: 'words', words: r.words, context: r.sure ? 'reset' : 'unsure' });
     } catch (err) {
       setRkError((err as Error).message);
       setBusy(null);

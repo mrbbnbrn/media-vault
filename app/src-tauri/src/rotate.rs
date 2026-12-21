@@ -383,6 +383,19 @@ pub fn replace(s: &Session, item: i64, bytes: &[u8], quarter: u8, lossless: bool
     replace_from(s, item, bytes, quarter, lossless)
 }
 
+/// Reads on while the vault is open: locking doesn't wait for a big file to
+/// be copied (what was written of it goes again).
+struct WhileOpen<'a, R>(&'a Session, R);
+
+impl<R: Read> Read for WhileOpen<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.0.is_closed() {
+            return Err(std::io::Error::other("the vault was locked"));
+        }
+        self.1.read(buf)
+    }
+}
+
 /// As [`replace`], from a reader (a big video isn't read into memory for it).
 /// The caller has checked that what comes is the same kind of file.
 pub fn replace_from(s: &Session, item: i64, bytes: impl Read, quarter: u8, lossless: bool) -> Result<Turned, String> {
@@ -391,7 +404,7 @@ pub fn replace_from(s: &Session, item: i64, bytes: impl Read, quarter: u8, lossl
         return Err("It isn't rotated, so there's nothing to save.".into());
     }
     let cur = current(&s.db(), item)?;
-    let (oid, written) = s.vault().add_object(ObjectKind::Media, bytes).map_err(|x| x.to_string())?;
+    let (oid, written) = s.vault().add_object(ObjectKind::Media, WhileOpen(s, bytes)).map_err(|x| x.to_string())?;
     let new = oid.to_hex();
     let (w, h) = if quarter % 2 == 1 { (cur.height, cur.width) } else { (cur.width, cur.height) };
     let (copies, kept) = {
@@ -463,7 +476,8 @@ pub fn undo(s: &Session, t: &Turned) -> Result<(), String> {
                 .map_err(e)?,
             None => None,
         };
-        if !keep.media.contains(&t.old_object) && kept.is_none() {
+        // (Also looked for: it may have been offered, put in a folder and deleted for good meanwhile.)
+        if (!keep.media.contains(&t.old_object) && kept.is_none()) || !crate::storage::original_is_there(s, &t.old_object)? {
             return Err("The file from before is no longer there, so this can't be undone.".into());
         }
         let ids = ids_with(&db, &t.new_object)?;
@@ -514,26 +528,33 @@ pub fn undo(s: &Session, t: &Turned) -> Result<(), String> {
         tx.commit().map_err(e)?;
         library::unused_only(&db, gone)?
     };
-    s.mark_dirty();
-    s.save()?;
-    import::remove_objects(s, &orphans);
-    Ok(())
+    import::remove_objects(s, &orphans)
+}
+
+/// A file kept for undoing a rotation may be the only copy left: the library
+/// is an older one (the rotation was undone after it), or something it lists
+/// isn't there. None of them goes then, and they are offered like any other
+/// file without an item.
+pub(crate) fn may_be_needed(s: &Session, db: &Connection) -> Result<bool, String> {
+    Ok(crate::strays::trash_is_held(db) || crate::storage::misses_originals(s, db)?)
 }
 
 /// When a vault opens: files kept for undoing rotations of an earlier session go.
+/// (Not while nothing can be saved, see `Session::waits_for_yes`: the next time.)
 pub fn clean_retired(s: &Session) -> Result<usize, String> {
+    if s.waits_for_yes() {
+        return Ok(0);
+    }
     let orphans = {
         let db = s.db();
         let keep = retired(&db)?;
-        if keep.media.is_empty() && keep.thumbs.is_empty() {
+        if (keep.media.is_empty() && keep.thumbs.is_empty()) || may_be_needed(s, &db)? {
             return Ok(0);
         }
         set_retired(&db, &Orphans::default())?;
         library::unused_only(&db, keep)?
     };
-    s.mark_dirty();
-    s.save()?;
-    import::remove_objects(s, &orphans);
+    import::remove_objects(s, &orphans)?;
     Ok(orphans.media.len())
 }
 
@@ -848,6 +869,69 @@ mod tests {
         assert_eq!(clean_retired(&s).unwrap(), 0);
     }
 
+    /// A library from when a picture was turned, after the turn was undone:
+    /// the file "kept for undo" in it is the only one there is.
+    #[test]
+    fn an_older_librarys_kept_file_stays_when_it_is_the_only_copy() {
+        let t = tempfile::tempdir().unwrap();
+        let s = vault(&t);
+        let (id, _) = picture(&s);
+        let before = object_of(&s, id);
+        let turned = turn_jpeg_item(&s, id, 1).unwrap();
+        let ms = s.vault().back_up_now().unwrap();
+        undo(&s, &turned).unwrap();
+        crate::storage::reclaim_until(&s, &std::sync::atomic::AtomicBool::new(false)).unwrap();
+        assert!(!exists(&s, &turned.new_object), "its bytes are gone");
+        let name = crate::restore::list(&s).unwrap().into_iter().find(|b| b.at_ms == ms).unwrap().name;
+        crate::restore::restore(&s, &name).unwrap();
+        // At the next unlock, and also when the trash isn't on hold any more.
+        assert_eq!(clean_retired(&s).unwrap(), 0);
+        s.db().execute("DELETE FROM settings WHERE key = 'trash:hold_until'", []).unwrap();
+        assert_eq!(clean_retired(&s).unwrap(), 0);
+        assert!(exists(&s, &before));
+        let offered: Vec<String> = crate::strays::unused(&s).unwrap().iter().map(|x| x.to_hex()).collect();
+        assert_eq!(offered, [before], "and it is offered");
+    }
+
+    /// Offered as a file without an item, put in a folder, and deleted for
+    /// good there: undoing the turn now would leave the item without any file.
+    #[test]
+    fn a_turn_is_not_undone_when_the_old_file_is_gone() {
+        let t = tempfile::tempdir().unwrap();
+        let s = vault(&t);
+        let (id, _) = picture(&s);
+        let turned = turn_jpeg_item(&s, id, 1).unwrap();
+        import::remove_objects(&s, &Orphans { media: vec![turned.old_object.clone()], thumbs: Vec::new() }).unwrap();
+        assert!(undo(&s, &turned).is_err());
+        assert_eq!(object_of(&s, id), turned.new_object);
+        assert!(exists(&s, &turned.new_object));
+    }
+
+    #[test]
+    fn locking_ends_a_rotation_that_is_still_copying() {
+        /// A big file; the vault is locked after its first part.
+        struct Big<'a>(&'a Session, usize);
+        impl Read for Big<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.1 += 1;
+                assert!(self.1 < 50, "it goes on copying");
+                if self.1 == 2 {
+                    self.0.close();
+                }
+                buf.fill(7);
+                Ok(buf.len())
+            }
+        }
+        let t = tempfile::tempdir().unwrap();
+        let s = vault(&t);
+        let (id, _) = picture(&s);
+        let before = object_of(&s, id);
+        let stored = s.vault().list_objects(ObjectKind::Media).unwrap();
+        assert!(replace_from(&s, id, Big(&s, 0), 1, true).is_err());
+        assert_eq!(object_of(&s, id), before);
+        assert_eq!(s.vault().list_objects(ObjectKind::Media).unwrap(), stored, "nothing of it stays");
+    }
+
     #[test]
     fn free_copies_turn_with_the_file_they_share() {
         let t = tempfile::tempdir().unwrap();
@@ -919,7 +1003,7 @@ mod tests {
         // The trash emptied: the old file is gone, and the undo says so instead of breaking anything.
         let r = replace(&s, id, &webp(4), 1, false).unwrap();
         let o = library::delete_forever(&s.db(), &[r.kept.unwrap()]).unwrap();
-        import::remove_objects(&s, &o);
+        import::remove_objects(&s, &o).unwrap();
         assert!(!exists(&s, &before));
         assert!(undo(&s, &r).unwrap_err().contains("no longer there"));
         assert_eq!(object_of(&s, id), r.new_object);

@@ -141,6 +141,16 @@ pub enum HeaderKey<'a> {
     Words(&'a str),
 }
 
+/// Whether a new header is on the drive (see [`Vault::land_header`]).
+enum Landed {
+    Yes,
+    /// The drive stopped answering half way: it can't be told.
+    Unsure(std::io::Error),
+}
+
+/// How many backups can be held at a time (see [`Vault::hold_backups`]).
+const HELD_AT_MOST: usize = 5;
+
 /// The database always uses this fixed object id.
 pub const DB_OBJECT_ID: ObjectId = ObjectId(*b"media-vault-db\0\0");
 
@@ -346,6 +356,10 @@ pub struct Vault {
     free: fn(&Path) -> Option<u64>,
     /// Tests: as on a drive that can't give a file two names.
     no_links: bool,
+    /// Backups that stay until a time, whatever their age (see `known::held_backups`).
+    held: Mutex<Vec<(u64, u64)>>,
+    /// vault.json or its copy isn't what `header` says: written again with the next save.
+    header_behind: AtomicBool,
     /// Objects stored since the vault was opened (a row for them may still be on its way).
     stored_now: Mutex<HashSet<ObjectId>>,
     /// New objects are written without encryption (media as ordinary files).
@@ -388,6 +402,20 @@ pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
         f.sync_all()?;
     }
     fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Put a file in another one's place. Another program (a virus scanner, a
+/// sync app) may hold the old one for a moment.
+fn rename_patiently(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut tries = 0;
+    while let Err(e) = fs::rename(from, to) {
+        if tries >= 10 || !held_elsewhere(&e) {
+            return Err(e);
+        }
+        tries += 1;
+        std::thread::sleep(Duration::from_millis(100));
+    }
     Ok(())
 }
 
@@ -685,6 +713,8 @@ impl Vault {
             unkept: Mutex::new(None),
             free: |_| None,
             no_links: false,
+            held: Default::default(),
+            header_behind: AtomicBool::new(false),
             stored_now: Default::default(),
             write_plain: AtomicBool::new(plain),
             files: Default::default(),
@@ -692,7 +722,10 @@ impl Vault {
         vault.write_header()?;
         vault.acquire_lock()?;
         vault.packs.check_index(None, false)?;
-        let empty_db = crate::db::serialize(&crate::db::create_empty()?)?;
+        let empty = crate::db::create_empty()?;
+        // It has seen all there is: nothing. (So a crash during the very first import is noticed.)
+        known::store(&empty, &KnownPacks::default())?;
+        let empty_db = crate::db::serialize(&empty)?;
         vault.save_db(&empty_db)?;
         Ok((vault, phrase))
     }
@@ -763,6 +796,8 @@ impl Vault {
             unkept: Mutex::new(None),
             free: |_| None,
             no_links: false,
+            held: Default::default(),
+            header_behind: AtomicBool::new(false),
             stored_now: Default::default(),
             write_plain: AtomicBool::new(plain),
             files: Default::default(),
@@ -877,13 +912,74 @@ impl Vault {
     }
 
     fn write_header(&self) -> Result<()> {
-        self.write_header_of(&self.header)
-    }
-
-    fn write_header_of(&self, header: &VaultHeader) -> Result<()> {
-        let json = serde_json::to_vec_pretty(header)?;
+        let json = serde_json::to_vec_pretty(&self.header)?;
         atomic_write(&self.root.join(HEADER_FILE), &json)?;
         atomic_write(&self.root.join(HEADER_BACKUP_FILE), &json)?;
+        Ok(())
+    }
+
+    /// Put a new header on the drive. Nothing here goes by it yet: the caller
+    /// keeps it once it is there, so a change that failed never comes into
+    /// effect later. It is written under another name and read back first. An
+    /// error: the header on the drive is still the one from before.
+    fn land_header(&self, new: &VaultHeader) -> Result<Landed> {
+        let json = serde_json::to_vec_pretty(new)?;
+        let path = self.root.join(HEADER_FILE);
+        let tmp = tmp_path(&path);
+        let ready = (|| -> Result<()> {
+            let mut f = File::create(&tmp)?;
+            f.write_all(&json)?;
+            f.sync_all()?;
+            drop(f);
+            if fs::read(&tmp)? != json {
+                return Err(Error::Corrupt("vault.json can't be written: something else comes back".into()));
+            }
+            Ok(())
+        })();
+        if let Err(e) = ready {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        if let Err(e) = rename_patiently(&tmp, &path) {
+            // What is there now counts, whatever was answered.
+            match fs::read(&path) {
+                Ok(b) if b == json => {}
+                Err(x) if x.kind() != std::io::ErrorKind::NotFound || !self.root.is_dir() => {
+                    self.header_behind.store(true, Ordering::SeqCst);
+                    return Ok(Landed::Unsure(e));
+                }
+                _ => {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(e.into());
+                }
+            }
+        }
+        // Only the copy is missing: the change counts, and the copy follows with the next save.
+        let copied = atomic_write(&self.root.join(HEADER_BACKUP_FILE), &json).is_ok();
+        self.header_behind.store(!copied, Ordering::SeqCst);
+        Ok(Landed::Yes)
+    }
+
+    /// Change the header: on the drive first, then here.
+    fn change_header(&mut self, new: VaultHeader) -> Result<()> {
+        match self.land_header(&new)? {
+            Landed::Yes => {
+                self.header = new;
+                Ok(())
+            }
+            // (The next save writes the one from before again, should this one have arrived.)
+            Landed::Unsure(e) => Err(Error::HeaderUnsure(e)),
+        }
+    }
+
+    /// Remove what was put aside of this file (see [`put_aside`]).
+    fn remove_damaged(&self, name: &str) -> Result<()> {
+        for e in fs::read_dir(&self.root)? {
+            let e = e?;
+            if e.file_name().to_str().is_some_and(|n| n.strip_prefix(name).is_some_and(|rest| rest.starts_with(DAMAGED_SUFFIX))) {
+                fs::remove_file(e.path())?;
+            }
+        }
         Ok(())
     }
 
@@ -917,18 +1013,20 @@ impl Vault {
     pub fn change_password(&mut self, new_password: &str) -> Result<()> {
         self.require_write()?;
         self.require_encrypted()?;
-        let slot = new_password_slot(
-            &self.master,
-            new_password,
-            &self.header.kdf,
-            &self.header.vault_id,
-        )?;
-        self.header.password_slot = Some(slot);
-        if self.header.open_slot.take().is_some() && self.header.version >= NO_PASSWORD_VERSION {
+        let mut h = self.header.clone();
+        h.password_slot = Some(new_password_slot(&self.master, new_password, &h.kdf, &h.vault_id)?);
+        let was_open = h.open_slot.take().is_some();
+        if was_open && h.version >= NO_PASSWORD_VERSION {
             // Readable by older programs again.
-            self.header.version = if self.has_loose_objects()? { 1 } else { PACKED_VERSION };
+            h.version = if self.has_loose_objects()? { 1 } else { PACKED_VERSION };
         }
-        self.write_header()
+        self.change_header(h)?;
+        if was_open {
+            // A damaged header that was put aside may hold the unprotected key too.
+            let _ = self.remove_damaged(HEADER_FILE);
+            let _ = self.remove_damaged(HEADER_BACKUP_FILE);
+        }
+        Ok(())
     }
 
     /// Remove the password: the master key is stored unencrypted in
@@ -938,21 +1036,28 @@ impl Vault {
     pub fn turn_password_off(&mut self) -> Result<()> {
         self.require_write()?;
         self.require_encrypted()?;
-        self.header.open_slot = Some(new_open_slot(&self.master));
-        self.header.password_slot = None;
-        self.header.version = self.header.version.max(NO_PASSWORD_VERSION);
-        self.write_header()?;
-        // The format description inside the vault explains the open slot.
-        self.refresh_format_doc()
+        let mut h = self.header.clone();
+        h.open_slot = Some(new_open_slot(&self.master));
+        h.password_slot = None;
+        h.version = h.version.max(NO_PASSWORD_VERSION);
+        self.change_header(h)?;
+        // The format description inside the vault explains the open slot (written at the next unlock too).
+        let _ = self.refresh_format_doc();
+        Ok(())
     }
 
-    /// Replace the recovery key. The old 24 words stop working.
+    /// Replace the recovery key. The old 24 words stop working. The words are
+    /// returned whenever the header they open may have reached the drive; in
+    /// doubt ([`Vault::header_is_behind`]), the old ones are worth keeping too.
     pub fn reset_recovery(&mut self) -> Result<RecoveryPhrase> {
         self.require_write()?;
         self.require_encrypted()?;
         let (slot, phrase) = new_recovery_slot(&self.master, &self.header.vault_id);
-        self.header.recovery_slot = slot;
-        self.write_header()?;
+        let mut h = self.header.clone();
+        h.recovery_slot = slot;
+        // (Not sure: kept here all the same, so the next save puts it there for certain.)
+        self.land_header(&h)?;
+        self.header = h;
         Ok(phrase)
     }
 
@@ -979,10 +1084,15 @@ impl Vault {
         }
         let mut h = self.header.clone();
         h.second_copy = None;
-        self.write_header_of(&h)?;
-        self.header = h;
+        self.change_header(h)?;
         crate::second::forget_marks(&self.root);
         Ok(())
+    }
+
+    /// vault.json (or its copy) couldn't be written the last time: the next
+    /// save tries again, and until then it can't be told which one is there.
+    pub fn header_is_behind(&self) -> bool {
+        self.header_behind.load(Ordering::SeqCst)
     }
 
     // ---- objects ---------------------------------------------------------
@@ -1057,6 +1167,20 @@ impl Vault {
     /// Stored since the vault was opened: its row in the library may not be there yet.
     pub fn is_stored_now(&self, id: &ObjectId) -> bool {
         self.stored_now.lock().unwrap_or_else(|e| e.into_inner()).contains(id)
+    }
+
+    /// These have had their row: without one, they are files without an item like any other.
+    pub fn not_on_their_way(&self, ids: impl IntoIterator<Item = ObjectId>) {
+        let mut on_the_way = self.stored_now.lock().unwrap_or_else(|e| e.into_inner());
+        for id in ids {
+            on_the_way.remove(&id);
+        }
+    }
+
+    /// Whether the original is where the library says it is (cheap: nothing
+    /// is read; `sizes` from [`PackStore::sizes`]).
+    pub fn has_original(&self, id: &ObjectId, sizes: &pack::PackSizes) -> bool {
+        self.packs.in_place(id, sizes) || self.media_file(id).is_some() || self.object_path(ObjectKind::Media, id).is_file()
     }
 
     // ---- without encryption ------------------------------------------------
@@ -1241,8 +1365,7 @@ impl Vault {
         let mut h = self.header.clone();
         h.converting = Some("plain".into());
         h.version = PLAIN_VERSION;
-        self.write_header_of(&h)?;
-        self.header = h;
+        self.change_header(h)?;
         self.write_plain.store(true, Ordering::SeqCst);
         Ok(())
     }
@@ -1268,8 +1391,7 @@ impl Vault {
         h.recovery_slot = recovery_slot;
         h.converting = Some("encrypted".into());
         h.version = PLAIN_VERSION;
-        self.write_header_of(&h)?;
-        self.header = h;
+        self.change_header(h)?;
         self.write_plain.store(false, Ordering::SeqCst);
         Ok(phrase)
     }
@@ -1381,6 +1503,8 @@ impl Vault {
         }
         let mut left = Vec::new();
         if to == "encrypted" {
+            // …and a damaged one that was put aside: in a vault without encryption it can be read by anyone.
+            self.remove_damaged(DB_FILE)?;
             // Nothing of ours may stay unencrypted: half-written files and files waiting in .new go;
             // anything else in Files/ isn't the vault's (it's left, and reported).
             fn walk(d: &Path, out: &mut Vec<PathBuf>) {
@@ -1410,22 +1534,25 @@ impl Vault {
                 }
             }
         }
-        self.header.converting = None;
+        let mut h = self.header.clone();
+        h.converting = None;
         if to == "plain" {
-            self.header.plain = true;
-            self.header.password_slot = None;
-            self.header.open_slot = None;
-            self.header.recovery_slot = KeySlot::empty();
-            self.header.version = PLAIN_VERSION;
+            h.plain = true;
+            h.password_slot = None;
+            h.open_slot = None;
+            h.recovery_slot = KeySlot::empty();
+            h.version = PLAIN_VERSION;
         } else {
-            self.header.plain = false;
-            self.header.version = if self.header.open_slot.is_some() { NO_PASSWORD_VERSION } else { PACKED_VERSION };
+            h.plain = false;
+            h.version = if h.open_slot.is_some() { NO_PASSWORD_VERSION } else { PACKED_VERSION };
+        }
+        self.change_header(h)?;
+        if to != "plain" {
             self.files.write().unwrap_or_else(|e| e.into_inner()).clear();
             let _ = fs::remove_dir(self.files_dir().join(NEW_FILES_DIR));
             let _ = fs::remove_dir(self.files_dir());
         }
-        self.write_header()?;
-        self.refresh_format_doc()?;
+        let _ = self.refresh_format_doc();
         Ok(left)
     }
 
@@ -1500,15 +1627,7 @@ impl Vault {
             let (file, _) = w.finish(&self.master)?;
             file.sync_all()?;
             drop(file);
-            // Another program (a virus scanner, a sync app) may hold the old one for a moment.
-            let mut tries = 0;
-            while let Err(e) = fs::rename(&tmp, &path) {
-                if tries >= 10 || !held_elsewhere(&e) {
-                    return Err(e.into());
-                }
-                tries += 1;
-                std::thread::sleep(Duration::from_millis(100));
-            }
+            rename_patiently(&tmp, &path)?;
             Ok(())
         })();
         if result.is_err() {
@@ -1552,13 +1671,33 @@ impl Vault {
     /// Forget an object. Its space inside a pack is freed by [`Vault::compact`].
     pub fn delete_object(&self, kind: ObjectKind, id: &ObjectId) -> Result<()> {
         self.require_write()?;
+        let own = self.remove_own_file(kind, id);
+        self.packs.remove(id);
+        own
+    }
+
+    /// After a save of a library that lists neither these objects nor their
+    /// place any more (see `known_packs` for the order): the vault forgets
+    /// them as well. Nothing about it is left to save.
+    pub fn forget_saved(&self, gone: &[(ObjectKind, ObjectId)]) {
+        if self.require_write().is_err() {
+            return;
+        }
+        for (kind, id) in gone {
+            let _ = self.remove_own_file(*kind, id);
+        }
+        self.packs.forget_saved(&gone.iter().map(|(_, id)| *id).collect());
+    }
+
+    /// The file of an object that has one of its own (a vault without
+    /// encryption, or one from before the packs).
+    fn remove_own_file(&self, kind: ObjectKind, id: &ObjectId) -> Result<()> {
         if kind == ObjectKind::Media
             && let Some(p) = self.media_file(id)
         {
             self.remove_converted(&p)?;
             self.set_media_file(*id, None);
         }
-        self.packs.remove(id);
         match fs::remove_file(self.object_path(kind, id)) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -1632,9 +1771,11 @@ impl Vault {
     pub fn adopt_library(&self, conn: &crate::db::Connection, older: bool) -> Result<IndexCheck> {
         self.packs.load_index(crate::db::load_index(conn)?);
         self.set_media_files(crate::db::load_plain_files(conn)?);
+        self.hold_backups(known::held_backups(conn));
         let seen = known::load(conn);
+        let noted = seen.is_some();
         let check = self.packs.check_index(seen, older || self.fell_back() || self.behind_backups())?;
-        if check.needs_mending && seen.is_none() {
+        if check.needs_mending && !noted {
             // Should the app close before that is done, the next one still has to do it.
             known::store(conn, &KnownPacks::default())?;
         }
@@ -1762,8 +1903,9 @@ impl Vault {
             let _ = fs::remove_dir(&dir);
         }
         if self.header.version < 2 && !self.has_loose_objects()? {
-            self.header.version = 2;
-            self.write_header()?;
+            let mut h = self.header.clone();
+            h.version = 2;
+            self.change_header(h)?;
         }
         Ok(removed)
     }
@@ -1834,11 +1976,10 @@ impl Vault {
         self.save_db_with(sqlite_bytes, Some(min_gap)).map(|_| ())
     }
 
-    /// Like [`Vault::save_db_spaced`]; `None` makes no backup copy this time
-    /// (the app does that when the drive is nearly full). A backup copy that
-    /// can't be made is never left half-written, and doesn't stop the save:
-    /// what became of it is returned.
-    pub fn save_db_with(&self, sqlite_bytes: &[u8], min_gap: Option<Duration>) -> Result<BackupMade> {
+    /// What comes before every save: the folder is this vault's, what is left
+    /// to write of vault.json is written, and the library from before an
+    /// upgrade is kept. `next`: the size of what is to be saved.
+    pub fn ready_to_save(&self, next: u64) -> Result<()> {
         self.require_write()?;
         // An older build that opened this vault after us only knows the old
         // lock file: never save over its changes.
@@ -1846,10 +1987,22 @@ impl Vault {
             check_old_lock(&self.root)?;
         }
         self.check_home()?;
+        if self.header_is_behind() && self.write_header().is_ok() {
+            self.header_behind.store(false, Ordering::SeqCst);
+        }
         // Nothing takes the place of a library from before an upgrade until a copy of it is there.
-        if let BackupMade::Failed(why) = self.try_way_back(sqlite_bytes.len() as u64) {
+        if let BackupMade::Failed(why) = self.try_way_back(next) {
             return Err(Error::NoWayBack(why));
         }
+        Ok(())
+    }
+
+    /// Like [`Vault::save_db_spaced`]; `None` makes no backup copy this time
+    /// (the app does that when the drive is nearly full). A backup copy that
+    /// can't be made is never left half-written, and doesn't stop the save:
+    /// what became of it is returned.
+    pub fn save_db_with(&self, sqlite_bytes: &[u8], min_gap: Option<Duration>) -> Result<BackupMade> {
+        self.ready_to_save(sqlite_bytes.len() as u64)?;
         // The database points into the packs, so they must be on disk first.
         self.packs.sync()?;
         let current = self.root.join(DB_FILE);
@@ -1937,6 +2090,24 @@ impl Vault {
         }
     }
 
+    /// Keep the library file as it is now as a backup, whatever the age of the
+    /// newest one. Returns when it was made (its name).
+    pub fn back_up_now(&self) -> Result<u64> {
+        self.require_write()?;
+        match self.back_up_db(Duration::ZERO) {
+            BackupMade::Made => self.db_backups()?.last().and_then(|p| backup_ms(p)).ok_or_else(|| Error::NotFound("the library backup".into())),
+            BackupMade::NotDue => Err(Error::NotFound("the library file".into())),
+            BackupMade::Failed(why) => Err(Error::Invalid(format!("no backup can be made: {why}"))),
+        }
+    }
+
+    /// These backups (when they were made, until when; milliseconds) stay
+    /// whatever their age: the library from just before another one was put
+    /// back. The newest few of them; only one when the drive is nearly full.
+    pub fn hold_backups(&self, held: Vec<(u64, u64)>) {
+        *self.held.lock().unwrap_or_else(|e| e.into_inner()) = held;
+    }
+
     /// Right after the library passed its check, before anything is saved:
     /// keep the file as it is as a backup, known to be good. Not again within
     /// ten minutes.
@@ -2010,10 +2181,14 @@ impl Vault {
         let Ok(list) = self.db_backups() else { return };
         let made: Vec<u64> = list.iter().map(|p| backup_ms(p).unwrap_or(0)).collect();
         let now = now_millis() as u64;
+        let mut held: Vec<u64> = self.held.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|(_, until)| now < *until).map(|(ms, _)| *ms).collect();
+        held.sort();
+        let most = if keep == BackupKeep::FEWEST { 1 } else { HELD_AT_MOST };
+        held.drain(..held.len().saturating_sub(most));
         // The library as it was before the last upgrade: for as long as the weekly copies stay.
         let before = list.iter().rposition(|p| is_before_upgrade(p)).filter(|i| now.saturating_sub(made[*i]) < keep.weeks * 7 * DAY_MS);
         for i in backups_to_drop(&made, now, keep) {
-            if Some(i) != before {
+            if Some(i) != before && !held.contains(&made[i]) {
                 let _ = fs::remove_file(&list[i]);
             }
         }

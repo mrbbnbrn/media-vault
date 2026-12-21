@@ -792,7 +792,7 @@ pub(crate) mod tests {
         // One item deleted for good (as delete_forever + remove_objects do).
         crate::library::trash_items(&s.db(), &[ids[3]]).unwrap();
         let o = crate::library::delete_forever(&s.db(), &[ids[3]]).unwrap();
-        crate::import::remove_objects(&s, &o);
+        crate::import::remove_objects(&s, &o).unwrap();
         // Only the two pages (one per size) that held it went; no copy is left.
         assert_eq!(usage(&s.db()).0, 2);
         assert!(get(&s, &gone, Size::Big).is_none() && get(&s, &gone, Size::Small).is_none());
