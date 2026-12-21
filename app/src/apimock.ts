@@ -36,6 +36,9 @@ export const mockBackups: LibraryBackup[] = [5, 3, 2, 1, 0.2].map((days, i) => {
   return { name: `meta-${String(at).padStart(15, '0')}.db.enc`, atMs: at, bytes: 380_000 + i * 8000 };
 });
 
+/** Counts the vaults opened here (SessionInfo.serial). */
+let mockSerial = 0;
+
 /** What smart search (no longer in the app) left in the preview's library, until deleted in Settings → Free up space. */
 const mockSmartData = { items: 1284, bytes: 1284 * 1024 };
 
@@ -113,6 +116,7 @@ export const mock = {
     const s = this.state;
     const passwordless = (path: string) => !!s.vaults.find((v) => v.path === path)?.passwordless;
     const session = (path: string, needsNewPassword = false): SessionInfo => ({
+      serial: ++mockSerial,
       path,
       name: path.split('\\').pop() ?? path,
       items: 0,
@@ -276,7 +280,16 @@ export const mock = {
         return { ms: a.id === 'lama' ? 260 : 60, device: 'gpu', loadMs: 600, side: 512 } satisfies InpaintBenchmark;
       case 'inpaint_forget':
         return;
+      case 'may_prepare_quietly':
+        return true;
+      case 'keep_awake':
+        return;
+      case 'derived_pieces': {
+        const own = `${a.item}|track|${a.tag}.s`;
+        return [...mockDerived.keys()].filter((k) => k.startsWith(own)).map((k) => Number(k.slice(own.length))).sort((x, y) => x - y);
+      }
       case 'derived_put': {
+        if ((a.session ?? 0) !== mockSerial) throw new Error('The vault was closed meanwhile.');
         const b = a.data as Uint8Array;
         mockDerived.set(`${a.item}|${a.kind}|${a.model}`, b.slice());
         return;

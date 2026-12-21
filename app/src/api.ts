@@ -17,10 +17,23 @@ import type {
   AppConfig, VaultEntry, SessionInfo, LoginInfo, ExportRequest, ShareRequest, EngineInfo, ScanRequest, ScanStatus, FaceIn, FaceBox, PersonFace, FaceMeasure, FaceEngineStatus, FaceEngineCheck, FaceReview, FaceWas, PeopleMerge, ReviewRequest, OwnerProposal, SortOffers, AnalyseStatus, AnalyseReport, AppState, Kind, Item, FolderCard, FolderBanner, FolderView, ItemFilter, Extracted, TrashView, Stats, Bookmark, TagCount, Named, DropSummary, LocalSet, StorageInfo, CacheInfo, DataInfo, LibraryBackup, StorageTask, LockReason, TransferStatus, TransferQueued, Strays, LastCheck, UpdateInfo, UpdateStatus, SecondMissing, SecondOffer, SecondStatus, SecondWhen,
 } from './apitypes';
 
+let serial = 0;
+/**
+ * The opening of the vault this window has now. Work that saves something later (a model is at it for seconds)
+ * reads this when it begins and gives it along: when that vault was closed meanwhile, and maybe another one
+ * opened, the backend refuses it. Item numbers start at 1 in every vault.
+ */
+export const vaultSession = (): number => serial;
+/** Every answer that names the open vault. */
+function keepSerial<T extends SessionInfo | null | undefined>(s: T): T {
+  if (s?.serial) serial = s.serial;
+  return s;
+}
+
 let lastLogin: LoginInfo | null = null;
 function keepLogin(s: SessionInfo): SessionInfo {
   lastLogin = s.login ?? null;
-  return s;
+  return keepSerial(s);
 }
 /** The login history from the last unlock, once. */
 export function takeLogin(): LoginInfo | null {
@@ -62,10 +75,17 @@ export const api = {
     ]),
   /** The viewer closed (`rest`) or opened: models that keep much of the card are freed a few seconds after it closed (gpuroom.rs). */
   modelsRest: (rest: boolean): Promise<void> => call<void>('models_rest', { rest }),
+  /** 3D preparing nobody asked for may use the graphics card now: nobody uses this computer, or our window is in front, and no other program needs the card (userbusy.rs). */
+  mayPrepareQuietly: (): Promise<boolean> => call<boolean>('may_prepare_quietly'),
+  /** A long job you started runs: the computer doesn't go to sleep by itself meanwhile (userbusy.rs). */
+  keepAwake: (on: boolean): Promise<void> => call<void>('keep_awake', { on }),
   /** How the window is used now: the backend's background loops wait or go slower (bgpace.ts, userbusy.rs). */
   setUserBusy: (u: { busy: boolean; video: boolean; paused: boolean; showing: boolean }) => call<void>('set_user_busy', u),
   /** The vault list comes without sizes the first time (adding them up takes a while): they come here. */
-  getState: () => call<AppState>('get_state'),
+  getState: () => call<AppState>('get_state').then((s) => {
+    keepSerial(s?.session);
+    return s;
+  }),
   vaultSizes: () => call<{ path: string; sizeBytes: number | null }[]>('vault_sizes'),
   saveConfig: (config: AppConfig) => call<AppConfig>('save_config', { config }),
   addVault: (path: string) => call<VaultEntry>('add_vault', { path }),
@@ -73,7 +93,10 @@ export const api = {
   /** `password` null = a vault without a password. */
   /** `encrypt` false: a vault without encryption (no password, no recovery key; `words` is empty). */
   createVault: (parent: string, name: string, password: string | null, encrypt = true) =>
-    call<{ session: SessionInfo; words: string[] }>('create_vault', { parent, name, password, encrypt }),
+    call<{ session: SessionInfo; words: string[] }>('create_vault', { parent, name, password, encrypt }).then((r) => {
+      keepSerial(r?.session);
+      return r;
+    }),
   /** Remove the encryption (the current password is checked first, when there is one). Runs in the background. */
   encryptionOff: (current: string | null) => call<SessionInfo>('encryption_off', { current }),
   /** Encrypt a vault without encryption, with this password or none. Returns the new recovery key. */
@@ -519,10 +542,10 @@ export const api = {
   // Saved depth maps and outlines (pictures only; kept in the vault, encrypted)
   /** A saved depth map or outline of an item (exactly what depth_estimate / subject_estimate sent back), or null when none is saved. */
   derivedGet: (item: number, kind: DerivedKind, model: string) => derivedGet(item, kind, model),
-  /** Saves a depth map or outline (the bytes as depth_estimate / subject_estimate sent them back). */
-  derivedPut: (item: number, kind: DerivedKind, model: string, bytes: Uint8Array) => callRaw<void>('derived_put', { item, kind, model }, bytes),
+  /** Saves a depth map or outline (the bytes as depth_estimate / subject_estimate sent them back). `session`: vaultSession() when working it out began. */
+  derivedPut: (item: number, kind: DerivedKind, model: string, bytes: Uint8Array, session: number) => callRaw<void>('derived_put', { session, item, kind, model }, bytes),
   /** Forgets the saved ones (of one kind, all the pictures' kinds with 'pictures', or all); how many were removed. */
-  derivedClear: (kind?: DerivedKind | 'pictures') => call<number>('derived_clear', kind ? { kind } : {}),
+  derivedClear: (kind?: DerivedKind | 'pictures', session = serial) => call<number>('derived_clear', kind ? { session, kind } : { session }),
   derivedStats: () => call<DerivedStats>('derived_stats'),
   /** Items that already have a saved map of this kind for this model. */
   derivedHave: (kind: DerivedKind, model: string) => call<number[]>('derived_have', { kind, model }),
@@ -531,7 +554,9 @@ export const api = {
   /** What is saved for these items, per kind and model. */
   derivedSummary: (items: number[]) => call<DerivedGroup[]>('derived_summary', { items }),
   /** Remove these items' maps of these kinds and models; how many went. */
-  derivedRemove: (items: number[], which: [DerivedKind, string][]) => call<number>('derived_remove', { items, which }),
+  derivedRemove: (items: number[], which: [DerivedKind, string][], session = serial) => call<number>('derived_remove', { session, items, which }),
+  /** Which pieces of an item's prepared 3D are really there under this tag (their numbers). */
+  derivedPieces: (item: number, tag: string) => call<number[]>('derived_pieces', { item, tag }),
   // Prepared 3D for videos (video3d.rs): the frames decoded by ffmpeg, a few at a time
   /** Start decoding a video's frames at this size from `start` seconds on. */
   video3dOpen: (item: number, width: number, height: number, start: number) => call<{ id: number; width: number; height: number }>('video3d_open', { item, width, height, start }),
@@ -1121,6 +1146,8 @@ export interface DepthRequest {
   detail?: DepthDetail;
   /** Edge softening (1 = as designed, smaller = sharper). */
   soft?: number;
+  /** For the picture on screen: it goes before what is asked for ahead. */
+  urgent?: boolean;
 }
 
 /** A depth map: w × h bytes, 255 = nearest. It covers the whole picture (stretched to a square). */
@@ -1252,6 +1279,8 @@ export interface SubjectRequest {
   height: number;
   /** The chosen model ('' = the best installed). */
   model?: string;
+  /** For the picture on screen: it goes before what is asked for ahead. */
+  urgent?: boolean;
 }
 
 /** A subject outline: w × h bytes, 255 = the subject. It covers the whole picture (stretched to a square). */

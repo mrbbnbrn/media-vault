@@ -5,8 +5,8 @@
 // 'plate' with its own tag), so a picture seen once shows it at once next
 // time. docs/picture-3d-looks-plan.md (More layers was removed 2026-11-27).
 
-import { api, type DepthMap } from './api';
-import { savedChanged } from './derived';
+import { api, vaultSession, type DepthMap } from './api';
+import { noteSaveFailed, savedChanged } from './derived';
 import { forgetEpoch, onForget3d } from './forget3d';
 import { inpaintPack } from './inpaint';
 import { borderPx } from './depthlook';
@@ -149,7 +149,7 @@ export function borderFor(layers: string, r: BorderRequest): Promise<Border | nu
     keep(borders, key, known, 3);
     return known;
   }
-  const p = makeOrLoadBorder(r).catch(() => null);
+  const p: Promise<Border | null> = makeOrLoadBorder(r, () => borders.get(key) === p && borders.delete(key)).catch(() => null);
   keep(borders, key, p, 3);
   void p.then((x) => {
     if ((!x || x.failed) && borders.get(key) === p) borders.delete(key);
@@ -162,7 +162,9 @@ export async function bordersSettled(): Promise<void> {
   await Promise.all(borders.values());
 }
 
-async function makeOrLoadBorder(r: BorderRequest): Promise<Border | null> {
+/** `unsaved`: it couldn't be saved, so it doesn't stay in memory as if it were done. */
+async function makeOrLoadBorder(r: BorderRequest, unsaved: () => void): Promise<Border | null> {
+  const session = vaultSession();
   const { w, h } = layerSize(r.natural.w, r.natural.h);
   const b = borderPx(w, h, r.size);
   const pic = await picturePixels(r.src, w, h);
@@ -191,9 +193,11 @@ async function makeOrLoadBorder(r: BorderRequest): Promise<Border | null> {
     const saving = (async () => {
       try {
         const bytes = await run<Uint8Array>({ op: 'borderPack', orig: pic.data, w, h, b, layer: data });
-        await api.derivedPut(save.id, 'plate', save.tag, bytes);
+        await api.derivedPut(save.id, 'plate', save.tag, bytes, session);
         savedChanged();
       } catch (e) {
+        noteSaveFailed(e);
+        unsaved();
         console.warn("Couldn't save the border fill:", e);
       }
     })();

@@ -94,6 +94,10 @@ function write() {
 let ownStart = false;
 let onItsOwn = false;
 export const runsOnItsOwn = () => onItsOwn;
+/** You said so after all: it holds back the auto-lock and keeps the computer awake like any job you start. */
+export function untilDone() {
+  onItsOwn = false;
+}
 export function startOnItsOwn(start: () => void) {
   ownStart = true;
   try {

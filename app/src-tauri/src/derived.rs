@@ -753,7 +753,7 @@ mod tests {
         let tr: Vec<_> = sum.iter().filter(|g| g.kind == "track").map(|g| (g.model.as_str(), g.count)).collect();
         assert_eq!(tr, vec![("other", 1), (tag, 2)]);
         // The pieces that are there, whatever the index says.
-        put(&s, vid, "track", &format!("{tag}.s10"), &piece(3)).unwrap();
+        put(&s, vid, "track", &format!("{tag}.s10"), &piece(6)).unwrap();
         assert_eq!(pieces(&s.db(), vid, tag).unwrap(), vec![0, 1, 10]);
         assert_eq!(pieces(&s.db(), gif, tag).unwrap(), vec![0]);
         assert!(pieces(&s.db(), pic, tag).unwrap().is_empty() && pieces(&s.db(), vid, "A B").is_err());

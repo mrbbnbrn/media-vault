@@ -31,11 +31,12 @@ beforeEach(() => {
   have = vi.spyOn(api, 'derivedHave');
   have.mockResolvedValue([2, 4] as never);
   vi.spyOn(api, 'derivedGet').mockResolvedValue(null);
+  vi.spyOn(api, 'mayPrepareQuietly').mockResolvedValue(true);
   vi.spyOn(api, 'derivedPut').mockResolvedValue(undefined as never);
   setDepthCompute(async (src) => {
     await new Promise((r) => setTimeout(r, 1000));
     made.push(String(idOf(src)));
-    return map;
+    return { ...map };
   });
 });
 afterEach(() => {
@@ -81,6 +82,36 @@ describe('preparing 3D while idle', () => {
     setBackgroundPaused(false);
     await vi.advanceTimersByTimeAsync(20_000);
     expect(made).toEqual(['1', '3', '5', '6']);
+    stop();
+  });
+
+  it('leaves the computer alone while somebody works in another program, or that one needs the card', async () => {
+    const free = vi.mocked(api.mayPrepareQuietly).mockResolvedValue(false);
+    const stop = startIdlePrepare(() => srcs, { depth: true, subject: false });
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    expect(made).toEqual([]);
+    // (Asked now and then, not every second.)
+    expect(free.mock.calls.length).toBeLessThan(65);
+    free.mockResolvedValue(true);
+    await vi.advanceTimersByTimeAsync(6500);
+    expect(made).toEqual(['1']);
+    // Back at work in the other program: no more after the one under way.
+    free.mockResolvedValue(false);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(made.length).toBeLessThanOrEqual(2);
+    stop();
+  });
+
+  it('stops when nothing can be saved', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    setDepthCompute(async (src) => {
+      made.push(String(idOf(src)));
+      return { ...map };
+    });
+    vi.mocked(api.derivedPut).mockRejectedValue(new Error('There is not enough space on the disk. (os error 112)'));
+    const stop = startIdlePrepare(() => srcs, { depth: true, subject: false });
+    await vi.advanceTimersByTimeAsync(IDLE_MS + 30_000);
+    expect(made).toEqual(['1']);
     stop();
   });
 
