@@ -83,20 +83,23 @@ pub(crate) async fn vault_sizes(state: State<'_, Shared>) -> Result<Vec<VaultSiz
     .await
 }
 
+/// Not on the app's main thread: it waits for the disk. (The window sends one at a time, prefs.ts.)
 #[tauri::command]
-pub(crate) fn save_config(
-    app: AppHandle,
-    state: State<'_, Shared>,
-    config: AppConfig,
-) -> Result<AppConfig, String> {
-    let mut cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
-    let mut next = config.sanitized();
-    next.vaults = cfg.vaults.clone(); // vault list is only changed through its own commands
-    next.last_vault = cfg.last_vault.clone();
-    config::save(&state.config_dir, &next).map_err(|e| format!("Couldn't save settings: {e}"))?;
+pub(crate) async fn save_config(app: AppHandle, state: State<'_, Shared>, config: AppConfig) -> Result<AppConfig, String> {
+    let inner = state.inner().clone();
+    let next = blocking(move || {
+        let mut cfg = inner.config.lock().unwrap_or_else(|e| e.into_inner());
+        let mut next = config.sanitized();
+        next.vaults = cfg.vaults.clone(); // vault list is only changed through its own commands
+        next.last_vault = cfg.last_vault.clone();
+        config::save(&inner.config_dir, &next).map_err(|e| format!("Couldn't save settings: {e}"))?;
+        *cfg = next.clone();
+        Ok(next)
+    })
+    .await?;
+    // After the settings are let go of: asking for a window may wait for the main thread, which may want them.
     nocapture::apply_all(&app, next.block_capture);
     poorfaces::set_rule(&next.poor_faces); // poor faces re-sorted at once
-    *cfg = next.clone();
     Ok(next)
 }
 
