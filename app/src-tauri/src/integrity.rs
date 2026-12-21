@@ -7,16 +7,21 @@
 //! A drive that doesn't answer is not damage: it is asked again a few times,
 //! and if it stays silent the check stops and says so, instead of calling
 //! everything after that damaged.
+//!
+//! It can be stopped (or the vault locked) at any time: how far it got is
+//! kept in the library, and the next check can go on from there.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tauri::State;
 use vault_core::{Error, ObjectId, ObjectKind};
 
 use crate::session::Session;
+use crate::userbusy::{self, Work};
 use crate::{Shared, read_db, util};
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -66,6 +71,63 @@ pub struct LastCheck {
 
 const LAST_KEY: &str = "check:last";
 
+/// How far a check got that didn't get to the end.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+struct Place {
+    at: i64,
+    /// Items up to this one were looked at…
+    item: i64,
+    /// …and these of them weren't good: they are looked at again (they may have been repaired since).
+    bad: Vec<i64>,
+    /// Then the files the app made, up to this one (empty: not begun).
+    made: String,
+    done: usize,
+    total: usize,
+}
+
+const PLACE_KEY: &str = "check:place";
+/// The place is noted this often.
+const NOTE_EVERY: Duration = Duration::from_secs(20);
+/// After working this long it steps aside if the window is being used.
+const REST_AFTER: Duration = Duration::from_millis(200);
+
+impl Place {
+    fn load(c: &rusqlite::Connection) -> Option<Place> {
+        let v: Option<String> = c.query_row("SELECT value FROM settings WHERE key = ?", [PLACE_KEY], |r| r.get(0)).ok();
+        serde_json::from_str(&v?).ok()
+    }
+
+    /// Kept in the library, unless something else holds it or it is being locked (another time then).
+    fn note(&mut self, s: &Session) {
+        if s.is_closed() {
+            return;
+        }
+        let Some(db) = s.try_db() else { return };
+        self.at = util::now_ms();
+        if let Ok(json) = serde_json::to_string(self) {
+            util::quietly(&db, |c| {
+                let _ = c.execute(
+                    "INSERT INTO settings(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    [PLACE_KEY, &json],
+                );
+            });
+            drop(db);
+            s.mark_dirty_soft();
+        }
+    }
+}
+
+/// A check that can go on where it stopped (for Settings).
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckLeft {
+    /// Milliseconds since 1970.
+    pub at: i64,
+    pub done: usize,
+    pub total: usize,
+}
+
 /// How one stored file is.
 #[derive(Debug, PartialEq)]
 enum Found {
@@ -101,7 +163,7 @@ impl Checker<'_> {
     fn look(&mut self, kind: ObjectKind, hex: &str) -> Found {
         let Ok(id) = ObjectId::from_hex(hex) else { return Found::Missing };
         let mut waits = self.waits.iter();
-        let mut damaged_before = false;
+        let (mut damaged_before, mut missing_before) = (false, false);
         loop {
             // The vault isn't held while a file is read.
             let opened = self.s.vault().open_object(kind, &id);
@@ -120,8 +182,11 @@ impl Checker<'_> {
                 }
                 // A folder that isn't there has no missing files in it.
                 Found::Missing if self.drive_answers() => {
-                    self.silent = 0;
-                    return seen;
+                    if missing_before {
+                        self.silent = 0;
+                        return seen;
+                    }
+                    missing_before = true; // it may just have been moved to another pack: once more
                 }
                 // Read once more: a loose cable gives wrong bytes too.
                 Found::Damaged if damaged_before => {
@@ -150,12 +215,59 @@ impl Checker<'_> {
 /// An item: id, object, thumbnail, name, folder, size, in trash
 type Row = (i64, String, Option<String>, String, Option<i64>, i64, bool);
 
-/// Run the whole check. `progress(done, total)` is called as it goes.
-pub fn run(s: &Session, cancel: &AtomicBool, progress: &mut dyn FnMut(usize, usize)) -> Result<Report, String> {
-    run_with(s, cancel, &[Duration::from_secs(1), Duration::from_secs(4)], progress)
+const WAITS: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(4)];
+
+/// What is wrong with an original, in plain words.
+fn problem_with(found: Found) -> Option<&'static str> {
+    match found {
+        Found::Missing => Some("its encrypted data is missing"),
+        Found::Damaged => Some("its encrypted data is damaged"),
+        Found::Unreadable => Some("the drive can't read it (a bad spot on the drive?)"),
+        Found::Good | Found::Stopped | Found::NoAnswer(_) => None,
+    }
 }
 
-fn run_with(s: &Session, cancel: &AtomicBool, waits: &[Duration], progress: &mut dyn FnMut(usize, usize)) -> Result<Report, String> {
+/// Why a stored file can't be read (None: it can, or the vault is being
+/// locked). An error: the drive doesn't answer, so it can't be told.
+pub(crate) fn why_unreadable(s: &Session, kind: ObjectKind, id: &ObjectId) -> Result<Option<&'static str>, String> {
+    let stop = || s.is_closed();
+    match (Checker { s, stop: &stop, waits: &WAITS, silent: 0 }).look(kind, &id.to_hex()) {
+        Found::NoAnswer(why) => Err(format!("The vault's drive doesn't answer ({why}).")),
+        found => Ok(problem_with(found)),
+    }
+}
+
+/// The items (also in the trash) that have one of these originals, with what is wrong with it.
+pub(crate) fn items_of(s: &Session, bad: &HashMap<ObjectId, &'static str>) -> Result<Vec<Damaged>, String> {
+    let e = |x: rusqlite::Error| x.to_string();
+    let db = s.db();
+    let paths = vault_core::db::folder_paths(&db).map_err(|e| e.to_string())?;
+    let mut st = db.prepare("SELECT id, original_name, folder_id, deleted_at IS NOT NULL FROM media WHERE object_id = ? ORDER BY id").map_err(e)?;
+    let mut out = Vec::new();
+    for (object, problem) in bad {
+        let rows = st
+            .query_map([object.to_hex()], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<i64>>(2)?, r.get::<_, bool>(3)?)))
+            .map_err(e)?;
+        for row in rows {
+            let (id, name, folder, in_trash) = row.map_err(e)?;
+            out.push(Damaged { id, name, location: location(&paths, folder), in_trash, problem: problem.to_string() });
+        }
+    }
+    out.sort_by_key(|d| d.id);
+    Ok(out)
+}
+
+fn location(paths: &HashMap<i64, Vec<String>>, folder: Option<i64>) -> String {
+    folder.and_then(|f| paths.get(&f)).map(|p| p.join(" › ")).unwrap_or_else(|| "Not in a folder".into())
+}
+
+/// Run the check: the whole of it, or (`go_on`) from where the last one
+/// stopped. `progress(done, total)` is called as it goes.
+pub fn run(s: &Session, go_on: bool, cancel: &AtomicBool, progress: &mut dyn FnMut(usize, usize)) -> Result<Report, String> {
+    run_with(s, go_on, cancel, &WAITS, progress)
+}
+
+fn run_with(s: &Session, go_on: bool, cancel: &AtomicBool, waits: &[Duration], progress: &mut dyn FnMut(usize, usize)) -> Result<Report, String> {
     let e = |x: rusqlite::Error| x.to_string();
     let started = std::time::Instant::now();
     let rows: Vec<Row> = {
@@ -175,13 +287,23 @@ fn run_with(s: &Session, cancel: &AtomicBool, waits: &[Duration], progress: &mut
             .prepare(
                 "SELECT preview_object_id FROM media WHERE IFNULL(preview_object_id, '') <> '' UNION \
                  SELECT tiny_object_id FROM media WHERE IFNULL(tiny_object_id, '') <> '' UNION \
-                 SELECT object_id FROM derived",
+                 SELECT object_id FROM derived ORDER BY 1",
             )
             .map_err(e)?;
         st.query_map([], |r| r.get(0)).map_err(e)?.collect::<rusqlite::Result<_>>().map_err(e)?
     };
     let paths = vault_core::db::folder_paths(&s.db()).map_err(|e| e.to_string())?;
-    let stop = || cancel.load(Ordering::SeqCst) || s.is_closed();
+    let before = if go_on { Place::load(&s.db()).unwrap_or_default() } else { Place::default() };
+    let over = || cancel.load(Ordering::SeqCst) || s.is_closed();
+    // Asked every few megabytes: also the moment to step aside.
+    let rested = Cell::new(Instant::now());
+    let stop = || {
+        if rested.get().elapsed() >= REST_AFTER {
+            userbusy::give_way_for(Work::Asked, &over);
+            rested.set(Instant::now());
+        }
+        over()
+    };
     let mut check = Checker { s, stop: &stop, waits, silent: 0 };
     let mut report = Report::default();
     let total = rows.len() + made.len();
@@ -190,8 +312,22 @@ fn run_with(s: &Session, cancel: &AtomicBool, waits: &[Duration], progress: &mut
     let mut redo: HashSet<String> = HashSet::new();
     let mut thumbs_seen: HashSet<String> = HashSet::new();
     let mut done = 0;
+    let mut place = Place { total, ..before.clone() };
+    let mut noted = Instant::now();
+    // What was looked at before: counted, not read again.
+    let looked_at = |id: i64| id <= before.item && !before.bad.contains(&id);
+    for (_, obj, _, _, _, size, _) in rows.iter().filter(|r| looked_at(r.0)) {
+        if originals.insert(obj.clone(), None).is_none() {
+            report.bytes_checked += (*size).max(0) as u64;
+        }
+        report.items_checked += 1;
+        done += 1;
+    }
     'all: {
         for (id, obj, thumb, name, folder, size, in_trash) in rows {
+            if looked_at(id) {
+                continue;
+            }
             let problem = match originals.get(&obj) {
                 Some(p) => *p,
                 None => {
@@ -200,27 +336,25 @@ fn run_with(s: &Session, cancel: &AtomicBool, waits: &[Duration], progress: &mut
                             report.bytes_checked += size.max(0) as u64;
                             None
                         }
-                        Found::Missing => Some("its encrypted data is missing"),
-                        Found::Damaged => Some("its encrypted data is damaged"),
-                        Found::Unreadable => Some("the drive can't read it (a bad spot on the drive?)"),
                         Found::Stopped => break 'all,
                         Found::NoAnswer(why) => {
                             report.drive = Some(why);
                             break 'all;
                         }
+                        Found::Missing | Found::Damaged | Found::Unreadable if !still_lists(s, id, &obj)? => {
+                            done += 1; // deleted for good, or turned, since the list was made: not damage
+                            continue;
+                        }
+                        found => problem_with(found),
                     };
                     originals.insert(obj, p);
                     p
                 }
             };
+            place.bad.retain(|b| *b != id);
             if let Some(problem) = problem {
-                report.damaged.push(Damaged {
-                    id,
-                    name,
-                    location: folder.and_then(|f| paths.get(&f)).map(|p| p.join(" › ")).unwrap_or_else(|| "Not in a folder".into()),
-                    in_trash,
-                    problem: problem.into(),
-                });
+                place.bad.push(id);
+                report.damaged.push(Damaged { id, name, location: location(&paths, folder), in_trash, problem: problem.into() });
             }
             if let Some(t) = thumb.filter(|t| !t.is_empty())
                 && thumbs_seen.insert(t.clone())
@@ -240,8 +374,18 @@ fn run_with(s: &Session, cancel: &AtomicBool, waits: &[Duration], progress: &mut
             report.items_checked += 1;
             done += 1;
             progress(done, total);
+            place.item = place.item.max(id);
+            place.done = done;
+            if noted.elapsed() >= NOTE_EVERY {
+                noted = Instant::now();
+                note_place(s, &mut place, &mut redo, &mut report)?;
+            }
         }
         for o in made {
+            if !before.made.is_empty() && o <= before.made {
+                done += 1;
+                continue;
+            }
             match check.look(ObjectKind::Thumbnail, &o) {
                 Found::Good => {}
                 Found::Stopped => break 'all,
@@ -250,19 +394,24 @@ fn run_with(s: &Session, cancel: &AtomicBool, waits: &[Duration], progress: &mut
                     break 'all;
                 }
                 _ => {
-                    redo.insert(o);
+                    redo.insert(o.clone());
                 }
             }
             done += 1;
             progress(done, total);
+            place.made = o;
+            place.done = done;
+            if noted.elapsed() >= NOTE_EVERY {
+                noted = Instant::now();
+                note_place(s, &mut place, &mut redo, &mut report)?;
+            }
         }
     }
-    report.cancelled = report.drive.is_none() && stop();
-    if !redo.is_empty() {
-        make_again(s, &redo, &mut report)?;
-    }
+    report.cancelled = report.drive.is_none() && over();
+    note_place(s, &mut place, &mut redo, &mut report)?;
     if report.drive.is_none() && !report.cancelled {
         check_vault_files(s, &mut report)?;
+        s.db().execute("DELETE FROM settings WHERE key = ?", [PLACE_KEY]).map_err(e)?; // it got to the end
     }
     report.seconds = started.elapsed().as_secs_f64();
     if !report.cancelled {
@@ -287,10 +436,28 @@ fn run_with(s: &Session, cancel: &AtomicBool, waits: &[Duration], progress: &mut
     Ok(report)
 }
 
+/// The item still has this original.
+fn still_lists(s: &Session, id: i64, object: &str) -> Result<bool, String> {
+    s.db().query_row("SELECT EXISTS(SELECT 1 FROM media WHERE id = ?1 AND object_id = ?2)", rusqlite::params![id, object], |r| r.get(0)).map_err(|e| e.to_string())
+}
+
+/// How far it got is noted, after what was found on the way there is put right.
+fn note_place(s: &Session, place: &mut Place, redo: &mut HashSet<String>, report: &mut Report) -> Result<(), String> {
+    if s.is_closed() {
+        return Ok(()); // being locked: the place noted before stays
+    }
+    if !redo.is_empty() {
+        make_again(s, redo, report)?;
+        redo.clear();
+    }
+    place.note(s);
+    Ok(())
+}
+
 /// The library forgets these damaged files of its own making: the window
 /// makes them again in the background. What is left of them is removed
 /// after the next save.
-fn make_again(s: &Session, objects: &HashSet<String>, report: &mut Report) -> Result<(), String> {
+pub(crate) fn make_again(s: &Session, objects: &HashSet<String>, report: &mut Report) -> Result<(), String> {
     let e = |x: rusqlite::Error| x.to_string();
     let db = s.db();
     for o in objects {
@@ -351,6 +518,12 @@ pub async fn last_check(state: State<'_, Shared>) -> Result<Option<LastCheck>, S
     .await
 }
 
+/// A check that didn't get to the end, and can go on from there.
+#[tauri::command]
+pub async fn check_left(state: State<'_, Shared>) -> Result<Option<CheckLeft>, String> {
+    read_db(state.inner(), |c| Ok(Place::load(c).filter(|p| p.done > 0).map(|p| CheckLeft { at: p.at, done: p.done.min(p.total), total: p.total }))).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -377,7 +550,7 @@ mod tests {
         s.db().execute("UPDATE media SET thumb_object_id = ? WHERE original_name = '1.jpg'", [thumb.to_hex()]).unwrap();
         s.save().unwrap();
 
-        let clean = run(&s, &AtomicBool::new(false), &mut |_, _| {}).unwrap();
+        let clean = run(&s, false, &AtomicBool::new(false), &mut |_, _| {}).unwrap();
         assert_eq!(clean.items_checked, 4);
         assert!(clean.damaged.is_empty());
         assert!(clean.backups_ok >= 1);
@@ -397,7 +570,7 @@ mod tests {
         corrupt(ObjectKind::Media, &obj);
         corrupt(ObjectKind::Thumbnail, &thumb.to_hex());
 
-        let r = run(&s, &AtomicBool::new(false), &mut |_, _| {}).unwrap();
+        let r = run(&s, false, &AtomicBool::new(false), &mut |_, _| {}).unwrap();
         assert_eq!(r.damaged.len(), 1);
         assert_eq!(r.damaged[0].name, "2.jpg");
         assert_eq!(r.damaged[0].location, "src");
@@ -427,15 +600,80 @@ mod tests {
         raw[mid] ^= 1;
         std::fs::write(&main, &raw).unwrap();
 
-        let r = run(&s, &AtomicBool::new(false), &mut |_, _| {}).unwrap();
+        let r = run(&s, false, &AtomicBool::new(false), &mut |_, _| {}).unwrap();
         assert!(r.damaged.is_empty());
         assert_eq!((r.made_redone, r.thumbs_redone), (1, 0));
         assert_eq!(r.vault_files_fixed, 2, "the copy of vault.json and the library file");
         assert!(root.join("meta.db.enc.damaged").is_file(), "put aside, not among the backups");
         assert_eq!(std::fs::read(root.join("vault.json")).unwrap(), std::fs::read(root.join("vault.json.bak")).unwrap());
         s.vault().verify_db_file(&main).unwrap();
-        let again = run(&s, &AtomicBool::new(false), &mut |_, _| {}).unwrap();
+        let again = run(&s, false, &AtomicBool::new(false), &mut |_, _| {}).unwrap();
         assert_eq!((again.made_redone, again.vault_files_fixed), (0, 0));
+    }
+
+    fn vault(t: &std::path::Path, items: u8) -> Session {
+        let (s, _) = session::create(t.to_str().unwrap(), "V", "long enough pw", vault_core::KdfParams::TEST_ONLY).unwrap();
+        for i in 0..items {
+            import::add_bytes(&s, None, &format!("{i}.jpg"), &vec![i; 9000]).unwrap();
+        }
+        s.save().unwrap();
+        s
+    }
+
+    fn damage(s: &Session, name: &str) {
+        let obj: String = s.db().query_row("SELECT object_id FROM media WHERE original_name = ?", [name], |r| r.get(0)).unwrap();
+        let (path, off, len) = s.vault().object_location(ObjectKind::Media, &ObjectId::from_hex(&obj).unwrap()).unwrap();
+        let mut raw = std::fs::read(&path).unwrap();
+        raw[(off + len / 2) as usize] ^= 1;
+        std::fs::write(path, raw).unwrap();
+    }
+
+    #[test]
+    fn a_stopped_check_goes_on_where_it_was() {
+        let t = tempfile::tempdir().unwrap();
+        let s = vault(t.path(), 6);
+        damage(&s, "0.jpg");
+        damage(&s, "1.jpg");
+        let cancel = AtomicBool::new(false);
+        let r = run(&s, false, &cancel, &mut |done, _| cancel.store(done == 3, Ordering::SeqCst)).unwrap();
+        assert!(r.cancelled && r.items_checked == 3 && r.damaged.len() == 2, "{r:?}");
+        let place = Place::load(&s.db()).unwrap();
+        assert_eq!((place.done, place.total, place.bad.len()), (3, 6, 2));
+        // Kept with the vault. One is repaired meanwhile, another one is damaged after it was looked at.
+        s.save().unwrap();
+        damage(&s, "1.jpg"); // (the same bit again: good)
+        damage(&s, "2.jpg");
+        damage(&s, "4.jpg");
+        let path = s.info().path;
+        drop(s);
+        let s = session::unlock(&path, "long enough pw").unwrap();
+        let mut seen = Vec::new();
+        let r = run(&s, true, &AtomicBool::new(false), &mut |done, total| seen.push((done, total))).unwrap();
+        assert_eq!(seen.first(), Some(&(2, 6)), "the two bad ones are looked at again, the good one isn't");
+        assert_eq!(seen.last(), Some(&(6, 6)));
+        assert_eq!(r.damaged.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["0.jpg", "4.jpg"]);
+        assert_eq!((r.items_checked, r.cancelled), (6, false));
+        assert_eq!(Place::load(&s.db()), None, "it got to the end");
+        // From the start it reads everything.
+        assert_eq!(run(&s, false, &AtomicBool::new(false), &mut |_, _| {}).unwrap().damaged.len(), 3);
+    }
+
+    #[test]
+    fn what_goes_while_it_runs_is_not_damage() {
+        let t = tempfile::tempdir().unwrap();
+        let s = vault(t.path(), 4);
+        let r = run(&s, false, &AtomicBool::new(false), &mut |done, _| {
+            if done == 1 {
+                // Deleted for good while the check runs, and space given back.
+                let id: i64 = s.db().query_row("SELECT id FROM media WHERE original_name = '2.jpg'", [], |r| r.get(0)).unwrap();
+                crate::library::trash_items(&s.db(), &[id]).unwrap();
+                let o = crate::library::delete_forever(&s.db(), &[id]).unwrap();
+                import::remove_objects(&s, &o).unwrap();
+                assert!(crate::storage::reclaim_all_deleted(&s).unwrap().packs_removed > 0);
+            }
+        })
+        .unwrap();
+        assert!(r.damaged.is_empty() && r.drive.is_none(), "{r:?}");
     }
 
     /// The vault's folder goes away in the middle: that isn't damage.
@@ -451,7 +689,7 @@ mod tests {
         let root = s.vault().root().to_path_buf();
         let away = t.path().join("unplugged");
         let waits = [Duration::from_millis(1)];
-        let r = run_with(&s, &AtomicBool::new(false), &waits, &mut |done, _| {
+        let r = run_with(&s, false, &AtomicBool::new(false), &waits, &mut |done, _| {
             if done == 2 {
                 std::fs::rename(&root, &away).unwrap();
             }
@@ -460,7 +698,7 @@ mod tests {
         assert!(r.drive.is_some() && r.damaged.is_empty() && r.items_checked == 2, "{r:?}");
         assert_eq!(r.backups_bad.len(), 0);
         std::fs::rename(&away, &root).unwrap();
-        let r = run_with(&s, &AtomicBool::new(false), &waits, &mut |_, _| {}).unwrap();
+        let r = run_with(&s, false, &AtomicBool::new(false), &waits, &mut |_, _| {}).unwrap();
         assert!(r.drive.is_none() && r.damaged.is_empty() && r.items_checked == 4);
     }
 }

@@ -62,11 +62,12 @@ export function useTasks(): TaskState {
 /** For code outside React (and the tests): how things are now. */
 export const tasksNow = (): TaskState => state;
 
-export async function startCheck() {
+/** `goOn`: from where the last check stopped. */
+export async function startCheck(goOn = false) {
   listen();
   set({ check: { done: 0, total: 0 }, checkResult: null });
   try {
-    await api.checkDamage();
+    await api.checkDamage(goOn);
   } catch (e) {
     set({ check: null, checkResult: { error: String((e as Error)?.message ?? e) } });
   }

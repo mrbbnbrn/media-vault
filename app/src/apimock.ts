@@ -190,6 +190,8 @@ export const mock = {
       }
       case 'encryption_continue':
         return false;
+      case 'encryption_back':
+        return s.session;
       case 'encryption_stop':
         return;
       case 'encryption_running':
@@ -224,6 +226,7 @@ export const mock = {
       case 'strays_info':
         return { count: 0, bytes: 0, missing: 0, tell: false } satisfies Strays;
       case 'last_check':
+      case 'check_left':
         return null;
       case 'lock_vault':
         s.session = null;
