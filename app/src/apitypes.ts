@@ -1036,6 +1036,8 @@ export interface ArchiveInfo {
   name: string;
   parts: number;
   needsPassword: boolean;
+  /** A .zip: without its password it is added as it is. */
+  zip?: boolean;
   media: number;
   error: string | null;
 }

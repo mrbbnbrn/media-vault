@@ -15,6 +15,7 @@ use serde::Serialize;
 use sevenz_rust2::{ArchiveReader, EncoderMethod, Password};
 use vault_core::multipart::{MultiPartReader, find_parts};
 use vault_core::{ObjectId, ObjectKind};
+use zeroize::Zeroizing;
 
 use crate::library::{self, now_secs};
 use crate::session::Session;
@@ -168,8 +169,36 @@ pub struct ArchiveInfo {
     pub name: String,
     pub parts: usize,
     pub needs_password: bool,
+    /// A .zip: without its password it is added as it is.
+    pub zip: bool,
     pub media: usize,
     pub error: Option<String>,
+}
+
+/// Passwords of dropped archives, by the archive's path (as [`inspect`] gave it). Never saved; wiped when dropped.
+#[derive(Default)]
+pub struct Passwords {
+    each: HashMap<String, Zeroizing<String>>,
+    /// (Tests: one for all of them.)
+    all: Option<Zeroizing<String>>,
+}
+
+impl Passwords {
+    pub fn new(each: HashMap<String, String>) -> Option<Self> {
+        let each: HashMap<_, _> = each.into_iter().map(|(path, p)| (path, Zeroizing::new(p))).collect();
+        (!each.is_empty()).then_some(Passwords { each, all: None })
+    }
+
+    fn of(&self, path: &Path) -> Option<&str> {
+        self.each.get(&path.display().to_string()).or(self.all.as_ref()).map(|p| p.as_str())
+    }
+}
+
+#[cfg(test)]
+impl From<&str> for Passwords {
+    fn from(p: &str) -> Self {
+        Passwords { all: Some(Zeroizing::new(p.to_string())), ..Default::default() }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
@@ -187,8 +216,8 @@ enum Source {
     File(PathBuf),
     Dir(PathBuf),
     Archive { first: PathBuf, parts: Vec<PathBuf> },
-    /// A .zip that can be unpacked, with its list of files.
-    Zip(PathBuf, Vec<unzip::Entry>),
+    /// A .zip that can be unpacked, with its list of files, and its password once it was tried ([`unlock`]).
+    Zip(PathBuf, Vec<unzip::Entry>, Option<unzip::Key>),
     /// One that can't, and why: added as it is.
     PackedZip(PathBuf, String),
 }
@@ -196,9 +225,25 @@ enum Source {
 fn zip_source(path: PathBuf) -> Source {
     let list = File::open(&path).map_err(|e| e.to_string()).and_then(|f| unzip::list(&mut io::BufReader::new(f)));
     match list {
-        Ok(l) if l.iter().any(|e| e.kind == unzip::Kind::File && !is_junk(&e.name)) => Source::Zip(path, l),
+        Ok(l) if l.iter().any(|e| e.kind == unzip::Kind::File && !is_junk(&e.name)) => Source::Zip(path, l, None),
         Ok(_) => Source::PackedZip(path, "there are no files in it".into()),
         Err(why) => Source::PackedZip(path, why),
+    }
+}
+
+/// A locked .zip about to be unpacked: with the password that opens it, else it stays packed.
+fn unlock(src: Source, passwords: Option<&Passwords>) -> Source {
+    match src {
+        Source::Zip(path, list, None) if list.iter().any(unzip::Entry::locked) => {
+            let Some(p) = passwords.and_then(|x| x.of(&path)) else {
+                return Source::PackedZip(path, "it has a password".into());
+            };
+            match File::open(&path).ok().and_then(|mut f| unzip::find_key(&mut f, &list, p)) {
+                Some(key) => Source::Zip(path, list, Some(key)),
+                None => Source::PackedZip(path, unzip::WRONG.into()),
+            }
+        }
+        other => other,
     }
 }
 
@@ -320,6 +365,7 @@ fn archive_info(first: &Path, parts: &[PathBuf]) -> ArchiveInfo {
         name,
         parts: parts.len(),
         needs_password: false,
+        zip: false,
         media: 0,
         error: None,
     };
@@ -368,11 +414,12 @@ pub fn inspect(paths: &[String]) -> DropSummary {
             }
             Source::Archive { first, parts } => s.archives.push(archive_info(&first, &parts)),
             Source::PackedZip(..) => s.files += 1,
-            Source::Zip(path, list) => s.archives.push(ArchiveInfo {
+            Source::Zip(path, list, _) => s.archives.push(ArchiveInfo {
                 name: display_name(&path.to_string_lossy()),
                 path: path.display().to_string(),
                 parts: 1,
-                needs_password: false,
+                needs_password: list.iter().any(unzip::Entry::locked),
+                zip: true,
                 media: list.iter().filter(|e| e.kind == unzip::Kind::File && !is_junk(&e.name)).count(),
                 error: None,
             }),
@@ -381,9 +428,14 @@ pub fn inspect(paths: &[String]) -> DropSummary {
     s
 }
 
-/// Check an archive password before importing. Only possible when the file
-/// names are encrypted too; otherwise a wrong password shows up on the first file.
+/// Check an archive password before importing. For a .7z only possible when the
+/// file names are encrypted too; otherwise a wrong password shows up on the first file.
 pub fn check_password(path: &str, password: &str) -> Result<(), String> {
+    if is_zip_name(path) {
+        let mut f = File::open(path).map_err(|e| e.to_string())?;
+        let list = unzip::list(&mut f)?;
+        return unzip::find_key(&mut f, &list, password).map(|_| ()).ok_or_else(|| "That password doesn't open this archive.".into());
+    }
     let parts = find_parts(Path::new(path))
         .map_err(|e| e.to_string())?
         .unwrap_or_else(|| vec![PathBuf::from(path)]);
@@ -444,7 +496,7 @@ pub struct Job {
     pub id: u64,
     pub paths: Vec<String>,
     pub target: Option<i64>,
-    pub password: Option<String>,
+    pub password: Option<Passwords>,
     /// Put each archive's contents in a new folder named after it (default).
     pub archive_folder: bool,
     /// Store .7z and .zip archives as they are (one file each) instead of unpacking them.
@@ -1167,7 +1219,7 @@ fn import_archive(
 }
 
 /// The files of a .zip, one after the other. (Each is packed on its own: a damaged one doesn't take the others with it.)
-fn import_zip(ctx: &mut Ctx, target: Option<i64>, path: &Path, list: &[unzip::Entry], own_folder: bool) {
+fn import_zip(ctx: &mut Ctx, target: Option<i64>, path: &Path, list: &[unzip::Entry], key: Option<&unzip::Key>, own_folder: bool) {
     let shown = display_name(&path.to_string_lossy());
     let mut f = match File::open(path) {
         Ok(f) => f,
@@ -1182,6 +1234,7 @@ fn import_zip(ctx: &mut Ctx, target: Option<i64>, path: &Path, list: &[unzip::En
         target
     };
     let mut cache = HashMap::new();
+    let mut sure = key.is_none_or(|k| k.sure);
     for e in list {
         if ctx.stopped() || ctx.folder_gone(base) {
             return;
@@ -1215,13 +1268,24 @@ fn import_zip(ctx: &mut Ctx, target: Option<i64>, path: &Path, list: &[unzip::En
             ctx.done += 1;
             continue;
         }
-        let r = unzip::open(&mut f, e).and_then(|mut rd| add_one(ctx, folder, &name, &mut rd, e.mtime));
+        let r = unzip::open(&mut f, e, key).and_then(|mut rd| add_one(ctx, folder, &name, &mut rd, e.mtime));
         if let (Err(why), Some(f)) = (&r, folder)
             && why == FOLDER_GONE
         {
             ctx.note_gone(f);
             ctx.done += 1;
             continue;
+        }
+        // Only the start of a big file was tried with the password. The first one read to its end tells.
+        if e.locked() && !sure && !ctx.stopped() {
+            match &r {
+                Ok(_) => sure = true,
+                Err(why) if why.contains(unzip::DAMAGED) || why == unzip::WRONG => {
+                    ctx.report.failed.push((shown, "wrong password".into()));
+                    return;
+                }
+                Err(_) => {}
+            }
         }
         record(ctx, &name, r);
     }
@@ -1246,6 +1310,7 @@ pub fn run_with(
 ) -> Report {
     let started = Instant::now();
     let (sources, errors) = classify(&job.paths, job.keep_archives);
+    let sources: Vec<Source> = sources.into_iter().map(|src| unlock(src, job.password.as_ref())).collect();
     let bytes = AtomicU64::new(0);
     let mut ctx = Ctx {
         s,
@@ -1285,14 +1350,14 @@ pub fn run_with(
                 need += parts.iter().map(|p| size_of(p)).sum::<u64>();
                 let i = archive_info(first, parts);
                 if i.needs_password && i.media == 0 {
-                    open_archive(parts, job.password.as_deref())
+                    open_archive(parts, job.password.as_ref().and_then(|p| p.of(first)))
                         .map(|r| r.archive().files.iter().filter(|f| is_archived_file(f)).count())
                         .unwrap_or(0)
                 } else {
                     i.media
                 }
             }
-            Source::Zip(_, list) => {
+            Source::Zip(_, list, _) => {
                 need = list.iter().fold(need, |n, e| n.saturating_add(e.size));
                 list.iter().filter(|e| e.kind == unzip::Kind::File).count()
             }
@@ -1338,9 +1403,9 @@ pub fn run_with(
                     .unwrap_or_default();
                 import_dir(&mut ctx, job.target, d)
             }
-            Source::Zip(p, list) => {
+            Source::Zip(p, list, key) => {
                 ctx.source = display_name(&p.to_string_lossy());
-                import_zip(&mut ctx, job.target, p, list, job.archive_folder)
+                import_zip(&mut ctx, job.target, p, list, key.as_ref(), job.archive_folder)
             }
             Source::PackedZip(p, why) => {
                 let one: Vec<FileJob> = file_job(&mut ctx, job.target, p, true).into_iter().collect();
@@ -1359,7 +1424,7 @@ pub fn run_with(
                     job.target,
                     first,
                     parts,
-                    job.password.as_deref(),
+                    job.password.as_ref().and_then(|p| p.of(first)),
                     job.archive_folder,
                 )
             }
@@ -1846,7 +1911,7 @@ mod tests {
             id: 1,
             paths,
             target: None,
-            password: pw.map(String::from),
+            password: pw.map(Passwords::from),
             archive_folder: true, keep_archives: false,
         }
     }
@@ -2462,9 +2527,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let s = vault(t.path());
         let good = make(&[("a.jpg", b"aaa", false), ("b.jpg", b"bbbb", false)]);
-        let list_at = u32::from_le_bytes(good[good.len() - 6..good.len() - 2].try_into().unwrap()) as usize;
-        let mut locked = good.clone();
-        locked[list_at + 8] = 1;
+        let locked = unzip::samples::bytes(unzip::samples::OLD);
         let files = [("locked.zip", locked), ("cut.zip", good[..good.len() - 9].to_vec()), ("none.zip", make(&[]))];
         let paths: Vec<String> = files
             .iter()
@@ -2499,6 +2562,81 @@ mod tests {
             }
         });
         assert!(r.cancelled && r.failed.is_empty() && r.imported < 20, "{r:?}");
+    }
+
+    #[test]
+    fn zips_with_passwords_each_with_its_own() {
+        use unzip::samples::{AES256, OLD, bytes};
+        let t = tempfile::tempdir().unwrap();
+        let s = vault(t.path());
+        let paths: Vec<String> = [("one.zip", OLD), ("two.zip", AES256), ("three.zip", AES256)]
+            .iter()
+            .map(|(n, z)| {
+                fs::write(t.path().join(n), bytes(z)).unwrap();
+                t.path().join(n).display().to_string()
+            })
+            .collect();
+        let d = inspect(&paths);
+        assert!(d.archives.len() == 3 && d.archives.iter().all(|a| a.needs_password && a.zip && a.media == 2));
+        assert!(check_password(&paths[0], "nope").is_err() && check_password(&paths[1], "nope").is_err());
+        check_password(&paths[0], "secret").unwrap();
+        check_password(&paths[1], "secret").unwrap();
+        // One wrong (checked again here), one not given: both are added as they are.
+        let given = HashMap::from([(paths[0].clone(), "secret".to_string()), (paths[1].clone(), "nope".to_string())]);
+        let j = Job { password: Passwords::new(given), ..job(paths.clone(), None) };
+        let r = run(&s, &j, &AtomicBool::new(false), &mut |_| {});
+        assert_eq!((r.imported, r.failed.len()), (4, 0), "{r:?}");
+        assert_eq!(names(&s, None), vec!["three.zip", "two.zip"]);
+        assert!(r.notes[0].1.contains(unzip::WRONG) && r.notes[1].1.contains("it has a password"));
+        let one = library::find_child(&s.db(), None, "one").unwrap();
+        assert_eq!(names(&s, one), vec!["a.txt", "b.txt"]);
+        // Nothing about the passwords is noted for going on after a lock, only that there was one.
+        let id = unfinished::begin(&s, &j, None).unwrap();
+        unfinished::stopped(id);
+        let note: String = s.db().query_row("SELECT value FROM settings WHERE key = ?", [format!("import:rest:{id}")], |r| r.get(0)).unwrap();
+        assert!(note.contains("\"password\":true") && !note.contains("secret") && !note.contains("nope"));
+        // A changed file: the others come in, and nothing of it stays.
+        let mut bad = bytes(AES256);
+        bad[70] ^= 1; // in a.txt
+        fs::write(t.path().join("bad.zip"), bad).unwrap();
+        let before = s.vault().list_objects(ObjectKind::Media).unwrap().len();
+        let r = run(&s, &job(vec![t.path().join("bad.zip").display().to_string()], Some("secret")), &AtomicBool::new(false), &mut |_| {});
+        assert_eq!((r.imported, r.failed.len(), r.failed[0].0.as_str()), (1, 1, "a.txt"), "{r:?}");
+        assert_eq!(s.vault().list_objects(ObjectKind::Media).unwrap().len(), before + 1);
+        // Only the start of a file was tried (a big one): its checksum then says "wrong password", and it ends there.
+        let z = t.path().join("one.zip");
+        let list = unzip::list(&mut File::open(&z).unwrap()).unwrap();
+        let mut key = unzip::find_key(&mut File::open(&z).unwrap(), &list, "secret").unwrap();
+        key.sure = false;
+        assert_eq!(import_unsure(&s, &z, &list, &key), (2, vec![]));
+        let mut b = bytes(OLD);
+        b[35 + 21] ^= 1; // the last byte of a.txt
+        fs::write(&z, b).unwrap();
+        assert_eq!(import_unsure(&s, &z, &list, &key), (0, vec![("one.zip".to_string(), "wrong password".to_string())]));
+    }
+
+    /// `import_zip` into a new folder with a key as it is: (imported, failed).
+    fn import_unsure(s: &Session, z: &Path, list: &[unzip::Entry], key: &unzip::Key) -> (usize, Vec<(String, String)>) {
+        let (extra, cancel, bytes) = (Extra::default(), AtomicBool::new(false), AtomicU64::new(0));
+        let n: i64 = s.db().query_row("SELECT COUNT(*) FROM folders", [], |r| r.get(0)).unwrap();
+        let to = library::create_folder(&s.db(), None, &format!("to {n}")).unwrap();
+        let mut ctx = Ctx {
+            s,
+            extra: &extra,
+            cancel: &cancel,
+            bytes: &bytes,
+            report: Report::default(),
+            done: 0,
+            total: 0,
+            source: String::new(),
+            last_emit: Instant::now(),
+            last_save: Instant::now(),
+            progress: &mut |_| {},
+            full: false,
+            gone: HashSet::new(),
+        };
+        import_zip(&mut ctx, Some(to), z, list, Some(key), true);
+        (ctx.report.imported, ctx.report.failed)
     }
 
     #[test]

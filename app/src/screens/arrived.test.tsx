@@ -213,8 +213,8 @@ describe('an import that a lock cut short', () => {
     goOnImport([left, { ...left, id: 6, keepArchives: true }]);
     await until(() => calls('start_import').length === 2);
     expect(calls('start_import').map(([, a]) => a)).toEqual([
-      { paths: ['D:\\a'], target: 2, password: null, archiveFolder: true, keepArchives: false, rest: 5 },
-      { paths: ['D:\\a'], target: 2, password: null, archiveFolder: true, keepArchives: true, rest: 6 },
+      { paths: ['D:\\a'], target: 2, passwords: null, archiveFolder: true, keepArchives: false, rest: 5 },
+      { paths: ['D:\\a'], target: 2, passwords: null, archiveFolder: true, keepArchives: true, rest: 6 },
     ]);
   });
 
@@ -236,7 +236,45 @@ describe('an import that a lock cut short', () => {
     await click($$('[role=dialog] button').find((b) => b.textContent === 'Cancel')); // (the second: not now)
     await answer('three', 2);
     await until(() => !box());
-    expect(calls('start_import').map(([, a]) => [a.rest, a.password])).toEqual([[5, 'one'], [7, 'three']]);
+    expect(calls('start_import').map(([, a]) => [a.rest, a.passwords])).toEqual([[5, { 'D:\\a': 'one' }], [7, { 'D:\\a': 'three' }]]);
+  });
+
+  it('zips with a password: one tried on all, asked again for the others, and the rest added as they are', async () => {
+    const zip = (path: string) => ({ path, name: `${path}.zip`, parts: 1, needsPassword: true, zip: true, media: 1, error: null });
+    world.dropped = { files: 0, folders: 0, unsupported: 0, archives: [zip('A'), zip('B'), zip('C')] };
+    world.passwords = { A: 'one', B: 'two', C: 'three' };
+    await openLibrary({ kind: 'folders' });
+    goOnImport([{ ...left, password: true }]);
+    const type = async (pw: string) => {
+      await until(() => $('#arch-pw')?.value === '');
+      $('#arch-pw').value = pw;
+      $('#arch-pw').dispatchEvent(event('input'));
+      await until(() => $('[role=dialog] .btn-primary')?.disabled === false);
+      $('[role=dialog] form').dispatchEvent(event('submit'));
+    };
+    await type('one');
+    await until(() => $('[role=dialog] .error'));
+    expect($('[role=dialog] .error').textContent).toContain('doesn’t open 2 of them');
+    await type('two');
+    await until(() => $('[role=dialog] .error')?.textContent.includes('“C.zip”'));
+    // Wrong again: it says so, and what was typed stays to be put right.
+    $('#arch-pw').value = 'no';
+    $('#arch-pw').dispatchEvent(event('input'));
+    await until(() => $('[role=dialog] .btn-primary')?.disabled === false);
+    $('[role=dialog] form').dispatchEvent(event('submit'));
+    await until(() => $('[role=dialog] .error')?.textContent.includes("doesn't open this archive"));
+    expect(calls('start_import')).toEqual([]);
+    await click(button('Add the .zip as it is'));
+    await until(() => calls('start_import').length && !$('#arch-pw'));
+    expect(calls('start_import')[0][1].passwords).toEqual({ A: 'one', B: 'two' });
+  });
+
+  it('a zip that was to go in as it is isn’t asked about again', async () => {
+    world.dropped = { files: 0, folders: 0, unsupported: 0, archives: [{ path: 'A', name: 'a.zip', parts: 1, needsPassword: true, zip: true, media: 1, error: null }] };
+    await openLibrary({ kind: 'folders' });
+    goOnImport([left]);
+    await until(() => calls('start_import').length);
+    expect([calls('start_import')[0][1].passwords, $('#arch-pw')]).toEqual([null, null]);
   });
 
   it('asks for an archive’s password again, and says when the files are gone', async () => {

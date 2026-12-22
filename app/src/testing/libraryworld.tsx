@@ -42,6 +42,8 @@ export const world = {
   dropped: { files: 1, folders: 0, archives: [], unsupported: 0 } as DropSummary,
   /** Deleted folders (what is inside: the items in the trash that are in them). */
   trashFolders: [] as TrashView['folders'],
+  /** What opens which archive (not named here: anything does). */
+  passwords: {} as Record<string, string>,
   tags: {} as Record<string, { color: string | null; items: number[]; folders: number[] }>,
 };
 /** Tags nothing has any more are forgotten, with their colour (like in the vault). */
@@ -148,6 +150,9 @@ mock.call = async (cmd: string, a: any) => {
       case 'trash_folder_items': return world.trashFolders.some((f) => f.id === a.id) ? world.items.filter((i) => i.folderId === a.id && !alive(i)).map((i) => ({ ...i, deletedAt: 9 })) : [];
       case 'store_items_once': return { items: a.groups.length, bytes: 4_000_000, left: 0, stopped: false };
       case 'start_import': return 77;
+      case 'check_archive_password':
+        if (world.passwords[a.path] !== undefined && world.passwords[a.path] !== a.password) throw new Error("That password doesn't open this archive.");
+        return null;
       case 'convert_undo': case 'convert_redo':
         for (const s of a.swaps) {
           world.trash.delete(cmd === 'convert_undo' ? s.old : s.new);
@@ -270,7 +275,7 @@ export function closeLibrary() {
   undo.clearUndo();
   forgetVault();
   for (let id = 0; id < 500; id++) dismiss(id);
-  Object.assign(world, { folders: [], items: [], log: [], wait: {}, fails: {}, protected: { favourites: 0, copies: 0, originals: 0, total: 0 }, tags: {}, ui: {}, trashFolders: [],
+  Object.assign(world, { folders: [], items: [], log: [], wait: {}, fails: {}, protected: { favourites: 0, copies: 0, originals: 0, total: 0 }, tags: {}, ui: {}, passwords: {}, trashFolders: [],
     copied: { items: [], folders: [], error: null, cancelled: false }, dropped: { files: 1, folders: 0, archives: [], unsupported: 0 } });
   for (const s of [world.trash, world.leftOut]) s.clear();
 }
