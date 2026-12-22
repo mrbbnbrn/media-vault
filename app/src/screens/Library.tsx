@@ -821,7 +821,7 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
           // Inside a deleted folder. (Nothing left in it: back to the trash.)
           const list = await api.trashFolderItems(view.folder);
           if (!list.length) {
-            if (!stale()) setView({ kind: 'trash' });
+            if (!stale()) refine({ kind: 'trash' }); // (in its place: Back doesn't come here again)
             return;
           }
           setTrash({ folders: [], items: list, totalItems: list.length, totalBytes: list.reduce((s, i) => s + i.size, 0) });

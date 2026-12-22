@@ -2658,7 +2658,7 @@ export function Player(props: PlayerProps) {
           <div className="row" style={{ gap: 8 }}>
             <button type="button" className="pbtn lg" aria-label="Previous" title={isVideo || isGif ? 'Previous (Shift+Space)' : 'Previous (←)'} onClick={() => go('prev')}><PrevIcon /></button>
             <button type="button" className={`btn btn-primary slideshow${ringOn ? ' ringed' : ''}`} aria-pressed={slideshow && !paused} onClick={toggleSlideshow}
-              title={isVideo || isGif ? 'Slideshow' : 'Slideshow (Space)'}>
+              title={isVideo || isGif || isDoc ? 'Slideshow' : 'Slideshow (Space)'}>
               {ringOn ? (
                 <SlideRing read={readRing} beats={beat.live}>{slideshow && !paused ? <PauseIcon size={12} /> : <PlayIcon size={12} />}</SlideRing>
               ) : slideshow && !paused ? <PauseIcon /> : <PlayIcon />} Slideshow

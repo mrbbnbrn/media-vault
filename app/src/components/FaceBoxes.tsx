@@ -12,7 +12,7 @@ import { createPortal } from 'react-dom';
 import { api, type FaceBox, type FacesAccepted, type FolderCard } from '../api';
 import { onFacesPutBack, sayAboutFaces, undoable } from '../facesaid';
 import { onFoldersChanged } from '../folderbus';
-import { foldName, homeOfPeople, unsureNote, whoList } from '../peoplelogic';
+import { CLEARLY, foldName, homeOfPeople, unsureNote, whoList } from '../peoplelogic';
 import type { Box } from '../flip';
 import { ConfirmDialog, ContextMenu, PromptDialog } from './Dialogs';
 import { faceKind } from '../poorfaces';
@@ -325,11 +325,11 @@ export function WhoIsIt(props: {
   const typed = q.trim();
   const fresh = list !== null && typed !== '' && !list.some((f) => foldName(f.name) === foldName(typed));
   const rows = shown.length + (fresh ? 1 : 0);
-  // The highlighted row (Enter takes it): the top one. With nothing typed and nobody it looks like, none
-  // is until ↓ is pressed: Enter must never name somebody at random.
+  // The highlighted row (Enter takes it): the top one. With nothing typed and nobody it clearly
+  // looks like, none is until ↓ is pressed: Enter must never name somebody at random.
   const [moved, setMoved] = useState<number | null>(null);
   useEffect(() => setMoved(null), [q]);
-  const top = rows > 0 && (typed !== '' || (shown.length > 0 && likely.has(shown[0].id))) ? 0 : -1;
+  const top = rows > 0 && (typed !== '' || (shown.length > 0 && (likely.get(shown[0].id) ?? 0) >= CLEARLY)) ? 0 : -1;
   const at = moved == null ? top : Math.min(moved, rows - 1);
   useEffect(() => {
     if (moved != null) ref.current?.querySelector('.who-row.at')?.scrollIntoView?.({ block: 'nearest' });

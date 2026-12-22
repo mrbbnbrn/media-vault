@@ -9,7 +9,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { PlayItem } from '../media';
 import { emptyWhenGone } from '../videopool';
 import { pickWeighted } from './Wall';
-import { useBad, WallGif } from './gridmedia';
+import { useBad, usePointed, WallGif } from './gridmedia';
 import {
   chooseMosaic, MOSAIC_MAX_VIDEOS, MOSAIC_SPEEDS, mosaicPace, mosaicRows, orderByColour, packMosaic, polish, swapPiece,
   type Box, type Chooser, type MosaicSettings,
@@ -55,8 +55,10 @@ export function MosaicWall(props: {
   const [pieces, setPieces] = useState<Piece[]>([]);
   const [leaving, setLeaving] = useState<(Piece & { box: Box })[]>([]);
   const [hover, setHover] = useState<number | null>(null);
-  const hoverRef = useRef<number | null>(null);
-  hoverRef.current = hover;
+  const pointed = usePointed();
+  /** The piece that stays where it is: the one you point at, or the video you are listening to. */
+  const staysRef = useRef<() => number | null>(() => null);
+  staysRef.current = () => pointed.now() ?? (props.settings.sound && pieces.some((p) => p.uid === hover && p.item.kind === 'video') ? hover : null);
   const [hidden, setHidden] = useState(() => typeof document !== 'undefined' && document.hidden);
   const [turn, setTurn] = useState(0);
   const [shapeTick, setShapeTick] = useState(0);
@@ -154,8 +156,7 @@ export function MosaicWall(props: {
     const pace = mosaicPace(stay, pieces.length);
     const t = setTimeout(() => {
       const cur = pieces;
-      // Never take away the piece under the mouse.
-      const hv = hoverRef.current;
+      const hv = staysRef.current();
       const keep = new Set([...cur.filter((p) => p.uid === hv).map((p) => p.item.key), ...locked]);
       const oldest = cur.filter((p) => p.uid !== hv && !locked.has(p.item.key))
         .map((p) => ({ p, t: (born.current.get(p.uid) ?? 0) + Math.random() * 1500 }))
@@ -190,7 +191,7 @@ export function MosaicWall(props: {
   resort.current = () => {
     if (!colourOn.current || !ready) return;
     setPieces((cur) => {
-      const hv = hoverRef.current;
+      const hv = staysRef.current();
       const keep = new Set(cur.filter((p) => p.uid === hv).map((p) => p.item.key));
       const list = orderByColour(cur.map((p) => p.item), chooser, size.w, size.h, rows, keep);
       return list.every((it, i) => it === cur[i].item) ? cur : wrap(list, cur);
@@ -269,7 +270,7 @@ export function MosaicWall(props: {
 
   const style = (b: Box) => ({ width: b.w, height: b.h, transform: `translate(${b.x}px, ${b.y}px)` });
   return (
-    <div ref={ref} className={`mosaic${props.settings.sound ? ' sound' : ''}`} onPointerLeave={() => setHover(null)}>
+    <div ref={ref} className={`mosaic${props.settings.sound ? ' sound' : ''}`} onPointerMove={(e) => pointed.moved(e)} onPointerLeave={() => { setHover(null); pointed.over(null); }}>
       {leaving.map((p) => (
         <div key={`gone-${p.uid}`} className="mosaic-piece leaving" style={style(p.box)} aria-hidden="true">
           {p.item.kind === 'video' ? (p.item.thumb ? <img src={p.item.thumb} alt="" /> : null) : <img src={useThumb && p.item.thumb ? p.item.thumb : p.item.src} alt="" />}
@@ -282,7 +283,7 @@ export function MosaicWall(props: {
         return (
           <button key={p.uid} type="button" data-item={p.item.key} className={`mosaic-piece${fresh.current.has(p.uid) ? ' entering' : ''}${hover === p.uid ? ' hover' : ''}${isLocked ? ' locked' : ''}`}
             style={style(b)} title={`${p.item.name}${isLocked ? ' (locked)' : ''} — double-click to watch it alone, right-click to ${isLocked ? 'unlock' : 'lock'}`}
-            onPointerEnter={() => setHover(p.uid)} onDoubleClick={() => props.onOpen(p.item)}
+            onPointerEnter={() => { setHover(p.uid); pointed.over(p.uid); }} onDoubleClick={() => props.onOpen(p.item)}
             onContextMenu={(e) => {
               e.preventDefault();
               e.stopPropagation();

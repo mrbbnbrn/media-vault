@@ -2,14 +2,14 @@
 // and pushes its neighbours smaller, like a magnifying lens moving over it.
 // Rows and columns resize smoothly and always fill the screen (breathing.ts).
 // With no mouse for a few seconds the lens wanders slowly by itself. Pieces
-// change now and then (never the one under the mouse). Only a few videos play
+// change now and then (never the one you point at). Only a few videos play
 // (the ones nearest the lens). Double-click a piece to watch it alone.
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { PlayItem } from '../media';
 import { pickWeighted, swapKey } from './Wall';
 import { approach, BREATH_SPEEDS, BREATH_STRENGTHS, lensShares, trackAt, wanderAt, type BreathingSettings } from '../breathing';
-import { GRID_MAX_VIDEOS, GridMedia, useBad, useHidden, usePauseVideos } from './gridmedia';
+import { GRID_MAX_VIDEOS, GridMedia, useBad, useHidden, usePauseVideos, usePointed } from './gridmedia';
 
 interface Tile { item: PlayItem; gen: number }
 
@@ -26,9 +26,7 @@ export function BreathingGrid(props: { items: PlayItem[]; settings: BreathingSet
   const gen = useRef(0);
   const { usable, bad } = useBad(props.items, (key) => setTiles((cur) => swapKey(cur, key, usable(), () => gen.current++)));
   const [focus, setFocus] = useState(0);
-  const [hover, setHover] = useState<number | null>(null);
-  const hoverRef = useRef<number | null>(null);
-  hoverRef.current = hover;
+  const pointed = usePointed();
 
   // Fill the grid when the source or size changes.
   useEffect(() => {
@@ -43,7 +41,7 @@ export function BreathingGrid(props: { items: PlayItem[]; settings: BreathingSet
     setTiles(t);
   }, [props.items, n]);
 
-  // Swap one piece at a time (not the one under the mouse).
+  // Swap one piece at a time (not the one you point at).
   const perTile = BREATH_SPEEDS.find((s) => s.id === props.settings.speed)?.perTile ?? 16;
   useEffect(() => {
     if (stopped || tiles.length === 0) return;
@@ -52,7 +50,7 @@ export function BreathingGrid(props: { items: PlayItem[]; settings: BreathingSet
       setTiles((cur) => {
         if (!cur.length) return cur;
         let i = Math.floor(Math.random() * cur.length);
-        if (i === hoverRef.current) i = (i + 1) % cur.length;
+        if (i === pointed.now()) i = (i + 1) % cur.length;
         const it = pickWeighted(usable(), new Set(cur.map((x) => x.item.key)));
         if (!it) return cur;
         const next = [...cur];
@@ -117,16 +115,17 @@ export function BreathingGrid(props: { items: PlayItem[]; settings: BreathingSet
   usePauseVideos(ref, stopped, tiles);
 
   const onMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    pointed.moved(e);
     const r = e.currentTarget.getBoundingClientRect();
     if (!r.width || !r.height) return;
     mouse.current = { x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height, t: Date.now() };
   };
 
   return (
-    <div ref={ref} className="breathing" onPointerMove={onMove} onPointerLeave={() => { mouse.current = null; setHover(null); }}>
+    <div ref={ref} className="breathing" onPointerMove={onMove} onPointerLeave={() => { mouse.current = null; pointed.over(null); }}>
       {tiles.map((t, i) => (
         <button key={i} type="button" data-item={t.item.key} className={`grid-tile${focus === i ? ' lens' : ''}`} title={`${t.item.name} — double-click to watch it alone`}
-          onPointerEnter={() => setHover(i)} onDoubleClick={() => props.onOpen(t.item)}>
+          onPointerEnter={() => pointed.over(i)} onDoubleClick={() => props.onOpen(t.item)}>
           <div key={t.gen} className="grid-media">
             <GridMedia item={t.item} onError={bad(t.item)} play={playing.has(i)} stopped={stopped} big={n <= 4 || focus === i} />
           </div>

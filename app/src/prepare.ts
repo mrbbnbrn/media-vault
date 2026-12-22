@@ -275,6 +275,8 @@ export interface PrepareRequest {
   again?: boolean;
   /** Only the depth and outline models chosen in the 3D settings (not every installed one). */
   inUse?: boolean;
+  /** Outlines too, whatever uses them: there were some before they were all to be worked out again (kept with the request, for when it goes on later). */
+  outlines?: boolean;
 }
 
 let state: RebuildState = { running: false, done: 0, total: 0, what: null, waiting: 0, note: null };
@@ -484,16 +486,18 @@ export async function allModelsPlan(r: PrepareRequest): Promise<AllModelsPlan> {
 
 /**
  * Only the depth and outline models chosen in the 3D settings (the ones the viewer uses). The outlines, by far
- * the slowest, only when an effect that is on uses them (or they are wanted anyway: outlinesToo).
+ * the slowest, only when an effect that is on uses them (or they are wanted anyway: outlinesToo), or when some
+ * are saved and everything is to be worked out again.
  */
-async function passesInUse(): Promise<Pass[]> {
+async function passesInUse(r: PrepareRequest): Promise<Pass[]> {
   if (!depthSetup()) await depthPack().catch(() => null);
   if (!subjectSetup()) await subjectPack().catch(() => null);
   const out: Pass[] = [];
   const d = depthSetup();
   const o = subjectSetup();
   if (d) out.push({ kind: 'depth', setup: d, tag: depthTag(d), name: 'depth' });
-  if (o && (outlineInUse(viewerPrefs()) || outlinesToo())) out.push({ kind: 'outline', setup: o, tag: subjectTag(o), name: 'outline' });
+  if (o && r.again && !r.outlines && (await api.derivedHave('outline', subjectTag(o))).length) r.outlines = true;
+  if (o && (outlineInUse(viewerPrefs()) || outlinesToo() || r.outlines)) out.push({ kind: 'outline', setup: o, tag: subjectTag(o), name: 'outline' });
   return out;
 }
 
@@ -644,21 +648,16 @@ async function runOne(r: PrepareRequest): Promise<boolean> {
   let keepIt = false;
   stopAsked = false;
   running = r;
-  set({ running: true, plan: null, done: 0, total: 0, what: r.what, waiting: queue.length, note: r.again ? 'Clearing the saved ones…' : 'Finding the pictures…' });
+  set({ running: true, plan: null, done: 0, total: 0, what: r.what, waiting: queue.length, note: 'Finding the pictures…' });
   beginJob({ id: JOB, label: 'Preparing 3D data', detail: `${r.what}${r.onlyFaces ? ', pictures with faces' : ''}${r.inUse ? ', models in use' : ''}`, long: true, unit: 'maps', cancel: stopRebuild, cancelLabel: 'Stop' });
   let ok = true;
   let failedMaps = 0;
   try {
-    if (r.again) {
-      await api.derivedClear('pictures', session);
-      picturesCleared(r);
-      forgetMade();
-    }
-    const passes = r.inUse ? await passesInUse() : await allPasses();
+    const passes = r.inUse ? await passesInUse(r) : await allPasses();
     if (!passes.length) {
       // (There may be an outline model that nothing uses now.)
       const unused = !!r.inUse && !!subjectSetup();
-      set({ note: unused ? 'No depth model is installed, and no effect that needs outlines is on, so there is nothing to work out.' : r.again ? 'Cleared. No depth or outline model is installed, so nothing was worked out.' : 'No depth or outline model is installed, so there is nothing to work out.' });
+      set({ note: unused ? 'No depth model is installed, and no effect that needs outlines is on, so there is nothing to work out.' : 'No depth or outline model is installed, so there is nothing to work out.' });
       ok = false;
       return true;
     }
@@ -671,21 +670,30 @@ async function runOne(r: PrepareRequest): Promise<boolean> {
       pics = pics.filter((p) => keep.has(p.itemId));
     }
     notePictures(pics);
+    // The 3D layers for the settings in use now, and the border fill when it is on (after the maps they are made from).
+    const plan = await layerPlan();
+    const looks = await looksPlan();
+    if (r.again && !stopAsked) {
+      // Only what is made again below: other models' maps, and layers for other settings, stay.
+      set({ note: 'Clearing the saved ones…' });
+      const which: [DerivedKind, string][] = passes.map((p) => [p.kind, p.tag]);
+      if (plan) which.push(['fore', plan.tags.fore], ...(plan.fillOk ? [['plate', plan.tags.plate] as [DerivedKind, string]] : []));
+      if (looks?.fillOk) which.push(['plate', looks.tag]);
+      await api.derivedRemove(pics.map((p) => p.itemId), which, session);
+      picturesCleared(r);
+      forgetMade();
+    }
     // For each model, the pictures that don't have its map saved yet.
     const work = await Promise.all(passes.map(async (p) => {
       const have = new Set(await api.derivedHave(p.kind, p.tag).catch(() => [] as number[]));
       return { p, todo: pics.filter((x) => !have.has(x.itemId)) };
     }));
-    // The 3D layers for the settings in use now (after the maps they are made from).
-    const plan = await layerPlan();
     let layerTodo: typeof pics = [];
     if (plan) {
       const tags: ['fore' | 'plate', string][] = [['fore', plan.tags.fore], ...(plan.fillOk ? [['plate', plan.tags.plate] as ['plate', string]] : [])];
       const sets = (await Promise.all(tags.map(([kind, tag]) => api.derivedHave(kind, tag).catch(() => [] as number[])))).map((h) => new Set(h));
       layerTodo = pics.filter((x) => !noSubject.has(`${subjectTag(plan.subject)}|${x.src}`) && sets.some((st) => !st.has(x.itemId)));
     }
-    // Border fill, when on (with the depth model).
-    const looks = await looksPlan();
     let borderTodo: typeof pics = [];
     if (looks?.fillOk) {
       const have = new Set(await api.derivedHave('plate', looks.tag).catch(() => [] as number[]));

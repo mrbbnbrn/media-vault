@@ -20,6 +20,32 @@ export function useHidden(): boolean {
   return hidden;
 }
 
+/** The mouse counts as pointing at a piece for this long after it last moved. */
+const POINTED_MS = 3000;
+/**
+ * The piece of a wall the mouse is pointing at: it isn't swapped, you may be about to mark or open it. Only just
+ * after the mouse moved over the wall: one that merely rests there would keep its piece for ever.
+ */
+export class Pointed {
+  private piece: number | null = null;
+  private spot = '';
+  private at = -Infinity;
+  over(piece: number | null) {
+    this.piece = piece;
+  }
+  /** (A piece gliding along under a mouse that rests isn't a move.) */
+  moved(e: { clientX: number; clientY: number }, now = performance.now()) {
+    const spot = `${e.clientX},${e.clientY}`;
+    if (spot === this.spot) return;
+    this.spot = spot;
+    this.at = now;
+  }
+  now(now = performance.now()): number | null {
+    return now - this.at < POINTED_MS ? this.piece : null;
+  }
+}
+export const usePointed = () => useState(() => new Pointed())[0];
+
 /** Pause or play the playing videos inside `root` when `stopped` changes (or the pieces do). */
 export function usePauseVideos(root: { current: HTMLElement | null }, stopped: boolean, deps: unknown) {
   useEffect(() => {
