@@ -402,6 +402,8 @@ export const api = {
   facesSortAll: (scope?: { ids?: number[]; folder?: number }) => call<SortOffers>('faces_sort_all', { ids: scope?.ids ?? null, folder: scope?.folder ?? null }),
   /** `seen` given: a whole group named in one go; the app learns from its typical faces and from those you looked at one by one (`seen`). */
   facesAccept: (faceIds: number[], person: number, seen?: number[]) => call<FacesAccepted>('faces_accept', { faceIds, person, seen: seen ?? null }),
+  /** Several people's faces confirmed in one go (all or none): [person, their faces]. Returns how many. */
+  facesAcceptAll: (answers: [number, number[]][]) => call<number>('faces_accept_all', { answers }),
   /** "See all" of a found group, the least typical faces first (`sure`: clearly typical). */
   facesGroup: (faceIds: number[], skip: number, take: number) => call<Suggestion[]>('faces_group', { faceIds, skip, take }),
   facesReject: (faceIds: number[], person: number) => call<void>('faces_reject', { faceIds, person }),

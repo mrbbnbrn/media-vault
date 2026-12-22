@@ -11,7 +11,7 @@ import { api, thumbUrl, type FaceReview, type FolderCard, type Item, type OwnerP
 import { askFaceScan, engineProblem, NO_FACE_PACK, onFaceProgress, tryFacesAgain } from '../ml/facescan';
 import { openSortAll, openUnreadable } from '../facesort';
 import { onFacesPutBack, sayAboutFaces, sayWithUndo, undoable } from '../facesaid';
-import { groupLabel, matching, photos, ticks, unsureNote } from '../peoplelogic';
+import { groupLabel, matching, nextGroup, photos, ticks, unsureNote } from '../peoplelogic';
 import { plural } from '../undo';
 import { Dropdown, Modal } from './Dialogs';
 import { personFolders, WhoIsIt, type NamedGroup } from './FaceBoxes';
@@ -55,7 +55,8 @@ function useReview(req: ReviewRequest) {
   const [err, setErr] = useState<string | null>(null);
   const reqRef = useRef(req);
   reqRef.current = req;
-  const load = useCallback(() => api.facesReview(reqRef.current).then((r) => { setReview(r); setErr(null); }).catch((e) => setErr(errText(e))), []);
+  const load = useCallback((): Promise<FaceReview | null> => api.facesReview(reqRef.current)
+    .then((r) => { setReview(r); setErr(null); return r; }).catch((e) => { setErr(errText(e)); return null; }), []);
   useEffect(() => {
     load();
   }, [load, req]);
@@ -103,9 +104,43 @@ export function PeopleView(props: {
   const [naming, setNaming] = useState<{ u: UnknownGroup; group: NamedGroup; left: number; top: number } | null>(null);
   /** "See all" of a group, and the faces unticked in it. */
   const [seeing, setSeeing] = useState<{ u: UnknownGroup; label: string; off: Set<number> } | null>(null);
+  /** After naming a group the next one opens by itself, once it is drawn. */
+  const [upNext, setUpNext] = useState<UnknownGroup | null>(null);
+  const whoButtons = useRef(new Map<number, HTMLButtonElement>());
+  const here = useRef(true);
+  useEffect(() => {
+    here.current = true;
+    return () => {
+      here.current = false;
+    };
+  }, []);
+  const askWho = useCallback((u: UnknownGroup, button: HTMLElement) => {
+    const b = button.getBoundingClientRect();
+    personFolders(true).catch(() => {});
+    setNaming({ u, group: { faceIds: u.faceIds, what: photos(u.photos) }, left: b.left, top: b.bottom + 6 });
+  }, []);
+  useEffect(() => {
+    if (!upNext) return;
+    setUpNext(null);
+    const button = whoButtons.current.get(upNext.faceIds[0]);
+    if (!button || naming || seeing) return;
+    button.scrollIntoView?.({ block: 'nearest' });
+    askWho(upNext, button);
+  }, [upNext]); // eslint-disable-line react-hooks/exhaustive-deps
+  /** Ticks and unticks of the faces to check, of everybody. */
+  const [choices, setChoices] = useState<Map<number, boolean>>(() => new Map());
+  /** People with nothing to check whose card is open. */
+  const [open, setOpen] = useState<Set<number>>(() => new Set());
   const [find, setFind] = useState('');
   const everyone = review?.people ?? [];
   const people = useMemo(() => matching(everyone, find, (g) => g.person.name), [everyone, find]);
+  // Those with something to check, and everyone else (small, until you open one; the only one found is open).
+  const asks = (g: FaceReview['people'][number]) => !!g.owner || g.suggestions.length > 0;
+  const toCheck = people.filter(asks);
+  const quiet = people.filter((g) => !asks(g));
+  const isOpen = (g: FaceReview['people'][number]) => open.has(g.person.folder) || (!!find.trim() && people.length === 1);
+  const tickedOf = toCheck.map((g): [number, number[]] => [g.person.folder, ticks(g.suggestions, choices).ticked]).filter(([, ids]) => ids.length > 0);
+  const tickedAll = tickedOf.flatMap(([, ids]) => ids);
   const st = review?.status;
   const engine = review?.engine;
   // Faces are only scanned with the faces pack.
@@ -160,6 +195,18 @@ export function PeopleView(props: {
       setError(errText(e));
     }
   };
+
+  const card = (g: FaceReview['people'][number]) => (
+    <PersonCard key={g.person.folder} g={g} folder={folderOf(g.person.folder)} choices={choices} setChoices={setChoices}
+      onAccept={(ids) => about(ids, () => api.facesAccept(ids, g.person.folder), `${plural(ids.length, 'face')} named ${g.person.name}.`)}
+      onReject={(ids) => about(ids, () => api.facesReject(ids, g.person.folder), `${plural(ids.length, 'face')} marked as not ${g.person.name}.`)}
+      onOpenFolder={props.onOpenFolder ? () => props.onOpenFolder!(g.person.folder) : undefined}
+      onFindMe={() => setFindMe({ folder: g.person.folder, name: g.person.name })}
+      onMore={() => setReq((r) => ({ ...r, more: more(r.more, g.person.folder, 48, 24) }))}
+      onMoreRecent={() => setReq((r) => ({ ...r, recent: more(r.recent, g.person.folder, 36, 12) }))}
+      onOpenItem={props.onOpenItem} onTimeline={props.onTimeline ? () => props.onTimeline!(g.person.folder) : undefined}
+      onOpenTab={props.onOpenTab} />
+  );
 
   return (
     <div className="people">
@@ -239,18 +286,6 @@ export function PeopleView(props: {
         </section>
       ))}
 
-      {people.map((g) => (
-        <PersonCard key={g.person.folder} g={g} folder={folderOf(g.person.folder)}
-          onAccept={(ids) => about(ids, () => api.facesAccept(ids, g.person.folder), `${plural(ids.length, 'face')} named ${g.person.name}.`)}
-          onReject={(ids) => about(ids, () => api.facesReject(ids, g.person.folder), `${plural(ids.length, 'face')} marked as not ${g.person.name}.`)}
-          onOpenFolder={props.onOpenFolder ? () => props.onOpenFolder!(g.person.folder) : undefined}
-          onFindMe={() => setFindMe({ folder: g.person.folder, name: g.person.name })}
-          onMore={() => setReq((r) => ({ ...r, more: more(r.more, g.person.folder, 48, 24) }))}
-          onMoreRecent={() => setReq((r) => ({ ...r, recent: more(r.recent, g.person.folder, 36, 12) }))}
-          onOpenItem={props.onOpenItem} onTimeline={props.onTimeline ? () => props.onTimeline!(g.person.folder) : undefined}
-          onOpenTab={props.onOpenTab} />
-      ))}
-
       {review && review.unknown.length > 0 && (
         <section className="person">
           <div className="person-head">
@@ -278,11 +313,11 @@ export function PeopleView(props: {
                   )}
                   <div className="row" style={{ gap: 6, marginTop: 2 }}>
                     <button type="button" className="btn btn-sm btn-primary" aria-haspopup="dialog"
-                      onClick={(e) => {
-                        const b = e.currentTarget.getBoundingClientRect();
-                        personFolders(true).catch(() => {});
-                        setNaming({ u, group: { faceIds: u.faceIds, what: photos(u.photos) }, left: b.left, top: b.bottom + 6 });
-                      }}>Who is this? ▾</button>
+                      ref={(el) => {
+                        if (el) whoButtons.current.set(u.faceIds[0], el);
+                        else whoButtons.current.delete(u.faceIds[0]);
+                      }}
+                      onClick={(e) => askWho(u, e.currentTarget)}>Who is this? ▾</button>
                     <button type="button" className="btn btn-sm" title="Every face of this group, the least alike first: untick the wrong ones"
                       onClick={() => setSeeing({ u, label: groupLabel(i), off: new Set() })}>See all</button>
                     <button type="button" className="btn btn-sm ghost" title="Never suggested again; listed under Hidden people"
@@ -299,6 +334,51 @@ export function PeopleView(props: {
           )}
         </section>
       )}
+
+      {tickedOf.length > 1 && (
+        <div className="row people-all">
+          <button type="button" className="btn btn-sm btn-primary" title="The ticked faces of everybody below, as if you pressed “Ticked ones are …” on each card. Ctrl+Z takes all of it back."
+            onClick={() => about(tickedAll, () => api.facesAcceptAll(tickedOf), `${plural(tickedAll.length, 'face')} of ${plural(tickedOf.length, 'person', 'people')} confirmed.`)}>
+            Confirm the ticked ones of everybody ({tickedAll.length.toLocaleString()})
+          </button>
+          <span className="faint">{plural(tickedOf.length, 'person', 'people')} below. Untick any that are wrong first.</span>
+        </div>
+      )}
+      {toCheck.map(card)}
+
+      {quiet.length > 0 && (
+        <section className="person">
+          <div className="person-head">
+            <h2>{toCheck.length ? 'Everyone else' : 'Everyone'}</h2>
+            <span className="faint">Nothing to check. Click someone to see more.</span>
+          </div>
+          <div className="people-tiles">
+            {quiet.map((g) => {
+              const f = folderOf(g.person.folder);
+              return (
+                <button key={g.person.folder} type="button" className={`people-tile${isOpen(g) ? ' on' : ''}`} aria-expanded={isOpen(g)}
+                  title={`${g.person.name}${props.onOpenTab ? ' · middle-click opens their folder in a new tab' : ''}`}
+                  onMouseDown={(e) => { if (e.button === 1) e.preventDefault(); }}
+                  onAuxClick={(e) => {
+                    if (e.button !== 1 || !props.onOpenTab) return;
+                    e.preventDefault();
+                    props.onOpenTab({ kind: 'folder', id: g.person.folder });
+                  }}
+                  onClick={() => setOpen((o) => {
+                    const n = new Set(o);
+                    if (!n.delete(g.person.folder)) n.add(g.person.folder);
+                    return n;
+                  })}>
+                  {f?.cover ? <RoundCover folder={f} size={64} className="people-round" /> : <span className="merge-blank people-blank"><FaceIcon size={24} /></span>}
+                  <span className="people-tile-name">{g.person.name}</span>
+                  {g.person.photos != null && <span className="faint">{photos(g.person.photos)}</span>}
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      )}
+      {quiet.filter(isOpen).map(card)}
 
       {review && (review.hidden?.length ?? 0) > 0 && (
         <details className="person hidden-people">
@@ -331,11 +411,15 @@ export function PeopleView(props: {
           face={{ id: naming.group.faceIds[0], frameMs: 0, x: 0, y: 0, w: 0, h: 0, person: null }}
           group={naming.group}
           onDone={(msg, failed) => {
+            const named = naming.u;
+            const before = review?.unknown ?? [];
             setNaming(null);
             setSeeing(null);
             if (failed) return setError(msg);
             sayWithUndo(msg);
-            void load();
+            void load().then((r) => {
+              if (r && here.current) setUpNext(nextGroup(before, named, r.unknown) ?? null);
+            });
             props.onChanged();
           }} />
       )}
@@ -424,10 +508,12 @@ function GroupDialog(props: {
   );
 }
 
-function useTicks(list: Suggestion[], allOn = false) {
+type Choices = [Map<number, boolean>, React.Dispatch<React.SetStateAction<Map<number, boolean>>>];
+function useTicks(list: Suggestion[], allOn = false, shared?: Choices) {
   // Your own ticks and unticks win: the list refreshes while faces are being
   // scanned, and that must not undo what you clicked.
-  const [choices, setChoices] = useState<Map<number, boolean>>(() => new Map());
+  const own = useState<Map<number, boolean>>(() => new Map());
+  const [choices, setChoices] = shared ?? own;
   const t = useMemo(() => ticks(list, choices, allOn), [list, choices, allOn]);
   const ticked = useMemo(() => new Set(t.ticked), [t]);
   const toggle = (id: number) => setChoices((c) => new Map(c).set(id, !ticked.has(id)));
@@ -437,6 +523,9 @@ function useTicks(list: Suggestion[], allOn = false) {
 function PersonCard(props: {
   g: FaceReview['people'][number];
   folder?: FolderCard;
+  /** Ticks of the faces to check, shared by all cards (for "of everybody"). */
+  choices: Choices[0];
+  setChoices: Choices[1];
   onAccept: (ids: number[]) => void;
   onReject: (ids: number[]) => void;
   onFindMe: () => void;
@@ -458,7 +547,7 @@ function PersonCard(props: {
       props.onOpenTab!(v);
     },
   } : {});
-  const s = useTicks(suggestions);
+  const s = useTicks(suggestions, false, [props.choices, props.setChoices]);
   const r = useTicks(recent, true);
   const [showRecent, setShowRecent] = useState(false);
   const total = props.g.suggestionsTotal ?? suggestions.length;

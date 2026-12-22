@@ -58,6 +58,7 @@
 .who-pop { position: fixed; z-index: var(--z-pop); width: 250px; display: flex; flex-direction: column; gap: 8px; padding: 12px; border-radius: 12px; background: var(--raised); border: 1px solid var(--line-2); box-shadow: 0 16px 40px rgba(0, 0, 0, 0.6); color: var(--text); font-size: var(--fs-md); animation: pop-in 0.12s ease-out; }
 .who-list { display: flex; flex-direction: column; gap: 2px; max-height: 200px; overflow: auto; }
 .who-row { padding: 6px 8px; border: none; border-radius: 8px; background: transparent; color: #d6d4cf; font: inherit; text-align: left; cursor: pointer; }
+.who-row.at { background: var(--accent-soft-2); box-shadow: inset 2px 0 0 var(--accent); }
 .who-row:hover { background: var(--accent-soft-2); color: var(--accent-text); }
 .who-row { display: flex; align-items: baseline; gap: 4px; }
 .who-likely { margin-left: auto; padding-left: 8px; color: var(--accent-text); font-size: var(--fs-xs); font-family: var(--mono); opacity: 0.85; }
