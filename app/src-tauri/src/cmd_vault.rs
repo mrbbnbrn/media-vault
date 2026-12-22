@@ -470,7 +470,7 @@ pub(crate) fn storage_task(app: AppHandle, state: State<'_, Shared>, task: Strin
                     let _ = app.emit("storage-progress", StorageProgress { task, done, total });
                 }
             }, &cancel)
-            .map(|n| format!("{n} items moved into pack files."))
+            .and_then(|p| storage::tidied(&p))
         } else {
             let waiting = || !inner.imports.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
             storage::reclaim_button(&s, &cancel, &inner.import_gate, &waiting).map(|r| {

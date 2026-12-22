@@ -88,6 +88,7 @@ pub fn run(s: &Session, gate: &std::sync::Mutex<()>, without: &HashSet<ObjectId>
         // Nothing can be saved yet, and finishing removes the library backups: not before that is settled.
         s.save()?;
     }
+    crate::storage::packing_ends();
     let mut done_before = 0;
     // Originals that can't be read, and why; what the app made itself and can't be read is made again.
     let mut bad: HashMap<ObjectId, &'static str> = HashMap::new();
@@ -100,6 +101,18 @@ pub fn run(s: &Session, gate: &std::sync::Mutex<()>, without: &HashSet<ObjectId>
     loop {
         let turn = gate.lock().unwrap_or_else(|e| e.into_inner());
         let todo = still_to_do(&bad, &made_again)?;
+        if todo.is_empty() && !bad.is_empty() {
+            // One that was deleted for good since needs no answer.
+            if bad.keys().any(|id| s.is_retired(id)) {
+                s.save()?;
+            }
+            let ids: Vec<ObjectId> = bad.keys().copied().collect();
+            for id in ids {
+                if is_gone(s, &id)? {
+                    bad.remove(&id);
+                }
+            }
+        }
         if todo.is_empty() && !bad.is_empty() {
             left.items = integrity::items_of(s, &bad)?;
             left.objects = bad.keys().map(|id| id.to_hex()).collect();
@@ -152,6 +165,9 @@ pub fn run(s: &Session, gate: &std::sync::Mutex<()>, without: &HashSet<ObjectId>
                 let r = match r {
                     Ok(r) => r,
                     Err(e) => {
+                        if kind == ObjectKind::Media && is_gone(s, &id)? {
+                            continue; // deleted for good since the list was made
+                        }
                         // What it is made from can't be read, or something else (a full drive)?
                         let Some(why) = integrity::why_unreadable(s, kind, &id)? else {
                             s.mark_dirty(); // (what was done until here counts)
@@ -187,6 +203,10 @@ pub fn run(s: &Session, gate: &std::sync::Mutex<()>, without: &HashSet<ObjectId>
                     if s.is_closed() {
                         return Ok(None); // (the files are still there: done again next time)
                     }
+                    if sum.is_some() && is_gone(s, id)? {
+                        s.vault().remove_converted(p).map_err(session::friendly)?;
+                        continue; // deleted for good with that save
+                    }
                     if let Some(sum) = sum {
                         let hex = id.to_hex();
                         let known: Option<String> = s.db().query_row("SELECT sha256 FROM media WHERE object_id = ? LIMIT 1", [&hex], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
@@ -214,6 +234,18 @@ pub fn run(s: &Session, gate: &std::sync::Mutex<()>, without: &HashSet<ObjectId>
     }
 }
 
+/// Deleted for good meanwhile: neither the vault nor any item has this original any more.
+fn is_gone(s: &Session, id: &ObjectId) -> Result<bool, String> {
+    {
+        let v = s.vault();
+        if v.is_packed(id) || v.is_apart(id) || v.media_file(id).is_some() {
+            return Ok(false);
+        }
+    }
+    let used: bool = s.db().query_row("SELECT EXISTS(SELECT 1 FROM media WHERE object_id = ?)", [id.to_hex()], |r| r.get(0)).map_err(|e| e.to_string())?;
+    Ok(!used)
+}
+
 /// Delete this original, and the items that have it, for good (the person
 /// said so). False: something else still needs it.
 fn leave_out(s: &Session, id: &ObjectId) -> Result<bool, String> {
@@ -231,7 +263,7 @@ fn leave_out(s: &Session, id: &ObjectId) -> Result<bool, String> {
         gone.media.push(hex); // no item pointed to it
     }
     import::remove_objects(s, &gone)?;
-    Ok(!s.vault().is_packed(id) && s.vault().media_file(id).is_none())
+    is_gone(s, id)
 }
 
 fn files_text(n: usize) -> String {
@@ -579,6 +611,57 @@ mod tests {
         for (name, byte) in [("0.jpg", 1u8), ("2.jpg", 3)] {
             assert_eq!(std::fs::read(s.vault().files_dir().join(name)).unwrap(), vec![byte; 50_000]);
         }
+    }
+
+    /// Deleted for good while the encryption is changed: not a file that can't be read.
+    #[test]
+    fn what_is_deleted_meanwhile_stops_nothing() {
+        let t = tempfile::tempdir().unwrap();
+        let (s, object) = with_damage(t.path());
+        let gate = std::sync::Mutex::new(());
+        // `now`: its file goes at once, else with the next save.
+        let delete = |name: &str, now: bool| {
+            let db = s.db();
+            let hex: String = db.query_row("SELECT object_id FROM media WHERE original_name = ? LIMIT 1", [name], |r| r.get(0)).unwrap();
+            let ids: Vec<i64> = db.prepare("SELECT id FROM media WHERE object_id = ?").unwrap().query_map([&hex], |r| r.get(0)).unwrap().flatten().collect();
+            library::trash_items(&db, &ids).unwrap();
+            library::delete_forever(&db, &ids).unwrap();
+            drop(db);
+            s.delete_after_save(ObjectKind::Media, ObjectId::from_hex(&hex).unwrap());
+            s.mark_dirty();
+            if now {
+                s.save().unwrap();
+            }
+        };
+        // A good one before its turn, and the damaged one after it was found.
+        s.vault_mut().begin_plain().unwrap();
+        let mut left = Left::default();
+        let (mut first, mut last) = (true, true);
+        let r = run(&s, &gate, &HashSet::new(), &mut left, |done, total| {
+            if done == 0 && std::mem::take(&mut first) {
+                delete("2.jpg", true);
+            }
+            if done == total && std::mem::take(&mut last) {
+                delete("1.jpg", false);
+            }
+        });
+        assert_eq!((r, &left), (Ok(Some(0)), &Left::default()));
+        assert!(s.vault().header().is_plain() && !s.vault().is_packed(&object));
+        assert_eq!(names(&s), ["0.jpg"]);
+
+        // The other way: deleted while it is being encrypted, so its file goes with the save after that.
+        import::add_bytes(&s, None, "3.jpg", &[4; 50_000]).unwrap();
+        s.save().unwrap();
+        s.vault_mut().begin_encrypted(None).unwrap();
+        let mut first = true;
+        let r = run(&s, &gate, &HashSet::new(), &mut left, |_, _| {
+            if std::mem::take(&mut first) {
+                delete("3.jpg", false);
+            }
+        });
+        assert_eq!((r, &left), (Ok(Some(0)), &Left::default()));
+        assert_eq!(names(&s), ["0.jpg"]);
+        assert!(!s.vault().header().plain && !s.vault().files_dir().exists());
     }
 
     #[test]

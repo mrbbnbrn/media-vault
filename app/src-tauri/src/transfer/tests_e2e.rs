@@ -1237,7 +1237,7 @@ fn a_big_import_doesnt_keep_the_phone_waiting() {
     import.join().unwrap();
     wait_for("all in the pack", || apart() == 0);
     // (One vault at a time: this waited for the other one's import too.)
-    crate::storage::pack_apart(&s3).unwrap();
+    crate::storage::pack_apart(&s3, &|| false).unwrap();
     assert!(same(&s3) && !cut.path().join("media").exists());
     assert!(same(&s) && s.vault().second_source().is_ok());
     server::on_lock();

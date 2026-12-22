@@ -57,7 +57,7 @@ use crate::pack::{
 use crate::stream::{HEADER_LEN, ObjectId, ObjectKind, ObjectReader, damaged_or_unreadable};
 use crate::vault::{
     BACKUP_DIR, DB_FILE, DB_OBJECT_ID, FORMAT_DOC, FORMAT_DOC_FILE, HEADER_BACKUP_FILE, HEADER_FILE, VaultHeader, backup_ms,
-    held_elsewhere, list_backups, lock_folder, now_millis, read_header,
+    held_elsewhere, list_backups, lock_folder, now_millis, own_file, read_header,
 };
 
 /// How far a second copy has come (in the copy's folder).
@@ -178,6 +178,11 @@ impl Source {
 
     /// An object as the vault has it now, wherever that is.
     fn look(&self, kind: ObjectKind, id: &ObjectId, stop: &dyn Fn() -> bool) -> Look {
+        if !self.packs.contains(id)
+            && let Ok(s) = File::open(own_file(&self.root, kind, id)).and_then(Slice::whole)
+        {
+            return look_at(s, &self.master, kind, *id, stop); // not in a pack yet
+        }
         match self.packs.open(kind, id) {
             Ok(Some(s)) => look_at(s, &self.master, kind, *id, stop),
             Ok(None) => Look::Bad,
