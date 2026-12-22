@@ -93,7 +93,7 @@ import { dropFolderTag } from '../tagactions';
 import { inFolderName, inPlace, noSpaceCopies, NO_FOLDER, toFolder } from '../words';
 import { comesUp, howOften } from '../howoften';
 import { duelPool } from '../viewerlogic';
-import { clearRedo, clearUndo, isRedoKey, plural, pushUndo, redoLast, redoText, undoLast, useRedoTop, useUndoTop, type Did } from '../undo';
+import { beganAt, clearRedo, clearUndo, isRedoKey, plural, pushUndo, redoLast, redoText, undoLast, useRedoTop, useUndoTop, type Did } from '../undo';
 import { lazyPart } from '../lazypart';
 import { FaceToolsHost, faceToolOpen, openFaceTool } from '../components/facecrops/launch';
 import { noLayerOpen, setScreenNav } from '../keylayers';
@@ -170,7 +170,7 @@ type Dialog =
   | { t: 'moveItems'; ids: number[] }
   | { t: 'tagItems'; ids: number[] }
   | { t: 'weight'; ids: number[]; current: number }
-  | { t: 'archivePassword'; paths: string[]; target: number | null; summary: DropSummary; rest?: UnfinishedImport }
+  | { t: 'archivePassword'; paths: string[]; target: number | null; summary: DropSummary; rest?: UnfinishedImport; next?: PasswordAsk[] }
   | { t: 'cover'; folder: FolderCard }
   | { t: 'coverFrame'; folder: number }
   | { t: 'banner'; folder: FolderCard }
@@ -205,6 +205,11 @@ type Dialog =
   | { t: 'why'; item: Item; query: WhyQuery };
 
 let resumeOfferedFor: string | null = null;
+/** An import that waits for the password of its archive. */
+interface PasswordAsk { paths: string[]; target: number | null; summary: DropSummary; rest?: UnfinishedImport }
+/** The first of these is asked for now, the others after it. */
+const askPasswords = ([one, ...next]: PasswordAsk[]): Dialog | null => (one ? { t: 'archivePassword', ...one, next } : null);
+
 onVaultClosed(() => {
   resumeOfferedFor = null;
 });
@@ -637,6 +642,7 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
         setDialog({ t: 'moveItems', ids });
       },
       goOn: async (left) => {
+        const ask: PasswordAsk[] = [];
         try {
           for (const u of left) {
             const summary = await api.inspectDrop(u.paths);
@@ -644,7 +650,7 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
               say('The files of that import aren’t there now (is their drive plugged in?). It is offered again after the next unlock.', 'problem');
             } else if (!u.keepArchives && summary.archives.some((a) => a.needsPassword)) {
               // (The password isn't kept, so it is asked for again.)
-              setDialog({ t: 'archivePassword', paths: u.paths, target: u.target, summary, rest: u });
+              ask.push({ paths: u.paths, target: u.target, summary, rest: u });
             } else {
               importAsked(await api.startImport(u.paths, u.target, null, u.archiveFolder, u.keepArchives, u.id));
             }
@@ -652,6 +658,7 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
         } catch (e) {
           setError(errText(e));
         }
+        if (ask.length) setDialog(askPasswords(ask));
       },
     });
     return () => setArrivedHost(null);
@@ -1021,8 +1028,8 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
   // ---- undo -------------------------------------------------------------------------------
 
   /** Record an action that can be undone, and say what happened. */
-  const did: Did = (label, undo, redo) => {
-    pushUndo(label, undo, redo);
+  const did: Did = (label, undo, redo, began) => {
+    pushUndo(label, undo, redo, began);
     setNote({ text: label, at: Date.now() });
   };
   /** After an undo or a redo: what shows here follows. */
@@ -1553,7 +1560,7 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
         pushUndo(`Imported ${plural(ids.length, 'item')}`, async () => { taken = await api.importUndo(ids, r.newFolders ?? []); }, async () => {
           if (taken.folders.length) await api.restoreFolders(taken.folders);
           await api.restoreItems(taken.items);
-        });
+        }, beganAt(`import-${r.job}`));
       }
       kickThumbnails();
       // Once you pause, in place (calm.ts).
@@ -1581,7 +1588,7 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
       const made = d.made ?? [];
       let swaps = d.swaps ?? [];
       if (made.length || swaps.length) {
-        pushUndo(`Converted ${plural(made.length + swaps.length, 'item')}`, () => api.convertUndo(swaps, made), async () => { swaps = await api.convertRedo(swaps, made); });
+        pushUndo(`Converted ${plural(made.length + swaps.length, 'item')}`, () => api.convertUndo(swaps, made), async () => { swaps = await api.convertRedo(swaps, made); }, beganAt('convert'));
       }
       if (!resultShows('convert')) say(...convertText(d), showAction(d.created));
     });
@@ -2402,6 +2409,7 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
         },
       }) : null;
     if (offer == null) setNote({ text: 'Copying…', at: 0 });
+    const began = Date.now();
     const r = await api.copyInto(clipboard.ids, clipboard.folders, t).catch((e) => {
       setNote(null);
       throw e;
@@ -2428,7 +2436,7 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
     }, async () => {
       await api.restoreFolders(r.folders);
       if (r.items.length) await api.restoreItems(r.items);
-    });
+    }, began);
     kickThumbnails();
     await reload({ quiet: true });
     nav.refresh().catch(() => {});
@@ -4087,7 +4095,7 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
       )}
       {ctx && <ContextMenu x={ctx.x} y={ctx.y} title={ctx.title} items={ctx.items} onClose={() => setCtx(null)} />}
       {dialog?.t === 'archivePassword' && (
-        <ArchivePasswordDialog summary={dialog.summary} onClose={() => setDialog(null)}
+        <ArchivePasswordDialog key={dialog.rest?.id ?? 0} summary={dialog.summary} onClose={() => setDialog(askPasswords(dialog.next ?? []))}
           onImport={async (pw) => importAsked(await api.startImport(dialog.paths, dialog.target, pw, dialog.rest?.archiveFolder, false, dialog.rest?.id))} />
       )}
     </div>

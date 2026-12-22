@@ -2,10 +2,11 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
-  $, $$, button, calls, click, closeLibrary, drag, folder, goTo, goToSoon, heading, inFolder, item, key, openLibrary, problems, selected, sleep, tile, tiles,
+  $, $$, button, calls, click, closeLibrary, drag, folder, goTo, goToSoon, heading, inFolder, item, key, mockEmit, openLibrary, problems, selected, sleep, tile, tiles,
   undo, until, world,
 } from '../testing/libraryworld';
 import { event } from '../testing/fakepage';
+import { importAsked } from '../jobs';
 
 vi.setConfig({ testTimeout: 40_000 });
 const A = { kind: 'folder', id: 1 } as const;
@@ -191,6 +192,26 @@ describe('quick sort', () => {
     expect(name()).toBe('item 12.jpg');
     await press('Delete');
     await until(() => $('.qsort-stage').textContent.includes('All sorted'));
+  });
+
+  it('an import that ends meanwhile: Ctrl+Z is about the picture you sent, not the import', async () => {
+    importAsked(5);
+    await sleep(5);
+    await pickAll();
+    await send('beta');
+    mockEmit('import-done', { job: 5, imported: 2, duplicates: 0, skippedCount: 0, failed: [], bytes: 5, seconds: 1, cancelled: false, folders: 1, folder: 2, ids: [21, 22] } as any);
+    await sleep(30);
+    await press('z', { ctrlKey: true });
+    await until(() => inFolder(11) === 1 && name() === 'item 11.jpg');
+    expect([calls('import_undo'), world.trash.size]).toEqual([[], 0]);
+    // One that was started here is not undone in place of a picture either.
+    await send('beta');
+    importAsked(6);
+    mockEmit('import-done', { job: 6, imported: 1, duplicates: 0, skippedCount: 0, failed: [], bytes: 5, seconds: 1, cancelled: false, folders: 1, folder: 2, ids: [21] } as any);
+    await sleep(30);
+    await press('z', { ctrlKey: true });
+    expect($('.qsort-note').textContent).toContain('First comes “Imported 1 item”');
+    expect([calls('import_undo'), inFolder(11)]).toEqual([[], 2]);
   });
 
   it('Enter alone: the same folder again, but not for a picture that has only just appeared', async () => {
