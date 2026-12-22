@@ -14,12 +14,12 @@
 //   picture's grain is laid over what it painted.
 
 import type { DepthMap } from './api';
-import { fillRgba, resample } from './layers';
+import { boxBlur, resample } from './layers';
 import { resizeRgba } from './platemath';
 
 const clamp = (v: number, lo: number, hi: number) => (v < lo ? lo : v > hi ? hi : v);
 
-/** The longest side of a crisp depth map. */
+/** The longest side of a crisp depth map (small pictures too: their edges would be stairs). */
 export const CRISP_MAX = 1200;
 /** A depth step this big (of 255) between neighbours is an edge: what is behind it gets uncovered. */
 export const JUMP = 16;
@@ -28,7 +28,7 @@ export const BEHIND_REACH = 0.12;
 
 /** The size a crisp depth map is made at. */
 export function crispSize(w: number, h: number): { w: number; h: number } {
-  const k = Math.min(1, CRISP_MAX / Math.max(w, h, 1));
+  const k = CRISP_MAX / Math.max(w, h, 1);
   return { w: Math.max(1, Math.round(w * k)), h: Math.max(1, Math.round(h * k)) };
 }
 
@@ -71,8 +71,9 @@ export function crispDepth(depth: DepthMap, rgba: ArrayLike<number>, w: number, 
         lo[y * dw + x] = a;
         hi[y * dw + x] = b;
       });
-  // 0 = no edge, 1 = far side, 2 = near side; and the depth of each side here.
+  // Near an edge (1): how sure it is that a pixel is on the near side (above 0) or the far one, and the depth of each side.
   const side = new Uint8Array(w * h);
+  const sure = new Float32Array(w * h);
   const nearZ = new Uint8Array(w * h);
   const farZ = new Uint8Array(w * h);
   for (let y = 0; y < h; y++) {
@@ -126,25 +127,85 @@ export function crispDepth(depth: DepthMap, rgba: ArrayLike<number>, w: number, 
       // The colour decides, but only close to the map's own edge (its place is right to about a pixel).
       const p = clamp((smooth[i] - a) / (b - a), 0, 1);
       const colour = nP > 1e-3 && fP > 1e-3 ? clamp(Math.log((nW / nP + 0.01) / (fW / fP + 0.01)), -4, 4) : 0;
-      side[i] = colour + (p - 0.5) * 5 > 0 ? 2 : 1;
+      side[i] = 1;
+      sure[i] = colour + (p - 0.5) * 5;
     }
   }
-  // Single stray pixels go with those around them.
-  for (let y = 0; y < h; y++)
-    for (let x = 0; x < w; x++) {
-      const i = y * w + x;
-      if (!side[i]) continue;
-      let n = 0;
-      let f = 0;
-      for (let j = Math.max(0, y - 1); j <= Math.min(h - 1, y + 1); j++)
-        for (let k = Math.max(0, x - 1); k <= Math.min(w - 1, x + 1); k++) {
-          const s = side[j * w + k];
-          if (s === 2) n++;
-          else if (s === 1) f++;
+  // The line between the two is smoothed (pixel by pixel it would be frayed): a few averages, near edges only.
+  let S = sure;
+  const r = Math.max(1, Math.round(Math.max(w, h) / 500));
+  for (let pass = 0; pass < 4; pass++) {
+    const T = new Float32Array(w * h);
+    const step = pass % 2 ? w : 1;
+    for (let y = 0; y < h; y++)
+      for (let x = 0; x < w; x++) {
+        const i = y * w + x;
+        if (!side[i]) continue;
+        const at = pass % 2 ? y : x;
+        const end = pass % 2 ? h : w;
+        let v = 0;
+        let n = 0;
+        for (let d = Math.max(-r, -at); d <= Math.min(r, end - 1 - at); d++) {
+          const q = i + d * step;
+          if (!side[q]) continue;
+          v += S[q];
+          n++;
         }
-      out[i] = n > f || (n === f && side[i] === 2) ? nearZ[i] : farZ[i];
+        T[i] = v / n;
+      }
+    S = T;
+  }
+  for (let i = 0; i < out.length; i++) if (side[i]) out[i] = S[i] > 0 ? nearZ[i] : farZ[i];
+  // Where three surfaces meet, a few pixels end up at the wrong one: pits and dots a few pixels wide go.
+  const pit = Math.max(1, Math.round(Math.max(w, h) / 500));
+  const clean = most(least(most(out, w, h, pit), w, h, pit + 1), w, h, 1);
+  for (let i = 0; i < out.length; i++) if (side[i] && Math.abs(clean[i] - out[i]) > JUMP) out[i] = clean[i];
+  return { w, h, data: growNear(out, w, h, Math.max(1, Math.round(Math.min(w, h) / 450))) };
+}
+
+/** The nearest (or farthest: `sign` -1) depth within `r` pixels each way. */
+function within(D: Uint8Array, w: number, h: number, r: number, sign: 1 | -1): Uint8Array {
+  if (r <= 0) return D;
+  let a = D;
+  for (const [step, len] of [[1, w], [w, h]] as const) {
+    const b = new Uint8Array(a.length);
+    for (let i = 0; i < a.length; i++) {
+      const at = step === 1 ? i % w : (i - (i % w)) / w;
+      let m = a[i];
+      for (let d = -Math.min(r, at); d <= Math.min(r, len - 1 - at); d++) {
+        const v = a[i + d * step];
+        if ((v - m) * sign > 0) m = v;
+      }
+      b[i] = m;
     }
-  return { w, h, data: out };
+    a = b;
+  }
+  return a;
+}
+const most = (D: Uint8Array, w: number, h: number, r: number) => within(D, w, h, r, 1);
+const least = (D: Uint8Array, w: number, h: number, r: number) => within(D, w, h, r, -1);
+
+/**
+ * Near things a few pixels bigger, at jumps only: their blurred rim belongs to them (left on the far side
+ * it would stay behind as a faint outline when they move).
+ */
+function growNear(D: Uint8Array, w: number, h: number, r: number): Uint8Array {
+  let a = D;
+  for (let pass = 0; pass < r; pass++) {
+    const b = a.slice();
+    for (let y = 0; y < h; y++)
+      for (let x = 0; x < w; x++) {
+        const i = y * w + x;
+        let m = a[i];
+        if (x > 0 && a[i - 1] > m) m = a[i - 1];
+        if (x < w - 1 && a[i + 1] > m) m = a[i + 1];
+        if (y > 0 && a[i - w] > m) m = a[i - w];
+        if (y < h - 1 && a[i + w] > m) m = a[i + w];
+        if (m - a[i] > JUMP) b[i] = m;
+      }
+    a = b;
+  }
+  return a;
 }
 
 /** What is carried on behind near things: where (1), and how far away it is there (else the map's own depth). */
@@ -153,6 +214,10 @@ export interface Behind {
   h: number;
   zone: Uint8Array;
   depth: Uint8Array;
+  /** The near things themselves, further in than the zone (1): nothing of them may be used for filling. */
+  cover: Uint8Array;
+  /** For each of those: the pixel at the edge it was reached from (its far side is what goes on behind). */
+  from: Int32Array;
 }
 
 /** From every depth jump, `reach` pixels in under the near side, the far side's depth is carried on. */
@@ -160,6 +225,8 @@ export function planBehind(map: DepthMap, reach: number): Behind {
   const { w, h, data: D } = map;
   const n = w * h;
   const zone = new Uint8Array(n);
+  const cover = new Uint8Array(n);
+  const from = new Int32Array(n).fill(-1);
   const F = new Float32Array(n);
   const dist = new Uint16Array(n);
   let list: number[] = [];
@@ -178,20 +245,29 @@ export function planBehind(map: DepthMap, reach: number): Behind {
     if (D[i] - far > JUMP) {
       zone[i] = 1;
       F[i] = far;
+      from[i] = i;
       list.push(i);
     }
   }
-  for (let d = 1; list.length && d <= reach; d++) {
+  // On from the zone, only to know what belongs to the near thing.
+  const deep = reach * 4;
+  for (let d = 1; list.length && d <= deep; d++) {
     const next: number[] = [];
     for (const i of list)
       around(i, (q) => {
         if (D[q] <= F[i] + JUMP / 2) return;
-        if (!zone[q]) {
-          zone[q] = 1;
+        if (!zone[q] && !cover[q]) {
+          if (d <= reach) zone[q] = 1;
+          else cover[q] = 1;
           F[q] = F[i];
+          from[q] = from[i];
           dist[q] = d;
           next.push(q);
-        } else if (dist[q] === d && F[i] < F[q]) F[q] = F[i]; // two edges meet: the farther one goes on behind
+        } else if (dist[q] === d && F[i] < F[q]) {
+          // Two edges meet: the farther one goes on behind.
+          F[q] = F[i];
+          from[q] = from[i];
+        }
       });
     list = next;
   }
@@ -218,32 +294,208 @@ export function planBehind(map: DepthMap, reach: number): Behind {
     }
   const depth = new Uint8Array(n);
   for (let i = 0; i < n; i++) depth[i] = zone[i] ? Math.round(clamp(G[i], 0, 255)) : D[i];
-  return { w, h, zone, depth };
+  for (let i = 0; i < n; i++) if (zone[i]) cover[i] = 1;
+  return { w, h, zone, depth, cover, from };
 }
 
 /** What a fill paints for it (0–1, w × h): the zone and a little of the far side, which holds the near thing's blurred rim. */
 export function behindHole(b: Behind, w: number, h: number): Float32Array {
-  const grown = new Float32Array(b.w * b.h);
-  const G = Math.max(1, Math.round(Math.min(b.w, b.h) / 400));
-  for (let y = 0; y < b.h; y++)
-    for (let x = 0; x < b.w; x++) {
-      if (!b.zone[y * b.w + x]) continue;
-      for (let j = Math.max(0, y - G); j <= Math.min(b.h - 1, y + G); j++)
-        for (let i = Math.max(0, x - G); i <= Math.min(b.w - 1, x + G); i++) grown[j * b.w + i] = 1;
-    }
-  return b.w === w && b.h === h ? grown : resample(grown, b.w, b.h, w, h);
+  return grownTo(b.zone, b.w, b.h, w, h);
 }
 
-/** The surface behind (RGBA, w × h): its filled colours, alpha = its depth. `fill`: the model's picture at w × h, else Simple. */
-export function composeBehind(orig: ArrayLike<number>, w: number, h: number, b: Behind, hole: Float32Array, fill: Uint8ClampedArray | null): Uint8Array {
-  let F: ArrayLike<number>;
-  if (fill) F = fill;
-  else {
-    const k = Math.min(1, 512 / Math.max(w, h));
-    const sw = Math.max(1, Math.round(w * k));
-    const sh = Math.max(1, Math.round(h * k));
-    F = resizeRgba(fillRgba(resizeRgba(orig, w, h, sw, sh), sw, sh, resample(hole, w, h, sw, sh)), sw, sh, w, h);
+/** How far beside an edge a near thing's blurred rim reaches. */
+const rimOf = (w: number, h: number) => Math.max(2, Math.round(Math.min(w, h) / 140));
+
+/** A mask grown a little, at another size. */
+function grownTo(m: Uint8Array, mw: number, mh: number, w: number, h: number): Float32Array {
+  const grown = new Float32Array(mw * mh);
+  const G = rimOf(mw, mh);
+  for (let y = 0; y < mh; y++)
+    for (let x = 0; x < mw; x++) {
+      if (!m[y * mw + x]) continue;
+      for (let j = Math.max(0, y - G); j <= Math.min(mh - 1, y + G); j++)
+        for (let i = Math.max(0, x - G); i <= Math.min(mw - 1, x + G); i++) grown[j * mw + i] = 1;
+    }
+  return mw === w && mh === h ? grown : resample(grown, mw, mh, w, h);
+}
+
+/**
+ * The picture (RGBA, w × h) with every near thing painted over by what lies right beside it: the far side of its
+ * edge, mirrored underneath. A fill model is shown this (beside a face it would paint more face), and Simple is
+ * this. Each edge brings its own far side, so a thing before a thing before a wall gets the right one.
+ */
+export function withoutNear(orig: ArrayLike<number>, w: number, h: number, b: Behind, map: DepthMap): Uint8ClampedArray {
+  const { w: W, h: H, cover, from } = b;
+  const D = map.data;
+  const n = W * H;
+  const px = resizeRgba(orig, w, h, W, H);
+  const G = rimOf(W, H);
+  /** The colour of the far side, `away` pixels out from the edge pixel `e` (never the blurred rim right at it). */
+  const out = new Float32Array(n * 3);
+  const done = new Uint8Array(n);
+  const dirX = new Int8Array(n);
+  const dirY = new Int8Array(n);
+  const level = new Uint8Array(n);
+  const edges: number[] = [];
+  for (let i = 0; i < n; i++) {
+    if (from[i] !== i) continue;
+    edges.push(i);
+    // Which way its far side lies: the mean of the pixels near by that are as far away as the one right beside it.
+    const x = i % W;
+    const y = (i - x) / W;
+    let sx = 0;
+    let sy = 0;
+    let far = 255;
+    if (x > 0) far = Math.min(far, D[i - 1]);
+    if (x < W - 1) far = Math.min(far, D[i + 1]);
+    if (y > 0) far = Math.min(far, D[i - W]);
+    if (y < H - 1) far = Math.min(far, D[i + W]);
+    for (let dy = -2; dy <= 2; dy++)
+      for (let dx = -2; dx <= 2; dx++) {
+        const X = x + dx;
+        const Y = y + dy;
+        if (X < 0 || Y < 0 || X >= W || Y >= H) continue;
+        if (Math.abs(D[Y * W + X] - far) <= JUMP) {
+          sx += dx;
+          sy += dy;
+        }
+      }
+    const l = Math.hypot(sx, sy) || 1;
+    dirX[i] = Math.round((sx / l) * 100);
+    dirY[i] = Math.round((sy / l) * 100);
+    level[i] = far;
   }
+  // Neighbouring edge pixels look the same way (each on its own sees only stairs: rings in what is mirrored).
+  const smoothX = new Int8Array(n);
+  const smoothY = new Int8Array(n);
+  for (const e of edges) {
+    const x = e % W;
+    const y = (e - x) / W;
+    let sx = 0;
+    let sy = 0;
+    for (let dy = -5; dy <= 5; dy++)
+      for (let dx = -5; dx <= 5; dx++) {
+        const X = x + dx;
+        const Y = y + dy;
+        if (X < 0 || Y < 0 || X >= W || Y >= H || Math.abs(level[Y * W + X] - level[e]) > JUMP) continue;
+        sx += dirX[Y * W + X];
+        sy += dirY[Y * W + X];
+      }
+    const l = Math.hypot(sx, sy) || 1;
+    smoothX[e] = Math.round((sx / l) * 100);
+    smoothY[e] = Math.round((sy / l) * 100);
+  }
+  const take = (e: number, away: number, o: number) => {
+    const ex = e % W;
+    const ey = (e - ex) / W;
+    // As far out as the far side goes on (another near thing in the way: nearer to the edge again).
+    for (let a = away; ; a = a > 4 ? a * 0.6 : 0) {
+      const d = G + 1 + a;
+      const X = Math.round(clamp(ex + (smoothX[e] / 100) * d, 0, W - 1));
+      const Y = Math.round(clamp(ey + (smoothY[e] / 100) * d, 0, H - 1));
+      const q = Y * W + X;
+      if (a > 0 && Math.abs(D[q] - level[e]) > JUMP * 1.5) continue;
+      for (let c = 0; c < 3; c++) out[o * 3 + c] = px[q * 4 + c];
+      return;
+    }
+  };
+  for (let i = 0; i < n; i++) {
+    if (!cover[i]) continue;
+    const e = from[i];
+    take(e, Math.hypot((i % W) - (e % W), Math.floor(i / W) - Math.floor(e / W)), i);
+    done[i] = 1;
+  }
+  // The blurred rim just outside the near things too.
+  for (const e of edges) {
+    const ex = e % W;
+    const ey = (e - ex) / W;
+    for (let dy = -G; dy <= G; dy++)
+      for (let dx = -G; dx <= G; dx++) {
+        const X = ex + dx;
+        const Y = ey + dy;
+        if (X < 0 || Y < 0 || X >= W || Y >= H) continue;
+        const q = Y * W + X;
+        if (done[q] || Math.abs(D[q] - level[e]) > JUMP * 1.5) continue;
+        take(e, 0, q);
+        done[q] = 1;
+      }
+  }
+  // Softened: neighbours came from different places.
+  let A = out;
+  const R = 3;
+  for (let pass = 0; pass < 6; pass++) {
+    const B = A.slice();
+    const step = pass % 2 ? W : 1;
+    for (let i = 0; i < n; i++) {
+      if (!done[i]) continue;
+      const at = pass % 2 ? Math.floor(i / W) : i % W;
+      const end = pass % 2 ? H : W;
+      let k = 0;
+      let r = 0;
+      let g = 0;
+      let bl = 0;
+      for (let d = -Math.min(R, at); d <= Math.min(R, end - 1 - at); d++) {
+        const q = i + d * step;
+        if (!done[q]) continue;
+        r += A[q * 3];
+        g += A[q * 3 + 1];
+        bl += A[q * 3 + 2];
+        k++;
+      }
+      B[i * 3] = r / k;
+      B[i * 3 + 1] = g / k;
+      B[i * 3 + 2] = bl / k;
+    }
+    A = B;
+  }
+  const mixed = new Uint8ClampedArray(n * 4);
+  const where = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    where[i] = done[i];
+    for (let c = 0; c < 3; c++) mixed[i * 4 + c] = done[i] ? A[i * 3 + c] : px[i * 4 + c];
+    mixed[i * 4 + 3] = 255;
+  }
+  const big = resizeRgba(mixed, W, H, w, h);
+  const k = resample(where, W, H, w, h);
+  const res = new Uint8ClampedArray(w * h * 4);
+  for (let i = 0; i < w * h; i++) {
+    for (let c = 0; c < 3; c++) res[i * 4 + c] = orig[i * 4 + c] + (big[i * 4 + c] - orig[i * 4 + c]) * k[i];
+    res[i * 4 + 3] = 255;
+  }
+  return res;
+}
+
+/** `fill` where its broad colours are the base's, else the base (RGBA, w × h). */
+function agreed(base: ArrayLike<number>, fill: ArrayLike<number>, w: number, h: number): Uint8ClampedArray {
+  const k = Math.min(1, 240 / Math.max(w, h));
+  const sw = Math.max(1, Math.round(w * k));
+  const sh = Math.max(1, Math.round(h * k));
+  const a = resizeRgba(base, w, h, sw, sh);
+  const b = resizeRgba(fill, w, h, sw, sh);
+  const off = new Float32Array(sw * sh);
+  for (let c = 0; c < 3; c++) {
+    const d = new Float32Array(sw * sh);
+    for (let i = 0; i < d.length; i++) d[i] = b[i * 4 + c] - a[i * 4 + c];
+    const m = boxBlur(d, sw, sh, 2);
+    for (let i = 0; i < off.length; i++) off[i] += m[i] * m[i];
+  }
+  for (let i = 0; i < off.length; i++) off[i] = clamp(1 - (Math.sqrt(off[i]) - 22) / 30, 0, 1);
+  const t = resample(off, sw, sh, w, h);
+  const out = new Uint8ClampedArray(w * h * 4);
+  for (let i = 0; i < w * h; i++) {
+    for (let c = 0; c < 3; c++) out[i * 4 + c] = base[i * 4 + c] + (fill[i * 4 + c] - base[i * 4 + c]) * t[i];
+    out[i * 4 + 3] = 255;
+  }
+  return out;
+}
+
+/**
+ * The surface behind (RGBA, w × h): its colours, alpha = its depth. `base`: `withoutNear`. `fill` (w × h): what a
+ * model painted over it, taken where its colours are about the base's (its texture is better); where they aren't it
+ * painted something else there (between many things it takes them all away), so the base stays.
+ */
+export function composeBehind(orig: ArrayLike<number>, w: number, h: number, b: Behind, hole: Float32Array, base: ArrayLike<number>, fill: ArrayLike<number> | null): Uint8Array {
+  const F: ArrayLike<number> = fill ? agreed(base, fill, w, h) : base;
   const d = b.w === w && b.h === h ? b.depth : resample(b.depth, b.w, b.h, w, h);
   const out = new Uint8Array(w * h * 4);
   for (let i = 0; i < w * h; i++) {

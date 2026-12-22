@@ -24,6 +24,7 @@ export type LookJob =
   | { op: 'crops'; orig: Uint8ClampedArray; w: number; h: number; hole: HoleOf; side: number }
   | { op: 'joinCrops'; orig: Uint8ClampedArray; w: number; h: number; hole: HoleOf; done: { crop: Crop; data: Uint8Array; w: number; h: number }[] }
   | { op: 'behind'; orig: Uint8ClampedArray; w: number; h: number; depth: DepthMap; reach: number; fill: Uint8ClampedArray | null }
+  | { op: 'withoutNear'; orig: Uint8ClampedArray; w: number; h: number; depth: DepthMap; reach: number }
   | { op: 'pack'; orig: Uint8ClampedArray; w: number; h: number; layer: Uint8Array }
   | { op: 'unpack'; orig: Uint8ClampedArray; bytes: Uint8Array };
 
@@ -190,7 +191,7 @@ export interface BehindRequest {
 
 /** The tag what lies behind is saved under. */
 export function behindTag(depthTag: string, fill: string, sharp: boolean): string {
-  return `${depthTag}_h1_${fillTag(fill, sharp)}`;
+  return `${depthTag}_h5_${fillTag(fill, sharp)}`;
 }
 /** A fill's name in a tag: with Sharper fill it is another one (`lama-s`). */
 export function fillTag(fill: string, sharp: boolean): string {
@@ -244,11 +245,12 @@ async function makeBehind(r: BehindRequest): Promise<BehindLayer | null> {
   const info = r.model ? await inpaintPack(r.model).catch(() => null) : null;
   if (info?.available) {
     const side = info.inputSide && info.inputSide > 0 ? info.inputSide : 512;
-    const hole: HoleOf = { depth: r.depth, reach };
+    const model = info.model ?? r.model;
+    const urgent = () => !!r.urgent;
     try {
-      fill = r.sharp
-        ? await sharpFill(pic.data, w, h, hole, info.model ?? r.model, side, () => !!r.urgent)
-        : await wholeFill(pic.data, w, h, hole, info.model ?? r.model, side, () => !!r.urgent);
+      // The model sees the picture with the near things painted over (crisp.ts), and paints what the camera gets to see.
+      const seen = await run<Uint8ClampedArray>({ op: 'withoutNear', orig: pic.data, w, h, depth: r.depth, reach });
+      fill = await (r.sharp ? sharpFill : wholeFill)(seen, w, h, { depth: r.depth, reach }, model, side, urgent);
       asAsked = true;
     } catch {
       failed = true;

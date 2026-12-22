@@ -11,6 +11,9 @@ BiRefNet lite).
     --mask          the output is a mask's logits (the last output): also checks
                     that the masks cover the same area (IoU >= 0.98)
     --keep32 A,B    operators that stay float32 besides the converter's own list
+    --plain         the model takes RGB 0-1 as it is (it normalises it itself)
+    --only PREFIX   only operators whose name starts like this are converted (the network;
+                    what the wrapper works out around it stays float32)
 
 The weights and the maths inside become float16; the input and output stay
 float32 (keep_io_types), so the app feeds and reads it exactly like the full
@@ -50,6 +53,8 @@ _args.add_argument("pictures", type=Path, nargs="*")
 _args.add_argument("--side", type=int, default=518)
 _args.add_argument("--mask", action="store_true")
 _args.add_argument("--keep32", default="")
+_args.add_argument("--plain", action="store_true")
+_args.add_argument("--only", default="")
 ARGS = _args.parse_args()
 SRC, DST, EXTRA, SIDE = ARGS.src, ARGS.dst, ARGS.pictures, ARGS.side
 MEAN = np.array([0.485, 0.456, 0.406], np.float32)
@@ -89,7 +94,7 @@ def pictures():
     res = []
     for name, im in out:
         a = np.asarray(im.resize((SIDE, SIDE), Image.BICUBIC), np.float32) / 255.0
-        res.append((name, ((a - MEAN) / STD).transpose(2, 0, 1)[None].astype(np.float32)))
+        res.append((name, (a if ARGS.plain else (a - MEAN) / STD).transpose(2, 0, 1)[None].astype(np.float32)))
     return res
 
 
@@ -216,6 +221,10 @@ def main():
         seen.add(n.name)
     positions = position_nodes(m.graph)
     print(f"{len(positions)} operators for positions stay float32")
+    if ARGS.only:
+        outside = {n.name for n in m.graph.node if not n.name.startswith(ARGS.only)}
+        print(f"{len(outside)} operators outside {ARGS.only} stay float32")
+        positions |= outside
     half = float16.convert_float_to_float16(m, keep_io_types=True, op_block_list=block, node_block_list=sorted(positions))
     del m
     # The model's own casts to float32 (the exporter's) now feed float16 maths: they cast to

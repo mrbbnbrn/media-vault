@@ -110,6 +110,8 @@ export interface ViewerSettings {
   depthAutoAmount?: boolean;
   /** Smart camera: each picture moves in a way that suits it, instead of the chosen shape. */
   depthSmart?: boolean;
+  /** Real 3D (SHARP), an experiment: the picture as a scene of 3D blobs (splat.ts). */
+  depthSharp?: boolean;
   depthEdgesStrength?: number;
   /** 3D only on the subject: the background stays still, only the subject moves in 3D. */
   depthSubjectOnly?: boolean;
@@ -176,7 +178,7 @@ export const DEFAULT_VIEWER: ViewerSettings = {
   depthAuto: false, depthMotion: 1, depthSpeed: 1, depthShape: 'random', depthEdges: 0, depthMoving: false, depthMovingAmount: 0.6, depthBeat: false, depthBeatKind: 'push', depthBeatAmount: 1, video3dSize: 768, video3dEvery: 1, video3dCalm: true, video3dLift: false, video3dLiftAmount: 1, video3dSubjectOnly: false, video3dEdges: false, video3dEdgesAmount: 0.7, video3dLayered: false, video3dFillEvery: 1, video3dDepthModel: '', video3dSubjectModel: '', video3dFillModel: '', depthAutoMigrated: false,
   depthModel: '', depthDetail: 'standard',
   subjectModel: '', depthLift: false, depthLiftAmount: 1,
-  depthEdges3d: false, depthCrisp: false, depthFillSharp: false, depthAutoAmount: false, depthSmart: false, depthEdgesStrength: 0.7, depthSubjectOnly: false,
+  depthEdges3d: false, depthCrisp: false, depthFillSharp: false, depthAutoAmount: false, depthSmart: false, depthSharp: false, depthEdgesStrength: 0.7, depthSubjectOnly: false,
   depthLayered: false, inpaintModel: '', depthIdlePrepare: true,
   depthFocus: false, depthFocusOn: 'subject', depthFocusPull: 'off', depthFocusPullSec: 1.5, depthFocusBlur: 0.4, depthFocusRange: 0.3, depthFocusRound: false, depthFocusMini: false,
   depthBorder: false, depthBorderSize: 0.08, depthBorderUse: 'zoom',

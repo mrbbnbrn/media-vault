@@ -35,9 +35,9 @@ sys.path.insert(0, "MoGe")
 OUT = Path(sys.argv[1])
 OUT.mkdir(parents=True, exist_ok=True)
 REPO, REV = "microsoft/moge-2-vitl-normal", "645fabb53d03bef4aba84af20855c47b5dc0fe50"
-SIDE = int(os.environ.get("MOGE_SIDE", "700"))
+SIDE = int(os.environ.get("MOGE_SIDE", "560"))
 TOKENS = (SIDE // 14) ** 2
-GRID = 50  # points each way the shift is worked out from
+GRID = 40  # points each way the shift is worked out from
 MIN_CORR = 0.995
 
 

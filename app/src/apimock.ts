@@ -274,6 +274,8 @@ export const mock = {
       }
       case 'depth_forget':
         return;
+      case 'sharp_info':
+        return { available: false, installed: false, problem: "SHARP isn't installed.", folder: 'C:\\MediaVault\\tools\\sharp', side: 1536 };
       case 'subject_info':
         return mockSubjectInfo(String(a.model ?? ''));
       case 'subject_models':

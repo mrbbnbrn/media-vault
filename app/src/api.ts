@@ -557,6 +557,9 @@ export const api = {
   depthEstimateMany: (request: DepthRequest, frames: Uint8Array[]) => estimateMany('depth_estimate_many', request, frames),
   /** The viewer closed: free the model's memory. */
   depthForget: () => call<void>('depth_forget'),
+  /** Real 3D (SHARP), an experiment: whether it is there, and a picture's scene (sharp.rs). */
+  sharpInfo: () => call<SharpInfo>('sharp_info'),
+  sharpEstimate: (rgba: Uint8Array) => sharpEstimate(rgba),
   // Subject effects (Lift-off and friends): a subject outline per picture (Rust: subject.rs; window side: subject.ts, components/Depth3D.tsx)
   /** What the subject effects will use for this choice (model '' = the best installed). */
   subjectInfo: (model = '') => call<SubjectInfo>('subject_info', { model }),
@@ -1155,6 +1158,24 @@ export interface DepthInfo {
 }
 
 export type DepthDetail = 'standard' | 'high';
+
+/** Real 3D (SHARP): an experiment that isn't part of the releases (sharp.rs). */
+export interface SharpInfo {
+  available: boolean;
+  installed: boolean;
+  problem: string | null;
+  folder: string | null;
+  side: number;
+}
+
+async function sharpEstimate(rgba: Uint8Array): Promise<Uint8Array> {
+  if (!inTauri) throw new Error('Preview: SHARP works in the real app.');
+  try {
+    return new Uint8Array(await invoke<ArrayBuffer>('sharp_estimate', rawBody({}, rgba)));
+  } catch (e) {
+    throw new Error(typeof e === 'string' ? e : String(e));
+  }
+}
 
 /** One depth model (Settings → 3D photos → Depth model). */
 export interface DepthModel {

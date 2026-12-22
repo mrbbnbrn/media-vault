@@ -66,6 +66,7 @@ export function mapLabel(kind: DerivedKind, tag: string, names: Map<string, stri
   const c = /^(.+?)@\d+~[\d.]+_h\d+_([a-z0-9-]+)$/.exec(tag);
   if (kind === 'plate' && c) return { name: names.get(c[1]) ?? c[1], detail: `behind crisp edges · ${fillNames[c[2]] ?? c[2]}` };
   const fillName = (f: string) => fillNames[f] ?? (names.has(f) ? `${names.get(f)} fill` : f);
+  if (kind === 'plate' && tag === 'sharp@1536') return { name: 'SHARP', detail: 'real 3D scene' };
   // Border fill: depth tag _ b<size %> _ fill (looklayers.ts borderTag).
   const b = /^(.+?)@\d+~[\d.]+_b(\d+)_([a-z0-9-]+)$/.exec(tag);
   if (kind === 'plate' && b) {

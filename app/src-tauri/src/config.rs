@@ -141,6 +141,8 @@ pub struct ViewerSettings {
     pub depth_fill_sharp: bool,
     pub depth_auto_amount: bool,
     pub depth_smart: bool,
+    /// Real 3D (SHARP), an experiment.
+    pub depth_sharp: bool,
     pub depth_edges_strength: f64,
     /// 3D only on the subject (the background stays still).
     pub depth_subject_only: bool,
@@ -265,6 +267,7 @@ impl Default for ViewerSettings {
             depth_fill_sharp: false,
             depth_auto_amount: false,
             depth_smart: false,
+            depth_sharp: false,
             depth_edges_strength: 0.7,
             depth_subject_only: false,
             depth_layered: false,

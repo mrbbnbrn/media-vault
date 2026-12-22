@@ -386,7 +386,7 @@ pub fn catalogue(packs: &[Pack], base: Option<&Path>) -> Vec<ModelEntry> {
                 zip: Some(zip.into()),
                 input_side: DEFAULT_SIDE,
                 licence: Some("MIT".into()),
-                gpu_only: id == FAST16 || id == BEST16,
+                gpu_only: id == FAST16 || id == BEST16 || id == HAIR,
             },
         })
         .collect();
@@ -1109,7 +1109,7 @@ mod tests {
         let packs = scan(Some(base), false, None, &[]);
         let list = catalogue(&packs, Some(base));
         let ids: Vec<&str> = list.iter().map(|e| e.id.as_str()).collect();
-        assert_eq!(ids, [FAST, FAST16, BEST, BEST16, "extra"]);
+        assert_eq!(ids, [FAST, FAST16, BEST, BEST16, HAIR, "extra"]);
         let fast = &list[0];
         assert!(fast.installed && fast.problem.is_none() && fast.size_bytes > 0);
         assert_eq!((fast.input_side, fast.zip.as_deref(), fast.name.as_str()), (512, Some("MediaVault-subject-birefnet-lite-windows.zip"), "Fast"));
@@ -1121,7 +1121,8 @@ mod tests {
         assert!(best.folder.as_deref().unwrap().ends_with("subject-birefnet"));
         assert_eq!((best.input_side, best.name.as_str(), best.model.as_str()), (DEFAULT_SIDE, "Best", "BiRefNet"));
         assert!(!best.gpu_only && list[3].gpu_only);
-        assert!(list[4].zip.is_none() && list[4].installed);
+        assert!(!list[4].installed && list[4].gpu_only && list[4].zip.as_deref() == Some("MediaVault-subject-birefnet-hr-matting-fp16-windows.zip"));
+        assert!(list[5].zip.is_none() && list[5].installed);
         // camelCase for the window.
         let j = serde_json::to_value(&list[0]).unwrap();
         for k in ["id", "name", "model", "folder", "installed", "problem", "sizeBytes", "zip", "inputSide", "licence"] {
@@ -1129,7 +1130,7 @@ mod tests {
         }
         // Without any pack: all the known models, not installed.
         let none = catalogue(&[], None);
-        assert_eq!(none.len(), 4);
+        assert_eq!(none.len(), 5);
         assert!(none.iter().all(|e| !e.installed && e.folder.is_none()));
     }
 

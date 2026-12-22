@@ -510,8 +510,8 @@ pub fn catalogue(packs: &[Pack], base: Option<&Path>) -> Vec<ModelEntry> {
                 zip: Some(zip.into()),
                 standard_side: DEFAULT_SIDE,
                 high_side: DEFAULT_SIDE,
-                licence: Some("Apache-2.0".into()),
-                gpu_only: id == FAST16 || id == BEST16,
+                licence: Some(if id == CRISP { "CC BY-NC-SA 4.0" } else { "Apache-2.0" }.into()),
+                gpu_only: id == FAST16 || id == BEST16 || id == CRISP,
                 video: id == VIDEO,
             },
         })
@@ -1487,7 +1487,7 @@ mod tests {
         let packs = scan(Some(base), false, None, &[]);
         let list = catalogue(&packs, Some(base));
         let ids: Vec<&str> = list.iter().map(|e| e.id.as_str()).collect();
-        assert_eq!(ids, [FAST, FAST16, BEST, BEST16, VIDEO, BAL, "extra"]);
+        assert_eq!(ids, [FAST, FAST16, BEST, BEST16, CRISP, VIDEO, BAL, "extra"]);
         let fast = &list[0];
         assert!(!fast.installed && !fast.dynamic && fast.zip.as_deref() == Some("MediaVault-depth-windows.zip"));
         assert!(fast.problem.as_deref().unwrap().contains("MediaVault-depth-windows.zip"));
@@ -1497,8 +1497,9 @@ mod tests {
         assert_eq!((half.name.as_str(), half.standard_side), ("Fast (half precision)", 518));
         assert!(half.folder.as_deref().unwrap().ends_with("depth-v2-small-fp16"));
         assert!(list[3].gpu_only && !list[3].installed && list[3].zip.as_deref() == Some("MediaVault-depth-da3-mono-large-fp16-windows.zip"));
-        assert!(list[4].video && !list[4].installed);
-        let bal = &list[5];
+        assert!(!list[4].installed && list[4].gpu_only && !list[4].video && list[4].zip.as_deref() == Some("MediaVault-depth-moge2-large-windows.zip"));
+        assert!(list[5].video && !list[5].installed);
+        let bal = &list[6];
         assert!(bal.installed && bal.problem.is_none() && bal.dynamic && bal.size_bytes > 0);
         assert_eq!((bal.standard_side, bal.high_side), (518, 756));
         assert!(!list[2].installed && list[2].folder.as_deref().unwrap().ends_with("depth-da3-mono-large"));

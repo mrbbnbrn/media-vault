@@ -5,7 +5,7 @@
 // In:  { id, op, ...args } (see LookJob in looklayers.ts)
 // Out: { id, out } or { id, error }
 
-import { behindHole, composeBehind, crispDepth, cropInput, fillCrops, joinCrops, planBehind } from './crisp';
+import { behindHole, composeBehind, crispDepth, cropInput, fillCrops, joinCrops, planBehind, withoutNear } from './crisp';
 import { packLayer, unpackLayer } from './layerpack';
 import { borderCanvas, borderModelHole, borderNeedsFill, composeBorder } from './layersmath';
 import { holeParts, resizeRgba } from './platemath';
@@ -13,7 +13,8 @@ import type { HoleOf, LookJob } from './looklayers';
 
 /** What a fill replaces, at w × h (0–1). */
 function holeAt(o: HoleOf, w: number, h: number): Float32Array {
-  return 'mask' in o ? holeParts(o.mask, w, h).sized : behindHole(planBehind(o.depth, o.reach), w, h);
+  if ('mask' in o) return holeParts(o.mask, w, h).sized;
+  return behindHole(planBehind(o.depth, o.reach), w, h);
 }
 
 const post = (msg: unknown, transfer: Transferable[] = []) => (self as unknown as Worker).postMessage(msg, transfer);
@@ -50,8 +51,10 @@ export async function runLook(j: LookJob): Promise<unknown> {
       return joinCrops(j.orig, j.w, j.h, holeAt(j.hole, j.w, j.h), j.done);
     case 'behind': {
       const b = planBehind(j.depth, j.reach);
-      return composeBehind(j.orig, j.w, j.h, b, behindHole(b, j.w, j.h), j.fill);
+      return composeBehind(j.orig, j.w, j.h, b, behindHole(b, j.w, j.h), withoutNear(j.orig, j.w, j.h, b, j.depth), j.fill);
     }
+    case 'withoutNear':
+      return withoutNear(j.orig, j.w, j.h, planBehind(j.depth, j.reach), j.depth);
     case 'pack':
       return packLayer(j.orig, j.layer, j.w, j.h);
     case 'unpack':

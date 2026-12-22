@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { behindHole, composeBehind, crispDepth, cropInput, CROPS_MAX, fillCrops, grainOf, joinCrops, JUMP, planBehind } from './crisp';
+import { behindHole, composeBehind, crispDepth, crispSize, cropInput, CROPS_MAX, fillCrops, grainOf, joinCrops, JUMP, planBehind, withoutNear } from './crisp';
 import { autoStrength, edgeLoad, smartMove } from './smart3d';
 import { motionPose, SHAPE_REACH, SHIFT } from './depth';
 import type { DepthMap } from './api';
@@ -28,8 +28,10 @@ describe('crisp depth edges', () => {
 
   it("puts the jump on the picture's own edge, with nothing in between", () => {
     const row = big.data.subarray(150 * 400, 151 * 400);
-    expect(row[199]).toBe(60);
-    expect(row[200]).toBe(210);
+    // (The map says 204; near things take a pixel of their rim along.)
+    const at = row.indexOf(210);
+    expect(at).toBeGreaterThanOrEqual(198);
+    expect(at).toBeLessThanOrEqual(201);
     expect([...row].filter((v) => v !== 60 && v !== 210)).toHaveLength(0);
   });
 
@@ -41,12 +43,47 @@ describe('crisp depth edges', () => {
   it('carries the far side on under the near one only, as far as asked', () => {
     const b = planBehind(big, 30);
     const at = (x: number) => 150 * 400 + x;
-    expect(b.zone[at(199)]).toBe(0);
-    expect(b.zone[at(200)]).toBe(1);
-    expect(b.zone[at(229)]).toBe(1);
+    expect(b.zone[at(197)]).toBe(0);
+    expect(b.zone[at(202)]).toBe(1);
+    expect(b.zone[at(227)]).toBe(1);
     expect(b.zone[at(240)]).toBe(0);
+    // The near thing itself is known much further in.
+    expect(b.cover[at(300)]).toBe(1);
+    expect(b.cover[at(190)]).toBe(0);
     expect(Math.abs(b.depth[at(215)] - 60)).toBeLessThanOrEqual(1);
     expect(b.depth[at(300)]).toBe(210);
+  });
+
+  it('makes a small picture\'s map as big as any', () => expect(crispSize(300, 200)).toEqual({ w: 1200, h: 800 }));
+
+  it('goes on with what is right behind each thing: a ball before a post before a wall', () => {
+    // Wall blue (40), post green (120) from 0.3 to 0.7, ball red (220) in its middle.
+    const w = 300;
+    const h = 300;
+    const p = new Uint8ClampedArray(w * h * 4);
+    const d = depthMap(w, h, (x, y) => (Math.hypot(x - 0.5, y - 0.5) < 0.12 ? 220 : x > 0.3 && x < 0.7 ? 120 : 40));
+    for (let i = 0; i < w * h; i++) p.set(d.data[i] === 220 ? [200, 30, 30, 255] : d.data[i] === 120 ? [30, 180, 40, 255] : [30, 40, 200, 255], i * 4);
+    const b = planBehind(d, 20);
+    const seen = withoutNear(p, w, h, b, d);
+    const at = (x: number, y: number) => [...seen.subarray((y * w + x) * 4, (y * w + x) * 4 + 3)];
+    // Behind the ball the post, behind the post the wall; nothing red is left.
+    const ball = at(120, 150);
+    expect(ball[1]).toBeGreaterThan(150);
+    expect(ball[0]).toBeLessThan(60);
+    expect(at(97, 40)[2]).toBeGreaterThan(170);
+    expect(Math.abs(b.depth[150 * w + 120] - 120)).toBeLessThanOrEqual(2);
+    expect(Math.abs(b.depth[40 * w + 97] - 40)).toBeLessThanOrEqual(2);
+    // A model that painted the wall there is not believed; one that painted a post is.
+    const hole = behindHole(b, w, h);
+    const wall = new Uint8ClampedArray(w * h * 4);
+    const post = new Uint8ClampedArray(w * h * 4);
+    for (let i = 0; i < w * h; i++) {
+      wall.set([30, 40, 200, 255], i * 4);
+      post.set([30, 190, 50, 255], i * 4);
+    }
+    const o = (150 * w + 120) * 4;
+    expect(composeBehind(p, w, h, b, hole, seen, wall)[o + 1]).toBeGreaterThan(150);
+    expect(composeBehind(p, w, h, b, hole, seen, post)[o + 2]).toBe(50);
   });
 
   it('never carries anything on along a slope', () => {
@@ -58,7 +95,7 @@ describe('crisp depth edges', () => {
   it('fills behind with the background, not the near thing', () => {
     const b = planBehind(big, 30);
     const hole = behindHole(b, 400, 300);
-    const out = composeBehind(pic, 400, 300, b, hole, null);
+    const out = composeBehind(pic, 400, 300, b, hole, withoutNear(pic, 400, 300, b, big), null);
     const o = (150 * 400 + 205) * 4;
     expect(out[o + 2]).toBeGreaterThan(130); // blue
     expect(out[o]).toBeLessThan(110);

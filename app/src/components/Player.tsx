@@ -57,7 +57,7 @@ import { ImageStage, type ImageInfo, type ImageStageHandle } from './ImageStage'
 import { preloadPictures, viewerOpened, warmVideos } from '../picturecache';
 import { useFaceAlign } from './FaceAlign';
 // 3D photos (begin)
-import { depthAhead, depthPack, depthSetup, frameFeed, motionChoice, NO_DEPTH_PACK, pickAhead } from '../depth';
+import { depthAhead, depthPack, depthSetup, frameFeed, knownDepth, motionChoice, NO_DEPTH_PACK, pickAhead } from '../depth';
 import { effectAmount, NEED_OUTLINE, NO_SUBJECT_PACK, subjectAhead, subjectOf, subjectPack } from '../subject';
 import { aheadCount, edgesStrength } from '../layers';
 import { notePictures } from '../derived';
@@ -72,6 +72,9 @@ import { onLayersChange, topLayer } from '../keylayers';
 // The 3D picture and the upscale comparison (both WebGL) load when first used.
 const Depth3D = lazyPart(() => import('./Depth3D').then((m) => m.Depth3D));
 import type { PictureLooks } from './Depth3D';
+import { Splat3D } from './Splat3D';
+import { NO_SHARP, sceneFor, sharpPack } from '../splat';
+import { autoStrength, smartMove } from '../smart3d';
 import { wiggleOptions } from '../depthlook';
 import { wiggleGif, wiggleGifSize } from '../wiggle';
 const UpscaleCompare = lazyPart(() => import('./UpscaleCompare').then((m) => m.UpscaleCompare));
@@ -1468,6 +1471,33 @@ export function Player(props: PlayerProps) {
   const depthNatural = isVideo3d ? vidSize : imgInfo ? { w: imgInfo.width, h: imgInfo.height } : null;
   // (Pictures with a subject effect on show without the depth pack too: a flat depth map is used.)
   const depth3d = depthFor && (depthPackOk || subjectOn || !!trackHere) && !mini && !zoomed && !failed && rot === 0 && !up.src && !!depthNatural && !props.compact;
+  // Real 3D (SHARP): worked out for the picture you stay on; the usual 3D shows until it is there.
+  const sharpHere = !!prefs.depthSharp && depth3d && depthMotion && !wiggleHere && item?.kind === 'image';
+  const [splat, setSplat] = useState<{ key: string; scene: Uint8Array } | null>(null);
+  const [splatLive, setSplatLive] = useState('');
+  useEffect(() => {
+    setSplat(null);
+    setSplatLive('');
+    if (!sharpHere || !item) return;
+    let alive = true;
+    const { key, src } = item;
+    const wait = setTimeout(async () => {
+      const i = await sharpPack();
+      if (!alive) return;
+      if (!i?.available) return setFlash(`${W.sharp.name}: ${i?.problem ?? 'not there'}`);
+      try {
+        const scene = await sceneFor(src, () => alive, () => alive && setFlash(`${W.sharp.name}: working this picture out (10 to 20 seconds, once)`));
+        if (alive && scene) setSplat({ key, scene });
+      } catch (e) {
+        if (alive) setFlash(errText(e));
+      }
+    }, 700);
+    return () => {
+      alive = false;
+      clearTimeout(wait);
+    };
+  }, [sharpHere, item?.key]); // eslint-disable-line react-hooks/exhaustive-deps
+  const splatHere = sharpHere && splat && splat.key === item?.key ? splat.scene : null;
   // A video or GIF with 3D on that isn't prepared yet: said once.
   const unprepared = movingVault && depthMoving && (depthAuto || depthByMouse) && track?.key === item?.key && !track?.index && !mini && !props.compact;
   const toldUnprepared = useRef('');
@@ -1652,6 +1682,12 @@ export function Player(props: PlayerProps) {
     saveViewerPrefs({ depthMouse: on });
     setFlash(on ? `3D with the mouse on · move the mouse over the picture · strength in ${SETTINGS_3D}` : '3D with the mouse off');
   };
+  const toggleSharp = async () => {
+    if (prefs.depthSharp) return void toggleDepth({ depthSharp: false }, false, `${W.sharp.name} off`);
+    const i = await sharpPack(true);
+    if (!i?.available) return setFlash(i?.installed ? i.problem ?? NO_SHARP : NO_SHARP);
+    await toggleDepth({ depthSharp: true }, true, depthAuto || prefs.depthMouse ? `${W.sharp.name} on` : `${W.sharp.name} on · turn on ${W.motion.name} or ${W.mouse.name} to see it`);
+  };
   const toggleMotion = () => toggleDepth({ depthAuto: !depthAuto }, !depthAuto, `${W.motion.name} ${depthAuto ? 'off' : 'on'}`);
   /** The 3D settings window (shape, amount, speed…), from the 3D ▾ menu. */
   const [depthSettings, setDepthSettings] = useState(false);
@@ -1703,6 +1739,8 @@ export function Player(props: PlayerProps) {
       onSelect: () => void toggleDepth({ depthBeat: !prefs.depthBeat }, !prefs.depthBeat, prefs.depthBeat ? `${W.beat.name} off` : `${W.beat.name} on · play some music (the 3D needs to be on too)`) },
     { ...entry(W.wiggle, stillOnly), checked: depthWiggle, disabled: !!stillOnly,
       onSelect: () => void toggleDepth({ depthWiggle: !depthWiggle }, !depthWiggle, depthWiggle ? `${W.wiggle.name} off` : `${W.wiggle.name} on · views and speed in ${SETTINGS_3D}`) },
+    { ...entry(W.sharp, stillOnly), checked: !!prefs.depthSharp, disabled: !!stillOnly,
+      onSelect: () => void toggleSharp() },
     { ...entry(W.smart, stillOnly), checked: !!prefs.depthSmart, disabled: !!stillOnly,
       onSelect: () => void toggleDepth({ depthSmart: !prefs.depthSmart }, !prefs.depthSmart, prefs.depthSmart ? `${W.smart.name} off` : depthAuto ? `${W.smart.name} on` : `${W.smart.name} on · turn on ${W.motion.name} to see it`) },
     { ...entry(W.auto, stillOnly), checked: !!prefs.depthAutoAmount, disabled: !!stillOnly,
@@ -2470,7 +2508,18 @@ export function Player(props: PlayerProps) {
                 }} />
             )}
             {/* 3D photos (begin) */}
-            {depth3d && item && depthNatural && (
+            {splatHere && item && depthNatural && (() => {
+              const map = knownDepth(item.src);
+              const smart = prefs.depthSmart && map ? smartMove(map, depthNatural.w, depthNatural.h) : null;
+              return (
+                <Splat3D key={`splat:${item.key}`} scene={splatHere} natural={depthNatural} fit={s.fit} halted={(slideshow ? halted : !!props.hold) || !depthMotion}
+                  amount={(prefs.depthAmount ?? 1) * (prefs.depthAutoAmount && map ? autoStrength(map, true) : 1)}
+                  mouse={depthByMouse ? { react: prefs.depthReact ?? 1 } : undefined}
+                  motion={{ shape: smart?.shape ?? motionChoice(prefs.depthShape), amount: (prefs.depthMotion ?? 1) * (smart?.amount ?? 1), speed: (prefs.depthSpeed ?? 1) * (smart?.speed ?? 1) }}
+                  onLive={(ok) => setSplatLive(ok ? item.key : '')} />
+              );
+            })()}
+            {depth3d && item && depthNatural && splatLive !== item.key && (
               <Depth3D key={`3d:${item.key}:${depthByMouse ? 'mouse' : 'motion'}:${depthModelKey}:${depthMotion || !subjectOn ? 'depth' : 'flat'}`} src={item.src} natural={depthNatural} fit={s.fit}
                 subject={subjectOn ? { lift: depthLift ? effectAmount(prefs.depthLiftAmount) : 0 } : look && look.lift > 0 ? { lift: look.lift } : undefined}
                 subjectModel={subjectModelKey} depth={depthMotion || !subjectOn}

@@ -15,6 +15,7 @@ import { DepthModelChoice } from './DepthModels';
 import { SubjectModelChoice } from './SubjectModels';
 import { packText } from '../packs';
 import { NO_SUBJECT_PACK, subjectPack } from '../subject';
+import { NO_SHARP, sharpPack } from '../splat';
 import { Modal } from './Dialogs';
 import { InpaintModelChoice } from './InpaintModels';
 import { edgesStrength } from '../layers';
@@ -266,10 +267,12 @@ export function DepthSettingsDialog({ prefs, onClose, find }: { prefs: ViewerSet
   // What is missing for the depth and the subject effects, if anything (asked anew each time the window opens).
   const [noDepth, setNoDepth] = useState<string | null>(null);
   const [noSubject, setNoSubject] = useState<string | null>(null);
+  const [noSharp, setNoSharp] = useState<string | null>(null);
   useEffect(() => {
     let alive = true;
     depthPack(true).then((i) => alive && setNoDepth(i && !i.available ? packText(i.problem, NO_DEPTH_PACK) : null));
     subjectPack(true).then((i) => alive && setNoSubject(i && !i.available ? packText(i.problem, NO_SUBJECT_PACK) : null));
+    sharpPack(true).then((i) => alive && setNoSharp(i && !i.available ? i.problem : null));
     return () => {
       alive = false;
     };
@@ -368,6 +371,8 @@ export function DepthSettingsDialog({ prefs, onClose, find }: { prefs: ViewerSet
         {tab === 'wiggle' && <WiggleSettings prefs={prefs} />}
 
         {tab === 'models' && <>
+        <Choice of={W.sharp} on={prefs.depthSharp} onChange={(v) => set({ depthSharp: v })} />
+        {noSharp && <Row note={NO_SHARP}><span className="depth-model-problem">{noSharp}</span></Row>}
         <Row label="Depth" top note="How near or far each part of the picture is. Everything in 3D uses it."><DepthModelChoice /></Row>
         <Row label="Subject outline" top note={`Finds the subject, for ${W.lift.name}, ${W.subjectOnly.name}, ${W.edges.name}, ${W.layered.name} and ${W.focus.name} on the subject.`}><SubjectModelChoice /></Row>
         <Row label="Background fill" top note={`Paints what is hidden, for ${W.layered.name} and ${W.border.name}.`}><InpaintModelChoice /></Row>

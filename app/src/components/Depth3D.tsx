@@ -393,10 +393,7 @@ vec3 marchBehind(vec2 p, vec2 kb) {
 }
 vec3 behindPic(vec2 h) {
   if (uBorder > 0.0 && !inPic(h)) return bordAt(h).rgb;
-  h = clamp(h, 0.0, 1.0);
-  vec4 b = texture2D(uBehind, h);
-  // Its own colours only where something near was in front (elsewhere the picture, at its full sharpness).
-  return mix(pic(h), b.rgb, clamp((depthAt(h) - b.a) * 24.0 - 0.3, 0.0, 1.0));
+  return texture2D(uBehind, clamp(h, 0.0, 1.0)).rgb;
 }
 // Where the lifted subject at q came from.
 vec2 unmove(vec2 q) {
@@ -457,9 +454,14 @@ void main() {
     float hi = max(max(z1, z2), dep(h));
     if (length(kb) > 1e-5 && hi - lo > 0.05) {
       float near = smoothstep(0.82, 0.97, (hz - lo) / (hi - lo));
+      // The map's own pixel here is as far away as what was hit: a real surface (near, far or in between), no wall.
+      float own = dep((floor(h / uTexel) + 0.5) * uTexel);
+      float real = 1.0 - smoothstep(0.015, 0.03, abs(own - hz));
+      // On the far side of an edge: without the near thing's blurred rim, which is cleaned away in what lies behind.
+      if (real > 0.5 && abs(behindZ(h) - hz) < 0.03) c = behindPic(h);
+      near = max(near, real);
       if (near < 1.0) {
         vec3 b = marchBehind(p, kb);
-        // (A real surface right beside the edge is what it is, not a wall.)
         c = mix(behindPic(b.xy), c, near);
         hz = mix(b.z, hz, near);
       }
@@ -1131,7 +1133,7 @@ export function Depth3D(props: Props) {
       const realDepth = stillPic && !!got && propsRef.current.depth !== false && got.w > 1;
       if (!map || (!bmp && !vid)) return give(false);
       // Crisp edges: the map made bigger, its edges on the picture's (a moment, before the picture moves).
-      const crispAsked = realDepth && !!propsRef.current.looks?.crisp;
+      const crispAsked = realDepth && !!propsRef.current.looks?.crisp && depthSetup()?.soft === 0 && !!taken.surface.scene.behind;
       if (crispAsked) {
         const setup = depthSetup();
         const c = await crispFor(mapKey(propsRef.current.src, setup ? depthTag(setup) : '?', ''), propsRef.current.src, { w: nw, h: nh }, map);
@@ -1269,6 +1271,8 @@ export function Depth3D(props: Props) {
       let bord: { key: string; got: Border | null } | null = null;
       /** Crisp edges: what lies behind near things (made once, in the background). */
       let behind: { key: string; ready: boolean } | null = null;
+      /** How far the movement is let in with crisp edges (0–1): the picture waits for what lies behind, then eases in. */
+      let crispIn = 0;
       let spreadOf: DepthMap | null = null;
       let spread = 0;
       let far = 0;
@@ -1314,7 +1318,9 @@ export function Depth3D(props: Props) {
         }
         const calmCam = !!tr && !!p.calm;
         const auto = p.looks?.auto && autoFor && !tr ? (isCrisp || p.layers?.layered ? autoFor.filled : autoFor.plain) : 1;
-        const amount = auto * Math.max(0, p.amount ?? 1) * (tr ? trkFade * motionDamp(ti?.mo ?? 0, calmCam) * (calmCam ? 0.75 : 1) : 1);
+        if (isCrisp) crispIn = Math.min(1, Math.max(0, crispIn + (behind?.ready ? Math.min(t - lastT, 50) / 600 : -1)));
+        const eased = isCrisp ? crispIn * crispIn * (3 - 2 * crispIn) : 1;
+        const amount = eased * auto * Math.max(0, p.amount ?? 1) * (tr ? trkFade * motionDamp(ti?.mo ?? 0, calmCam) * (calmCam ? 0.75 : 1) : 1);
         const { gl } = s;
         // Still pictures: the outline (when it has come) and the picture layers that use it.
         const mk = stillPic && maskRef.current && maskRef.current.src === p.src ? maskRef.current : null;
@@ -1443,7 +1449,7 @@ export function Depth3D(props: Props) {
             kick.current();
           });
         }
-        // Crisp edges: until what lies behind is made, the edges stretch as they did.
+        // Crisp edges: until what lies behind is made, the picture stays still (crispIn).
         const cw3 = isCrisp && roomy && ds && lk?.crisp ? lk.crisp : null;
         const hKey = cw3 ? `${mapKey(p.src, depthName, '')}|${fillTag(cw3.model, sharpFill)}` : '';
         if (cw3 && behind?.key !== hKey) {
@@ -1678,7 +1684,7 @@ export function Depth3D(props: Props) {
           return;
         }
         // Still (paused, done moving, or the camera has caught up with the mouse): no need to keep drawing.
-        const looksBusy = !fadeDone(focusF, t) || lookIn < 1 || (focusV > 0 && focusBusy);
+        const looksBusy = !fadeDone(focusF, t) || lookIn < 1 || (isCrisp && !!behind?.ready && crispIn < 1) || (focusV > 0 && focusBusy);
         const still = (byMouse && !wig ? Math.abs(lean.x - want.x) + Math.abs(lean.y - want.y) <= 0.0005 : halted) && !looksBusy;
         // (Videos and GIFs: also while their 3D eases in or out.)
         const fading = !!tr && trkFade !== (trkOn() ? 1 : 0);

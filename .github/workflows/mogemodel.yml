@@ -38,6 +38,10 @@ jobs:
         run: |
           set -euo pipefail
           python .github/scripts/moge_export.py pack
+          # In half precision (on an 8 GB card the full one at 700 px took 6.6 s a picture): the network only.
+          mkdir -p w && mv pack/model.onnx w/model-fp32.onnx
+          python -m venv half && half/bin/pip install -q numpy pillow scikit-image "onnx==1.23.2" "onnxconverter-common==1.16.0" "onnxruntime==1.24.4"
+          half/bin/python .github/scripts/fp16_convert.py w/model-fp32.onnx pack/model.onnx --side 560 --plain --only /net/ --keep32 ReduceMax,ReduceMean,Exp,Pow,Sqrt,Range,Sin,Cos,Floor,Mod,ConstantOfShape
           grep -qiE "^license: *cc-by-nc-sa-4.0" pack/weights-README.md
       - name: Manifest, licences, zip, publish
         env:
@@ -47,8 +51,9 @@ jobs:
           python - <<'PY'
           import json, pathlib
           p = pathlib.Path("pack"); made = json.loads((p / "export.json").read_text())
+          made["half"] = json.loads((p / "model.json").read_text()); (p / "model.json").unlink(); (p / "export.json").write_text(json.dumps(made, indent=2))
           (p / "depth.json").write_text(json.dumps({"id": "moge2-large", "name": "Crisp", "model": "MoGe-2 Large", "file": "model.onnx", "output": "depth",
-              "standardSide": made["side"], "mean": [0, 0, 0], "std": [1, 1, 1], "licence": "CC BY-NC-SA 4.0"}, indent=2))
+              "standardSide": made["side"], "gpuOnly": True, "mean": [0, 0, 0], "std": [1, 1, 1], "licence": "CC BY-NC-SA 4.0"}, indent=2))
           PY
           {
             echo "MEDIA VAULT - 3D PHOTOS DEPTH MODEL \"Crisp\": LICENCES"
@@ -57,7 +62,7 @@ jobs:
             echo "    Weights from https://huggingface.co/microsoft/moge-2-vitl-normal under CC BY-NC-SA 4.0:"
             echo "    NOT FOR COMMERCIAL USE; give credit; share changed versions under the same licence."
             echo "    https://creativecommons.org/licenses/by-nc-sa/4.0/legalcode"
-            echo "    Changed here: converted to ONNX, the surface direction output left out, the distance shift worked out"
+            echo "    Changed here: converted to ONNX in half precision, the surface direction output left out, the distance shift worked out"
             echo "    inside the model (details in CONVERSION.json). This converted file is under the same licence."
             echo; echo "==== MoGe source code LICENSE ===="; echo; cat MoGe/LICENSE
           } > pack/LICENSES.txt
