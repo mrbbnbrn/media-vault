@@ -75,6 +75,7 @@ mod selftest;
 mod session;
 mod share7z;
 mod organize;
+mod once; // the same picture in several folders: every item stays, the file is stored once
 mod outside; // what was written outside the vault (an export, an archive), shown in Explorer
 mod similar;
 mod sketch;
@@ -787,6 +788,8 @@ pub fn run() {
             cmd_faces::faces_new_person,
             cmd_faces::faces_of,
             cmd_faces::faces_reset,
+            cmd_faces::faces_reset_undo,
+            cmd_faces::faces_group,
             cmd_faces::faces_folder_off,
             cmd_faces::faces_off_folders,
             cmd_faces::faces_stop,
@@ -853,6 +856,7 @@ pub fn run() {
             cmd_library::continue_watching,
             cmd_library::suggest_folders,
             cmd_similar::exact_groups,
+            once::store_items_once,
             // video tool
             cmd_media::video_tool_info,
             cmd_media::convert_start,

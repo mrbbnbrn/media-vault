@@ -332,8 +332,18 @@ export function demoCall(cmd: string, a: Record<string, unknown>): unknown {
     }
     case 'faces_of_many':
     case 'similar_needed':
-    case 'exact_groups':
       return [];
+    // Exact copies: pictures of two folders pass for them, until they are stored once.
+    case 'exact_groups': {
+      const of = (f: number) => items.filter((i) => i.kind === 'image' && i.deletedAt == null && i.folderId === f && !i.copyOf);
+      return a.folder != null ? [] : of(5).slice(0, 3).map((x, k) => [x, of(11)[k]]).filter((g) => g[1]);
+    }
+    case 'store_items_once': {
+      const gs = a.groups as number[][];
+      for (const g of gs) for (const id of g.slice(1)) Object.assign(items.find((i) => i.id === id)!, { copyOf: g[0] });
+      for (const g of gs) items.find((i) => i.id === g[0])!.copyOf = g[0];
+      return { items: gs.reduce((n, g) => n + g.length - 1, 0), bytes: 24e6, left: 0, stopped: false };
+    }
     // Look-alikes and "Find similar": pictures next to each other in one folder pass for look-alikes.
     case 'similar_status': {
       const n = items.filter((i) => i.deletedAt == null && i.kind !== 'video').length;

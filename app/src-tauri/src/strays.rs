@@ -192,6 +192,9 @@ pub fn after_unlock(s: &Arc<Session>) {
 /// Look, and tell the window when there is something to tell.
 pub fn tell(s: &Session) {
     s.tell_strays.store(true, Ordering::SeqCst);
+    if let Err(x) = crate::once::mend(s) {
+        diaglog::note(&format!("items whose file is gone couldn't be helped: {x}"));
+    }
     match look(s) {
         Ok(found) => {
             if found.count > 0 || found.missing > 0 {

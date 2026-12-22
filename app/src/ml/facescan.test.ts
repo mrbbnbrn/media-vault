@@ -26,6 +26,7 @@ vi.mock('../api', async (real) => {
         calls.list.push('needed');
         return (calls.needed.shift() ?? (() => Promise.resolve([])))();
       },
+      facesOffFolders: () => Promise.resolve([]),
       facesStop: note('stop', 928),
       analyseKick: note('kick', null),
       analyseStatus: () => Promise.resolve({ scan: scan() }),

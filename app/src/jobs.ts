@@ -381,6 +381,12 @@ export function listenForJobs() {
   onEvent<StorageProgress>('storage-progress', (p) => updateJob('storage', { done: p.done, total: p.total }, { label: storageLabel(p.task), long: true }));
   onEvent<StorageDone>('storage-done', (d) => endJob('storage', { failed: !d.ok, summary: d.ok ? `${storageLabel(d.task)}: done` : `${storageLabel(d.task)} stopped` }));
 
+  // "Keep in every folder, store once" (LookAlikes.tsx says how it ended).
+  onEvent<[number, number]>('once-progress', ([done, total]) =>
+    updateJob('once', { done: Math.round(done / 1e6), total: Math.max(1, Math.round(total / 1e6)), fraction: total ? done / total : undefined }, {
+      label: 'Comparing exact copies', unit: 'MB', long: true, cancel: () => api.cancelTask('once').catch(() => {}), cancelLabel: 'Stop',
+    }));
+
   // Real copies (Ctrl+C / Ctrl+V) report [done, total] and end when they're equal.
   let copyIdle: ReturnType<typeof setTimeout> | null = null;
   onEvent<[number, number]>('copy-progress', ([done, total]) => {

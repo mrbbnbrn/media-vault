@@ -301,7 +301,10 @@ export async function askFaceScan(request: ScanRequest, what = '', quiet = false
     const engine = await checkFaceEngine();
     const problem = engineProblem(engine?.native);
     if (problem) say(`Faces can't be looked for yet. ${problem}`, 'problem');
-    else say(askedText(queued, what, wasPaused), queued ? 'note' : 'done');
+    else {
+      const someOff = !queued && (await api.facesOffFolders().catch(() => [])).length > 0;
+      say(askedText(queued, what, wasPaused, someOff), queued ? 'note' : 'done');
+    }
   }
   return queued;
 }

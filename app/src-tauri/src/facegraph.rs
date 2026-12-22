@@ -96,6 +96,29 @@ pub fn centroid(model: i64, vs: &[&[f32]]) -> Option<Vec<f32>> {
     Some(m)
 }
 
+/// Clearly the same person as the middle of their group, from here up.
+pub fn typical(model: i64) -> f32 {
+    let m = metric(model);
+    m.auto.unwrap_or(m.sure)
+}
+
+/// How like the middle of their group these faces are. The middle is the
+/// average of the more typical half, so a second person who got into the
+/// group doesn't pull it over to them.
+pub fn likeness_to_middle(model: i64, vs: &[&[f32]]) -> Vec<f32> {
+    let want = dim(model);
+    let fits = |v: &[f32]| v.len() == want && v.iter().all(|x| x.is_finite());
+    let to = |c: &Option<Vec<f32>>| -> Vec<f32> {
+        vs.iter().map(|v| c.as_ref().filter(|_| fits(v)).map_or(f32::MIN, |c| similarity(model, v, c))).collect()
+    };
+    let good: Vec<usize> = (0..vs.len()).filter(|&i| fits(vs[i])).collect();
+    let first = to(&centroid(model, &good.iter().map(|&i| vs[i]).collect::<Vec<_>>()));
+    let mut core = good;
+    core.sort_by(|&a, &b| first[b].total_cmp(&first[a]).then(a.cmp(&b)));
+    core.truncate(core.len().div_ceil(2));
+    to(&centroid(model, &core.iter().map(|&i| vs[i]).collect::<Vec<_>>()))
+}
+
 /// Asked now and then during the long sums: true = give up (the vault is locking).
 pub type Stop<'a> = &'a (dyn Fn() -> bool + Sync);
 
@@ -936,6 +959,22 @@ mod tests {
         assert!((similarity(0, &[0.0, 0.0], &[3.0, 4.0]) + 4.0).abs() < 1e-6);
         let cen = centroid(1, &[&a[..], &b[..]]).unwrap();
         assert!((dot(&cen, &cen) - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_second_person_in_a_group_isnt_typical_of_it() {
+        // Two people, a little alike (as a mixed group is), 6 to 4.
+        let mix = |p: usize, k: u64| {
+            let mut v = fp(p, k);
+            v[500] += 0.45;
+            crate::faceid_math::normalize(&mut v);
+            v
+        };
+        let v: Vec<Vec<f32>> = (0..6).map(|k| mix(0, k)).chain((0..4).map(|k| mix(1, 50 + k))).chain([vec![1.0; 3]]).collect();
+        let s = likeness_to_middle(1, &v.iter().map(|x| &x[..]).collect::<Vec<_>>());
+        assert!(s[..6].iter().all(|s| *s >= typical(1)), "{s:?}");
+        assert!(s[6..].iter().all(|s| *s < typical(1)), "{s:?}");
+        assert!(likeness_to_middle(1, &[]).is_empty());
     }
 
     #[test]

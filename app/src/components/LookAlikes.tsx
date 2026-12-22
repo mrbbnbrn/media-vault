@@ -1,15 +1,19 @@
 // Look-alikes: groups of pictures that look the same (burst shots, the same
 // pose again, re-saved or resized copies), like Baro Alarm's similar-photo
 // finder. The best one of each group is kept (★); the others start out
-// marked, and the bar at the bottom moves the marked ones to the trash.
+// marked (lookmarks.ts: not on "Loose", no favourites, no exact copies kept in
+// another folder), and the bar at the bottom moves the marked ones to the trash.
 
 import { useEffect, useMemo, useState } from 'react';
 import { api, thumbUrl, type Item, type SimilarLevel } from '../api';
 import { onFingerprintProgress } from '../fingerprint';
-import { noteMark, onlyVisible, startMarks, stillThere } from '../lookmarks';
+import { endJob } from '../jobs';
+import { noteMark, onlyVisible, startMarks, stillThere, toStoreOnce } from '../lookmarks';
+import { say } from '../messages';
 import { formatBytes } from '../theme';
-import { count } from '../text';
+import { count, errText } from '../text';
 import { plural } from '../undo';
+import { NO_FOLDER } from '../words';
 
 const LEVELS: { id: SimilarLevel | 'exact'; label: string; hint: string }[] = [
   { id: 'exact', label: 'Exact copies', hint: 'byte-for-byte the same file' },
@@ -37,6 +41,7 @@ export function LookAlikes(props: {
   onGroups: (groups: Item[][]) => void;
   onOpen: (group: Item[], id: number) => void;
   onAllFolders: () => void;
+  folderNameOf: (id: number) => string | undefined;
 }) {
   const [level, setLevelState] = useState<SimilarLevel | 'exact'>(lastLevel);
   const [videos, setVideos] = useState(lastVideos);
@@ -51,6 +56,7 @@ export function LookAlikes(props: {
   const [err, setErr] = useState<string | null>(null);
   const [fp, setFp] = useState<{ total: number; done: number } | null>(null);
   const [fpTick, setFpTick] = useState(0);
+  const [storing, setStoring] = useState(false);
 
   const setLevel = (l: SimilarLevel | 'exact') => {
     lastLevel = l;
@@ -74,16 +80,18 @@ export function LookAlikes(props: {
     let live = true;
     setBusy(true);
     setErr(null);
-    (level === 'exact' ? api.exactGroups(props.folder) : api.similarGroups(level, props.folder, videos))
-      .then((all) => {
+    // Which of them are exact copies (those in different folders don't start out marked).
+    const same = level === 'loose' ? Promise.resolve([]) : api.exactGroups(props.folder);
+    (level === 'exact' ? same : Promise.all([api.similarGroups(level, props.folder, videos), same]).then((r) => r[0]))
+      .then(async (all) => {
+        const copyOf = new Map((await same).flatMap((x) => x.map((i) => [i.id, x[0].id] as const)));
         if (!live) return;
         // A selection: only the groups' members that are in it, and groups still of two or more.
         const keep = props.only ? new Set(props.only) : null;
         const g = keep ? all.map((x) => x.filter((i) => keep.has(i.id))).filter((x) => x.length > 1) : all;
         setGroups(g);
         props.onGroups(g);
-        // Everything but the best of each group starts out marked (and what you unmarked stays so).
-        props.setMarked(startMarks(g));
+        props.setMarked(startMarks(g, { loose: level === 'loose', same: (id) => copyOf.get(id) }));
       })
       .catch((e) => live && setErr(String(e)))
       .finally(() => live && setBusy(false));
@@ -98,6 +106,25 @@ export function LookAlikes(props: {
     else n.add(id);
     noteMark(id, n.has(id));
     props.setMarked(n);
+  };
+  const once = level === 'exact' && groups ? toStoreOnce(groups, marked) : null;
+  const storeOnce = async () => {
+    setStoring(true);
+    // (A moment later: its last progress message may come after the answer.)
+    const over = (how: Parameters<typeof endJob>[1]) => void setTimeout(() => endJob('once', how), 300);
+    try {
+      const r = await api.storeItemsOnce(once!.groups);
+      const left = r.left ? ` ${plural(r.left, 'file was', 'files were')} left alone: unreadable, or not the same after all.` : '';
+      over({ summary: r.stopped ? 'Storing copies once: stopped' : `Stored once: ${plural(r.items, 'copy', 'copies')}` });
+      say(`${r.stopped ? 'Stopped. ' : ''}${r.items ? `${plural(r.items, 'copy takes', 'copies take')} no space of ${r.items === 1 ? 'its' : 'their'} own any more: ${formatBytes(r.bytes)} freed. Every picture is still in its folder.` : 'Nothing was changed.'}${left}`,
+        r.items || r.stopped ? 'done' : 'note');
+    } catch (e) {
+      over({ failed: true });
+      say(`Couldn't store the copies once: ${errText(e)}`, 'problem');
+    } finally {
+      setStoring(false);
+      setFpTick((t) => t + 1);
+    }
   };
   const markedBytes = (groups ?? []).flat().filter((i) => props.marked.has(i.id)).reduce((a, i) => a + i.size, 0);
   const pending = fp && fp.done < fp.total;
@@ -134,9 +161,21 @@ export function LookAlikes(props: {
 
       {groups && groups.length > 0 && (
         <p className="faint" style={{ margin: 0, fontSize: 13 }}>
-          {plural(groups.length, 'group')} · {plural(props.marked.size, 'picture')} marked ({formatBytes(markedBytes)}).
+          {plural(groups.length, 'group')} · {plural(props.marked.size, 'picture')} marked{props.marked.size > 0 && ` (${formatBytes(markedBytes)})`}.
           ★ = the best of each group (favourite, sharpest, biggest, most viewed, oldest). Click a picture to mark or unmark it; double-click to open.
+          {level === 'loose' && ' Nothing is marked by itself on “Loose”: some of these only look alike by chance.'}
         </p>
+      )}
+      {once && once.groups.length > 0 && (
+        <div className="row looks-once">
+          <button type="button" className="btn btn-sm btn-primary" disabled={storing} onClick={storeOnce}>
+            {storing ? 'Comparing…' : `Keep in every folder, store once · frees ${formatBytes(once.bytes)}`}
+          </button>
+          <span className="faint">
+            Every copy that isn't marked stays in its folder, with its own tags, heart and note, but the file is stored only once. (Saving a rotation then
+            turns it in all of them.) The files are compared byte for byte first.
+          </span>
+        </div>
       )}
       {groups && !groups.length && !busy && (
         <div className="dropzone">
@@ -150,15 +189,16 @@ export function LookAlikes(props: {
           <div className="look-row">
             {g.map((it, k) => {
               const on = props.marked.has(it.id);
+              const at = it.folderId == null ? NO_FOLDER : props.folderNameOf(it.folderId) ?? '';
               return (
                 <button key={it.id} type="button" className={`look-tile${on ? ' marked' : ''}`} aria-pressed={on}
-                  title={`${it.name} · ${it.width && it.height ? `${it.width}×${it.height} · ` : ''}${formatBytes(it.size)}${on ? ' · marked for the trash' : ''}`}
+                  title={`${it.name} · ${at} · ${it.width && it.height ? `${it.width}×${it.height} · ` : ''}${formatBytes(it.size)}${on ? ' · marked for the trash' : ''}`}
                   onClick={() => toggle(it.id)} onDoubleClick={() => props.onOpen(g, it.id)}>
                   {it.thumb === 'ok' ? <img src={thumbUrl(it.id)} alt="" loading="lazy" draggable={false} /> : <span className="tile-msg">{it.name}</span>}
                   {k === 0 && <span className="look-best" title="The best one">★</span>}
                   {it.favourite && <span className="look-fav" aria-label="Favourite">♥</span>}
                   {on && <span className="look-mark">Trash</span>}
-                  <span className="look-meta">{it.width && it.height ? `${it.width}×${it.height}` : it.kind} · {formatBytes(it.size)}</span>
+                  <span className="look-meta"><span className="look-at">{at}</span>{it.width && it.height ? `${it.width}×${it.height}` : it.kind} · {formatBytes(it.size)}</span>
                 </button>
               );
             })}

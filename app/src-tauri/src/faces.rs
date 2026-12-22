@@ -109,11 +109,13 @@ pub struct ScanRequest {
     pub again: bool,
 }
 
+/// Pictures and videos not in the trash.
+const SCANNABLE: &str = "deleted_at IS NULL AND kind IN ('image', 'gif', 'video')";
+
 /// Which items a request means, as SQL conditions (pictures and videos not in
 /// the trash): everything, a folder with its subfolders, or some ids (one
 /// condition per 500 ids). Only numbers go into the SQL.
 fn scannable_where(conn: &Connection, req: &ScanRequest) -> R<Vec<String>> {
-    const SCANNABLE: &str = "deleted_at IS NULL AND kind IN ('image', 'gif', 'video')";
     Ok(if req.all {
         vec![SCANNABLE.to_string()]
     } else if let Some(f) = req.folder {
@@ -137,11 +139,19 @@ fn scannable_ids(conn: &Connection, req: &ScanRequest) -> R<Vec<i64>> {
 /// Put items in the scan queue. Returns how many will be scanned. Items that
 /// couldn't be read before get another try when a folder or some items are
 /// asked for (not when everything is: the same files would fail every time).
+/// Folders where face search is off are left out, unless you asked for just
+/// such a folder, or for the items themselves.
 pub fn queue(conn: &Connection, req: &ScanRequest) -> R<usize> {
+    refresh_off(conn)?;
+    let which = match req.folder {
+        _ if req.all => vec![format!("{SCANNABLE}{}", off_sql())],
+        Some(f) => vec![format!("{SCANNABLE} AND folder_id IN ({})", crate::util::id_list(&scan_tree(conn, f)?))],
+        None => scannable_where(conn, req)?,
+    };
     let tx = crate::util::Step::begin(conn).map_err(e)?;
     let mut n = 0;
     // One update for all of them (not one per item).
-    for w in scannable_where(conn, req)? {
+    for w in which {
         let again = match (req.again, req.all) {
             (true, _) => "",
             (_, true) => " AND faces_state IN (0, 2)",
@@ -150,9 +160,96 @@ pub fn queue(conn: &Connection, req: &ScanRequest) -> R<usize> {
         n += tx.execute(&format!("UPDATE media SET faces_state = 2 WHERE {w}{again}"), []).map_err(e)?;
     }
     tx.commit().map_err(e)?;
-    // Not in folders where face search is off.
-    let dropped = dequeue_off(conn)?;
-    Ok(n.saturating_sub(dropped))
+    Ok(n)
+}
+
+/// What "Scan for faces" on this folder means: everything in it, but not the
+/// folders inside it where face search was turned off.
+pub(crate) fn scan_tree(conn: &Connection, folder: i64) -> R<Vec<i64>> {
+    let all = library::descendants(conn, &[folder])?;
+    let off: Vec<i64> = off_folders(conn)?.into_iter().filter(|f| *f != folder && all.contains(f)).collect();
+    if off.is_empty() {
+        return Ok(all);
+    }
+    let skip: HashSet<i64> = library::descendants(conn, &off)?.into_iter().collect();
+    Ok(all.into_iter().filter(|f| !skip.contains(f)).collect())
+}
+
+/// SQL for what waits in the queue: not in folders where face search is off,
+/// except for what you asked for by hand (facescan.rs).
+pub(crate) fn waits_sql() -> String {
+    let (off, asked) = (off_sql(), crate::facescan::asked_sql());
+    if off.is_empty() || asked.is_empty() { off } else { format!(" AND ({} OR {asked})", off.trim_start_matches(" AND ")) }
+}
+
+// ---- new items join the queue by themselves ------------------------------------------------
+
+/// Items not scanned that stay so until you ask: what "Stop" took out of the
+/// queue, and what face data was deleted for.
+const LEFT_OUT_SQL: &str = "CREATE TABLE IF NOT EXISTS faces_left_out (media_id INTEGER PRIMARY KEY REFERENCES media(id) ON DELETE CASCADE)";
+
+/// Everything not scanned among these items (an SQL condition) isn't queued by itself any more.
+pub(crate) fn leave_unscanned(conn: &Connection, items: &str) -> R<()> {
+    conn.execute_batch(LEFT_OUT_SQL).map_err(e)?;
+    conn.execute(
+        &format!("INSERT OR IGNORE INTO faces_left_out SELECT id FROM media WHERE faces_state IN (0, 2) AND kind IN ('image', 'gif', 'video') AND {items}"),
+        [],
+    )
+    .map_err(e)?;
+    Ok(())
+}
+
+/// Is face search in use? (Anything was scanned, or waits.)
+fn in_use(conn: &Connection) -> R<bool> {
+    // (The last one reads every item, so it comes last.)
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM faces) OR EXISTS(SELECT 1 FROM media INDEXED BY media_faces_queued WHERE faces_state = 2) \
+         OR EXISTS(SELECT 1 FROM media WHERE faces_state <> 0)",
+        [],
+        |r| r.get(0),
+    )
+    .map_err(e)
+}
+
+/// The same without reading every item (misses only: scanned, and no face was ever found).
+pub(crate) fn found_or_waiting(conn: &Connection) -> R<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM faces) OR EXISTS(SELECT 1 FROM media INDEXED BY media_faces_queued WHERE faces_state = 2)",
+        [],
+        |r| r.get(0),
+    )
+    .map_err(e)
+}
+
+/// The newest item's number.
+pub(crate) fn newest(conn: &Connection) -> R<i64> {
+    conn.query_row("SELECT IFNULL(MAX(id), 0) FROM media", [], |r| r.get(0)).map_err(e)
+}
+
+/// Can new items be queued by themselves? (Brings `off_sql` up to date for it.)
+pub(crate) fn ready_for_new(conn: &Connection) -> R<bool> {
+    refresh_off(conn)?;
+    in_use(conn)
+}
+
+/// The items numbered `after` + 1 … `upto` that were never looked at join the
+/// scan queue: whatever way they came in (an import, the phone, a copy the
+/// app made). Not in folders where face search is off, nor what was left
+/// unscanned on purpose. Returns how many.
+pub(crate) fn queue_new(conn: &Connection, after: i64, upto: i64) -> R<usize> {
+    conn.execute_batch(LEFT_OUT_SQL).map_err(e)?;
+    // (Nothing shown on a folder card changes by it.)
+    crate::util::quietly(conn, |c| {
+        c.execute(
+            &format!(
+                "UPDATE media SET faces_state = 2 WHERE id > ?1 AND id <= ?2 AND faces_state = 0 AND {SCANNABLE}{} \
+                 AND id NOT IN (SELECT media_id FROM faces_left_out)",
+                off_sql()
+            ),
+            [after, upto],
+        )
+    })
+    .map_err(e)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -166,7 +263,7 @@ pub struct ScanTask {
 /// The scan queue, what you asked for and items on screen first (reads only
 /// the queued items: db.rs "speed indexes").
 pub(crate) fn needed_sql() -> String {
-    format!("SELECT id, kind, duration_ms FROM media WHERE faces_state = 2 AND deleted_at IS NULL{} ORDER BY {}id LIMIT ?", off_sql(), crate::facescan::order())
+    format!("SELECT id, kind, duration_ms FROM media WHERE faces_state = 2 AND deleted_at IS NULL{} ORDER BY {}id LIMIT ?", waits_sql(), crate::facescan::order())
 }
 
 pub fn needed(conn: &Connection, limit: i64) -> R<Vec<ScanTask>> {
@@ -190,7 +287,7 @@ pub struct ScanStatus {
 pub fn status(conn: &Connection) -> R<ScanStatus> {
     let one = |sql: &str| -> R<i64> { conn.query_row(sql, [], |r| r.get(0)).map_err(e) };
     Ok(ScanStatus {
-        queued: one(&format!("SELECT COUNT(*) FROM media WHERE faces_state = 2 AND deleted_at IS NULL{}", off_sql()))?,
+        queued: one(&format!("SELECT COUNT(*) FROM media WHERE faces_state = 2 AND deleted_at IS NULL{}", waits_sql()))?,
         scanned: one("SELECT COUNT(*) FROM media WHERE faces_state = 1 AND deleted_at IS NULL")?,
         faces: one("SELECT COUNT(*) FROM faces f JOIN media m ON m.id = f.media_id WHERE m.deleted_at IS NULL")?,
         failed: one("SELECT COUNT(*) FROM media WHERE faces_state = -1 AND deleted_at IS NULL")?,
@@ -1249,6 +1346,9 @@ pub fn find_owner(lib: &dyn Lib, person: i64) -> R<Option<OwnerProposal>> {
 pub struct Accepted {
     /// Faces named.
     pub named: usize,
+    /// Of those, the ones less like the rest of their group: named for now,
+    /// but the app doesn't learn from them and looks at them again by itself.
+    pub unsure: usize,
     /// Kept for older windows: nothing is moved or tagged any more.
     pub moved: usize,
     pub tagged: usize,
@@ -1349,7 +1449,53 @@ pub fn accept(conn: &Connection, face_ids: &[i64], person: i64) -> R<Accepted> {
         tx.execute("DELETE FROM face_rejects WHERE face_id = ? AND folder_id = ?", [*fid, person]).map_err(e)?;
     }
     tx.commit().map_err(e)?;
-    Ok(Accepted { named: n, moved: 0, tagged: 0 })
+    Ok(Accepted { named: n, ..Default::default() })
+}
+
+/// How like the middle of their group these faces are: (face, model,
+/// likeness, clearly typical), the least typical first.
+fn in_group(conn: &Connection, face_ids: &[i64]) -> R<Vec<(i64, i64, f32, bool)>> {
+    let mut by_model: HashMap<i64, Vec<(i64, Vec<f32>)>> = HashMap::new();
+    for part in face_ids.chunks(500) {
+        let mut st = conn.prepare(&format!("SELECT id, model, descriptor FROM faces WHERE id IN ({})", crate::util::id_list(part))).map_err(e)?;
+        for row in st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, from_blob(&r.get::<_, Vec<u8>>(2)?)))).map_err(e)? {
+            let (id, model, print) = row.map_err(e)?;
+            by_model.entry(model).or_default().push((id, print));
+        }
+    }
+    let mut out = Vec::with_capacity(face_ids.len());
+    for (model, faces) in by_model {
+        let likeness = fg::likeness_to_middle(model, &faces.iter().map(|f| &f.1[..]).collect::<Vec<_>>());
+        out.extend(faces.iter().zip(likeness).map(|(f, s)| (f.0, model, s, s >= fg::typical(model))));
+    }
+    out.sort_by(|a, b| a.2.total_cmp(&b.2).then(a.0.cmp(&b.0)));
+    Ok(out)
+}
+
+/// A found group ("Person 3 · 312 photos") is this person. Nobody looked at
+/// each of its faces, so only the clearly typical ones are confirmed (the app
+/// learns from them); the others are named like those the app recognises by
+/// itself, which it takes back or asks about when they don't fit. `seen`:
+/// faces you did look at one by one: confirmed too.
+pub fn accept_group(conn: &Connection, face_ids: &[i64], person: i64, seen: &[i64]) -> R<Accepted> {
+    let mut sure: Vec<i64> = in_group(conn, face_ids)?.into_iter().filter(|f| f.3).map(|f| f.0).collect();
+    sure.extend(seen.iter().filter(|f| face_ids.contains(f)));
+    let sure: HashSet<i64> = sure.into_iter().collect();
+    let tx = crate::util::Step::begin(conn).map_err(e)?;
+    let named = accept(&tx, face_ids, person)?.named;
+    let mut unsure = 0;
+    for f in face_ids.iter().filter(|f| !sure.contains(f)) {
+        unsure += tx.execute("UPDATE faces SET auto = 1 WHERE id = ?", [*f]).map_err(e)?;
+    }
+    tx.commit().map_err(e)?;
+    Ok(Accepted { named, unsure, ..Default::default() })
+}
+
+/// "See all" of a found group: its faces, the least typical first (`skip` of them left out, `take` at most).
+pub fn group_faces(conn: &Connection, face_ids: &[i64], skip: usize, take: usize) -> R<Vec<Suggestion>> {
+    let page: Vec<(i64, i64, f32, bool)> = in_group(conn, face_ids)?.into_iter().skip(skip).take(take).collect();
+    let b = Builder::new(conn, &page.iter().map(|f| f.0).collect::<Vec<_>>())?;
+    Ok(page.iter().filter_map(|&(f, model, s, sure)| b.get(f, s, model).map(|x| Suggestion { sure, ..x })).collect())
 }
 
 /// "Not this person": never suggested or named as them again.
@@ -1363,11 +1509,14 @@ pub fn reject(conn: &Connection, face_ids: &[i64], person: i64) -> R<()> {
     Ok(())
 }
 
-/// A new person from a group of faces: make their person folder, then name the faces.
-pub fn new_person(conn: &Connection, name: &str, parent: Option<i64>, face_ids: &[i64]) -> R<(i64, Accepted)> {
-    let id = library::create_folder(conn, parent, name)?;
-    set_person(conn, id, true)?;
-    let a = accept(conn, face_ids, id)?;
+/// A new person from these faces (`group`: a found group nobody looked through):
+/// make their person folder, then name the faces. All of it or nothing.
+pub fn new_person(conn: &Connection, name: &str, parent: Option<i64>, face_ids: &[i64], group: bool) -> R<(i64, Accepted)> {
+    let tx = crate::util::Step::begin(conn).map_err(e)?;
+    let id = library::create_folder(&tx, parent, name)?;
+    set_person(&tx, id, true)?;
+    let a = if group { accept_group(&tx, face_ids, id, &[])? } else { accept(&tx, face_ids, id)? };
+    tx.commit().map_err(e)?;
     Ok((id, a))
 }
 
@@ -1577,8 +1726,7 @@ pub fn set_folder_off(conn: &Connection, folder: i64, off: bool) -> R<usize> {
         return dequeue_off(conn);
     }
     refresh_off(conn)?;
-    let in_use: i64 = conn.query_row("SELECT COUNT(*) FROM media WHERE faces_state <> 0", [], |r| r.get(0)).map_err(e)?;
-    if in_use == 0 {
+    if !in_use(conn)? {
         return Ok(0);
     }
     let inside = library::descendants(conn, &[folder])?;
@@ -1600,8 +1748,10 @@ fn folder_off(conn: &Connection, folder: i64) -> R<bool> {
 }
 
 /// "Stop face search": everything waiting to be scanned leaves the queue
-/// ("Scan for faces" puts it back). Faces already found stay. Returns how many.
+/// ("Scan for faces" puts it back), and nothing here now is queued by itself
+/// later (only what comes after this). Faces already found stay. Returns how many.
 pub fn stop(conn: &Connection) -> R<usize> {
+    leave_unscanned(conn, "1")?;
     conn.execute("UPDATE media SET faces_state = 0 WHERE faces_state = 2", []).map_err(e)
 }
 
@@ -1629,6 +1779,7 @@ fn delete_faces_of(conn: &Connection, items: &str) -> R<usize> {
     // "Not the same person" answers are about person folders, not faces: they stay.
     let n = tx.execute(&format!("DELETE FROM faces WHERE media_id IN ({items})"), []).map_err(e)?;
     tx.execute(&format!("UPDATE media SET faces_state = 0 WHERE id IN ({items})"), []).map_err(e)?;
+    leave_unscanned(&tx, &format!("id IN ({items})"))?;
     tx.commit().map_err(e)?;
     // The caller holds the library while the analysis (holding CACHE) may be
     // waiting for it: never wait for CACHE here (that was a deadlock). A busy
@@ -1651,16 +1802,14 @@ pub fn after_import(conn: &Connection, since: i64) -> R<Vec<i64>> {
         .map_err(e)?
         .collect::<rusqlite::Result<_>>()
         .map_err(e)?;
-    let in_use: i64 = conn.query_row("SELECT COUNT(*) FROM media WHERE faces_state <> 0", [], |r| r.get(0)).map_err(e)?;
-    if in_use == 0 || ids.is_empty() {
+    if ids.is_empty() || !ready_for_new(conn)? {
         return Ok(Vec::new());
     }
     let tx = crate::util::Step::begin(conn).map_err(e)?;
-    for id in &ids {
-        tx.execute("UPDATE media SET faces_state = 2 WHERE id = ? AND faces_state = 0", [id]).map_err(e)?;
+    for part in ids.chunks(500) {
+        tx.execute(&format!("UPDATE media SET faces_state = 2 WHERE faces_state = 0 AND id IN ({}){}", crate::util::id_list(part), off_sql()), []).map_err(e)?;
     }
     tx.commit().map_err(e)?;
-    dequeue_off(conn)?;
     Ok(ids)
 }
 
@@ -1669,8 +1818,11 @@ pub fn after_import(conn: &Connection, since: i64) -> R<Vec<i64>> {
 pub struct SortOffer {
     pub folder: i64,
     pub name: String,
-    /// Items showing them that aren't in their folder yet.
+    /// Items showing them that aren't in their folder yet (each stored file once).
     pub items: Vec<Item>,
+    /// Those of them that are in another person's folder: (item, that person's
+    /// name). They are copied (free copies), so they don't leave that folder.
+    pub elsewhere: Vec<(i64, String)>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1735,19 +1887,33 @@ fn offers_for(lib: &dyn Lib, ids: &[i64], min: usize) -> R<SortOffers> {
     // memory. (Asking about every item and every person one by one held the
     // whole library for minutes.)
     let mut folder_of: HashMap<i64, Option<i64>> = HashMap::with_capacity(ids.len());
+    // Which stored file each has, and the folders that file is in (free copies share one).
+    let mut file_of: HashMap<i64, String> = HashMap::with_capacity(ids.len());
+    let mut places: HashMap<String, HashSet<i64>> = HashMap::new();
     let mut who: HashMap<i64, HashSet<i64>> = HashMap::new();
     for part in ids.chunks(500) {
         let list = crate::util::id_list(part);
-        let mut st = conn.prepare(&format!("SELECT id, folder_id, faces_state, kind IN ('image', 'gif', 'video') FROM media WHERE deleted_at IS NULL AND id IN ({list})")).map_err(e)?;
-        for row in st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?, r.get::<_, i64>(2)?, r.get::<_, bool>(3)?))).map_err(e)? {
-            let (id, folder, state, scannable) = row.map_err(e)?;
+        let mut st = conn.prepare(&format!("SELECT id, folder_id, faces_state, kind IN ('image', 'gif', 'video'), object_id FROM media WHERE deleted_at IS NULL AND id IN ({list})")).map_err(e)?;
+        for row in st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?, r.get::<_, i64>(2)?, r.get::<_, bool>(3)?, r.get::<_, String>(4)?))).map_err(e)? {
+            let (id, folder, state, scannable, file) = row.map_err(e)?;
             folder_of.insert(id, folder);
+            file_of.insert(id, file);
             match state {
                 2 => waiting += 1,
                 0 if scannable => unscanned += 1,
                 -1 => failed += 1,
                 _ => {}
             }
+        }
+        let mut st = conn
+            .prepare(&format!(
+                "SELECT object_id, folder_id FROM media WHERE deleted_at IS NULL AND folder_id IS NOT NULL \
+                 AND object_id IN (SELECT object_id FROM media WHERE id IN ({list}))"
+            ))
+            .map_err(e)?;
+        for row in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))).map_err(e)? {
+            let (file, folder) = row.map_err(e)?;
+            places.entry(file).or_default().insert(folder);
         }
         // ("+": by the item; SQLite would rather read everything of every person.)
         let mut st = conn.prepare(&format!("SELECT DISTINCT person_id, media_id FROM faces WHERE media_id IN ({list}) AND +person_id IS NOT NULL")).map_err(e)?;
@@ -1756,15 +1922,38 @@ fn offers_for(lib: &dyn Lib, ids: &[i64], min: usize) -> R<SortOffers> {
             who.entry(person).or_default().insert(media);
         }
     }
+    let mut owners: HashMap<i64, Vec<&PersonMeta>> = HashMap::new();
+    for p in &facts.people {
+        for f in &p.inside {
+            owners.entry(*f).or_default().push(p);
+        }
+    }
+    // Whose folder an item would leave by moving it to `p` (the closest one, for folders in folders).
+    let leaves = |id: i64, p: &PersonMeta| -> Option<i64> {
+        let of = owners.get(&(*folder_of.get(&id)?)?)?;
+        of.iter().filter(|q| q.id != p.id && !q.inside.contains(&p.id)).min_by_key(|q| (q.inside.len(), q.id)).map(|q| q.id)
+    };
     let mut found: Vec<(&PersonMeta, Vec<i64>)> = Vec::new();
     for p in &facts.people {
         let Some(theirs) = who.get(&p.id) else { continue };
-        // In the order they were given.
-        let list: Vec<i64> = ids
-            .iter()
-            .copied()
-            .filter(|id| theirs.contains(id) && folder_of.get(id).is_some_and(|f| !f.is_some_and(|f| p.inside.contains(&f))))
-            .collect();
+        // In the order they were given; each stored file once, and not one that has an item in their folder already.
+        let mut list: Vec<i64> = Vec::new();
+        let mut at: HashMap<&str, usize> = HashMap::new();
+        for id in ids.iter().copied().filter(|id| theirs.contains(id)) {
+            let Some(file) = file_of.get(&id) else { continue };
+            if places.get(file).is_some_and(|v| v.iter().any(|f| p.inside.contains(f))) {
+                continue;
+            }
+            match at.get(file.as_str()) {
+                None => {
+                    at.insert(file, list.len());
+                    list.push(id);
+                }
+                // Of several, one that can be moved without leaving somebody else's folder.
+                Some(&k) if leaves(list[k], p).is_some() && leaves(id, p).is_none() => list[k] = id,
+                _ => {}
+            }
+        }
         if list.len() >= min {
             found.push((p, list));
         }
@@ -1774,7 +1963,12 @@ fn offers_for(lib: &dyn Lib, ids: &[i64], min: usize) -> R<SortOffers> {
     drop(conn);
     let mut offers: Vec<SortOffer> = found
         .into_iter()
-        .map(|(p, list)| SortOffer { folder: p.id, name: facts.names[&p.id].clone(), items: list.iter().filter_map(|id| items.get(id).cloned()).collect() })
+        .map(|(p, list)| SortOffer {
+            folder: p.id,
+            name: facts.names[&p.id].clone(),
+            elsewhere: list.iter().filter_map(|&id| leaves(id, p).map(|q| (id, facts.names[&q].clone()))).collect(),
+            items: list.iter().filter_map(|id| items.get(id).cloned()).collect(),
+        })
         .collect();
     offers.sort_by_key(|o| std::cmp::Reverse(o.items.len()));
     Ok(SortOffers { waiting, unscanned, failed, people, offers, changed })
@@ -1835,20 +2029,109 @@ pub fn faces_of_with(conn: &Connection, media: i64, hidden: bool) -> R<Vec<FaceB
         .map_err(e)
 }
 
+/// The faces of an item as they were, whole, to put them back.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FacesBefore {
+    pub media: i64,
+    state: i64,
+    model: i64,
+    faces: Vec<FaceRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FaceRow {
+    was: FaceWas,
+    frame_ms: i64,
+    rect: [f64; 4],
+    score: f64,
+    /// The stored fingerprint, as hex.
+    print: String,
+    model: i64,
+    px: Option<f64>,
+    sharp: Option<f64>,
+    turn: Option<f64>,
+}
+
+fn faces_now(conn: &Connection, media: i64) -> R<Option<FacesBefore>> {
+    let Some((state, model)) = conn
+        .query_row("SELECT faces_state, IFNULL(faces_model, 0) FROM media WHERE id = ?", [media], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()
+        .map_err(e)?
+    else {
+        return Ok(None);
+    };
+    let mut faces: Vec<FaceRow> = conn
+        .prepare("SELECT id, frame_ms, x, y, w, h, score, descriptor, model, px, sharp, turn FROM faces WHERE media_id = ? ORDER BY id")
+        .map_err(e)?
+        .query_map([media], |r| {
+            Ok(FaceRow {
+                was: FaceWas { id: r.get(0)?, person: None, auto: false, named_at: None, hidden: false, rejects: Vec::new() },
+                frame_ms: r.get(1)?,
+                rect: [r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?],
+                score: r.get(6)?,
+                print: hex::encode(r.get::<_, Vec<u8>>(7)?),
+                model: r.get(8)?,
+                px: r.get(9)?,
+                sharp: r.get(10)?,
+                turn: r.get(11)?,
+            })
+        })
+        .map_err(e)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(e)?;
+    let mut said: HashMap<i64, FaceWas> = said_about(conn, &faces.iter().map(|f| f.was.id).collect::<Vec<_>>())?.into_iter().map(|w| (w.id, w)).collect();
+    for f in &mut faces {
+        if let Some(w) = said.remove(&f.was.id) {
+            f.was = w;
+        }
+    }
+    Ok(Some(FacesBefore { media, state, model, faces }))
+}
+
 /// "Reset and re-scan": forget every face found in these items (names,
 /// "not important", "this isn't X" answers) and scan them again from
-/// scratch. Returns how many faces were forgotten.
-pub fn reset(conn: &Connection, media: &[i64]) -> R<usize> {
+/// scratch (also where face search is off: you asked for these). Returns
+/// what was forgotten, for [`put_faces_back`].
+pub fn reset(conn: &Connection, media: &[i64]) -> R<Vec<FacesBefore>> {
     let tx = crate::util::Step::begin(conn).map_err(e)?;
-    let mut n = 0;
+    let mut before = Vec::new();
     for &m in media {
+        before.extend(faces_now(&tx, m)?);
         tx.execute("DELETE FROM face_rejects WHERE face_id IN (SELECT id FROM faces WHERE media_id = ?1)", [m]).map_err(e)?;
-        n += tx.execute("DELETE FROM faces WHERE media_id = ?", [m]).map_err(e)?;
+        tx.execute("DELETE FROM faces WHERE media_id = ?", [m]).map_err(e)?;
         tx.execute("UPDATE media SET faces_state = 2 WHERE id = ? AND kind IN ('image', 'gif', 'video')", [m]).map_err(e)?;
     }
     tx.commit().map_err(e)?;
-    dequeue_off(conn)?;
-    Ok(n)
+    Ok(before)
+}
+
+/// Undo of [`reset`]: these items have the faces they had, with everything
+/// said about them, in place of what was found since.
+pub fn put_faces_back(conn: &Connection, before: &[FacesBefore]) -> R<()> {
+    let tx = crate::util::Step::begin(conn).map_err(e)?;
+    for b in before {
+        let there = tx.execute("UPDATE media SET faces_state = ?2, faces_model = ?3 WHERE id = ?1", [b.media, b.state, b.model]).map_err(e)?;
+        if there == 0 {
+            continue; // deleted for good meanwhile
+        }
+        tx.execute("DELETE FROM face_rejects WHERE face_id IN (SELECT id FROM faces WHERE media_id = ?1)", [b.media]).map_err(e)?;
+        tx.execute("DELETE FROM faces WHERE media_id = ?", [b.media]).map_err(e)?;
+        for f in &b.faces {
+            let print = hex::decode(&f.print).map_err(|x| x.to_string())?;
+            // (Its number may belong to another face by now.)
+            tx.execute(
+                "INSERT INTO faces(id, media_id, frame_ms, x, y, w, h, score, descriptor, model, px, sharp, turn) \
+                 VALUES ((SELECT ?1 WHERE NOT EXISTS(SELECT 1 FROM faces WHERE id = ?1)), ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                params![f.was.id, b.media, f.frame_ms, f.rect[0], f.rect[1], f.rect[2], f.rect[3], f.score, print, f.model, f.px, f.sharp, f.turn],
+            )
+            .map_err(e)?;
+            let id = tx.last_insert_rowid();
+            put_back(&tx, &[FaceWas { id, ..f.was.clone() }])?;
+        }
+    }
+    tx.commit().map_err(e)
 }
 
 /// Faces of many items at once (for face boxes on the grid), by item.
@@ -2189,7 +2472,7 @@ mod tests {
 
         // The stranger becomes a person.
         let ids = review(&l, &ReviewRequest::default()).unwrap().unknown[0].face_ids.clone();
-        let (pid, acc) = new_person(&l.conn(), "Zeynep", None, &ids).unwrap();
+        let (pid, acc) = new_person(&l.conn(), "Zeynep", None, &ids, false).unwrap();
         assert_eq!(acc.named, 3);
         assert!(person_folders(&l.conn()).unwrap().contains(&pid));
         assert_eq!(review(&l, &ReviewRequest::default()).unwrap().people.iter().find(|g| g.person.folder == pid).unwrap().person.photos, 3);
@@ -2329,9 +2612,35 @@ mod tests {
         let all = faces_of_with(&c, m, true).unwrap();
         assert_eq!(all.len(), 2);
         assert!(all.iter().any(|x| x.hidden));
-        assert_eq!(reset(&c, &[m]).unwrap(), 2);
+        reject(&c, &[f[1].id], p).unwrap();
+        let whole = faces_now(&c, m).unwrap().unwrap();
+        // (Numbers read back from JSON may differ in the last digit.)
+        let said = |x: &FacesBefore| {
+            let near = |r: [f64; 4]| r.map(|v| (v * 1e6).round() as i64);
+            (x.state, x.model, x.faces.iter().map(|f| (f.was.person, f.was.hidden, f.was.rejects.clone(), f.print.clone(), near(f.rect))).collect::<Vec<_>>())
+        };
+        let before = reset(&c, &[m]).unwrap();
+        assert_eq!((before.len(), before[0].faces.len()), (1, 2));
         assert!(faces_of_with(&c, m, true).unwrap().is_empty());
         assert_eq!(needed(&c, 10).unwrap().len(), 1, "queued again");
+        // Undo (as the window sends it back): exactly as it was, also after it was scanned again meanwhile.
+        let before: Vec<FacesBefore> = serde_json::from_str(&serde_json::to_string(&before).unwrap()).unwrap();
+        put_faces_back(&c, &before).unwrap();
+        let back = faces_now(&c, m).unwrap().unwrap();
+        assert_eq!(said(&back), said(&whole));
+        assert_eq!(back.faces[0].was, whole.faces[0].was);
+        assert!(needed(&c, 10).unwrap().is_empty());
+        reset(&c, &[m]).unwrap();
+        save(&c, m, &[left.clone()], FACEAPI).unwrap();
+        // (One of the numbers was given to a face of another picture.)
+        let other = add(&c, None);
+        save(&c, other, &[left.clone(), right.clone()], FACEAPI).unwrap();
+        let theirs = faces_of(&c, other).unwrap().len();
+        put_faces_back(&c, &before).unwrap();
+        let back = faces_now(&c, m).unwrap().unwrap();
+        assert_eq!(said(&back), said(&whole));
+        assert_eq!(faces_of(&c, other).unwrap().len(), theirs, "nobody else's face is touched");
+        reset(&c, &[m]).unwrap();
         // Found again: nobody is named or hidden any more.
         save(&c, m, &[left, right], FACEAPI).unwrap();
         let again = faces_of_with(&c, m, true).unwrap();
@@ -2780,7 +3089,7 @@ mod tests {
             eprintln!("group of {} photos: {photos:?}", u.photos);
         }
         // Accepting the group names all four, so Ayşe = Biden's page has them all.
-        let (ayse, _) = new_person(&l.conn(), "Ayşe", None, &biden.face_ids).unwrap();
+        let (ayse, _) = new_person(&l.conn(), "Ayşe", None, &biden.face_ids, false).unwrap();
         let found = library::query_items(&l.conn(), &library::ItemFilter { people: vec![ayse, baran], ..Default::default() }).unwrap();
         let both: HashSet<i64> = found.iter().map(|i| i.id).collect();
         assert_eq!(both, HashSet::from([ids["examples_two_people.jpg"], ids["test_obama_and_biden.jpg"]]), "the two of them together");
@@ -2878,7 +3187,7 @@ mod tests {
 
         // Named by you, a poor face counts: it isn't poor any more and teaches the app.
         assert!(face_matches(&l.conn(), good_kit).unwrap().is_empty(), "nobody known looks like Kit yet");
-        let (kit, _) = new_person(&l.conn(), "Kit", None, &[small_kit]).unwrap();
+        let (kit, _) = new_person(&l.conn(), "Kit", None, &[small_kit], false).unwrap();
         assert!(!faces_of_with(&l.conn(), m_small, false).unwrap()[0].poor);
         assert_eq!(face_matches(&l.conn(), good_kit).unwrap().first().map(|x| x.0), Some(kit));
         let r = review(&l, &ReviewRequest::default()).unwrap();
@@ -2984,4 +3293,182 @@ mod tests {
         c.query_row(&format!("SELECT COUNT(*) FROM media WHERE faces_state = 2 AND deleted_at IS NULL{}", off_sql()), [], |r| r.get(0)).unwrap()
     }
 
+    #[test]
+    fn new_items_join_the_queue_whatever_way_they_came() {
+        let _serial = serial();
+        let _turn = crate::facescan::TEST_TURN.lock().unwrap_or_else(|x| x.into_inner());
+        crate::facescan::forget();
+        let c = db::create_empty().unwrap();
+        let off = library::create_folder(&c, None, "Off").unwrap();
+        let sub = library::create_folder(&c, Some(off), "Sub").unwrap();
+        let new = |c: &Connection| -> usize {
+            if ready_for_new(c).unwrap() { queue_new(c, 0, newest(c).unwrap()).unwrap() } else { 0 }
+        };
+        let a = add(&c, None);
+        assert_eq!(new(&c), 0, "face search isn't in use yet");
+        save(&c, a, &[], ARCFACE).unwrap();
+        assert_eq!(set_folder_off(&c, off, true).unwrap(), 0);
+        let (one, hidden, gone, text) = (add(&c, None), add(&c, Some(sub)), add(&c, None), add(&c, None));
+        library::trash_items(&c, &[gone]).unwrap();
+        c.execute("UPDATE media SET kind = 'text' WHERE id = ?", [text]).unwrap();
+        assert_eq!(new(&c), 1, "one from the phone, say");
+        assert_eq!(waiting(&c, &[a, one, hidden, gone, text]).unwrap(), vec![one]);
+        // Stopped: neither that one nor what wasn't queued yet comes back by itself…
+        let late = add(&c, None);
+        assert_eq!(stop(&c).unwrap(), 1);
+        assert_eq!(new(&c), 0);
+        // …only what arrives after that, and what is asked for.
+        let after = add(&c, None);
+        assert_eq!(new(&c), 1);
+        assert_eq!(waiting(&c, &[one, late, after]).unwrap(), vec![after]);
+        assert_eq!(queue(&c, &ScanRequest { all: true, ..Default::default() }).unwrap(), 3, "all but the folder where it is off");
+        // Face data deleted: not looked for again either. A new item that gets a deleted one's number is.
+        save(&c, after, &[], ARCFACE).unwrap();
+        delete_item_faces(&c, &[after]).unwrap();
+        assert_eq!(new(&c), 0);
+        c.execute("DELETE FROM media WHERE id = ?", [after]).unwrap();
+        assert_eq!(add(&c, None), after);
+        assert_eq!(new(&c), 1);
+        set_folder_off(&c, off, false).unwrap();
+    }
+
+    #[test]
+    fn what_you_ask_for_by_hand_is_scanned_where_face_search_is_off_too() {
+        let _serial = serial();
+        let _turn = crate::facescan::TEST_TURN.lock().unwrap_or_else(|x| x.into_inner());
+        crate::facescan::forget();
+        let c = db::create_empty().unwrap();
+        let top = library::create_folder(&c, None, "Top").unwrap();
+        let off = library::create_folder(&c, Some(top), "Off").unwrap();
+        let sub = library::create_folder(&c, Some(off), "Sub").unwrap();
+        let (t, o, s1, s2) = (add(&c, Some(top)), add(&c, Some(off)), add(&c, Some(sub)), add(&c, Some(sub)));
+        set_folder_off(&c, off, true).unwrap();
+        let ask = |ids: Vec<i64>, folder: Option<i64>| crate::facescan::ask(&c, &ScanRequest { ids, folder, ..Default::default() }).unwrap();
+        let queued = || -> Vec<i64> {
+            let mut v: Vec<i64> = needed(&c, 100).unwrap().into_iter().map(|t| t.id).collect();
+            v.sort_unstable();
+            v
+        };
+        // The folder around it: everything but the part that is off.
+        assert_eq!(ask(vec![], Some(top)), 1);
+        assert_eq!(queued(), vec![t]);
+        // One picture reset in the viewer: it stays in the queue, and is found there.
+        save(&c, o, &[arc(0, 1, 0.2)], ARCFACE).unwrap();
+        reset(&c, &[o]).unwrap();
+        assert_eq!(ask(vec![o], None), 1);
+        assert_eq!(queued(), vec![t, o]);
+        assert_eq!(status(&c).unwrap().queued, 2);
+        // A folder inside the one that is off.
+        assert_eq!(ask(vec![], Some(sub)), 2);
+        assert_eq!(queued(), vec![t, o, s1, s2]);
+        // Turned off once more: that counts from now on.
+        set_folder_off(&c, off, true).unwrap();
+        assert_eq!(queued(), vec![t]);
+        set_folder_off(&c, off, false).unwrap();
+        crate::facescan::forget();
+    }
+
+    #[test]
+    fn sorting_never_copies_twice_nor_empties_somebody_elses_folder() {
+        let _serial = serial();
+        let l = lib(db::create_empty().unwrap());
+        let (p, photo, alone);
+        {
+            let c = l.conn();
+            p = people(&c, &["Ali", "Baran", "Ayse"]);
+            for (k, who) in p.iter().enumerate() {
+                for seed in 0..2 {
+                    let f = photo_of(&c, Some(*who), k, 10 * k as u64 + seed).1;
+                    accept(&c, &[f], *who).unwrap();
+                }
+            }
+            // Everybody together, and Ali alone.
+            photo = add(&c, None);
+            save(&c, photo, &[arc(0, 50, 0.1), arc(1, 51, 0.4), arc(2, 52, 0.7)], ARCFACE).unwrap();
+            alone = photo_of(&c, None, 0, 60).0;
+        }
+        type Offered = (Vec<i64>, Vec<(i64, String)>);
+        let offers = |ids: Option<&[i64]>| -> HashMap<i64, Offered> {
+            refresh(&l).unwrap(); // (who is sure gets their name)
+            let o = match ids {
+                Some(ids) => sort_scoped(&l, ids, None),
+                None => sort_all(&l),
+            };
+            o.unwrap().offers.into_iter().map(|o| (o.folder, (o.items.iter().map(|i| i.id).collect(), o.elsewhere))).collect()
+        };
+        let o = offers(None);
+        assert_eq!(o[&p[0]], (vec![photo, alone], vec![]));
+        assert_eq!(o[&p[1]], (vec![photo], vec![]));
+        // Copied for Ali: not offered for him again, and once (the one outside) for the others.
+        crate::organize::free_copy(&l.conn(), &[photo], Some(p[0])).unwrap();
+        let o = offers(None);
+        assert_eq!(o[&p[0]], (vec![alone], vec![]));
+        assert_eq!(o[&p[1]], (vec![photo], vec![]));
+        // Also when only the original is asked about.
+        assert!(!offers(Some(&[photo])).contains_key(&p[0]));
+        // Moved to Baran: for Ayse it is one in his folder, to be copied.
+        l.conn().execute("UPDATE media SET folder_id = ? WHERE id = ?", [p[1], photo]).unwrap();
+        let o = offers(None);
+        assert!(!o.contains_key(&p[1]));
+        assert_eq!(o[&p[2]].0.len(), 1);
+        assert_eq!(o[&p[2]].1.len(), 1);
+        // Ayse's folder is inside Baran's: moving it there doesn't take it from him.
+        l.conn().execute("UPDATE folders SET parent_id = ? WHERE id = ?", [p[1], p[2]]).unwrap();
+        l.conn().execute("DELETE FROM media WHERE folder_id = ? AND copy_of IS NOT NULL", [p[0]]).unwrap();
+        assert_eq!(offers(None)[&p[2]], (vec![photo], vec![]));
+    }
+
+    /// Person `who`, but only `part` of the way (1 = as clear as `arc`).
+    fn less_like(who: usize, part: f32, seed: u64) -> FaceIn {
+        let mut f = arc(who, seed, 0.3);
+        // The rest of it is somebody who is like nobody else.
+        let own = 100 + (seed as usize % 300);
+        let left = (1.0 - part * part).sqrt();
+        for (k, v) in f.descriptor.iter_mut().enumerate() {
+            *v = *v * part + if k == own { left } else { 0.0 };
+        }
+        crate::faceid_math::normalize(&mut f.descriptor);
+        f
+    }
+
+    #[test]
+    fn a_named_group_teaches_only_its_typical_faces() {
+        let _serial = serial();
+        let l = lib(db::create_empty().unwrap());
+        let (good, odd);
+        {
+            let c = l.conn();
+            good = (0..10).map(|k| photo_of(&c, None, 1, k).1).collect::<Vec<i64>>();
+            // Somebody else who got into the group, and their other photos.
+            odd = (0..3)
+                .map(|k| {
+                    let m = add(&c, None);
+                    save(&c, m, &[less_like(1, 0.45, 700 + k * 300)], ARCFACE).unwrap();
+                    faces_of(&c, m).unwrap()[0].id
+                })
+                .collect::<Vec<i64>>();
+        }
+        let all: Vec<i64> = good.iter().chain(&odd).copied().collect();
+        // "See all": those come first, page by page.
+        let shown = group_faces(&l.conn(), &all, 0, 4).unwrap();
+        assert_eq!(shown[..3].iter().map(|s| s.face_id).collect::<HashSet<_>>(), odd.iter().copied().collect());
+        assert!(shown[..3].iter().all(|s| !s.sure) && shown[3].sure);
+        assert_eq!(group_faces(&l.conn(), &all, 4, 100).unwrap().len(), 9);
+        // Named with one click: they don't count as confirmed, and the app takes the name off them again.
+        let (p, a) = new_person(&l.conn(), "Bea", None, &all, true).unwrap();
+        assert_eq!((a.named, a.unsure), (13, 3));
+        let auto = |id: i64| l.conn().query_row("SELECT auto, person_id FROM faces WHERE id = ?", [id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?))).unwrap();
+        assert!(good.iter().all(|f| auto(*f) == (0, Some(p))) && odd.iter().all(|f| auto(*f) == (1, Some(p))));
+        refresh(&l).unwrap();
+        assert!(good.iter().all(|f| auto(*f) == (0, Some(p))));
+        assert!(odd.iter().all(|f| auto(*f).1.is_none()), "asked about instead");
+        // Looked at one by one: your word counts.
+        let a = accept_group(&l.conn(), &all, p, &odd).unwrap();
+        assert_eq!((a.named, a.unsure), (13, 0));
+        // A name that is taken: nothing at all has changed.
+        library::create_folder(&l.conn(), None, "Taken").unwrap();
+        let before = said_about(&l.conn(), &all).unwrap();
+        assert!(new_person(&l.conn(), "Taken", None, &all, true).is_err());
+        assert_eq!(said_about(&l.conn(), &all).unwrap(), before);
+    }
 }

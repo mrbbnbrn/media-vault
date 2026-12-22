@@ -7,7 +7,7 @@ import { noteCall, noteEvent } from './perf';
 import { open, save } from '@tauri-apps/plugin-dialog';
 export * from './apitypes';
 import type { CoverPos } from './coverframe';
-import type { Copied, FoldersProtected, KeptTrash, Restored, TagsOn, ViewableAsked, Viewed } from './apitypes';
+import type { Copied, FacesAccepted, FacesBefore, FoldersProtected, KeptTrash, Restored, StoredOnce, Suggestion, TagsOn, ViewableAsked, Viewed } from './apitypes';
 import type { RiverFace } from './riverplay';
 import { lockListeners, mockListeners, mockUpscaleListeners } from './mockbus';
 // The browser preview's stand-in for the backend: loaded only outside the app.
@@ -214,6 +214,8 @@ export const api = {
   continueWatching: () => call<Item[]>('continue_watching'),
   suggestFolders: (item: number) => call<{ folder: number; reason: 'face'; score: number }[]>('suggest_folders', { item }),
   exactGroups: (folder: number | null) => call<Item[][]>('exact_groups', { folder }),
+  /** Exact copies stay in all their folders and share one stored file; 'once-progress' [bytes read, of how many] while it works. */
+  storeItemsOnce: (groups: number[][]) => call<StoredOnce>('store_items_once', { groups }),
   /** The tags of several items: which, and on how many of them. */
   tagsOfItems: (ids: number[]) => call<TagsOn>('tags_of_items', { ids }),
   /** Returns, per tag, the items that newly got it. */
@@ -317,7 +319,7 @@ export const api = {
   // safety
   checkDamage: () => call<void>('check_damage'),
   lastCheck: () => call<LastCheck | null>('last_check'),
-  cancelTask: (task: 'storage' | 'check' | 'second' | 'export' | 'share' | 'convert' | 'animation' | 'viewable' | 'update') => call<void>('cancel_task', { task }),
+  cancelTask: (task: 'storage' | 'check' | 'second' | 'export' | 'share' | 'convert' | 'animation' | 'viewable' | 'update' | 'once') => call<void>('cancel_task', { task }),
   /** Wi-Fi transfer with the phone (transfer.ts keeps the shared state; events: transfer-status / -progress / -done). */
   transferStatus: () => call<TransferStatus>('transfer_status'),
   /** Pairing mode on for 2 minutes (starts listening if needed). */
@@ -399,14 +401,19 @@ export const api = {
   /** Every recognised person with the photos of them that aren't in their folder yet. */
   /** Every person and their photos outside their folder; or only these items / one folder (with subfolders). */
   facesSortAll: (scope?: { ids?: number[]; folder?: number }) => call<SortOffers>('faces_sort_all', { ids: scope?.ids ?? null, folder: scope?.folder ?? null }),
-  facesAccept: (faceIds: number[], person: number) => call<{ named?: number; moved: number; tagged: number }>('faces_accept', { faceIds, person }),
+  /** `seen` given: a whole group named in one go; the app learns from its typical faces and from those you looked at one by one (`seen`). */
+  facesAccept: (faceIds: number[], person: number, seen?: number[]) => call<FacesAccepted>('faces_accept', { faceIds, person, seen: seen ?? null }),
+  /** "See all" of a found group, the least typical faces first (`sure`: clearly typical). */
+  facesGroup: (faceIds: number[], skip: number, take: number) => call<Suggestion[]>('faces_group', { faceIds, skip, take }),
   facesReject: (faceIds: number[], person: number) => call<void>('faces_reject', { faceIds, person }),
-  facesNewPerson: (name: string, parent: number | null, faceIds: number[]) =>
-    call<{ folder: number; accepted: { moved: number; tagged: number } }>('faces_new_person', { name, parent, faceIds }),
+  /** `group`: a found group named in one go, as in `facesAccept`. */
+  facesNewPerson: (name: string, parent: number | null, faceIds: number[], group = false) =>
+    call<{ folder: number; accepted: FacesAccepted }>('faces_new_person', { name, parent, faceIds, group }),
   /** `hidden`: the "not important" faces too (marked with `hidden`). */
   facesOf: (media: number, hidden = false) => call<FaceBox[]>('faces_of', { media, hidden }),
-  /** "Reset and re-scan": forget every face in these items and look again. */
-  facesReset: (media: number[]) => call<number>('faces_reset', { media }),
+  /** "Reset and re-scan": forget every face in these items and look again. The answer undoes it. */
+  facesReset: (media: number[]) => call<FacesBefore[]>('faces_reset', { media }),
+  facesResetUndo: (before: FacesBefore[]) => call<void>('faces_reset_undo', { before }),
   /** "Disable / Enable face search for this folder" (and its subfolders). Returns how many items left / joined the scan queue. */
   facesFolderOff: (folder: number, off: boolean) => call<number>('faces_folder_off', { folder, off }),
   /** The folders where face search was turned off. */

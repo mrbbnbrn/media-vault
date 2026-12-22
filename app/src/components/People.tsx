@@ -11,10 +11,10 @@ import { api, thumbUrl, type FaceReview, type FolderCard, type Item, type OwnerP
 import { askFaceScan, engineProblem, NO_FACE_PACK, onFaceProgress, tryFacesAgain } from '../ml/facescan';
 import { openSortAll, openUnreadable } from '../facesort';
 import { onFacesPutBack, sayAboutFaces, sayWithUndo, undoable } from '../facesaid';
-import { groupLabel, matching, photos, ticks } from '../peoplelogic';
+import { groupLabel, matching, photos, ticks, unsureNote } from '../peoplelogic';
 import { plural } from '../undo';
 import { Dropdown, Modal } from './Dialogs';
-import { personFolders, WhoIsIt } from './FaceBoxes';
+import { personFolders, WhoIsIt, type NamedGroup } from './FaceBoxes';
 import { CloseIcon, FaceIcon } from './Icons';
 import type { LibView } from '../screens/Library';
 import { RoundCover } from './RoundCover';
@@ -100,7 +100,9 @@ export function PeopleView(props: {
   const [error, setError] = useState<string | null>(null);
   const [findMe, setFindMe] = useState<{ folder: number; name: string } | null>(null);
   /** "Who is this?" is open for this group (the searchable list of people). */
-  const [naming, setNaming] = useState<{ u: UnknownGroup; left: number; top: number } | null>(null);
+  const [naming, setNaming] = useState<{ u: UnknownGroup; group: NamedGroup; left: number; top: number } | null>(null);
+  /** "See all" of a group, and the faces unticked in it. */
+  const [seeing, setSeeing] = useState<{ u: UnknownGroup; label: string; off: Set<number> } | null>(null);
   const [find, setFind] = useState('');
   const everyone = review?.people ?? [];
   const people = useMemo(() => matching(everyone, find, (g) => g.person.name), [everyone, find]);
@@ -130,10 +132,10 @@ export function PeopleView(props: {
     }
   };
   /** Naming, "not them" and hiding: undoable (Ctrl+Z, or Undo on the message). */
-  const about = async (ids: number[], run: () => Promise<unknown>, text: string) => {
+  const about = async <T,>(ids: number[], run: () => Promise<T>, text: string, more: (r: T) => string = () => '') => {
     try {
-      await sayAboutFaces(ids, text.replace(/\.$/, ''), run);
-      sayWithUndo(text);
+      const r = await sayAboutFaces(ids, text.replace(/\.$/, ''), run);
+      sayWithUndo(text + more(r));
       await load();
       props.onChanged();
     } catch (e) {
@@ -271,7 +273,7 @@ export function PeopleView(props: {
                   {u.looksLike && (
                     <div className="row found-hint" style={{ gap: 6 }}>
                       <span>Looks like {u.looksLike.name}?</span>
-                      <button type="button" className="link" onClick={() => about(u.faceIds, () => api.facesAccept(u.faceIds, u.looksLike!.folder), `Named ${photos(u.photos)} as ${u.looksLike!.name}.`)}>Yes</button>
+                      <button type="button" className="link" onClick={() => about(u.faceIds, () => api.facesAccept(u.faceIds, u.looksLike!.folder, []), `Named ${photos(u.photos)} as ${u.looksLike!.name}.`, (r) => unsureNote(r?.unsure))}>Yes</button>
                     </div>
                   )}
                   <div className="row" style={{ gap: 6, marginTop: 2 }}>
@@ -279,8 +281,10 @@ export function PeopleView(props: {
                       onClick={(e) => {
                         const b = e.currentTarget.getBoundingClientRect();
                         personFolders(true).catch(() => {});
-                        setNaming({ u, left: b.left, top: b.bottom + 6 });
+                        setNaming({ u, group: { faceIds: u.faceIds, what: photos(u.photos) }, left: b.left, top: b.bottom + 6 });
                       }}>Who is this? ▾</button>
+                    <button type="button" className="btn btn-sm" title="Every face of this group, the least alike first: untick the wrong ones"
+                      onClick={() => setSeeing({ u, label: groupLabel(i), off: new Set() })}>See all</button>
                     <button type="button" className="btn btn-sm ghost" title="Never suggested again; listed under Hidden people"
                       onClick={() => about(u.faceIds, () => api.facesHide(u.faceIds, true), `${groupLabel(i)} is hidden. Find them under Hidden people.`)}>Not important</button>
                   </div>
@@ -324,14 +328,30 @@ export function PeopleView(props: {
 
       {naming && (
         <WhoIsIt key={naming.u.key ?? naming.u.faceIds[0]} left={naming.left} top={naming.top} onClose={() => setNaming(null)}
-          face={{ id: naming.u.faceIds[0], frameMs: 0, x: 0, y: 0, w: 0, h: 0, person: null }}
-          group={{ faceIds: naming.u.faceIds, what: photos(naming.u.photos) }}
+          face={{ id: naming.group.faceIds[0], frameMs: 0, x: 0, y: 0, w: 0, h: 0, person: null }}
+          group={naming.group}
           onDone={(msg, failed) => {
             setNaming(null);
+            setSeeing(null);
             if (failed) return setError(msg);
             sayWithUndo(msg);
             void load();
             props.onChanged();
+          }} />
+      )}
+      {seeing && !naming && (
+        <GroupDialog u={seeing.u} label={seeing.label} off={seeing.off} onClose={() => setSeeing(null)} onOpen={props.onOpenItem}
+          onToggle={(id) => setSeeing((s) => {
+            if (!s) return s;
+            const off = new Set(s.off);
+            if (!off.delete(id)) off.add(id);
+            return { ...s, off };
+          })}
+          onName={(b) => {
+            const { u, off } = seeing;
+            personFolders(true).catch(() => {});
+            const faceIds = u.faceIds.filter((id) => !off.has(id));
+            setNaming({ u, group: { faceIds, what: off.size ? plural(faceIds.length, 'face') : photos(u.photos), not: [...off] }, left: b.left, top: Math.max(8, b.top - 330) });
           }} />
       )}
       {findMe && <FindMeDialog person={findMe} onClose={(changed) => { setFindMe(null); if (changed) { load(); props.onChanged(); } }} onMessage={setMsg} />}
@@ -359,6 +379,48 @@ function FaceGrid(props: {
         </div>
       ))}
     </div>
+  );
+}
+
+/** "See all" of a found group: the faces least like the others come first, so one look finds the wrong ones. */
+function GroupDialog(props: {
+  u: UnknownGroup; label: string; off: Set<number>; onToggle: (id: number) => void;
+  onName: (at: DOMRect) => void; onOpen: (it: Item) => void; onClose: () => void;
+}) {
+  const { u, off } = props;
+  const [list, setList] = useState<Suggestion[]>([]);
+  const [err, setErr] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const load = async (skip: number) => {
+    setLoading(true);
+    try {
+      const page = await api.facesGroup(u.faceIds, skip, 120);
+      setList((l) => [...l.slice(0, skip), ...page]);
+    } catch (e) {
+      setErr(errText(e));
+    } finally {
+      setLoading(false);
+    }
+  };
+  useEffect(() => {
+    void load(0);
+  }, [u]); // eslint-disable-line react-hooks/exhaustive-deps
+  const ticked = useMemo(() => new Set(u.faceIds.filter((id) => !off.has(id))), [u, off]);
+  const rest = u.faceIds.length - list.length;
+  return (
+    <Modal title={`${props.label} · ${photos(u.photos)}`} wide onClose={props.onClose}>
+      {err && <div className="error">{err}</div>}
+      <p className="muted" style={{ margin: 0 }}>The faces least like the others come first. Untick any that are someone else, then say who it is.</p>
+      <div className="findme-grid">
+        <FaceGrid list={list} ticked={ticked} onToggle={props.onToggle} onOpen={props.onOpen} size={84} />
+        {rest > 0 && <button type="button" className="btn btn-sm people-more" disabled={loading} onClick={() => void load(list.length)}>{loading ? 'Loading…' : `Show more (${rest.toLocaleString()})`}</button>}
+      </div>
+      <div className="row" style={{ justifyContent: 'flex-end', gap: 8 }}>
+        <span className="faint" style={{ marginRight: 'auto', fontSize: 12 }}>{ticked.size.toLocaleString()} of {plural(u.faceIds.length, 'face')} ticked</span>
+        <button type="button" className="btn" onClick={props.onClose}>Close</button>
+        <button type="button" className="btn btn-primary" disabled={!ticked.size} aria-haspopup="dialog" onClick={(e) => props.onName(e.currentTarget.getBoundingClientRect())}>Who is this? ▾</button>
+      </div>
+    </Modal>
   );
 }
 
@@ -495,7 +557,9 @@ export function FindMeDialog(props: { person: { folder: number; name: string }; 
     try {
       const yes = [...t.ticked];
       await sayAboutFaces([...yes, ...t.unticked], `Confirmed ${name} in ${photos(yes.length)}`, async () => {
-        if (yes.length) await api.facesAccept(yes, props.person.folder);
+        // (The app learns from those you could see here, and of the rest from the typical ones.)
+        const seen = new Set(list.slice(0, shown).map((s) => s.faceId));
+        if (yes.length) await api.facesAccept(yes, props.person.folder, yes.filter((id) => seen.has(id)));
         if (t.unticked.length) await api.facesReject(t.unticked, props.person.folder);
       });
       props.onMessage?.(`${name} confirmed in ${photos(yes.length)}. From now on they're recognised everywhere.`);
