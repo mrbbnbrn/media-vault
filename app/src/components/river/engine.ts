@@ -781,7 +781,7 @@ export class RiverEngine {
     const before = this.hovered && this.cards.get(this.hovered.key);
     if (before) {
       before.el.classList.remove('rv-lifted');
-      before.el.style.zIndex = String(10 + before.layer * 10 + (this.hovered?.frozen ? 5 : 0));
+      before.el.style.zIndex = String(10 + this.hovered!.layer * 10 + (this.hovered!.frozen ? 5 : 0)); // (its own depth: freezing brings it to the front row)
     }
     window.clearTimeout(this.videoTimer);
     this.hoverPlays = null;

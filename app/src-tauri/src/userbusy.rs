@@ -150,15 +150,26 @@ fn is_away(u: Using, idle: Duration) -> bool {
     !u.hands && !u.video && !u.showing && idle >= AWAY_AFTER
 }
 
-/// How long nobody used the keyboard or the mouse, in any program.
+/// How long nobody used the keyboard or the mouse, in any program (None: Windows doesn't say).
 #[cfg(windows)]
-fn idle_for() -> Duration {
+pub fn pc_idle() -> Option<Duration> {
     use windows::Win32::System::SystemInformation::GetTickCount;
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
     let mut i = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
     // SAFETY: plain reads of the system's clock and the time of the last input, into our own struct.
     let (ok, tick) = unsafe { (GetLastInputInfo(&mut i).as_bool(), GetTickCount()) };
-    if ok { Duration::from_millis(tick.wrapping_sub(i.dwTime) as u64) } else { Duration::ZERO }
+    ok.then(|| Duration::from_millis(tick.wrapping_sub(i.dwTime) as u64))
+}
+
+/// Only Windows is asked.
+#[cfg(not(windows))]
+pub fn pc_idle() -> Option<Duration> {
+    None
+}
+
+#[cfg(windows)]
+fn idle_for() -> Duration {
+    pc_idle().unwrap_or(Duration::ZERO)
 }
 
 /// Elsewhere only the window's own word is known: since your hands last rested.

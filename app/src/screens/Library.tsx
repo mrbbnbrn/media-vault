@@ -92,6 +92,7 @@ import { openLibraryView } from '../folderlink';
 import { dropFolderTag } from '../tagactions';
 import { inFolderName, inPlace, noSpaceCopies, NO_FOLDER, toFolder } from '../words';
 import { comesUp, howOften } from '../howoften';
+import { duelPool } from '../viewerlogic';
 import { clearRedo, clearUndo, isRedoKey, plural, pushUndo, redoLast, redoText, undoLast, useRedoTop, useUndoTop, type Did } from '../undo';
 import { lazyPart } from '../lazypart';
 import { FaceToolsHost, faceToolOpen, openFaceTool } from '../components/facecrops/launch';
@@ -2539,7 +2540,7 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
   };
   const startDuel = async (f: FolderCard | null, list?: Item[]) => {
     const items = visualItems(list ?? (await api.queryItems({ folder: f?.id ?? null, recursive: true })));
-    if (items.length < 2) return setNote({ text: 'Duels need at least two pictures.', at: 0 });
+    if (duelPool(items).length < 2) return setNote({ text: `Duels need at least two pictures or videos${items.length < 2 ? '' : ' that aren’t set to “never comes up”'}.`, at: 0 });
     setDialog({ t: 'duel', items });
   };
 

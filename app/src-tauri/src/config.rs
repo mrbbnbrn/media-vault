@@ -24,6 +24,9 @@ pub struct LockSettings {
     pub safety_net_minutes: u32,
     /// The combination that locks from anywhere (panickey.rs), like "Ctrl+Shift+L".
     pub panic_key: String,
+    /// What counts as input for the two above: the keyboard and mouse in any
+    /// program (true), or only in Media Vault's window.
+    pub idle_whole_pc: bool,
 }
 
 impl Default for LockSettings {
@@ -34,6 +37,7 @@ impl Default for LockSettings {
             on_minimize: false,
             safety_net_minutes: 0,
             panic_key: crate::panickey::USUAL.into(),
+            idle_whole_pc: false,
         }
     }
 }
@@ -715,6 +719,7 @@ mod tests {
         assert!(c.lock.on_system_lock);
         assert!(!c.lock.on_minimize);
         assert_eq!(c.lock.safety_net_minutes, 0);
+        assert!(!c.lock.idle_whole_pc, "only this app's window counts, as before");
         assert!(c.fullscreen_controls_on_mouse);
         assert!(c.block_capture);
     }
@@ -785,7 +790,7 @@ mod tests {
         let c = c.sanitized();
         assert_eq!(c.accent, DEFAULT_ACCENT);
         assert_eq!(c.lock.idle_minutes, 5);
-        assert!(c.lock.on_system_lock);
+        assert!(c.lock.on_system_lock && !c.lock.idle_whole_pc);
     }
 
     #[test]

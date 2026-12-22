@@ -456,7 +456,13 @@ fn start_watcher(app: AppHandle, inner: Shared) {
             } else if lock.on_system_lock && windows_session_locked() {
                 Some(LockReason::SystemLocked)
             } else {
-                inner.activity.lock().unwrap_or_else(|e| e.into_inner()).check(Instant::now(), &lock)
+                let mut a = inner.activity.lock().unwrap_or_else(|e| e.into_inner());
+                if lock.idle_whole_pc
+                    && let Some(ago) = userbusy::pc_idle()
+                {
+                    a.pc_input(Instant::now(), ago);
+                }
+                a.check(Instant::now(), &lock)
             };
             if let Some(r) = reason {
                 lock_now(&app, &inner, r);

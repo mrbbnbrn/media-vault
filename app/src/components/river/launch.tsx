@@ -229,7 +229,7 @@ export function RiverHost({ nav, onShowFolder, onShowPerson, onOpenPerson }: {
         <div className="river-viewer">
           <ErrorBoundary name="the viewer" onError={closeViewer}>
             <Viewer nav={nav} items={play} startKey={`v${s.viewing}`} title={s.title} auto={false}
-              onSeen={seen.note}
+              onSeen={seen.note} overShow
               onShowFolder={onShowFolder ? (it) => {
                 const id = it.itemId;
                 if (id == null) return;

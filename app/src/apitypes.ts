@@ -11,6 +11,8 @@ export interface LockSettings {
   safetyNetMinutes: number;
   /** The combination that locks from anywhere, like "Ctrl+Shift+L" (panickey.ts). */
   panicKey: string;
+  /** What counts as input for both: any program on this PC (true), or only this window (also when missing). */
+  idleWholePc?: boolean;
 }
 
 /** The panic key; `everywhere` false: another program has it, so it only works in this window. */

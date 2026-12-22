@@ -611,6 +611,8 @@ pub fn finish(app: &AppHandle) {
             );
         }
     }
+    // Settings that are being written are written to the end.
+    drop(inner.config.lock().unwrap_or_else(|e| e.into_inner()));
     PENDING.wait(end.saturating_duration_since(Instant::now()));
 }
 
