@@ -19,7 +19,7 @@ import { BeatStatusLine } from './BeatStatus';
 import { BlurBackdrop } from './BlurBackdrop';
 import { Dropdown } from './Dialogs';
 import { HeartIcon, MuteIcon, SoundIcon } from './Icons';
-import { useBad } from './gridmedia';
+import { useBad, WallGif } from './gridmedia';
 import { pickWeighted } from './Wall';
 import './breathe.css';
 
@@ -214,7 +214,7 @@ export function BreatheShow(props: {
         const pos = { left: b.x, top: b.y, width: b.w, height: b.h };
         return [
           <div key={`g${i}`} className="breathe-glow" style={pos} ref={(el) => { glowEls.current[i] = el; }} aria-hidden="true" />,
-          <div key={`f${i}`} className={`breathe-frame${hover === i ? ' hover' : ''}`} style={pos} ref={(el) => { frameEls.current[i] = el; }}
+          <div key={`f${i}`} data-item={f.cur?.item.key} className={`breathe-frame${hover === i ? ' hover' : ''}`} style={pos} ref={(el) => { frameEls.current[i] = el; }}
             title={f.cur ? `${f.cur.item.name} — double-click to watch it alone` : undefined}
             onPointerEnter={() => setHover(i)} onDoubleClick={() => f.cur && props.onOpen(f.cur.item)}>
             {[f.prev, f.cur].map((sl, k) => sl && (
@@ -250,6 +250,7 @@ function SlideView(props: { slide: Slide; onError: (e: SyntheticEvent) => void; 
           if (Number.isFinite(el.duration) && el.duration > 8) el.currentTime = Math.random() * (el.duration - 6);
         }} />
     ) : <video ref={vRef} onError={props.onError} src={it.src} muted playsInline preload="metadata" />;
+  else if (it.kind === 'gif') media = <WallGif src={it.src} stopped={props.stopped} onError={props.onError} />;
   else media = <img src={still ? it.thumb! : it.src} alt="" draggable={false} onError={props.onError} />;
   useEffect(() => {
     if (v.current) v.current.volume = Math.max(0, Math.min(1, props.volume));

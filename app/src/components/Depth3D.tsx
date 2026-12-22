@@ -52,6 +52,7 @@ import {
 import { TrackPlayer, type TrackIndex } from '../track3d';
 import { COLS, motionDamp, ROWS, tileRect, type FrameInfo, type TileName } from '../video3dmath';
 import { drawnRect, type Fit } from '../flip';
+import type { BeatLive } from '../beats';
 import {
   fadeAt, fadeDone, fadeTo, flatDepth, maskStats, newFade, subjectDepth, subjectFrame, subjectLetGo, subjectOf,
   type SubjectStats,
@@ -101,8 +102,8 @@ interface Props {
   track?: { item: number; index: TrackIndex };
   /** Videos and GIFs: a calmer camera (slower, smaller, less on fast scenes). */
   calm?: boolean;
-  /** 3D to the beat: `pulse` goes up by one on every beat; a push closer or a little bounce, this strong (1 = as designed). */
-  beat?: { pulse: number; kind: 'push' | 'bounce'; amount: number };
+  /** 3D to the beat: `live.pulse` goes up by one on every beat; a push closer or a little bounce, this strong (1 = as designed). */
+  beat?: { live: BeatLive; kind: 'push' | 'bounce'; amount: number };
   /** Subject effects (pictures; videos and GIFs whose prepared 3D has the outline): each 0 = off, else its amount (1 = as designed). */
   subject?: { lift: number };
   /** The depth map is wanted (false: the camera stays still anyway, so a flat one is used without asking). */
@@ -952,12 +953,16 @@ export function Depth3D(props: Props) {
   const subjOn = wantsOutline(props);
   // 3D to the beat: when the last beat came.
   const beatAt = useRef(-Infinity);
-  const pulse = props.beat?.pulse;
+  const beats = props.beat?.live;
   useEffect(() => {
-    if (pulse == null || pulse === 0) return;
-    beatAt.current = performance.now();
-    kick.current();
-  }, [pulse]);
+    let last = beats?.pulse;
+    return beats?.on(() => {
+      if (beats.pulse === last) return;
+      last = beats.pulse;
+      beatAt.current = performance.now();
+      kick.current();
+    });
+  }, [beats]);
   // Paused: the shared camera waits (it never jumps on afterwards).
   const clock = useRef({ halted: props.halted });
   useEffect(() => {

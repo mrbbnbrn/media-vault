@@ -125,7 +125,7 @@ export function BreathingGrid(props: { items: PlayItem[]; settings: BreathingSet
   return (
     <div ref={ref} className="breathing" onPointerMove={onMove} onPointerLeave={() => { mouse.current = null; setHover(null); }}>
       {tiles.map((t, i) => (
-        <button key={i} type="button" className={`grid-tile${focus === i ? ' lens' : ''}`} title={`${t.item.name} — double-click to watch it alone`}
+        <button key={i} type="button" data-item={t.item.key} className={`grid-tile${focus === i ? ' lens' : ''}`} title={`${t.item.name} — double-click to watch it alone`}
           onPointerEnter={() => setHover(i)} onDoubleClick={() => props.onOpen(t.item)}>
           <div key={t.gen} className="grid-media">
             <GridMedia item={t.item} onError={bad(t.item)} play={playing.has(i)} stopped={stopped} big={n <= 4 || focus === i} />

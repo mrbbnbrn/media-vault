@@ -73,6 +73,10 @@ body.clean-fs .toast { display: none; }
 .player.compact .doc-scroll { padding: 52px 12px 70px; }
 .textdoc { width: 100%; max-width: 1100px; margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--mono); line-height: 1.55; color: #e2e0dc; }
 .pdf-page canvas { display: block; background: #fff; box-shadow: 0 6px 24px rgba(0, 0, 0, 0.5); }
+.pdf-go { position: absolute; top: 74px; left: 18px; z-index: 4; display: flex; align-items: center; gap: 6px; padding: 4px 12px; border-radius: 8px; background: rgba(0, 0, 0, 0.7); color: #c9c7c2; font-size: var(--fs-sm); transition: opacity 0.3s; }
+.pdf-go input { width: 52px; padding: 3px 6px; border-radius: 6px; border: 1px solid var(--line-2); background: rgba(255, 255, 255, 0.08); color: #fff; font: inherit; text-align: center; }
+.player.idle .pdf-go:not(:focus-within) { opacity: 0; }
+.player.compact .pdf-go, .player.mini .pdf-go { display: none; }
 .doc-note { color: var(--faint); font-size: var(--fs-sm); padding: 8px; }
 .menu.context { position: fixed; top: 0; left: 0; z-index: var(--z-context); overflow-y: auto; overscroll-behavior: contain; }
 .menu-title { padding: 6px 10px 8px; font-size: var(--fs-sm); color: var(--faint); border-bottom: 1px solid var(--line); margin-bottom: 4px; max-width: 280px; }

@@ -9,13 +9,13 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { PlayItem } from '../media';
 import { emptyWhenGone } from '../videopool';
 import { pickWeighted } from './Wall';
-import { useBad } from './gridmedia';
+import { useBad, WallGif } from './gridmedia';
 import {
   chooseMosaic, MOSAIC_MAX_VIDEOS, MOSAIC_SPEEDS, mosaicPace, mosaicRows, orderByColour, packMosaic, polish, swapPiece,
   type Box, type Chooser, type MosaicSettings,
 } from '../mosaic';
 import { measureColours, onColours, rainbowOf, stopMeasuring } from '../colourcache';
-import { ContextMenu } from './Dialogs';
+import { ContextMenu, type MenuItem } from './Dialogs';
 import { LockIcon } from './Icons';
 import { onVaultClosed } from '../vaultclosed';
 import './mosaic.css';
@@ -46,6 +46,8 @@ export function MosaicWall(props: {
   volume: number;
   paused: boolean;
   onOpen: (item: PlayItem) => void;
+  /** More for a piece's right-click menu. */
+  more?: (item: PlayItem) => MenuItem[];
 }) {
   const rows = mosaicRows(props.settings.size);
   const ref = useRef<HTMLDivElement>(null);
@@ -261,6 +263,7 @@ export function MosaicWall(props: {
       return <video ref={emptyWhenGone} onError={bad(it)} src={it.src} muted playsInline preload="metadata" onLoadedMetadata={(e) => learnShape(it, e.currentTarget.videoWidth, e.currentTarget.videoHeight)} />;
     }
     if (useThumb && it.kind === 'image' && it.thumb) return <img src={it.thumb} alt="" draggable={false} onError={bad(it)} />;
+    if (it.kind === 'gif') return <WallGif src={it.src} stopped={stopped} onError={bad(it)} onLoad={(e) => learnShape(it, e.currentTarget.naturalWidth, e.currentTarget.naturalHeight)} />;
     return <img src={it.src} alt="" draggable={false} onError={bad(it)} onLoad={(e) => learnShape(it, e.currentTarget.naturalWidth, e.currentTarget.naturalHeight)} />;
   };
 
@@ -277,7 +280,7 @@ export function MosaicWall(props: {
         if (!b) return null;
         const isLocked = locked.has(p.item.key);
         return (
-          <button key={p.uid} type="button" className={`mosaic-piece${fresh.current.has(p.uid) ? ' entering' : ''}${hover === p.uid ? ' hover' : ''}${isLocked ? ' locked' : ''}`}
+          <button key={p.uid} type="button" data-item={p.item.key} className={`mosaic-piece${fresh.current.has(p.uid) ? ' entering' : ''}${hover === p.uid ? ' hover' : ''}${isLocked ? ' locked' : ''}`}
             style={style(b)} title={`${p.item.name}${isLocked ? ' (locked)' : ''} — double-click to watch it alone, right-click to ${isLocked ? 'unlock' : 'lock'}`}
             onPointerEnter={() => setHover(p.uid)} onDoubleClick={() => props.onOpen(p.item)}
             onContextMenu={(e) => {
@@ -294,7 +297,7 @@ export function MosaicWall(props: {
         <ContextMenu x={menu.x} y={menu.y} title={menu.item.name} onClose={() => setMenu(null)}
           items={[locked.has(menu.item.key)
             ? { label: 'Unlock', hint: 'it changes again like the others', onSelect: () => toggleLock(menu.item.key) }
-            : { label: 'Lock this one', hint: 'keeps playing on loop', onSelect: () => toggleLock(menu.item.key) }]} />
+            : { label: 'Lock this one', hint: 'keeps playing on loop', onSelect: () => toggleLock(menu.item.key) }, ...(props.more?.(menu.item) ?? [])]} />
       )}
     </div>
   );

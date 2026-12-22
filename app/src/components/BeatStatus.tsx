@@ -4,24 +4,25 @@
 // the Windows volume and what happened lately, for when something is off.
 
 import { useState } from 'react';
-import { beatStatusText, useBeatSync } from '../beats';
+import { beatStatusText, useBeatLive, useBeatSync } from '../beats';
 
 const noop = () => {};
 
 export function BeatStatusLine({ on }: { on: boolean }) {
   const b = useBeatSync({ enabled: on, everyBeats: 1, minSeconds: 0, onAdvance: noop });
+  const { level, pulse } = useBeatLive(b.live);
   const [details, setDetails] = useState(false);
   if (!on) return null;
   const { text, problem } = beatStatusText(b);
   const st = b.status;
   const hearing = !problem && st?.state === 'listening' && st.receiving;
-  const bars = Math.round(Math.max(0, Math.min(1, b.level)) * 5);
+  const bars = Math.round(Math.max(0, Math.min(1, level)) * 5);
   const lowVolume = st?.volume != null && st.volume < 0.1 && !st.muted;
   return (
     <div className={`beat-status${problem ? ' problem' : ''}`} role="status">
       <div className="beat-status-row">
         {!problem && (
-          <span className="beat-bars" aria-label={`Level ${Math.round(b.level * 100)}%`}>
+          <span className="beat-bars" aria-label={`Level ${Math.round(level * 100)}%`}>
             {[1, 2, 3, 4, 5].map((i) => <span key={i} className={i <= bars ? 'on' : ''} />)}
           </span>
         )}
@@ -29,7 +30,7 @@ export function BeatStatusLine({ on }: { on: boolean }) {
         {hearing && <span className="faint">· {b.bpm ? `${Math.round(b.bpm)} BPM` : 'finding the beat…'}</span>}
         {hearing && (
           <span className="beat-dot-wrap" title="Flashes on every beat">
-            · beats: <span key={b.pulse} className={`beat-dot${b.pulse ? ' hit' : ''}`} />
+            · beats: <span key={pulse} className={`beat-dot${pulse ? ' hit' : ''}`} />
           </span>
         )}
         {(st || b.error) && (
