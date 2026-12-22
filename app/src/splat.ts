@@ -31,7 +31,11 @@ export function isScene(b: Uint8Array | null): b is Uint8Array {
 const KEEP = 2;
 const scenes = new Map<string, Uint8Array>();
 let running: Promise<unknown> = Promise.resolve();
-onForget3d(() => scenes.clear());
+/** The saved ones were deleted, or the vault locked: the copies in memory go too. */
+export function forgetScenes() {
+  scenes.clear();
+}
+onForget3d(forgetScenes);
 
 function keep(src: string, s: Uint8Array) {
   scenes.delete(src);
@@ -51,8 +55,11 @@ export async function sceneFor(src: string, wanted: () => boolean, starting: () 
     return known;
   }
   const id = savedId(src);
+  const epoch = forgetEpoch();
   if (id != null) {
     const b = await api.derivedGet(id, 'plate', SHARP_TAG).then((x) => (x ? new Uint8Array(x) : null)).catch(() => null);
+    // (Locked, or the picture was turned meanwhile: this was the old one's.)
+    if (epoch !== forgetEpoch()) return null;
     if (isScene(b)) {
       keep(src, b);
       return b;
@@ -66,8 +73,8 @@ export async function sceneFor(src: string, wanted: () => boolean, starting: () 
     await before;
     const again = scenes.get(src);
     if (again || !wanted()) return again ?? null;
+    if (epoch !== forgetEpoch()) return null;
     const session = vaultSession();
-    const epoch = forgetEpoch();
     const side = (await sharpPack())?.side ?? 1536;
     const px = await pixelsOffThread(src, side, side);
     if (!px || !wanted()) return null;

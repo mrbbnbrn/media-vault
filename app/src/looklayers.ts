@@ -132,9 +132,9 @@ async function modelSide(model: string): Promise<number> {
  * (null: nothing to paint). Throws when the model fails.
  */
 export async function sharpFill(orig: Uint8ClampedArray, w: number, h: number, hole: HoleOf, model: string, side: number, urgent: () => boolean): Promise<Uint8ClampedArray | null> {
+  const epoch = forgetEpoch();
   const parts = await run<{ crop: Crop; rgba: Uint8Array; hole: Uint8Array }[]>({ op: 'crops', orig, w, h, hole, side });
   if (!parts.length) return null;
-  const epoch = forgetEpoch();
   const done: { crop: Crop; data: Uint8Array; w: number; h: number }[] = [];
   for (const p of parts) {
     // (Locked or the picture changed meanwhile: no more of it.)
@@ -223,6 +223,8 @@ export async function behindsSettled(): Promise<void> {
 
 async function makeBehind(r: BehindRequest): Promise<BehindLayer | null> {
   const session = vaultSession();
+  // (From before the picture is read: a rotation saved from here on means this is the old one.)
+  const epoch = forgetEpoch();
   const { w, h } = layerSize(r.natural.w, r.natural.h);
   const pic = await picturePixels(r.src, w, h);
   if (!pic || pic.w !== w || pic.h !== h) return null;
@@ -237,7 +239,6 @@ async function makeBehind(r: BehindRequest): Promise<BehindLayer | null> {
       // made again
     }
   }
-  const epoch = forgetEpoch();
   const reach = Math.max(4, Math.round(Math.min(r.depth.w, r.depth.h) * BEHIND_REACH));
   let fill: Uint8ClampedArray | null = null;
   let failed = false;
@@ -345,6 +346,7 @@ export async function bordersSettled(): Promise<void> {
 /** `unsaved`: it couldn't be saved, so it doesn't stay in memory as if it were done. */
 async function makeOrLoadBorder(r: BorderRequest, unsaved: () => void): Promise<Border | null> {
   const session = vaultSession();
+  const epoch = forgetEpoch();
   const { w, h } = layerSize(r.natural.w, r.natural.h);
   const b = borderPx(w, h, r.size);
   const pic = await picturePixels(r.src, w, h);
@@ -362,7 +364,6 @@ async function makeOrLoadBorder(r: BorderRequest, unsaved: () => void): Promise<
       // made again
     }
   }
-  const epoch = forgetEpoch();
   const side = await modelSide(r.model);
   const painted = await modelFill(r.model, () => run({ op: 'borderInput', orig: pic.data, w, h, b, side }), () => !!r.urgent);
   const data = await run<Uint8Array>({ op: 'border', orig: pic.data, w, h, b, depth: r.depth, fill: painted.fill });

@@ -175,7 +175,7 @@ const KNOWN: [(&str, &str, &str, &str); 5] = [
 /// When nothing is chosen (or the choice isn't installed): the best one there is
 /// (in half precision where the graphics card can run it).
 const PREFERENCE: [&str; 2] = [BEST, FAST];
-const NO_GPU: &str = "Needs a graphics card that works with DirectML; the full-precision one is used instead.";
+const NO_GPU: &str = "Needs a graphics card that works with DirectML; without one another outline model is used.";
 const NOT_INSTALLED: &str = "The subject outline pack isn't installed.";
 
 /// An installed (or half-installed) pack.
@@ -665,7 +665,18 @@ fn run_once(m: &mut Loaded, rgba: &[u8], w: usize, h: usize) -> Result<Mask, Str
     Ok(Mask { w: ow, h: oh, data })
 }
 
+/// Fine hair isn't offered in full precision: another model's outlines would be saved under its name.
+fn no_stand_in(wanted: &str, got: &str) -> Result<(), String> {
+    if wanted == HAIR && got != HAIR { Err("The Fine hair outline model can't run right now. It is tried again in a few minutes; another outline model can be picked meanwhile.".into()) } else { Ok(()) }
+}
+
 fn pack_for(wanted: &str) -> Result<Pack, String> {
+    let p = any_pack_for(wanted)?;
+    no_stand_in(wanted, &p.manifest.id)?;
+    Ok(p)
+}
+
+fn any_pack_for(wanted: &str) -> Result<Pack, String> {
     let all = packs();
     let broken = BROKEN.now();
     let ready: Vec<Pack> = all.iter().filter(|p| !broken.contains_key(&p.manifest.id)).cloned().collect();
@@ -1098,6 +1109,12 @@ mod tests {
         assert_eq!(pick(&packs, BEST).as_deref(), Some(BEST));
         assert_eq!(pick(&packs, BEST16).as_deref(), Some(BEST));
         assert_eq!(pick(&packs, "").as_deref(), Some(BEST));
+    }
+
+    #[test]
+    fn nothing_stands_in_for_the_hair_model() {
+        assert!(no_stand_in(HAIR, BEST).is_err());
+        assert!(no_stand_in(HAIR, HAIR).is_ok() && no_stand_in(BEST16, BEST).is_ok() && no_stand_in("", FAST).is_ok());
     }
 
     #[test]

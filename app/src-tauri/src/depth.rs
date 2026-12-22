@@ -965,7 +965,18 @@ fn run_one(m: &mut Loaded, rgba: &[u8], w: usize, h: usize, soft: f32) -> Result
     }
 }
 
+/// MoGe-2 has no full-precision twin that gives the same maps: another model's would be saved under its name.
+fn no_stand_in(wanted: &str, got: &str) -> Result<(), String> {
+    if wanted == CRISP && got != CRISP { Err("The Crisp depth model (MoGe-2) can't run right now. It is tried again in a few minutes; another depth model can be picked meanwhile.".into()) } else { Ok(()) }
+}
+
 fn pack_for(wanted: &str) -> Result<Pack, String> {
+    let p = any_pack_for(wanted)?;
+    no_stand_in(wanted, &p.manifest.id)?;
+    Ok(p)
+}
+
+fn any_pack_for(wanted: &str) -> Result<Pack, String> {
     let all = packs();
     let broken = BROKEN.now();
     let ready: Vec<Pack> = all.iter().filter(|p| !broken.contains_key(&p.manifest.id)).cloned().collect();
@@ -1476,6 +1487,12 @@ mod tests {
         assert_eq!(choose(&packs, BEST).map(|p| p.manifest.id.as_str()), Some(FAST));
         // Nothing usable: nothing.
         assert!(choose(&[], "").is_none());
+    }
+
+    #[test]
+    fn nothing_stands_in_for_the_crisp_model() {
+        assert!(no_stand_in(CRISP, BEST).is_err() && no_stand_in(CRISP, FAST).is_err());
+        assert!(no_stand_in(CRISP, CRISP).is_ok() && no_stand_in(BEST, BEST16).is_ok() && no_stand_in(FAST16, FAST).is_ok() && no_stand_in("", FAST).is_ok());
     }
 
     #[test]

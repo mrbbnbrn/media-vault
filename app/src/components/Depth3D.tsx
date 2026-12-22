@@ -1270,7 +1270,7 @@ export function Depth3D(props: Props) {
       // far depth (flat pictures get no focus), the looks' fades, the focus depth as eased.
       let bord: { key: string; got: Border | null } | null = null;
       /** Crisp edges: what lies behind near things (made once, in the background). */
-      let behind: { key: string; ready: boolean } | null = null;
+      let behind: { key: string; ready: boolean; failed?: boolean } | null = null;
       /** How far the movement is let in with crisp edges (0–1): the picture waits for what lies behind, then eases in. */
       let crispIn = 0;
       let spreadOf: DepthMap | null = null;
@@ -1318,7 +1318,7 @@ export function Depth3D(props: Props) {
         }
         const calmCam = !!tr && !!p.calm;
         const auto = p.looks?.auto && autoFor && !tr ? (isCrisp || p.layers?.layered ? autoFor.filled : autoFor.plain) : 1;
-        if (isCrisp) crispIn = Math.min(1, Math.max(0, crispIn + (behind?.ready ? Math.min(t - lastT, 50) / 600 : -1)));
+        if (isCrisp) crispIn = Math.min(1, Math.max(0, crispIn + (behind?.ready || behind?.failed ? Math.min(t - lastT, 50) / 600 : -1)));
         const eased = isCrisp ? crispIn * crispIn * (3 - 2 * crispIn) : 1;
         const amount = eased * auto * Math.max(0, p.amount ?? 1) * (tr ? trkFade * motionDamp(ti?.mo ?? 0, calmCam) * (calmCam ? 0.75 : 1) : 1);
         const { gl } = s;
@@ -1456,12 +1456,14 @@ export function Depth3D(props: Props) {
           const key = hKey;
           behind = { key, ready: false };
           void behindFor(mapKey(p.src, depthName, ''), { src: p.src, natural: layerSize, depth: map, model: cw3.model, sharp: sharpFill, urgent: true, save: lookId != null ? { id: lookId, tag: behindTag(depthTag(ds!), cw3.model, sharpFill) } : undefined }).then((g) => {
-            if (!alive || !g || behind?.key !== key || s.gl.isContextLost()) return;
+            if (!alive || behind?.key !== key || s.gl.isContextLost()) return;
+            // (It can't be made: the picture moves all the same, its edges stretch a little.)
+            behind.failed = !g;
             try {
-              uploadRgba(s, s.behind, 7, g.w, g.h, g.data);
-              behind.ready = true;
+              if (g) uploadRgba(s, s.behind, 7, g.w, g.h, g.data);
+              behind.ready = !!g;
             } catch {
-              return;
+              behind.failed = true;
             }
             kick.current();
           });
@@ -1684,7 +1686,7 @@ export function Depth3D(props: Props) {
           return;
         }
         // Still (paused, done moving, or the camera has caught up with the mouse): no need to keep drawing.
-        const looksBusy = !fadeDone(focusF, t) || lookIn < 1 || (isCrisp && !!behind?.ready && crispIn < 1) || (focusV > 0 && focusBusy);
+        const looksBusy = !fadeDone(focusF, t) || lookIn < 1 || (isCrisp && (!!behind?.ready || !!behind?.failed) && crispIn < 1) || (focusV > 0 && focusBusy);
         const still = (byMouse && !wig ? Math.abs(lean.x - want.x) + Math.abs(lean.y - want.y) <= 0.0005 : halted) && !looksBusy;
         // (Videos and GIFs: also while their 3D eases in or out.)
         const fading = !!tr && trkFade !== (trkOn() ? 1 : 0);

@@ -37,6 +37,7 @@ import { aboutTime } from './video3d';
 import { onForget3d } from './forget3d';
 import { foreFor, forgetLayers, layerKey, layersSettled, layerTags, mapKey, plateFor, refinedDepth } from './plate';
 import { behindFor, behindsSettled, behindTag, borderFor, borderTag, bordersSettled, crispFor, forgetLooks } from './looklayers';
+import { forgetScenes } from './splat';
 import { edgesStrength } from './layers';
 import { inpaintChoice, inpaintPack } from './inpaint';
 import { pictureSize } from './layerpixels';
@@ -664,6 +665,7 @@ export function forgetMade() {
   forgetSubjects();
   forgetLayers();
   forgetLooks();
+  forgetScenes();
 }
 
 /** True: over and done with. False: it had to end early and should go on later (nothing could be saved any more). */

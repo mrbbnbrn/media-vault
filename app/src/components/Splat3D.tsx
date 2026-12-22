@@ -95,8 +95,10 @@ export function Splat3D(props: Props) {
     canvas.addEventListener('webglcontextlost', onLost);
     frame();
     setLive(true);
-    now.current.onLive(true);
+    // The 3D under it goes once this has faded in over it (viewer-tools.css, 350 ms).
+    const shown = setTimeout(() => now.current.onLive(true), 420);
     return () => {
+      clearTimeout(shown);
       cancelAnimationFrame(raf);
       kick.current = () => {};
       window.removeEventListener('pointermove', onMove);

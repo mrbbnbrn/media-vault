@@ -218,6 +218,9 @@ function skipOriginals(p: Playlist<PlayItem>, n: PlayItem | null): PlayItem | nu
 interface VideoAsk { item: PlayItem; id: number; at: number; dur: number; loop: { a: number | null; b: number | null }; width: number; rot: Quarter }
 const NO_LOOP = { a: null, b: null } as { a: number | null; b: number | null };
 
+/** SHARP is switched on but not there: said once, not on every picture. */
+let toldNoSharp = false;
+
 /** The loudness of the music, drawn on its own (it changes ten times a second). */
 function BeatMeter({ live }: { live: BeatLive }) {
   const bar = useRef<HTMLSpanElement>(null);
@@ -1484,7 +1487,11 @@ export function Player(props: PlayerProps) {
     const wait = setTimeout(async () => {
       const i = await sharpPack();
       if (!alive) return;
-      if (!i?.available) return setFlash(`${W.sharp.name}: ${i?.problem ?? 'not there'}`);
+      if (!i?.available) {
+        if (!toldNoSharp) setFlash(`${W.sharp.name}: ${i?.problem ?? 'not there'}`);
+        toldNoSharp = true;
+        return;
+      }
       try {
         const scene = await sceneFor(src, () => alive, () => alive && setFlash(`${W.sharp.name}: working this picture out (10 to 20 seconds, once)`), !slideshow);
         if (alive && scene) setSplat({ key, scene });
