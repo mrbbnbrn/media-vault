@@ -10,7 +10,7 @@ makePage();
 const { createRoot } = await import('react-dom/client');
 const { api } = await import('../api');
 const { mockEmit } = await import('../apimock');
-const { CheckButtons } = await import('./Safety');
+const { CheckButtons, DamageReportView } = await import('./Safety');
 const { EncryptionSection } = await import('./EncryptionSection');
 const { listenForEncryption } = await import('../encryptionjob');
 
@@ -54,6 +54,16 @@ describe('a check for damage that was stopped', () => {
     press('Start again');
     expect(check).toHaveBeenLastCalledWith(false);
     mockEmit('check-done', { Err: 'stopped' });
+  });
+});
+
+describe('what the vault found by itself', () => {
+  it('says what was put right, without the numbers of a whole check', async () => {
+    const report = { itemsChecked: 0, bytesChecked: 0, damaged: [], thumbsRedone: 0, madeRedone: 0, vaultFilesFixed: 0, drive: null, backupsOk: 0, backupsBad: [], cancelled: false, seconds: 0, byItself: true, repaired: 2 };
+    show(<DamageReportView report={report} />);
+    await until(() => page.doc.body.textContent.includes('2 damaged files were put right'), 'what was done');
+    expect(page.doc.body.textContent).not.toContain('Checked 0');
+    expect(page.doc.body.textContent).not.toContain('Everything is fine');
   });
 });
 

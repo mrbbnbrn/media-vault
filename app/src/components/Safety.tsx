@@ -58,9 +58,17 @@ export function ExportDialog(props: { request: Omit<ExportRequest, 'dest'>; what
 export function DamageReportView(props: { report: DamageReport; onTrashed?: () => void }) {
   const r = props.report;
   const [moved, setMoved] = useState(false);
+  const mended = r.repaired ?? 0;
   const live = r.damaged.filter((d) => !d.inTrash);
   return (
     <div className="damage">
+      {r.byItself && (
+        <p className="muted" style={{ margin: 0 }}>
+          Found by the vault’s own check while you were away.
+          {mended > 0 && ` ${plural(mended, 'damaged file')} ${mended === 1 ? 'was' : 'were'} put right from the second copy.`}
+          {' '}If it happens again, have a look at the vault’s drive.
+        </p>
+      )}
       {r.cancelled && <p className="faint">Stopped early: only part of the vault was checked. The next check can go on from here.</p>}
       {r.drive && (
         <div className="error">
@@ -68,18 +76,18 @@ export function DamageReportView(props: { report: DamageReport; onTrashed?: () =
           then let the check go on.
         </div>
       )}
-      {r.damaged.length === 0 && r.backupsBad.length === 0 ? r.drive ? null : (
+      {r.damaged.length === 0 && r.backupsBad.length === 0 ? r.drive || r.byItself ? null : (
         <p className="row" style={{ gap: 8 }}><ShieldIcon size={18} /> <b>{r.cancelled ? 'No damage until then.' : 'Everything is fine.'}</b></p>
       ) : (
         <p className="row" style={{ gap: 8, color: 'var(--danger)' }}><WarnIcon size={18} /> <b>Some damage was found.</b></p>
       )}
-      <p className="muted" style={{ fontSize: 13 }}>
+      {!r.byItself && <p className="muted" style={{ fontSize: 13 }}>
         Checked {plural(r.itemsChecked, 'item')} ({formatBytes(r.bytesChecked)}) in {Math.max(1, Math.round(r.seconds))} s.
         {' '}{plural(r.backupsOk, 'library backup')} OK{r.backupsBad.length ? `, ${r.backupsBad.length} damaged` : ''}.
         {r.thumbsRedone > 0 && ` ${plural(r.thumbsRedone, 'damaged thumbnail')} will be made again.`}
         {r.madeRedone > 0 && ` ${plural(r.madeRedone, 'damaged preview or 3D file')} will be made again.`}
         {r.vaultFilesFixed > 0 && ' A damaged copy of the vault’s own files (key file or library) was found and written again.'}
-      </p>
+      </p>}
       {r.damaged.length > 0 && (
         <>
           <div className="damage-list">
@@ -164,7 +172,9 @@ export function TaskCards(props: { paused?: boolean }) {
   const t = useTasks();
   const [showReport, setShowReport] = useState(false);
   const damage = !!t.checkResult && 'report' in t.checkResult && t.checkResult.report.damaged.length > 0;
-  useAutoDismiss(t.checkResult, dismissCheck, damage ? PROBLEM_MS * 3 : RESULT_MS, !!props.paused || showReport);
+  // (What the vault found by itself stays until it is read.)
+  const own = !!t.checkResult && 'report' in t.checkResult && !!t.checkResult.report.byItself;
+  useAutoDismiss(t.checkResult, dismissCheck, damage ? PROBLEM_MS * 3 : RESULT_MS, !!props.paused || showReport || own);
   // (As long as a problem: there is a button to press.)
   useAutoDismiss(t.exportDone, dismissExport, PROBLEM_MS, !!props.paused);
   useAutoDismiss(t.shareDone, dismissShare, PROBLEM_MS, !!props.paused);
@@ -173,7 +183,7 @@ export function TaskCards(props: { paused?: boolean }) {
       {t.checkResult && (
         <div className="icard">
           <div className="row-between">
-            <b>{'error' in t.checkResult ? 'Check stopped' : t.checkResult.report.damaged.length ? 'Damage found' : t.checkResult.report.drive ? 'The drive stopped answering' : t.checkResult.report.cancelled ? 'Check stopped' : 'No damage found'}</b>
+            <b>{'error' in t.checkResult ? 'Check stopped' : t.checkResult.report.damaged.length ? 'Damage found' : own ? 'Damage found and repaired' : t.checkResult.report.drive ? 'The drive stopped answering' : t.checkResult.report.cancelled ? 'Check stopped' : 'No damage found'}</b>
             <span className="row" style={{ gap: 10 }}>
               {'report' in t.checkResult && <button type="button" className="link" onClick={() => setShowReport(true)}>Details</button>}
               <button type="button" className="link" onClick={dismissCheck}>Dismiss</button>

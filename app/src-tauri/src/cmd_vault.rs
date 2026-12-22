@@ -520,12 +520,18 @@ pub(crate) fn check_damage(app: AppHandle, state: State<'_, Shared>, go_on: Opti
     let inner = state.inner().clone();
     let cancel = begin_task(&inner, "check")?;
     std::thread::spawn(move || {
+        let _turn = integrity::turn(true);
         let mut t = throttle::Throttle::new();
         let r = integrity::run(&s, go_on == Some(true), &cancel, &mut |done, total| {
             if t.ready(done == total) {
                 let _ = app.emit("check-progress", TaskProgress { task: "check", done, total });
             }
         });
+        if let Ok(r) = &r
+            && !s.is_closed()
+        {
+            crate::away::seen(&s, r);
+        }
         inner.tasks.lock().unwrap_or_else(|e| e.into_inner()).remove("check");
         let _ = app.emit("check-done", r.map_err(|e| e.to_string()));
     });

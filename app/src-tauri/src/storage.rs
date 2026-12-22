@@ -315,6 +315,53 @@ pub fn smart_data_delete(s: &Session) -> Result<u64, String> {
     Ok(freed)
 }
 
+/// What smart search left next to the app (folder "models"): exactly these files were its own.
+const OLD_MODELS: [&str; 8] = [
+    "clip-text.onnx",
+    "clip-text-dense.safetensors",
+    "clip-text-tokenizer.json",
+    "clip-text-tokenizer_config.json",
+    "clip-vision.onnx",
+    "clip-en-text.onnx",
+    "clip-en-tokenizer.json",
+    "clip-en-tokenizer_config.json",
+];
+
+/// Those of them that are there, with their sizes. (Only in a real folder, only real files: no links.)
+fn old_model_files(app: &Path) -> Vec<(std::path::PathBuf, u64)> {
+    let dir = app.join("models");
+    if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+        return Vec::new();
+    }
+    OLD_MODELS.iter().map(|n| dir.join(n)).filter_map(|p| std::fs::symlink_metadata(&p).ok().filter(|m| m.is_file()).map(|m| (p, m.len()))).collect()
+}
+
+/// Delete them, and the folder when nothing else is in it. Returns the bytes freed.
+fn delete_old_models(app: &Path) -> Result<u64, String> {
+    let mut freed = 0;
+    for (p, len) in old_model_files(app) {
+        std::fs::remove_file(&p).map_err(|e| format!("Not everything could be deleted: {e}"))?;
+        freed += len;
+    }
+    let _ = std::fs::remove_dir(app.join("models")); // (only an empty folder goes)
+    Ok(freed)
+}
+
+fn app_folder() -> Option<std::path::PathBuf> {
+    Some(std::env::current_exe().ok()?.parent()?.to_path_buf())
+}
+
+/// The size of what the removed smart search left in the app's folder.
+#[tauri::command]
+pub async fn old_models() -> Result<u64, String> {
+    crate::blocking(|| Ok(app_folder().map_or(0, |d| old_model_files(&d).iter().map(|f| f.1).sum::<u64>()))).await
+}
+
+#[tauri::command]
+pub async fn old_models_delete() -> Result<u64, String> {
+    crate::blocking(|| delete_old_models(&app_folder().ok_or("The app's folder wasn't found.")?)).await
+}
+
 /// Move items stored as separate files into packs. Safe to interrupt: the
 /// separate files are only deleted after the packed copies are verified and
 /// the library recording them has been saved.
@@ -475,6 +522,7 @@ fn check_all_present(s: &Session) -> Result<(), String> {
     }
     let missing = missing_originals(s, &stop)?;
     if !missing.is_empty() {
+        crate::diaglog::note(&format!("reclaim: {} items miss their file, so nothing was rewritten", missing.len()));
         let names: Vec<&str> = missing.iter().take(3).map(|m| m.1.as_str()).collect();
         return Err(format!(
             "The files of {} item(s) aren't in the vault any more ({}{}), so nothing was rewritten. Run “Check for damage” to see them all; move them to the trash to go on.",
@@ -516,6 +564,10 @@ pub struct Manners<'a> {
     waiting: Option<&'a dyn Fn() -> bool>,
     /// Wait while the window is used (the automatic reclaim).
     polite: bool,
+    /// Only packs nothing was written to for this long.
+    settled: std::time::Duration,
+    /// Go on only while this holds (nobody is at the PC).
+    only_while: Option<&'a dyn Fn() -> bool>,
 }
 
 /// Packs at least this much unused space are rewritten by the automatic
@@ -547,7 +599,7 @@ pub fn reclaim_until(s: &Session, cancel: &AtomicBool) -> Result<ReclaimReport, 
 /// Like [`reclaim_until`], letting imports go first: `gate` is only held a
 /// round at a time, and a round ends early when one is `waiting`.
 pub fn reclaim_button(s: &Session, cancel: &AtomicBool, gate: &std::sync::Mutex<()>, waiting: &dyn Fn() -> bool) -> Result<ReclaimReport, String> {
-    reclaim_over(s, 1e-9, cancel, Manners { gate: Some(gate), waiting: Some(waiting), polite: false }, "reclaim (button)")
+    reclaim_over(s, 1e-9, cancel, Manners { gate: Some(gate), waiting: Some(waiting), ..Manners::default() }, "reclaim (button)")
 }
 
 /// The automatic reclaim: packs at least `AUTO_MIN_WASTE` unused (every pack
@@ -565,6 +617,22 @@ fn reclaim_auto_with(s: &Session, all: bool, how: Manners) -> Result<ReclaimRepo
         return Ok(ReclaimReport::default());
     }
     reclaim_over(s, if all { 1e-9 } else { AUTO_MIN_WASTE }, &AtomicBool::new(false), how, "reclaim (automatic)")
+}
+
+/// While nobody is at the PC, packs with this much unused space are rewritten too…
+const AWAY_MIN_WASTE: f64 = 0.05;
+/// …but none that was written to within this time, so the same files aren't
+/// copied over and over for a little deleted every day.
+const AWAY_SETTLED: std::time::Duration = std::time::Duration::from_secs(7 * 86_400);
+
+/// The second step of giving space back, while `away` holds: see
+/// [`AWAY_MIN_WASTE`]. What is done until someone comes back counts. Imports go first.
+pub(crate) fn reclaim_away(s: &Session, gate: &std::sync::Mutex<()>, waiting: &dyn Fn() -> bool, away: &dyn Fn() -> bool) -> Result<ReclaimReport, String> {
+    if s.vault().packs().is_older() || s.vault().packs().is_pinned() {
+        return Ok(ReclaimReport::default());
+    }
+    let how = Manners { gate: Some(gate), waiting: Some(waiting), polite: true, settled: AWAY_SETTLED, only_while: Some(away) };
+    reclaim_over(s, AWAY_MIN_WASTE, &AtomicBool::new(false), how, "reclaim (nobody at the PC)")
 }
 
 /// How long after unlocking the automatic reclaim looks whether there is
@@ -616,10 +684,13 @@ pub(crate) fn reclaim_soon(inner: crate::Shared, s: std::sync::Arc<Session>, aft
             }
         }
         let waiting = || !inner.imports.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
-        let how = Manners { gate: Some(&inner.import_gate), waiting: Some(&waiting), polite: true };
+        let how = Manners { gate: Some(&inner.import_gate), waiting: Some(&waiting), polite: true, ..Manners::default() };
         if let Err(err) = reclaim_auto_with(&s, all, how) {
             // Also written to diagnostics.log by reclaim_over.
             eprintln!("Reclaiming space didn't finish: {err}");
+            if !s.is_closed() {
+                crate::strays::tell_missing(&s);
+            }
         }
     });
 }
@@ -636,10 +707,11 @@ pub fn reclaim_emptied(s: &Session) -> Result<ReclaimReport, String> {
 }
 
 /// Whether any pack is at least `min_waste` unused space (cheap: no reading).
-fn worth_it(s: &Session, min_waste: f64) -> Result<bool, String> {
+fn worth_it(s: &Session, min_waste: f64, settled: std::time::Duration) -> Result<bool, String> {
+    let packs = s.vault().packs();
     Ok(s.vault().pack_usage().map_err(|e| e.to_string())?.iter().any(|u| {
         let waste = u.size.saturating_sub(u.live_bytes);
-        u.size > 0 && waste > 0 && waste as f64 >= min_waste * u.size as f64
+        u.size > 0 && waste > 0 && waste as f64 >= min_waste * u.size as f64 && packs.is_settled(u.kind, u.pack, settled)
     }))
 }
 
@@ -654,7 +726,7 @@ fn gb(b: u64) -> String {
 /// copies, which the next reclaim deletes (nothing uses them).
 fn reclaim_over(s: &Session, min_waste: f64, cancel: &AtomicBool, how: Manners, what: &str) -> Result<ReclaimReport, String> {
     let mut rep = ReclaimReport::default();
-    if !worth_it(s, min_waste)? {
+    if !worth_it(s, min_waste, how.settled)? {
         return Ok(rep);
     }
     let t0 = std::time::Instant::now();
@@ -693,7 +765,7 @@ fn reclaim_over(s: &Session, min_waste: f64, cancel: &AtomicBool, how: Manners, 
 }
 
 fn reclaim_rounds(s: &Session, min_waste: f64, cancel: &AtomicBool, how: Manners, rep: &mut ReclaimReport) -> Result<(), String> {
-    let stop = || cancel.load(Ordering::SeqCst) || s.is_closed();
+    let stop = || cancel.load(Ordering::SeqCst) || s.is_closed() || how.only_while.is_some_and(|w| !w());
     let waiting = || how.waiting.is_some_and(|w| w());
     // The packs themselves, not the vault: nothing else waits for a long copy.
     let packs = s.vault().packs();
@@ -725,7 +797,7 @@ fn reclaim_rounds(s: &Session, min_waste: f64, cancel: &AtomicBool, how: Manners
                 crate::userbusy::give_way(&|| stop() || waiting());
             }
         };
-        let plan = packs.compact_paced(min_waste, room, &|| stop() || waiting(), &between).map_err(|e| e.to_string())?;
+        let plan = packs.compact_settled(min_waste, how.settled, room, &|| stop() || waiting(), &between).map_err(|e| e.to_string())?;
         rep.skipped_for_space = plan.skipped;
         rep.unreadable = plan.unreadable;
         rep.damaged += plan.damaged;
@@ -1019,11 +1091,59 @@ mod tests {
     }
 
     #[test]
+    fn only_the_files_of_smart_search_leave_the_models_folder() {
+        let t = tempfile::tempdir().unwrap();
+        assert_eq!((old_model_files(t.path()).len(), delete_old_models(t.path())), (0, Ok(0)));
+        let dir = t.path().join("models");
+        std::fs::create_dir_all(dir.join("clip-vision.onnx")).unwrap(); // a folder of that name
+        for n in ["clip-text.onnx", "clip-en-text.onnx", "clip-mine.onnx", "other.txt"] {
+            std::fs::write(dir.join(n), b"12345").unwrap();
+        }
+        assert_eq!(old_model_files(t.path()).iter().map(|f| f.1).sum::<u64>(), 10);
+        assert_eq!(delete_old_models(t.path()), Ok(10));
+        assert!(dir.join("clip-mine.onnx").is_file() && dir.join("other.txt").is_file() && dir.join("clip-vision.onnx").is_dir());
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("clip-vision.onnx"), b"1").unwrap();
+        assert_eq!(delete_old_models(t.path()), Ok(1));
+        assert!(!dir.exists(), "nothing else was in it");
+    }
+
+    #[test]
     fn removing_deleted_bytes_right_away_works_on_its_own() {
         assert_eq!(reclaims_by_itself(false, false), None);
         assert_eq!(reclaims_by_itself(true, false), Some(false));
         assert_eq!(reclaims_by_itself(true, true), Some(true));
         assert_eq!(reclaims_by_itself(false, true), Some(true), "also with the other one off");
+    }
+
+    #[test]
+    fn while_nobody_is_there_little_waste_goes_too_but_not_from_packs_just_written() {
+        let t = tempfile::tempdir().unwrap();
+        let s = filled(t.path(), 12);
+        delete_for_good(&s, "0.bin"); // one of 12: under a quarter
+        assert_eq!(reclaim_auto(&s, false).unwrap(), ReclaimReport::default());
+        let gate = std::sync::Mutex::new(());
+        let away = |there: bool| reclaim_away(&s, &gate, &|| false, &|| !there).unwrap();
+        assert_eq!(away(false), ReclaimReport::default(), "written to just now");
+        let age = |days: u64| {
+            for u in s.vault().pack_usage().unwrap() {
+                let f = std::fs::OpenOptions::new().write(true).open(s.vault().packs().path(u.kind, u.pack)).unwrap();
+                f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(days * 86_400)).unwrap();
+            }
+        };
+        age(8);
+        let back = away(true);
+        assert_eq!((back.moved, back.packs_removed), (0, 0), "somebody is there");
+        let r = away(false);
+        assert!(r.reclaimed_bytes >= 60_000 && r.packs_removed == 1, "{r:?}");
+        assert_eq!(info(&s).unwrap().reclaimable_bytes, 0);
+        // The next day a little is deleted again: the pack that was just written stays as it is.
+        delete_for_good(&s, "1.bin");
+        assert_eq!(away(false), ReclaimReport::default());
+        age(8);
+        assert_eq!(away(false).packs_removed, 1);
+        check_all_present(&s).unwrap();
     }
 
     #[test]

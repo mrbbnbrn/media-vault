@@ -293,6 +293,9 @@ export const api = {
   /** No second copy any more; its folder stays as it is. */
   secondForget: () => call<void>('second_forget'),
   /** Files in the vault no item points to, and items whose file is gone. */
+  /** Bytes the removed smart search left in the app's folder (0: nothing). */
+  oldModels: () => call<number>('old_models'),
+  oldModelsDelete: () => call<number>('old_models_delete'),
   straysInfo: () => call<Strays>('strays_info'),
   straysLeave: () => call<void>('strays_leave'),
   /** Ctrl+S: write everything to disk now. */

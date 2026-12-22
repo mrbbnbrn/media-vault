@@ -2,6 +2,7 @@
 //! vault core. All crypto happens here in Rust; the UI never sees keys.
 
 mod access;
+mod away; // what the vault does for itself while nobody is at the PC
 mod closing; // locking, closing the window, ending the app
 mod dbguard; // the open library, and who holds it
 mod headercopy; // a copy of vault.json outside the vault
@@ -260,6 +261,7 @@ fn start_background(inner: Shared, s: Arc<Session>) {
     });
     sketch::backfill(s.clone());
     thumbpages::start(s.clone());
+    away::start(inner.clone(), s.clone());
     mappack::start(inner, s.clone());
     meta::backfill(s);
 }
@@ -750,6 +752,8 @@ pub fn run() {
             strays::strays_leave,
             integrity::last_check,
             integrity::check_left,
+            storage::old_models,
+            storage::old_models_delete,
             cmd_library::extract_folder,
             cmd_library::unextract_folder,
             cmd_misc::ui_set,
