@@ -4,7 +4,8 @@
 //! - space is given back from packs with only a little of it unused (storage.rs);
 //! - the vault is checked for damage a few GB at a time, all of it about once
 //!   a month. A damaged original is put right from the second copy when there
-//!   is one; what is left is said once, when someone is there to read it.
+//!   is one; what is left is said once, when someone is there to read it;
+//! - the second copy is read back in the same way, when its drive is there.
 
 use std::cell::Cell;
 use std::sync::atomic::AtomicBool;
@@ -33,6 +34,11 @@ const CHECK_EVERY: i64 = 30 * DAY_MS;
 /// When space was last given back like this (milliseconds since 1970).
 const DEEP_KEY: &str = "reclaim:away_at";
 const FOUND_KEY: &str = "check:found";
+
+/// How much of a vault (or its copy) of this size one part is.
+pub fn part_of(size: u64) -> u64 {
+    PART.max(size / PARTS)
+}
 
 /// What the checks nobody asked for found.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -133,7 +139,7 @@ pub fn start(inner: Shared, s: Arc<Session>) {
     }
     std::thread::spawn(move || {
         crate::analyse::polite_thread();
-        let mut check_after: Option<Instant> = None;
+        let mut rests = Rests::default();
         loop {
             let next = Instant::now() + LOOK_EVERY;
             while Instant::now() < next {
@@ -142,12 +148,25 @@ pub fn start(inner: Shared, s: Arc<Session>) {
                     return;
                 }
             }
-            look_after(&inner, &s, &mut check_after);
+            look_after(&inner, &s, &mut rests);
         }
     });
 }
 
-fn look_after(inner: &Shared, s: &Arc<Session>, check_after: &mut Option<Instant>) {
+/// Not again before these.
+#[derive(Default)]
+struct Rests {
+    vault: Option<Instant>,
+    copy: Option<Instant>,
+    /// The copy's drive wasn't there (see `second::check_by_itself`).
+    looked: Option<(u32, Instant)>,
+}
+
+fn resting(until: Option<Instant>) -> bool {
+    until.is_some_and(|t| Instant::now() < t)
+}
+
+fn look_after(inner: &Shared, s: &Arc<Session>, rests: &mut Rests) {
     let cfg = || {
         let c = inner.config.lock().unwrap_or_else(|e| e.into_inner());
         (c.auto_reclaim, c.self_check)
@@ -159,11 +178,14 @@ fn look_after(inner: &Shared, s: &Arc<Session>, check_after: &mut Option<Instant
         {
             closing::tell("check-done", Ok::<Report, String>(report));
         }
+        if let Some(said) = second::news(s) {
+            closing::tell("second-done", said);
+        }
         return;
     }
     // Asked before each job, and not while one runs: these look at the vault.
     let ready = || !s.in_trouble() && !s.waits_for_yes();
-    let importing = || !inner.imports.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+    let importing = || storage::someone_first() || !inner.imports.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
     // Asked for every few megabytes (looked at a little less often), also in the
     // middle of a copy, while the pack is held that is written to. So nothing here
     // may wait for the vault: whoever has it may be waiting for that pack.
@@ -188,20 +210,31 @@ fn look_after(inner: &Shared, s: &Arc<Session>, check_after: &mut Option<Instant
         }
     }
     let wanted = || go() && cfg().1;
-    if !wanted() || importing() || !ready() || check_after.is_some_and(|t| Instant::now() < t) || !integrity::check_is_due(s, |last, begun| check_due(last, begun, now)) {
+    // Interrupted by you: it goes on the next time you are away.
+    let rest = |ok: bool| match ok {
+        true if !wanted() => None,
+        true => Some(Instant::now() + REST),
+        false => Some(Instant::now() + REST_AFTER_TROUBLE),
+    };
+    if !wanted() || importing() || !ready() {
         return;
     }
-    let Some(_turn) = integrity::turn(false) else { return };
-    let size: u64 = s.vault().pack_usage().map(|p| p.iter().map(|u| u.size).sum()).unwrap_or(0);
-    // (A repair makes way for an import as well: it has the imports' turn.)
-    let repair = |ids: &[i64]| second::repair_by_itself(inner, s, ids, &|| go() && !importing());
-    let ok = check_part(s, PART.max(size / PARTS), &wanted, &repair);
-    // Interrupted by you: it goes on the next time you are away.
-    *check_after = match ok {
-        Ok(true) if !wanted() => None,
-        Ok(true) => Some(Instant::now() + REST),
-        _ => Some(Instant::now() + REST_AFTER_TROUBLE),
-    };
+    if !resting(rests.vault)
+        && integrity::check_is_due(s, |last, begun| check_due(last, begun, now))
+        && let Some(_turn) = integrity::turn(false)
+    {
+        let size: u64 = s.vault().pack_usage().map(|p| p.iter().map(|u| u.size).sum()).unwrap_or(0);
+        // (A repair makes way for an import as well: it has the imports' turn.)
+        let repair = |ids: &[i64]| second::repair_by_itself(inner, s, ids, &|| go() && !importing());
+        rests.vault = rest(check_part(s, part_of(size), &wanted, &repair).unwrap_or(false));
+    }
+    if !wanted() || importing() || !ready() || resting(rests.copy) {
+        return;
+    }
+    // (It may put files into a pack of the vault first: so `go`, as above.)
+    if let Some(ok) = second::check_by_itself(inner, s, &mut rests.looked, &|| go() && !importing()) {
+        rests.copy = rest(ok);
+    }
 }
 
 #[cfg(test)]

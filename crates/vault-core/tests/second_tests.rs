@@ -1134,6 +1134,63 @@ fn the_check_finds_damage_in_the_copy_and_puts_it_right() {
 }
 
 #[test]
+fn a_check_goes_on_where_it_stopped_as_long_as_the_copy_is_the_same() {
+    let mut w = World::new();
+    let mut order: Vec<ObjectId> = (0..30).map(|_| w.add(ObjectKind::Media, 5000)).collect();
+    w.save();
+    w.update_all();
+    let at = |id: &ObjectId| {
+        let copy = look(&w.copy(), PW);
+        copy.v.object_location(ObjectKind::Media, id).unwrap()
+    };
+    // In the order they are stored.
+    order.sort_by_key(at);
+    let (early, late) = (order[0], order[29]);
+    let spoil = |id: &ObjectId| {
+        let (path, offset, len) = at(id);
+        flip(&path, offset + len / 2);
+    };
+    let go = |place: &mut second::CheckPlace, most: u64| {
+        second::check_on(&w.v().second_source().unwrap(), &w.copy(), &w.copy_id, &How::until(&|| false), place, Some(most), &|_| {}).unwrap()
+    };
+    let mut place = second::CheckPlace::default();
+    let c = go(&mut place, 12_000); // three of them
+    assert!(c.more && c.objects == 3 && place.is_begun());
+    // It is kept as text between two parts.
+    let kept = serde_json::to_string(&place).unwrap();
+    let mut place: second::CheckPlace = serde_json::from_str(&kept).unwrap();
+    // One that was read already, and one that wasn't.
+    spoil(&early);
+    spoil(&late);
+    let mut parts = 0;
+    let c = loop {
+        let c = go(&mut place, 20_000);
+        parts += 1;
+        assert!(parts < 20);
+        if !c.more {
+            break c;
+        }
+    };
+    assert_eq!((c.mended, c.objects), (1, 30), "only the one after the place");
+    assert!(!place.is_begun(), "it got to the end");
+    // Another copy: from the start.
+    let mut other: second::CheckPlace = serde_json::from_str(&kept.replace(&w.copy_id, "another")).unwrap();
+    assert_eq!(go(&mut other, u64::MAX).mended, 1, "found there");
+    w.assert_same();
+
+    // Stopped part way; then the pack that was read has other objects: read again.
+    let mut place = second::CheckPlace::default();
+    go(&mut place, 12_000);
+    spoil(&early);
+    w.delete(&order[1]);
+    w.save();
+    w.update_all();
+    let c = second::check_on(&w.v().second_source().unwrap(), &w.copy(), &w.copy_id, &How::until(&|| false), &mut place, None, &|_| {}).unwrap();
+    assert!(!c.more && c.damaged.is_empty() && !c.needs_update);
+    assert!(look(&w.copy(), PW).bad.is_empty(), "whatever was read before, nothing damaged is left");
+}
+
+#[test]
 fn a_damaged_object_is_put_right_where_it_is() {
     let mut w = World::new();
     let id = w.add(ObjectKind::Media, 3_000_000); // three chunks
