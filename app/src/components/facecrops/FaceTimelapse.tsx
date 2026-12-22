@@ -8,7 +8,7 @@ import { errText } from '../../text';
 import { NOTE_MS, useAutoDismiss } from '../../autodismiss';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { api, type PersonFace } from '../../api';
-import { bigEnough, lapseAt, lapseLength, slotMs, type LapseTiming } from '../../facecrops';
+import { bigEnough, lapseAt, lapseLength, slotMs, unanswered, type LapseTiming } from '../../facecrops';
 import { saveViewerPrefs, useViewerPrefs } from '../../prefs';
 import { recordLapse } from './lapsevideo';
 import { AlignedCache, drawLapse, FRAME, measureFaces, measureOf } from './render';
@@ -93,6 +93,8 @@ export default function FaceTimelapse(props: {
               live.current.pack = false;
               setPack(false);
             });
+            // One that got no answer isn't there any more (its picture was scanned again): jumped over, not asked for for ever.
+            if (alive && live.current.pack) unanswered(need.map((f) => f.id), measureOf).forEach((id) => failed.current.add(id));
             continue;
           }
         }
@@ -122,7 +124,8 @@ export default function FaceTimelapse(props: {
       const { index: i, mix } = lapseAt(ms, list.length, t);
       const a = list[i] && cache.get(list[i].id);
       const b = mix > 0 && list[i + 1] ? cache.get(list[i + 1].id) : null;
-      return { i, mix, a, b, ok: !!a && (mix === 0 || !!b || failed.current.has(list[i + 1]?.id)) };
+      // (The last face may be one that can't be shown: the end is reached all the same.)
+      return { i, mix, a, b, ok: (!!a || failed.current.has(list[i]?.id)) && (mix === 0 || !!b || failed.current.has(list[i + 1]?.id)) };
     };
     const tick = (now: number) => {
       const dt = Math.min(250, now - last);

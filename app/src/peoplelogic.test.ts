@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { matching, groupLabel, peopleInText, photos, ticks } from './peoplelogic';
+import { matching, groupLabel, peopleInText, photos, ticks, homeOfPeople, nextGroup, whoList } from './peoplelogic';
 
 const folders = [
   { id: 1, name: 'Baran', person: true },
@@ -56,5 +56,33 @@ describe('finding a person by name', () => {
     expect(find('yilmaz AYŞE')).toEqual(['Ayşe Yılmaz']);
     expect(find('irem')).toEqual(['İrem']);
     expect(find('zoe')).toEqual([]);
+  });
+});
+
+describe('naming faces', () => {
+  const p = (id: number, name: string, parentId: number | null = null) => ({ id, name, parentId });
+
+  it('offers the very name typed first, then the best guesses, then names that begin like it', () => {
+    const all = [p(1, 'Alice'), p(2, 'Ali'), p(3, 'Vali'), p(4, 'Bea')];
+    const names = (typed: string, likely: [number, number][] = []) => whoList(all, typed, new Map(likely)).map((x) => x.name);
+    expect(names('ali', [[1, 90]])).toEqual(['Ali', 'Alice', 'Vali']);
+    expect(names('al', [[3, 50]])).toEqual(['Vali', 'Ali', 'Alice']);
+    expect(names('', [[4, 70]])).toEqual(['Bea', 'Ali', 'Alice', 'Vali']);
+  });
+
+  it('puts new people where most people are', () => {
+    expect(homeOfPeople([])).toBeNull();
+    expect(homeOfPeople([p(1, 'a', 9), p(2, 'b', 9), p(3, 'c')])).toBe(9);
+    expect(homeOfPeople([p(1, 'a', 9), p(3, 'c')])).toBeNull();
+    // People kept inside somebody's folder don't make that the place.
+    expect(homeOfPeople([p(1, 'a'), p(2, 'b', 1), p(3, 'c', 1)])).toBeNull();
+  });
+
+  it('goes on with the group after the one named, also when the groups were made again', () => {
+    const g = (...faceIds: number[]) => ({ faceIds });
+    const before = [g(1, 2), g(3), g(4, 5), g(6)];
+    expect(nextGroup(before, before[1], [g(1, 2), g(5, 7), g(6)])?.faceIds).toEqual([5, 7]);
+    expect(nextGroup(before, before[1], [g(1, 2), g(6)])?.faceIds).toEqual([6]);
+    expect(nextGroup(before, before[3], [g(1, 2)])).toBeUndefined();
   });
 });

@@ -829,6 +829,7 @@ pub fn run() {
             cmd_faces::faces_reset,
             cmd_faces::faces_reset_undo,
             cmd_faces::faces_group,
+            cmd_faces::faces_accept_all,
             cmd_faces::faces_folder_off,
             cmd_faces::faces_off_folders,
             cmd_faces::faces_stop,

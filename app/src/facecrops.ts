@@ -197,6 +197,9 @@ export function grow(tri: [Pt, Pt, Pt], px: number): [Pt, Pt, Pt] {
   }) as [Pt, Pt, Pt];
 }
 
+/** Of the faces just asked about, those that still have no measurements: they are gone. */
+export const unanswered = (asked: number[], measureOf: (id: number) => unknown): number[] => asked.filter((id) => !measureOf(id));
+
 // ---- time-lapse timing -------------------------------------------------------------------------
 
 export interface LapseTiming {

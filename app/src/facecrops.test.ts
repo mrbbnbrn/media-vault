@@ -1,8 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   alignEyes, applySim, bigEnough, byMonth, countLabel, eyeTargets, framePoints, grow, lapseAt, lapseLength, lerpPts, MESH, meshPoints, morphMs,
-  pointsFromBox, similarityFrom, sliderMax, slotMs, tileCrop, triAffine, triArea, videoFps, videoFrameTimes, type FivePoints, type Pt,
-} from './facecrops';
+  pointsFromBox, similarityFrom, sliderMax, slotMs, tileCrop, triAffine, triArea, videoFps, videoFrameTimes, type FivePoints, type Pt, unanswered } from './facecrops';
 
 const close = (a: number, b: number, eps = 1e-6) => expect(Math.abs(a - b)).toBeLessThan(eps);
 
@@ -152,4 +151,9 @@ describe('time-lapse timing', () => {
     expect(videoFrameTimes(3, { fps: 5, morph: true, morphShare: 0.5 })).toHaveLength(18);
     expect(videoFrameTimes(0, { fps: 5, morph: true, morphShare: 0.5 })).toEqual([]);
   });
+});
+
+it('faces that got no answer (their picture was scanned again) are the ones to jump over', () => {
+  const known = new Map([[1, {}], [3, {}]]);
+  expect(unanswered([1, 2, 3, 4], (id) => known.get(id))).toEqual([2, 4]);
 });

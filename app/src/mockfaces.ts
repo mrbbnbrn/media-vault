@@ -200,6 +200,11 @@ export function facesAnswer(cmd: string, a: Record<string, unknown>): unknown {
       const faces = facesOf('baran', 6, () => true, 0).map((s, k) => ({ ...s, confidence: 95 - ((k * 3) % 30) }));
       return { person: a.person as number, name: 'Baran', faces } satisfies OwnerProposal;
     }
+    case 'faces_accept_all': {
+      const ids = (a.answers as [number, number[]][]).flatMap((x) => x[1]);
+      ids.forEach((f) => state.gone.add(f));
+      return ids.length;
+    }
     case 'faces_group':
       return ['rose', 'alex', 'c1', 'c2', 'c3', 'lin', 'x1'].flatMap((w) => facesOf(w, 3)).filter((s) => (a.faceIds as number[]).includes(s.faceId)).slice(a.skip as number, (a.skip as number) + (a.take as number));
     case 'faces_accept':
