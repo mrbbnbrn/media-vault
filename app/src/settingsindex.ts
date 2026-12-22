@@ -25,6 +25,7 @@ export const SETTINGS_INDEX: SettingEntry[] = [
   {"page":"appearance","title":"Show pictures at their true shape","text":"Nothing is cropped. Off: tiles of the same size with the edges cropped. Also in the library’s View ▾ menu."},
   {"page":"appearance","title":"After unlocking","text":""},
   {"page":"appearance","title":"Show Today's pick","text":"Once a day, one of your pictures or videos pops up after you unlock. Turn off if you'd rather go straight to the library."},
+  {"page":"appearance","title":"Folders that never come up by themselves","text":"Their pictures and videos (subfolders too) stay out of the discovery river, Today’s pick, Memories, Random journey and the slot machine. In the folder itself, in searches and in anything you start from that folder they show as always. To add one, right-click a folder in the library and choose “Leave out of the river, picks and memories”."},
   {"page":"viewer","title":"Picture scaling","text":"The same three choices are in the viewer's “View” menu."},
   {"page":"viewer","title":"Smooth when shrinking to fit","text":"High-quality resampling for pictures bigger than the window. Off shows hard pixels."},
   {"page":"viewer","title":"Smooth when zoomed in","text":"Off keeps every pixel a crisp square when you zoom in, which suits pixel art. Press P in the viewer to switch."},

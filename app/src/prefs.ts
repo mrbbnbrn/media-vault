@@ -87,9 +87,9 @@ export function flushSettings() {
   saving = p.catch(() => {});
   settle(p);
 }
-// Letting go of a slider, leaving the window, locking or closing it (by mouse or keys): nothing waits any longer.
+// A click, letting go of a slider, leaving the window, locking or closing it (by mouse or keys): nothing waits any longer.
 if (typeof window !== 'undefined') {
-  for (const e of ['pointerup', 'pointerdown', 'keyup', 'blur', 'pagehide']) window.addEventListener(e, flushSettings);
+  for (const e of ['pointerup', 'pointerdown', 'click', 'keyup', 'blur', 'pagehide']) window.addEventListener(e, flushSettings);
   window.addEventListener('keydown', (e) => {
     if (e.altKey || e.ctrlKey || e.metaKey) flushSettings();
   }, true);
