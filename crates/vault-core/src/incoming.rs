@@ -100,8 +100,11 @@ impl Vault {
                 fs::create_dir_all(dir)?;
             }
             match rename_patiently(part, &to) {
-                Ok(()) => return Ok(()),
-                // The empty folder was just tidied away (see `drop_packed_loose`).
+                Ok(()) => {
+                    self.apart.store(true, Ordering::SeqCst);
+                    return Ok(());
+                }
+                // The empty folder was just tidied away (see `clear_own_folders`).
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound && tries < 3 => tries += 1,
                 Err(e) => return Err(e.into()),
             }

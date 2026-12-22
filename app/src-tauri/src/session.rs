@@ -861,8 +861,14 @@ impl Session {
         }
         if let Some(gone) = gone.filter(|_| !retired.is_empty()) {
             // (The library that was just saved has no place for them any more.)
-            self.vault().forget_saved(&gone);
-            self.retired.lock().unwrap_or_else(|e| e.into_inner()).drain(..retired.len());
+            let left = self.vault().forget_saved(&gone);
+            if !left.is_empty() {
+                diaglog::note(&format!("save: {} deleted files are still open in another program; they go with the next save", left.len()));
+            }
+            // (Those stay on the list: off it, they would count as files without an item.)
+            let mut waiting = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+            waiting.drain(..retired.len());
+            waiting.extend(left);
         }
         Ok(held)
     }

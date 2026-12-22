@@ -23,7 +23,8 @@ pub struct StorageInfo {
     pub pack_files: usize,
     /// Unused space inside packs (deleted items), freed by "reclaim space".
     pub reclaimable_bytes: u64,
-    /// Items still stored as separate files (vaults from the first version).
+    /// Items still stored as separate files (only in vaults from the first
+    /// version: a file from the phone that waits for a pack isn't one).
     pub loose_objects: usize,
 }
 
@@ -48,13 +49,11 @@ pub fn info(s: &Session) -> Result<StorageInfo, String> {
     let (mut files, mut total_bytes) = (0, 0);
     walk(v.root(), &mut files, &mut total_bytes);
     let usage = v.pack_usage().map_err(|e| e.to_string())?;
-    let loose = v
-        .loose_objects(ObjectKind::Media)
-        .map_err(|e| e.to_string())?
-        .len()
-        + v.loose_objects(ObjectKind::Thumbnail)
-            .map_err(|e| e.to_string())?
-            .len();
+    let loose = if v.is_first_version().map_err(|e| e.to_string())? {
+        v.own_files(false).map_err(|e| e.to_string())?.len() + v.own_files(true).map_err(|e| e.to_string())?.len()
+    } else {
+        0
+    };
     Ok(StorageInfo {
         files,
         total_bytes,
@@ -320,72 +319,199 @@ pub fn smart_data_delete(s: &Session) -> Result<u64, String> {
 /// Separate files go into packs one job at a time.
 static PACKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Move items stored as separate files into packs. Safe to interrupt: the
-/// separate files are only deleted after the packed copies are verified and
-/// the library recording them has been saved.
-pub fn convert(s: &Session, progress: &mut dyn FnMut(usize, usize), cancel: &AtomicBool) -> Result<usize, String> {
+/// What became of separate files that were to go into packs.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Packed {
+    pub packed: usize,
+    /// Of those: damaged already, carried over as they are.
+    pub damaged: usize,
+    /// Left because the drive is too full: this much has to be free for the biggest one.
+    pub no_room: u64,
+    /// Left because they couldn't be read.
+    pub failed: usize,
+    /// Left because the drive didn't give their packed copy back as it was written.
+    pub bad: usize,
+}
+
+type OwnFile = (ObjectKind, ObjectId, std::path::PathBuf);
+
+/// Copy these separate files into packs. They stay until [`drop_packed`]. The
+/// vault isn't held meanwhile: nothing waits for gigabytes to be copied.
+fn pack_files(s: &Session, files: &[OwnFile], stop: &dyn Fn() -> bool, progress: &mut dyn FnMut(usize, usize)) -> Packed {
+    let mut out = Packed::default();
+    let (packs, root) = {
+        let v = s.vault();
+        (v.packs(), v.root().to_path_buf())
+    };
+    let mut in_a_row = 0;
+    for (i, (kind, id, file)) in files.iter().enumerate() {
+        if stop() || in_a_row >= 5 {
+            break; // (That many one after another: it's the drive, not the files.)
+        }
+        let size = file.metadata().map_or(0, |m| m.len());
+        let need = size + (256 << 20);
+        if !crate::diskspace::has_room(&root, need, 0) {
+            out.no_room = out.no_room.max(need);
+            continue;
+        }
+        match packs.take_in(*kind, *id, file, stop) {
+            Ok(Some(damaged)) => {
+                in_a_row = 0;
+                out.packed += 1;
+                out.damaged += usize::from(damaged);
+                s.mark_dirty_bg();
+                progress(i + 1, files.len());
+            }
+            Ok(None) => break, // stopped
+            Err(_) if stop() => break,
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {} // deleted for good meanwhile
+            Err(Error::Io(e)) if crate::diskspace::is_full_error(&e.to_string()) => out.no_room = out.no_room.max(need),
+            // It stays as it is; "Check for damage" tells about it.
+            Err(e) => {
+                in_a_row += 1;
+                out.failed += 1;
+                if out.failed <= 5 {
+                    crate::diaglog::note(&format!("a separate file couldn't be put into a pack: {}", crate::session::log_error(&e)));
+                }
+            }
+        }
+    }
+    if out.damaged > 0 {
+        crate::diaglog::note(&format!("{} separate files were damaged already, put into a pack as they are", out.damaged));
+    }
+    out
+}
+
+/// Delete the separate files whose copy in a pack is saved and comes back
+/// whole from the drive itself. Returns how many copies didn't: those are
+/// forgotten, and their files stay.
+pub fn drop_packed(s: &Session, stop: &dyn Fn() -> bool) -> Result<usize, String> {
+    let (packs, files) = {
+        let v = s.vault();
+        (v.packs(), v.own_files(true).map_err(|e| e.to_string())?)
+    };
+    let done = packs.drop_files(&files, stop);
+    if !s.is_closed() {
+        s.vault().clear_own_folders();
+    }
+    if done.bad > 0 {
+        s.mark_dirty_bg();
+    }
+    for n in packs.take_notes() {
+        crate::diaglog::note(&n);
+    }
+    Ok(done.bad)
+}
+
+/// Move items stored as separate files into packs ("Tidy now"). Safe to
+/// interrupt: a separate file is only deleted after the library recording its
+/// packed copy has been saved, and that copy was read back from the drive.
+pub fn convert(s: &Session, progress: &mut dyn FnMut(usize, usize), cancel: &AtomicBool) -> Result<Packed, String> {
     let _one = PACKING.lock().unwrap_or_else(|e| e.into_inner());
     let stop = || cancel.load(Ordering::SeqCst) || s.is_closed();
-    let n = s
-        .vault()
-        .pack_loose_objects_until(progress, &stop)
-        .map_err(|e| e.to_string())?;
+    let files = s.vault().own_files(false).map_err(|e| e.to_string())?;
+    let mut done = pack_files(s, &files, &stop, progress);
     s.mark_dirty();
     s.save()?;
-    s.vault_mut()
-        .remove_packed_loose_files()
-        .map_err(|e| e.to_string())?;
-    Ok(n)
+    done.bad = drop_packed(s, &stop)?;
+    if done.bad > 0 {
+        s.save()?;
+    }
+    s.vault_mut().mark_packed().map_err(|e| e.to_string())?;
+    Ok(done)
+}
+
+/// What "Tidy now" says when it is done. An error: something was left.
+pub fn tidied(p: &Packed) -> Result<String, String> {
+    let mut m = format!("{} items moved into pack files.", p.packed - p.bad.min(p.packed));
+    if p.damaged > 0 {
+        m.push_str(&format!(" {} of them were damaged already and were kept as they are. Run “Check for damage”.", p.damaged));
+    }
+    let whole = m.len();
+    if p.no_room > 0 {
+        m.push_str(&format!(" The rest stay separate files: the drive is too full ({} has to be free for a moment). Free some space there and press Tidy now again.", crate::diskspace::size_text(p.no_room)));
+    }
+    if p.failed > 0 {
+        m.push_str(&format!(" {} couldn't be read and stay separate files.", p.failed));
+    }
+    if p.bad > 0 {
+        m.push_str(&format!(" For {} of them the drive gave back something else than was written to it. Nothing was lost (they stay separate files), but have a look at that drive or its cable.", p.bad));
+    }
+    if m.len() == whole { Ok(m) } else { Err(m) }
 }
 
 /// Files that came from the phone while the pack was busy (each is a file of
 /// its own, see `Vault::add_received`) go into a pack. As safe to interrupt as
 /// [`convert`]; those of a vault from the first version wait for that button.
-pub fn pack_apart(s: &Session) -> Result<(), String> {
+pub fn pack_apart(s: &Session, stop: &dyn Fn() -> bool) -> Result<Packed, String> {
     let _one = PACKING.lock().unwrap_or_else(|e| e.into_inner());
-    let stop = || s.is_closed();
-    let all = {
-        let v = s.vault();
-        if v.header().version < 2 {
-            return Ok(());
-        }
-        v.loose_objects(ObjectKind::Media).map_err(|e| e.to_string())?
-    };
-    if all.is_empty() {
-        return Ok(());
-    }
-    let mut packed = 0;
-    for id in all {
+    // (While the encryption is changed they are changed from where they are.)
+    let stop = || stop() || s.is_closed() || s.vault().conversion().is_some();
+    let mut out = Packed::default();
+    // Twice: a copy that isn't good (the power went while it was made) is made again.
+    for _ in 0..2 {
         if stop() {
-            return Ok(());
+            break;
         }
-        let v = s.vault();
-        let size = v.object_path(ObjectKind::Media, &id).metadata().map_or(0, |m| m.len());
-        if v.is_packed(&id) || !crate::diskspace::has_room(v.root(), size, 256 << 20) {
-            continue;
-        }
-        match v.pack_loose_object(ObjectKind::Media, &id, &stop) {
-            Ok(true) => {
-                s.mark_dirty_bg();
-                packed += 1;
+        let (files, both) = {
+            let v = s.vault();
+            if v.is_first_version().map_err(|e| e.to_string())? {
+                break;
             }
-            Ok(false) => {} // stopped
-            // It stays as it is; "Check for damage" tells about it if it is damaged.
-            Err(e) => crate::diaglog::note(&format!("a file from the phone couldn't be put into a pack: {}", crate::session::log_error(&e))),
+            let mut files = v.own_files(false).map_err(|e| e.to_string())?;
+            files.retain(|(_, id, _)| !s.is_retired(id));
+            (files, !v.own_files(true).map_err(|e| e.to_string())?.is_empty())
+        };
+        if files.is_empty() && !both {
+            break;
+        }
+        let now = pack_files(s, &files, &stop, &mut |_, _| {});
+        out = Packed { packed: out.packed + now.packed, damaged: out.damaged + now.damaged, ..now };
+        if s.is_closed() {
+            break;
+        }
+        if s.is_dirty() {
+            s.save()?;
+        }
+        out.bad = drop_packed(s, &stop)?;
+        if out.bad == 0 {
+            break;
         }
     }
-    s.save()?;
-    s.vault().drop_packed_loose().map_err(|e| e.to_string())?;
-    if packed > 0 {
-        crate::diaglog::note(&format!("{packed} files from the phone that had waited beside the packs are in a pack now"));
+    if out.packed > 0 {
+        crate::diaglog::note(&format!("{} files from the phone that had waited beside the packs are in a pack now", out.packed));
     }
-    Ok(())
+    if out.no_room > 0 {
+        crate::diaglog::note("files from the phone stay beside the packs: not enough free space on the vault's drive");
+    }
+    Ok(out)
+}
+
+/// The vault's encryption is about to be changed: [`pack_apart`] stops for that, and has stopped when this returns.
+pub fn packing_ends() {
+    drop(PACKING.lock().unwrap_or_else(|e| e.into_inner()));
+}
+
+/// Tests: this original is a separate file, as one from the phone that found the pack busy.
+#[cfg(test)]
+pub fn as_from_the_phone(s: &Session, id: &ObjectId) {
+    {
+        let v = s.vault();
+        let at = v.packs().location(id).unwrap();
+        let pack = std::fs::read(v.packs().path(at.kind, at.pack)).unwrap();
+        let file = v.object_path(at.kind, id);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, &pack[at.offset as usize..(at.offset + at.len) as usize]).unwrap();
+        v.packs().remove(id);
+    }
+    s.mark_dirty();
+    s.save().unwrap();
 }
 
 /// [`pack_apart`] in the background.
 pub fn pack_apart_soon(s: std::sync::Arc<Session>) {
     let _ = std::thread::Builder::new().name("pack-apart".into()).spawn(move || {
-        if let Err(e) = pack_apart(&s)
+        if let Err(e) = pack_apart(&s, &|| false)
             && !s.is_closed()
         {
             crate::diaglog::note(&format!("files from the phone couldn't be put into a pack: {e}"));
@@ -1077,6 +1203,106 @@ mod tests {
         let o = library::delete_forever(&s.db(), &[id]).unwrap();
         s.save().unwrap();
         import::remove_objects(s, &o).unwrap();
+    }
+
+    fn object_of(s: &Session, name: &str) -> ObjectId {
+        let hex: String = s.db().query_row("SELECT object_id FROM media WHERE original_name = ?", [name], |r| r.get(0)).unwrap();
+        ObjectId::from_hex(&hex).unwrap()
+    }
+
+    #[test]
+    fn a_file_from_the_phone_beside_the_packs_isnt_an_old_vault() {
+        let _turn = crate::diskspace::TEST_TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        let s = filled(t.path(), 3);
+        let id = object_of(&s, "1.bin");
+        as_from_the_phone(&s, &id);
+        assert_eq!(info(&s).unwrap().loose_objects, 0, "nothing to tidy");
+        let whole = |s: &Session| s.vault().read_object(ObjectKind::Media, &id).unwrap()[..] == [2u8; 60_000][..];
+        // Not while the drive is too full, and that is told.
+        let root = s.vault().root().to_path_buf();
+        crate::diskspace::set_test_free(&root, Some(200 << 20));
+        let full = pack_apart(&s, &|| false);
+        crate::diskspace::set_test_free(&root, None);
+        let full = full.unwrap();
+        assert!(full.packed == 0 && full.no_room > 60_000 && s.vault().is_apart(&id) && whole(&s));
+        assert_eq!(pack_apart(&s, &|| false).unwrap(), Packed { packed: 1, ..Packed::default() });
+        assert!(s.vault().is_packed(&id) && !root.join("media").exists() && whole(&s));
+
+        // The first version kept everything like that: only the button moves it.
+        let mut header: serde_json::Value = serde_json::from_slice(&std::fs::read(root.join("vault.json")).unwrap()).unwrap();
+        header["version"] = 1.into();
+        let id2 = object_of(&s, "2.bin");
+        as_from_the_phone(&s, &id2);
+        s.close();
+        s.release();
+        for name in ["vault.json", "vault.json.bak"] {
+            std::fs::write(root.join(name), serde_json::to_vec(&header).unwrap()).unwrap();
+        }
+        let s = session::unlock(root.to_str().unwrap(), "long enough pw").unwrap();
+        assert_eq!(info(&s).unwrap().loose_objects, 1);
+        assert_eq!(pack_apart(&s, &|| false).unwrap(), Packed::default());
+        let done = convert(&s, &mut |_, _| {}, &AtomicBool::new(false)).unwrap();
+        assert_eq!(tidied(&done), Ok("1 items moved into pack files.".into()));
+        assert!(info(&s).unwrap().loose_objects == 0 && s.vault().header().version == 2);
+        assert!(whole(&s) && s.vault().read_object(ObjectKind::Media, &id2).unwrap()[..] == [3u8; 60_000][..]);
+    }
+
+    /// The power went while a file was put into a pack: the entry has the
+    /// right id and length, but what belongs in it never reached the drive.
+    #[test]
+    fn a_power_cut_while_a_file_goes_into_a_pack_loses_nothing() {
+        let t = tempfile::tempdir().unwrap();
+        let s = filled(t.path(), 3);
+        let id = object_of(&s, "1.bin");
+        as_from_the_phone(&s, &id);
+        let root = s.vault().root().to_path_buf();
+        let at = {
+            let v = s.vault();
+            assert!(v.pack_loose_object(ObjectKind::Media, &id, &|| false).unwrap());
+            v.packs().location(&id).unwrap()
+        };
+        let pack = s.vault().packs().path(at.kind, at.pack);
+        s.release(); // nothing is saved
+        drop(s);
+        let mut bytes = std::fs::read(&pack).unwrap();
+        bytes[(at.offset + 4096) as usize..(at.offset + at.len) as usize].fill(0);
+        std::fs::write(&pack, bytes).unwrap();
+
+        let s = std::sync::Arc::new(session::unlock(root.to_str().unwrap(), "long enough pw").unwrap());
+        crate::strays::after_unlock(&s);
+        let whole = |s: &Session| s.vault().read_object(ObjectKind::Media, &id).unwrap()[..] == [2u8; 60_000][..];
+        assert!(s.vault().is_packed(&id), "listed, as nobody has looked into it");
+        assert!(whole(&s), "read from its own file all the same");
+        let done = pack_apart(&s, &|| false).unwrap();
+        assert_eq!((done.packed, done.bad), (1, 0), "put into a pack once more");
+        assert!(!root.join("media").exists() && whole(&s));
+        s.save().unwrap();
+        let path = s.info().path;
+        drop(s);
+        assert!(whole(&session::unlock(&path, "long enough pw").unwrap()));
+    }
+
+    /// Another program has a file open that is to go: it is deleted with a
+    /// later save, and never counts as a file without an item.
+    #[test]
+    fn a_file_that_cant_be_deleted_now_goes_later() {
+        let t = tempfile::tempdir().unwrap();
+        let s = filled(t.path(), 2);
+        let id = object_of(&s, "1.bin");
+        as_from_the_phone(&s, &id);
+        // (A folder of that name can't be deleted as a file: the same on every system.)
+        let file = s.vault().object_path(ObjectKind::Media, &id);
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        delete_for_good(&s, "1.bin");
+        assert!(file.exists() && s.is_retired(&id));
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::write(&file, b"still here").unwrap();
+        assert!(!crate::strays::unused(&s).unwrap().contains(&id));
+        assert_eq!(pack_apart(&s, &|| false).unwrap().packed, 0);
+        s.save().unwrap();
+        assert!(!file.exists() && !s.is_retired(&id));
     }
 
     #[test]

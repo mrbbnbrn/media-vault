@@ -8,6 +8,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use vault_core::vault::INCOMING_DIR;
+use vault_core::stream::ObjectWriter;
 use vault_core::{Access, KdfParams, ObjectId, ObjectKind, Vault, db};
 
 const PW: &str = "incoming test password";
@@ -184,7 +185,7 @@ fn a_busy_pack_doesnt_keep_the_phone_waiting() {
     let asked = Cell::new(0);
     let stop = || {
         asked.set(asked.get() + 1);
-        asked.get() > 2
+        asked.get() > 0
     };
     assert!(!v.pack_loose_object(ObjectKind::Media, &b, &stop).unwrap());
     assert!(!v.is_packed(&b) && read(&v, &b) == big);
@@ -200,6 +201,126 @@ fn a_busy_pack_doesnt_keep_the_phone_waiting() {
     let (d, _) = v.add_received(&small, SOON).unwrap();
     v.flush_object(&d).unwrap();
     assert!(v.is_packed(&d) && read(&v, &d) == small);
+}
+
+/// An original in a file of its own, as from the phone while the pack was busy.
+fn apart(v: &Vault, kind: ObjectKind, bytes: &[u8]) -> ObjectId {
+    let id = ObjectId::random();
+    let path = v.object_path(kind, &id);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut w = ObjectWriter::new(fs::File::create(&path).unwrap(), id, kind, 20).unwrap();
+    w.write_all(bytes).unwrap();
+    w.finish(v.test_master()).unwrap();
+    id
+}
+
+fn change(path: &Path, f: impl FnOnce(&mut Vec<u8>)) {
+    let mut b = fs::read(path).unwrap();
+    f(&mut b);
+    fs::write(path, b).unwrap();
+}
+
+/// After a power cut a pack can have an entry with the right id and length,
+/// but not what belongs in it. The file of its own only goes when the drive
+/// gives the packed copy back whole.
+#[test]
+fn a_packed_copy_that_isnt_on_the_drive_never_costs_the_file() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("v");
+    let (v, _) = Vault::create(&root, PW, KdfParams::TEST_ONLY).unwrap();
+    let conn = db::create_empty().unwrap();
+    let big = data(3, 2_500_000);
+    let id = apart(&v, ObjectKind::Media, &big);
+    let file = v.object_path(ObjectKind::Media, &id);
+    // Its end, all of it, one byte, or the entry header in front of it.
+    for lost in 0..4 {
+        assert!(v.pack_loose_object(ObjectKind::Media, &id, &|| false).unwrap());
+        assert_eq!(v.drop_packed_loose().unwrap(), 0, "not before it is saved");
+        assert!(v.is_packed(&id) && file.is_file());
+        save(&v, &conn);
+        let at = v.packs().location(&id).unwrap();
+        change(&v.packs().path(at.kind, at.pack), |b| {
+            let (from, to) = (at.offset as usize, (at.offset + at.len) as usize);
+            match lost {
+                0 => b[to - 70_000..to].fill(0),
+                1 => b[from..to].fill(0),
+                2 => b[from + 1_500_000] ^= 1,
+                _ => b[from - 28..from].fill(0),
+            }
+        });
+        assert_eq!(v.drop_packed_loose().unwrap(), 0);
+        assert!(!v.is_packed(&id) && file.is_file() && read(&v, &id) == big, "{lost}");
+        save(&v, &conn);
+    }
+    assert!(v.pack_loose_object(ObjectKind::Media, &id, &|| false).unwrap());
+    save(&v, &conn);
+    assert_eq!(v.drop_packed_loose().unwrap(), 1);
+    assert!(!file.exists() && read(&v, &id) == big);
+    drop(v);
+    let (v, _) = reopen(&root, true);
+    assert!(read(&v, &id) == big);
+}
+
+/// One that is damaged already goes into the pack as it is, byte for byte.
+#[test]
+fn a_damaged_file_goes_into_the_pack_as_it_is() {
+    let t = tempfile::tempdir().unwrap();
+    let (v, _) = Vault::create(&t.path().join("v"), PW, KdfParams::TEST_ONLY).unwrap();
+    let conn = db::create_empty().unwrap();
+    let ids = [100_000, 90_000, 80_000].map(|len| apart(&v, ObjectKind::Media, &data(5, len)));
+    let files = ids.map(|id| v.object_path(ObjectKind::Media, &id));
+    change(&files[0], |b| b[50_000] ^= 1); // a part of it
+    change(&files[1], |b| b[..100].fill(0)); // its header
+    change(&files[2], |b| b.truncate(30_000));
+    let were = files.clone().map(|f| fs::read(f).unwrap());
+    for (id, file) in ids.iter().zip(&files) {
+        assert_eq!(v.packs().take_in(ObjectKind::Media, *id, file, &|| false).unwrap(), Some(true));
+    }
+    save(&v, &conn);
+    assert_eq!(v.drop_packed_loose().unwrap(), 3);
+    for (id, was) in ids.iter().zip(&were) {
+        let at = v.packs().location(id).unwrap();
+        let pack = fs::read(v.packs().path(at.kind, at.pack)).unwrap();
+        assert!(pack[at.offset as usize..(at.offset + at.len) as usize] == was[..]);
+        assert!(v.verify_object(ObjectKind::Media, id).is_err());
+    }
+    assert!(v.second_source().is_ok());
+}
+
+/// Its file is looked for before every pack is, so a pack that is damaged
+/// part way isn't doubted because of it.
+#[test]
+fn a_file_of_its_own_is_found_without_a_look_through_the_packs() {
+    let t = tempfile::tempdir().unwrap();
+    let (v, _) = Vault::create(&t.path().join("v"), PW, KdfParams::TEST_ONLY).unwrap();
+    v.add_object(ObjectKind::Media, &data(1, 20_000)[..]).unwrap();
+    let (second, _) = v.add_object(ObjectKind::Media, &data(2, 20_000)[..]).unwrap();
+    let at = v.packs().location(&second).unwrap();
+    change(&v.packs().path(at.kind, at.pack), |b| b[at.offset as usize - 28..at.offset as usize].fill(0xAA));
+    let id = apart(&v, ObjectKind::Media, &data(3, 30_000));
+    assert!(read(&v, &id) == data(3, 30_000));
+    assert_eq!(v.object_location(ObjectKind::Media, &id).unwrap().0, v.object_path(ObjectKind::Media, &id));
+    assert_eq!(v.packs().take_notes(), Vec::<String>::new());
+    // (One that is nowhere has to be looked for everywhere.)
+    assert!(v.read_object(ObjectKind::Media, &ObjectId::random()).is_err());
+    assert!(!v.packs().take_notes().is_empty());
+}
+
+#[test]
+fn a_password_leaves_a_vault_with_packs_one_with_packs() {
+    let t = tempfile::tempdir().unwrap();
+    let (mut v, _) = Vault::create(&t.path().join("v"), PW, KdfParams::TEST_ONLY).unwrap();
+    apart(&v, ObjectKind::Media, &data(1, 5000));
+    v.turn_password_off().unwrap();
+    v.change_password("another long password").unwrap();
+    assert_eq!(v.header().version, 2);
+    assert!(!v.is_first_version().unwrap() && v.second_source().is_ok());
+    // One the first version made has its thumbnails in files too.
+    apart(&v, ObjectKind::Thumbnail, &data(2, 5000));
+    v.turn_password_off().unwrap();
+    assert!(v.is_first_version().unwrap() && v.second_source().is_err());
+    v.change_password("another long password").unwrap();
+    assert_eq!(v.header().version, 1);
 }
 
 /// Runs something the first time it is read, and is empty.

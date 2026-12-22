@@ -83,6 +83,28 @@ enum Trusted {
     Bad,
 }
 
+/// What the drive has of an object that is in a pack and a file of its own.
+#[derive(Debug, PartialEq)]
+enum Held {
+    Good,
+    /// The pack doesn't have it: only the file counts.
+    Bad,
+    /// It can't be told now (the drive is gone, the file can't be read): both stay.
+    Unsure,
+    Stopped,
+}
+
+/// What became of files whose object is in a pack too ([`PackStore::drop_files`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Dropped {
+    pub removed: usize,
+    /// The drive didn't give the packed copy back as it was written: it is
+    /// forgotten, the file stays (and can be put into a pack again).
+    pub bad: usize,
+    /// Left for the next time (held by another program, or not readable now).
+    pub left: usize,
+}
+
 /// Takes the checksum of what is read through it.
 struct Summing<'a, R> {
     from: R,
@@ -429,6 +451,20 @@ fn unfinished(file: &mut File, end: u64, size: u64) -> io::Result<bool> {
     let len = u64::from_le_bytes(h[20..28].try_into().unwrap());
     let whole = (end + ENTRY_HEADER_LEN).checked_add(len).is_some_and(|e| e <= size);
     Ok(&h[..4] == ENTRY_MAGIC && (len == 0 || !whole))
+}
+
+/// An object in a pack as the drive has it, with the right entry header in front.
+fn entry_on_drive(pack: &Path, id: &ObjectId, at: &Location) -> io::Result<DriveFile> {
+    let from = at.offset.checked_sub(ENTRY_HEADER_LEN).ok_or(io::ErrorKind::InvalidData)?;
+    let mut f = DriveFile::open(pack)?;
+    f.part(from, ENTRY_HEADER_LEN);
+    let mut h = [0u8; ENTRY_HEADER_LEN as usize];
+    f.read_exact(&mut h)?;
+    if h != entry_header(id, at.len) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    f.part(at.offset, at.len);
+    Ok(f)
 }
 
 /// The first bytes of every pack of this kind.
@@ -1310,6 +1346,135 @@ impl PackStore {
             Err(_) if stopped => Ok(false),
             Err(e) => Err(e),
         }
+    }
+
+    // ---- objects that are files of their own ------------------------------------------
+
+    /// Copy an object that is a file of its own in, unchanged, checking its
+    /// seal on the way. One that is damaged (read twice) is carried in byte for
+    /// byte all the same (true), as it is when space is reclaimed. None:
+    /// stopped, and the pack is as it was. The file stays until
+    /// [`PackStore::drop_files`].
+    pub fn take_in(&self, kind: ObjectKind, id: ObjectId, file: &Path, stop: &dyn Fn() -> bool) -> Result<Option<bool>> {
+        let taken = self.take_in_as_it_is(kind, id, file, stop)?;
+        if taken.is_some() && !file.is_file() {
+            self.remove(&id); // deleted for good while it was being copied
+        }
+        Ok(taken)
+    }
+
+    fn take_in_as_it_is(&self, kind: ObjectKind, id: ObjectId, file: &Path, stop: &dyn Fn() -> bool) -> Result<Option<bool>> {
+        let key = locked(&self.key).clone();
+        let mut damaged = false;
+        // (Twice before it is called damaged: one bad read isn't damage.)
+        for key in key.iter().chain(key.iter()) {
+            match ObjectReader::open_with(Slice::whole(File::open(file)?)?, key, id, Some(kind), true) {
+                Ok(r) if r.is_plain() => {
+                    damaged = false;
+                    break; // no seal to check
+                }
+                Ok(mut r) => match self.append_sealed(kind, id, &mut r, stop) {
+                    Ok(true) => return Ok(Some(false)),
+                    Ok(false) => return Ok(None),
+                    Err(Error::Corrupt(_)) => damaged = true,
+                    Err(e) => return Err(e),
+                },
+                Err(Error::Io(e)) => return Err(e.into()),
+                Err(_) => damaged = true,
+            }
+        }
+        let src = File::open(file)?;
+        let len = src.metadata()?.len();
+        match self.copy_in(kind, id, Entry::New, len, src, stop)? {
+            Ok(_) => Ok(Some(damaged)),
+            Err(NotCopied::Stopped) => Ok(None),
+            Err(NotCopied::Unreadable(e)) => Err(e.into()),
+        }
+    }
+
+    /// Delete those of these files whose object is in a pack too, after the
+    /// library saying so was saved (one whose place isn't saved yet stays).
+    /// Each copy is read back from the drive itself first: after a power cut a
+    /// pack can have an entry of the right length without what belongs in it.
+    /// One that isn't good is forgotten, and its file stays.
+    pub fn drop_files(&self, files: &[(ObjectKind, ObjectId, PathBuf)], stop: &dyn Fn() -> bool) -> Dropped {
+        let mut out = Dropped::default();
+        'files: for (kind, id, file) in files {
+            let (at, held) = loop {
+                let Some(at) = self.location(id).filter(|l| l.kind == *kind) else { continue 'files };
+                if self.is_unsaved(id) {
+                    continue 'files;
+                }
+                let held = self.held(id, &at, file, stop);
+                // (Reclaiming space may have moved it meanwhile: then the other place counts.)
+                if held == Held::Stopped || self.location(id) == Some(at) {
+                    break (at, held);
+                }
+            };
+            match held {
+                Held::Good => match fs::remove_file(file) {
+                    Ok(()) => out.removed += 1,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(_) => out.left += 1,
+                },
+                Held::Bad => {
+                    self.forget_copy(id, &at);
+                    out.bad += 1;
+                }
+                Held::Unsure => out.left += 1,
+                Held::Stopped => return out,
+            }
+        }
+        if out.bad > 0 {
+            self.note(format!("{} files put into a pack weren't on the drive as they were written: their own files stay", out.bad));
+        }
+        out
+    }
+
+    /// Whether the drive has this object at `at`: its seal is good, or (one
+    /// without a seal, or damaged before it was put there) every byte is as in `file`.
+    fn held(&self, id: &ObjectId, at: &Location, file: &Path, stop: &dyn Fn() -> bool) -> Held {
+        let Some(key) = locked(&self.key).clone() else { return Held::Stopped }; // the vault was let go
+        let pack = self.path(at.kind, at.pack);
+        // (Twice: a read can go wrong as well.)
+        for _ in 0..2 {
+            let sealed = entry_on_drive(&pack, id, at).map_err(Error::from).and_then(|entry| {
+                let mut r = ObjectReader::open_with(entry, &key, *id, Some(at.kind), true)?;
+                if r.is_plain() { Ok(None) } else { r.verify_until(stop).map(Some) }
+            });
+            match sealed {
+                Ok(Some(true)) => return Held::Good,
+                Ok(Some(false)) => return Held::Stopped,
+                Ok(None) => break,
+                Err(_) => {}
+            }
+        }
+        let theirs = match DriveFile::open(file).and_then(|mut f| f.checksum(stop)) {
+            Ok(Some(sum)) => sum,
+            Ok(None) => return Held::Stopped,
+            Err(_) => return Held::Unsure,
+        };
+        match entry_on_drive(&pack, id, at).and_then(|mut entry| entry.checksum(stop)) {
+            Ok(Some(sum)) if sum == theirs => Held::Good,
+            Ok(None) => Held::Stopped,
+            // (The file could be read just now, so the drive is there.)
+            _ => Held::Bad,
+        }
+    }
+
+    /// The copy at this place doesn't count (only what is somewhere else does).
+    fn forget_copy(&self, id: &ObjectId, at: &Location) {
+        let mut idx = locked(&self.index);
+        if idx.get(id) == Some(at) {
+            idx.remove(id);
+            locked(&self.removed).insert(*id); // (what is there isn't found again)
+            locked(&self.changes).push(IndexChange::Remove(*id));
+        }
+    }
+
+    /// The place of this object isn't in the library yet.
+    fn is_unsaved(&self, id: &ObjectId) -> bool {
+        locked(&self.changes).iter().any(|c| matches!(c, IndexChange::Put(i, _) if i == id))
     }
 
     /// Copy `src` (about `len` bytes) in as object `id`, a few megabytes at a
