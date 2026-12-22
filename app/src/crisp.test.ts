@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { behindHole, composeBehind, crispDepth, crispSize, cropInput, CROPS_MAX, fillCrops, grainOf, joinCrops, JUMP, planBehind, withoutNear } from './crisp';
+import { behindHole, composeBehind, crispDepth, crispSize, cropInput, CROPS_MAX, fillCrops, grainOf, hidden, joinCrops, JUMP, planBehind, withoutNear } from './crisp';
 import { autoStrength, edgeLoad, smartMove } from './smart3d';
 import { motionPose, SHAPE_REACH, SHIFT } from './depth';
 import type { DepthMap } from './api';
@@ -141,6 +141,17 @@ describe('sharper fill', () => {
     expect(cs.length).toBeLessThanOrEqual(CROPS_MAX);
     expect(covered(hole, cs)).toBe(true);
     for (const c of cs) expect(c.x >= 0 && c.y >= 0 && c.x + c.w <= W && c.y + c.h <= H).toBe(true);
+  });
+
+  it('hides a rim around the hole from the model', () => {
+    const a = new Float32Array(20 * 10);
+    a[5 * 20 + 10] = 1;
+    const b = hidden(a, 20, 10, 2);
+    expect(b[5 * 20 + 12]).toBe(1);
+    expect(b[7 * 20 + 8]).toBe(1);
+    expect(b[5 * 20 + 13]).toBe(0);
+    expect(b[2 * 20 + 10]).toBe(0);
+    expect(b.reduce((s, v) => s + v, 0)).toBe(25);
   });
 
   it('nothing to fill: nothing to do', () => expect(fillCrops(new Float32Array(W * H), W, H)).toEqual([]));

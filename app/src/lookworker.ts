@@ -5,7 +5,7 @@
 // In:  { id, op, ...args } (see LookJob in looklayers.ts)
 // Out: { id, out } or { id, error }
 
-import { behindHole, composeBehind, crispDepth, cropInput, fillCrops, joinCrops, planBehind, withoutNear } from './crisp';
+import { behindHole, composeBehind, crispDepth, cropInput, fillCrops, hidden, joinCrops, planBehind, withoutNear } from './crisp';
 import { packLayer, unpackLayer } from './layerpack';
 import { borderCanvas, borderModelHole, borderNeedsFill, composeBorder } from './layersmath';
 import { holeParts, resizeRgba } from './platemath';
@@ -45,7 +45,8 @@ export async function runLook(j: LookJob): Promise<unknown> {
       const side = Math.abs(j.side);
       // (A negative side: the whole picture as one piece.)
       const cs = j.side < 0 ? (hole.some((v) => v > 0.02) ? [{ x: 0, y: 0, w: j.w, h: j.h }] : []) : fillCrops(hole, j.w, j.h);
-      return cs.map((crop) => ({ crop, ...cropInput(j.orig, j.w, hole, crop, side) }));
+      const unseen = j.side < 0 ? hole : hidden(hole, j.w, j.h, Math.max(3, Math.round(Math.min(j.w, j.h) / 80)));
+      return cs.map((crop) => ({ crop, ...cropInput(j.orig, j.w, unseen, crop, side) }));
     }
     case 'joinCrops':
       return joinCrops(j.orig, j.w, j.h, holeAt(j.hole, j.w, j.h), j.done);

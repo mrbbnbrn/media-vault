@@ -593,6 +593,32 @@ export function cropInput(orig: ArrayLike<number>, w: number, hole: Float32Array
   return { rgba: new Uint8Array(r.buffer, r.byteOffset, r.byteLength), hole: mask };
 }
 
+/**
+ * What the model must not see (w × h, 0 or 1): the hole and its surroundings, `r` pixels each way. Close up it notices the
+ * blurred rim and the stray hairs of what was cut out, and paints more of them.
+ */
+export function hidden(hole: Float32Array, w: number, h: number, r: number): Float32Array {
+  let a = hole;
+  for (const [step, len] of [[1, w], [w, h]] as const) {
+    const b = new Float32Array(a.length);
+    for (let l = 0; l < a.length / len; l++) {
+      const start = step === 1 ? l * w : l;
+      let last = -Infinity;
+      for (let k = 0; k < len; k++) {
+        if (a[start + k * step] > 0.02) last = k;
+        if (k - last <= r) b[start + k * step] = 1;
+      }
+      last = Infinity;
+      for (let k = len - 1; k >= 0; k--) {
+        if (a[start + k * step] > 0.02) last = k;
+        if (last - k <= r) b[start + k * step] = 1;
+      }
+    }
+    a = b;
+  }
+  return a;
+}
+
 /** The painted cut-outs put back together (RGBA, w × h; outside the hole: the picture), with the picture's own grain. */
 export function joinCrops(orig: ArrayLike<number>, w: number, h: number, hole: Float32Array, done: { crop: Crop; data: ArrayLike<number>; w: number; h: number }[]): Uint8ClampedArray {
   const n = w * h;
