@@ -21,7 +21,7 @@ mock.call = async (cmd: string, a: any) => {
   const r = await base.call(mock, cmd, a);
   const status = { queued: 0, scanned: 4, faces: 4, failed: 0 };
   switch (cmd) {
-    case 'library_folders': return (r as any[]).map((f) => ({ ...f, person: true }));
+    case 'library_folders': return (r as any[]).map((f) => ({ ...f, person: f.name !== 'Family' }));
     case 'faces_review': return { people: known, unknown: groups, unknownTotal: groups.length, hidden: [], merges: [], status };
     case 'faces_group': return [4, 3, 2, 1].map((id) => face(id, id < 4)).slice(a.skip, a.skip + a.take);
     case 'faces_said': return a.faceIds.map((id: number) => ({ id }));
