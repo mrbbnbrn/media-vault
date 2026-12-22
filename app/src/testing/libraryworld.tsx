@@ -176,6 +176,7 @@ mock.call = async (cmd: string, a: any) => {
         return { total: a.ids.length, own: own.filter((t) => t.items), inherited: [] };
       }
       case 'items_by_ids': return a.ids.map((id: number) => world.items.find((i) => i.id === id)).filter((i?: Item) => i && alive(i));
+      case 'rename_many': for (const [id, name] of a.items) set([id], { name }); for (const [id, name] of a.folders) world.folders.find((f) => f.id === id)!.name = name; return null;
       case 'set_note': { const i = world.items.find((x) => x.id === a.id)!; const was = i.note; i.note = a.note || null; return was; }
       case 'library_stats': return {
         items: 1, bytes: 1, folders: 1, tags: 0, favourites: 0, neverViewed: 2, totalViews: 3, trashItems: 0, trashBytes: 0,

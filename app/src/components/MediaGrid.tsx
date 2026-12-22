@@ -6,7 +6,7 @@
 // optionally in groups with a header (the timeline's months).
 
 import { isPhoneOriginal, typeBadge } from '../phoneoriginal';
-import { preloadPictures } from '../picturecache';
+import { preloadHovered } from '../picturecache';
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { itemThumbUrl, mediaUrl, smallEnough, thumbUrl, type FaceBox, type Item } from '../api';
 import { formatBytes } from '../theme';
@@ -487,7 +487,7 @@ export const MediaGrid = memo(function MediaGrid(props: {
     if (warmId == null) return;
     const it = props.items.find((x) => x.id === warmId);
     if (!it || (it.kind !== 'image' && it.kind !== 'gif')) return;
-    const t = setTimeout(() => preloadPictures([{ src: mediaUrl(it.id), kind: it.kind, size: it.width && it.height ? { w: it.width, h: it.height } : null }]), 250);
+    const t = setTimeout(() => preloadHovered({ src: mediaUrl(it.id), kind: it.kind, size: it.width && it.height ? { w: it.width, h: it.height } : null }), 250);
     return () => clearTimeout(t);
   }, [warmId]); // eslint-disable-line react-hooks/exhaustive-deps
   const hoverIdx = hover != null ? props.items.findIndex((x) => x.id === hover) : -1;

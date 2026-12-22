@@ -543,7 +543,7 @@ export function PersonAlso(props: { folder: FolderCard; onShowAll: () => void })
   const [n, setN] = useState<number | null>(null);
   useEffect(() => {
     let alive = true;
-    api.queryItems({ people: [props.folder.id] }).then((all) => alive && setN(Math.max(0, all.length - props.folder.items))).catch(() => {});
+    api.countItems({ people: [props.folder.id] }).then((all) => alive && setN(Math.max(0, all - props.folder.items))).catch(() => {});
     return () => {
       alive = false;
     };
