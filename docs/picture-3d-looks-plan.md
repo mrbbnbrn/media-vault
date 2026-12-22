@@ -374,7 +374,7 @@ Asked for by the user as **options to compare** (all off by default, still pictu
   **Its licence only allows non-commercial research: never put the model in a release.** It goes by hand into `tools\sharp\sharp_fp16.onnx`
   (huggingface.co/pearsonkyle/Sharp-onnx). A slideshow never starts it, only shows what is saved.
 - **Depth model "Crisp"** = MoGe-2 Large (`mogemodel.yml`; weights CC BY-NC-SA 4.0, not for commercial use), half precision at 560 px, graphics card only, only used
-  when chosen; nothing stands in for it (another model's map would be saved under its name).
+  when chosen; 0.23 s a picture on the user's RTX 4060 (Best: 0.31 s; the full-precision one at 700 px took 6.6 s); nothing stands in for it (another model's map would be saved under its name).
 - **BiRefNet HR matting (for hair) was tried and left out:** on the user's 8 GB card 32 s a picture at 2048 px, and at 1536 px the card stopped responding and Windows
   reset it three times (2026-12-22 19:21). `subject.rs HANGS` refuses the pack. Its zips are still in the release subject-models-2026-12-22.
 - Tried: the window tests, and the drawing in Chromium with the user's installed models on Windows' wallpapers and one public photo, side by side with the old
