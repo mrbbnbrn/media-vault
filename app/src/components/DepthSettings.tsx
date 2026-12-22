@@ -305,6 +305,7 @@ export function DepthSettingsDialog({ prefs, onClose, find }: { prefs: ViewerSet
             ))}
           </div>
         </Row>
+        <Choice of={W.smart} on={prefs.depthSmart} onChange={(v) => set({ depthSmart: v })} />
         <Slider id="dp-motion" label="Motion amount" note="How far the pictures move." min={0.3} max={4} step={0.1}
           value={prefs.depthMotion ?? 1} onChange={(v) => set({ depthMotion: v })} />
         <Slider id="dp-speed" label="Motion speed" note="How fast the camera goes round (100% = once round in 9 seconds)."
@@ -317,6 +318,7 @@ export function DepthSettingsDialog({ prefs, onClose, find }: { prefs: ViewerSet
         </Amounts>
         <Slider id="dp-depth" label="3D depth" note="How strongly near things move against far ones, for the gentle motion and the mouse." min={0.3} max={3} step={0.1}
           value={prefs.depthAmount ?? 1} onChange={(v) => set({ depthAmount: v })} />
+        <Choice of={W.auto} on={prefs.depthAutoAmount} onChange={(v) => set({ depthAutoAmount: v })} />
         <Choice of={W.moving} on={prefs.depthMoving} onChange={(v) => set({ depthMoving: v })} />
         <Amounts on={prefs.depthMoving}>
         <Slider id="dp-moving" label="GIF and video depth" note="The same for GIFs and videos, separate from pictures. Their other effects are ticked in their Prepare 3D window." min={0.2} max={3} step={0.1}
@@ -341,6 +343,7 @@ export function DepthSettingsDialog({ prefs, onClose, find }: { prefs: ViewerSet
         </>}
 
         {tab === 'edges' && <>
+        <Choice of={W.crisp} on={prefs.depthCrisp} onChange={(v) => set({ depthCrisp: v })} />
         <SoftnessSlider prefs={prefs} />
         <Choice of={W.edges} on={prefs.depthEdges3d} onChange={(v) => set({ depthEdges3d: v })} />
         <Amounts on={prefs.depthEdges3d}>
@@ -349,6 +352,7 @@ export function DepthSettingsDialog({ prefs, onClose, find }: { prefs: ViewerSet
           note="How firmly the depth follows the outline. Used when you let go of the slider." />
         </Amounts>
         <Choice of={W.layered} on={prefs.depthLayered} onChange={(v) => set({ depthLayered: v })} />
+        <Choice of={W.fillSharp} on={prefs.depthFillSharp} onChange={(v) => set({ depthFillSharp: v })} />
         <Choice of={W.border} on={prefs.depthBorder} onChange={(v) => set({ depthBorder: v })} />
         <Amounts on={prefs.depthBorder}>
         <ReleaseSlider id="dp-bsize" label="Border size" min={0.04} max={0.15} step={0.01}

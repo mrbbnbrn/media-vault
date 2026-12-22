@@ -161,13 +161,16 @@ pub const BEST: &str = "birefnet";
 /// The same two in half precision, for the graphics card only (much quicker there).
 pub const FAST16: &str = "birefnet-lite-fp16";
 pub const BEST16: &str = "birefnet-fp16";
+/// BiRefNet HR matting at 2048 px, for hair and other fine edges; graphics card only. Only used when chosen.
+pub const HAIR: &str = "birefnet-hr-matting-fp16";
 /// The models the app knows about, so the ones not installed can be offered
 /// too: (id, name, model, download).
-const KNOWN: [(&str, &str, &str, &str); 4] = [
+const KNOWN: [(&str, &str, &str, &str); 5] = [
     (FAST, "Fast", "BiRefNet lite", "MediaVault-subject-birefnet-lite-windows.zip"),
     (FAST16, "Fast (half precision)", "BiRefNet lite (half precision)", "MediaVault-subject-birefnet-lite-fp16-windows.zip"),
     (BEST, "Best", "BiRefNet", "MediaVault-subject-birefnet-windows.zip"),
     (BEST16, "Best (half precision)", "BiRefNet (half precision)", "MediaVault-subject-birefnet-fp16-windows.zip"),
+    (HAIR, "Fine hair", "BiRefNet HR matting (half precision)", "MediaVault-subject-birefnet-hr-matting-fp16-windows.zip"),
 ];
 /// When nothing is chosen (or the choice isn't installed): the best one there is
 /// (in half precision where the graphics card can run it).

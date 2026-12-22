@@ -23,6 +23,7 @@ const ABOUT: Record<string, string> = {
   'v2-small-fp16': 'quickest on the graphics card; falls back to Fast on the processor',
   'da3-mono-large': 'the most accurate depth, needs a good graphics card',
   'da3-mono-large-fp16': 'the same depth as Best in about half the memory, on the graphics card only; Best stands in on the processor',
+  'moge2-large': 'the crispest edges, made for Crisp edges; needs a good graphics card',
 };
 
 /**

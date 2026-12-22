@@ -23,6 +23,7 @@ import { inpaintPack } from './inpaint';
 import { refineEdges } from './layers';
 import { pixelsOffThread } from './picturecache';
 import { composeFore, composePlate, holeSquare, holeTexture } from './platemath';
+import { fillTag, sharpFill } from './looklayers';
 
 const REFINED_KEEP = 8;
 const PLATES_KEEP = 4;
@@ -97,6 +98,8 @@ export interface PlateRequest {
   depth: DepthMap;
   /** '' = Simple, else the fill model ('migan', 'lama'); one that can't be used falls back to Simple. */
   model: string;
+  /** Sharper fill (crisp.ts): the model gets cut-outs around the subject. */
+  sharp?: boolean;
   /** A picture in the vault: its saved layer is used (and a new one saved) under this tag. `wait`: saved before it is given (preparing). */
   save?: { id: number; tag: string; wait?: boolean };
   /** For the picture on screen. */
@@ -108,7 +111,7 @@ const asked = new WeakMap<object, { urgent?: boolean }>();
 
 /** The plate for this picture (made once per key and fill, a few kept in memory). */
 export function plateFor(layers: string, r: PlateRequest): Promise<Plate | null> {
-  const key = `${layers}|${r.model}`;
+  const key = `${layers}|${fillTag(r.model, !!r.sharp)}`;
   const known = plates.get(key);
   if (known) {
     keep(plates, key, known, PLATES_KEEP);
@@ -288,9 +291,9 @@ async function saveLayer(kind: 'plate' | 'fore', src: string, save: { id: number
 }
 
 /** The tags saved layers go under: what they were made from (depth.ts depthTag, subject.ts subjectTag, edges, fill). */
-export function layerTags(depthTag: string, subjectTag: string, edges: number, fill: string): { fore: string; plate: string } {
+export function layerTags(depthTag: string, subjectTag: string, edges: number, fill: string, sharp = false): { fore: string; plate: string } {
   const base = `${depthTag}_${subjectTag}_e${edges.toFixed(2)}`;
-  return { fore: base, plate: `${base}_${fill || 'simple'}` };
+  return { fore: base, plate: `${base}_${fillTag(fill, sharp)}` };
 }
 
 async function makePlate(r: PlateRequest): Promise<Plate | null> {
@@ -306,8 +309,12 @@ async function makePlate(r: PlateRequest): Promise<Plate | null> {
       const info = await inpaintPack(r.model);
       if (info?.available) {
         const s = info.inputSide && info.inputSide > 0 ? info.inputSide : 512;
-        const sq = await pixelsOffThread(r.src, s, s);
-        if (sq) {
+        const sq = r.sharp ? null : await pixelsOffThread(r.src, s, s);
+        if (r.sharp) {
+          const data = await sharpFill(pic.data, pic.w, pic.h, { mask: r.mask }, info.model ?? r.model, s, () => !!r.urgent);
+          if (data) fill = { data, w: pic.w, h: pic.h };
+          used = info.model ?? r.model;
+        } else if (sq) {
           const mb = await runLayerJob({ op: 'holeSquare', mask: r.mask, side: s });
           const out = await api.inpaintEstimate({ width: s, height: s, model: info.model ?? r.model, urgent: !!r.urgent }, new Uint8Array(sq.data.buffer, sq.data.byteOffset, sq.data.byteLength), mb);
           fill = { data: new Uint8ClampedArray(out.data), w: out.w, h: out.h };

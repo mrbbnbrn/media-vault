@@ -36,6 +36,7 @@ mod config;
 mod depth;
 // "Subject outlines": a mask of the picture's subject (the optional BiRefNet packs).
 mod subject;
+mod sharp; // an experiment: a picture as a scene of 3D blobs
 // "Background fill": paints in behind a moving subject (the optional MI-GAN / LaMa packs).
 mod inpaint;
 // One loaded model per kind (depth, subject, fill), each in its own slot, freed when idle.
@@ -970,6 +971,8 @@ pub fn run() {
             depth::depth_estimate_many,
             depth::depth_benchmark,
             depth::depth_forget,
+            sharp::sharp_info,
+            sharp::sharp_estimate,
             // Subject outlines (subject.rs)
             subject::subject_info,
             subject::subject_models,

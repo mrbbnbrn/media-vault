@@ -29,14 +29,14 @@ import { api, mediaUrl, onLocked, vaultSession, type DepthMap, type DerivedKind,
 import { viewerPrefs } from './prefs';
 import { beginJob, endJob, updateJob } from './jobs';
 import { driveFull, ensureSaved, notePictures, savedGone, savedId, saveFailures } from './derived';
-import { depthChoice, depthOf, depthPack, depthSetup, depthTag, edgesSetting, forgetDepth, knownDepth, lastSpeed, setupOf, type DepthSetup } from './depth';
+import { depthChoice, depthOf, depthPack, depthSetup, depthTag, forgetDepth, knownDepth, lastSpeed, setupOf, softSetting, type DepthSetup } from './depth';
 import { flatDepth, forgetSubjects, knownSubject, lastSubjectSpeed, maskStats, subjectOf, subjectPack, subjectSetup, subjectSetupOf, subjectTag, type SubjectSetup } from './subject';
 import { backgroundPaused, giveWay, unseen } from './bgpace';
 import { say } from './messages';
 import { aboutTime } from './video3d';
 import { onForget3d } from './forget3d';
 import { foreFor, forgetLayers, layerKey, layersSettled, layerTags, mapKey, plateFor, refinedDepth } from './plate';
-import { borderFor, borderTag, bordersSettled, forgetLooks } from './looklayers';
+import { behindFor, behindsSettled, behindTag, borderFor, borderTag, bordersSettled, crispFor, forgetLooks } from './looklayers';
 import { edgesStrength } from './layers';
 import { inpaintChoice, inpaintPack } from './inpaint';
 import { pictureSize } from './layerpixels';
@@ -230,13 +230,14 @@ export function layersAhead(current: string | null, next: string[]) {
     if (gone()) return;
     const layers = await layerPlan();
     const border = await looksPlan();
-    if (!layers && !border) return;
+    const crisp = !!viewerPrefs().depthCrisp;
+    if (!layers && !border && !crisp) return;
     if (current) {
       // The one on screen goes first: its maps, then whatever the drawing asked for with them.
       if (layers) await subjectOf(current);
-      if (layers?.depth || border) await depthOf(current);
+      if (layers?.depth || border || crisp) await depthOf(current);
       await sleep(200);
-      await Promise.all([layersSettled(), bordersSettled()]);
+      await Promise.all([layersSettled(), bordersSettled(), behindsSettled()]);
     }
     for (const src of next) {
       const x = { src, itemId: savedId(src) };
@@ -244,6 +245,8 @@ export function layersAhead(current: string | null, next: string[]) {
       if (layers) await makeLayers(x, layers, false).catch(() => 'failed');
       if (gone()) return;
       if (border) await makeBorder(x, border, false).catch(() => false);
+      if (gone()) return;
+      if (crisp) await makeBehindAhead(x).catch(() => {});
     }
   })().catch(() => {});
 }
@@ -392,7 +395,7 @@ type Pass = { kind: 'depth'; setup: DepthSetup; tag: string; name: string } | { 
 async function allPasses(): Promise<Pass[]> {
   const p = viewerPrefs();
   const detail = depthChoice(p).detail;
-  const edges = edgesSetting(p.depthEdges);
+  const edges = softSetting(p);
   const [dms, sms] = await Promise.all([api.depthModels().catch(() => []), api.subjectModels().catch(() => [])]);
   // A half-precision model saves its maps under the full one's name: it does the work when both are there.
   const halfFirst = (a: { gpuOnly?: boolean }, b: { gpuOnly?: boolean }) => Number(!!b.gpuOnly) - Number(!!a.gpuOnly);
@@ -504,7 +507,7 @@ async function passesInUse(r: PrepareRequest): Promise<Pass[]> {
 
 // ---- the 3D layers (Lift-off, Layered 3D, 3D only on the subject) -----------------------------------
 
-type LayerPrefs = Pick<ViewerSettings, 'depthLift' | 'depthLayered' | 'depthSubjectOnly' | 'depthAuto' | 'depthMouse' | 'depthWiggle' | 'depthEdges3d' | 'depthEdgesStrength' | 'inpaintModel'>;
+type LayerPrefs = Pick<ViewerSettings, 'depthLift' | 'depthLayered' | 'depthSubjectOnly' | 'depthAuto' | 'depthMouse' | 'depthWiggle' | 'depthEdges3d' | 'depthCrisp' | 'depthEdgesStrength' | 'inpaintModel'>;
 
 /**
  * The layers the viewer draws with these settings (Player.tsx, Depth3D.tsx): only this one set is made ahead.
@@ -515,7 +518,7 @@ export function layersInUse(p: LayerPrefs): { flat: boolean; edges: number; fill
   if (!lift && !p.depthLayered && !p.depthSubjectOnly) return null;
   return {
     flat: lift && !p.depthAuto && !p.depthMouse && !p.depthWiggle,
-    edges: p.depthEdges3d ? edgesStrength(p.depthEdgesStrength) : 0,
+    edges: p.depthEdges3d && !p.depthCrisp ? edgesStrength(p.depthEdgesStrength) : 0,
     // Lift-off and 3D only on the subject fill the background with Simple; only Layered 3D uses the chosen fill.
     fill: p.depthLayered ? inpaintChoice(p) : '',
   };
@@ -533,6 +536,8 @@ interface LayerPlan {
   depth: DepthSetup | null;
   edges: number;
   fill: string;
+  /** Sharper fill. */
+  sharp: boolean;
   /** The fill is there (else Simple stands in, and that isn't saved under the fill's name). */
   fillOk: boolean;
   tags: { fore: string; plate: string };
@@ -548,7 +553,8 @@ async function layerPlan(): Promise<LayerPlan | null> {
   const depth = use.flat ? null : depthSetup();
   const subject = subjectSetup();
   if (!subject) return null;
-  return { subject, depth, edges: use.edges, fill: use.fill, fillOk: await fillThere(use.fill), tags: layerTags(depth ? depthTag(depth) : 'flat', subjectTag(subject), use.edges, use.fill) };
+  const sharp = !!viewerPrefs().depthFillSharp;
+  return { subject, depth, edges: use.edges, fill: use.fill, sharp, fillOk: await fillThere(use.fill), tags: layerTags(depth ? depthTag(depth) : 'flat', subjectTag(subject), use.edges, use.fill, sharp) };
 }
 
 /**
@@ -562,10 +568,12 @@ async function makeLayers(x: { src: string; itemId: number | null }, plan: Layer
     noSubject.add(`${subjectTag(plan.subject)}|${x.src}`);
     return 'none';
   }
-  const depth = plan.depth ? await depthOf(x.src, false, plan.depth) : flatDepth();
+  let depth = plan.depth ? await depthOf(x.src, false, plan.depth) : flatDepth();
   if (!depth) return 'failed';
   const size = await pictureSize(x.src);
   if (!size) return 'failed';
+  // Crisp edges: from the map the viewer draws with.
+  if (plan.depth?.soft === 0) depth = (await crispFor(mapKey(x.src, depthTag(plan.depth), ''), x.src, size, depth)) ?? depth;
   // The same names the viewer uses, so what's made here is there when the picture comes.
   const name = plan.depth ? depthTag(plan.depth) : 'flat';
   const subject = subjectTag(plan.subject);
@@ -574,7 +582,7 @@ async function makeLayers(x: { src: string; itemId: number | null }, plan: Layer
   const save = (tag: string) => (x.itemId != null ? { id: x.itemId, tag, wait } : undefined);
   const fore = await foreFor(layers, { src: x.src, ...size, mask, depth: d, save: save(plan.tags.fore) });
   if (wait && !plan.fillOk) return fore ? 'made' : 'failed';
-  const plate = await plateFor(layers, { src: x.src, ...size, mask, depth: d, model: plan.fill, save: save(plan.tags.plate) });
+  const plate = await plateFor(layers, { src: x.src, ...size, mask, depth: d, model: plan.fill, sharp: plan.sharp, save: save(plan.tags.plate) });
   return fore && plate && !plate.failed ? 'made' : 'failed';
 }
 
@@ -601,7 +609,7 @@ async function looksPlan(): Promise<LooksPlan | null> {
   const fill = inpaintChoice(p);
   const size = p.depthBorderSize ?? 0.08;
   return {
-    depth, edges: p.depthEdges3d ? edgesStrength(p.depthEdgesStrength) : 0, subject: outline ? subjectSetup() : null,
+    depth, edges: p.depthEdges3d && !p.depthCrisp ? edgesStrength(p.depthEdgesStrength) : 0, subject: outline ? subjectSetup() : null,
     fill, fillOk: await fillThere(fill), size, tag: borderTag(depthTag(depth), size, fill),
   };
 }
@@ -622,10 +630,25 @@ async function makeBorder(x: { src: string; itemId: number | null }, plan: Looks
   }
   const natural = await pictureSize(x.src);
   if (!natural) return false;
+  if (plan.depth.soft === 0) depth = (await crispFor(mapKey(x.src, name, ''), x.src, natural, depth)) ?? depth;
   const b = await borderFor(layerKey(x.src, name, subject, edges), {
     src: x.src, natural, size: plan.size, depth, model: plan.fill, save: x.itemId != null ? { id: x.itemId, tag: plan.tag, wait } : undefined,
   });
   return !!b && !b.failed;
+}
+
+/** Crisp edges: one picture's map and what lies behind its near things, as the viewer makes them (Depth3D.tsx). */
+async function makeBehindAhead(x: { src: string; itemId: number | null }): Promise<void> {
+  const s = depthSetup();
+  if (!s || s.soft !== 0) return;
+  const raw = await depthOf(x.src, false, s);
+  const natural = await pictureSize(x.src);
+  if (!raw || !natural) return;
+  const p = viewerPrefs();
+  const key = mapKey(x.src, depthTag(s), '');
+  const depth = await crispFor(key, x.src, natural, raw);
+  const model = inpaintChoice(p);
+  if (depth) await behindFor(key, { src: x.src, natural, depth, model, sharp: !!p.depthFillSharp, save: x.itemId != null ? { id: x.itemId, tag: behindTag(depthTag(s), model, !!p.depthFillSharp) } : undefined });
 }
 
 /** The request being worked on. */

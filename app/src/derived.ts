@@ -54,14 +54,17 @@ export function mapLabel(kind: DerivedKind, tag: string, names: Map<string, stri
   if (kind === 'depth' && d) {
     const [, model, side, soft] = d;
     const k = Number(soft);
-    const edges = k === 1 ? 'edges as designed' : k < 1 ? `sharper edges (×${k})` : `softer edges (×${k})`;
+    const edges = k === 0 ? 'crisp edges' : k === 1 ? 'edges as designed' : k < 1 ? `sharper edges (×${k})` : `softer edges (×${k})`;
     return { name: names.get(model) ?? model, detail: `${Number(side) <= 518 ? 'standard detail' : `high detail (${side} px)`} · ${edges}` };
   }
   if (kind === 'outline' && o) {
     const [, model, side] = o;
     return { name: names.get(model) ?? model, detail: Number(side) === 1024 ? '' : `${side} px` };
   }
-  const fillNames: Record<string, string> = { simple: 'Simple fill', lama: 'LaMa fill', migan: 'MI-GAN fill' };
+  const fillNames: Record<string, string> = { simple: 'Simple fill', lama: 'LaMa fill', migan: 'MI-GAN fill', 'lama-s': 'LaMa fill, sharper', 'migan-s': 'MI-GAN fill, sharper' };
+  // Crisp edges: depth tag _ h1 _ fill (looklayers.ts behindTag).
+  const c = /^(.+?)@\d+~[\d.]+_h\d+_([a-z0-9-]+)$/.exec(tag);
+  if (kind === 'plate' && c) return { name: names.get(c[1]) ?? c[1], detail: `behind crisp edges · ${fillNames[c[2]] ?? c[2]}` };
   const fillName = (f: string) => fillNames[f] ?? (names.has(f) ? `${names.get(f)} fill` : f);
   // Border fill: depth tag _ b<size %> _ fill (looklayers.ts borderTag).
   const b = /^(.+?)@\d+~[\d.]+_b(\d+)_([a-z0-9-]+)$/.exec(tag);
@@ -73,7 +76,7 @@ export function mapLabel(kind: DerivedKind, tag: string, names: Map<string, stri
   const l =/^(.+?)@(\d+)~[\d.]+_(.+?)@\d+_e([\d.]+)(?:_(.+))?$/.exec(tag);
   if ((kind === 'plate' || kind === 'fore') && l) {
     const [, depth, , outline, edges, fill] = l;
-    const fills: Record<string, string> = { simple: 'Simple fill', lama: 'LaMa fill', migan: 'MI-GAN fill' };
+    const fills = fillNames;
     const parts = [`outline ${names.get(outline) ?? outline}`, Number(edges) > 0 ? 'sharper edges' : '', fill ? fills[fill] ?? (names.has(fill) ? `${names.get(fill)} fill` : fill) : ''].filter(Boolean);
     return { name: names.get(depth) ?? depth, detail: parts.join(' · ') };
   }

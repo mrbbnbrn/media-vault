@@ -135,6 +135,12 @@ pub struct ViewerSettings {
     pub depth_lift_amount: f64,
     /// Sharper depth edges (depth follows the subject outline) and how strongly (0.2–1).
     pub depth_edges3d: bool,
+    /// Crisp edges (the depth model's own edges, put on the picture's, and filled in behind), Sharper fill,
+    /// Auto strength (each picture moves as much as it can take), Smart camera (and in a way that suits it).
+    pub depth_crisp: bool,
+    pub depth_fill_sharp: bool,
+    pub depth_auto_amount: bool,
+    pub depth_smart: bool,
     pub depth_edges_strength: f64,
     /// 3D only on the subject (the background stays still).
     pub depth_subject_only: bool,
@@ -255,6 +261,10 @@ impl Default for ViewerSettings {
             depth_lift: false,
             depth_lift_amount: 1.0,
             depth_edges3d: false,
+            depth_crisp: false,
+            depth_fill_sharp: false,
+            depth_auto_amount: false,
+            depth_smart: false,
             depth_edges_strength: 0.7,
             depth_subject_only: false,
             depth_layered: false,
@@ -922,6 +932,9 @@ mod tests {
     fn picture_3d_looks_default_round_trip_and_are_sanitised() {
         let v: ViewerSettings = serde_json::from_str(r#"{"depthAmount":2}"#).unwrap();
         assert!(!v.depth_focus && !v.depth_border && !v.depth_wiggle, "all off for older config files");
+        assert!(!v.depth_crisp && !v.depth_fill_sharp && !v.depth_auto_amount && !v.depth_smart, "these too");
+        let on: ViewerSettings = serde_json::from_str(r#"{"depthCrisp":true,"depthFillSharp":true,"depthAutoAmount":true,"depthSmart":true}"#).unwrap();
+        assert!(on.depth_crisp && on.depth_fill_sharp && on.depth_auto_amount && on.depth_smart);
         assert_eq!((v.depth_focus_on.as_str(), v.depth_border_use.as_str()), ("subject", "zoom"));
         assert_eq!((v.depth_wiggle_views, v.depth_wiggle_gif_width), (3, 640));
         let v: ViewerSettings = serde_json::from_str(

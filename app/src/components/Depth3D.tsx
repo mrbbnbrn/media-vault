@@ -38,6 +38,12 @@
 // wiggle as GIF). Each eases in after the picture appears, so it still starts
 // exactly like the plain one. (Depth light and More layers were removed 2026-11-27.)
 //
+// Crisp edges (still pictures; crisp.ts): the depth jumps right at the picture's own
+// edges. Where the camera looks past such an edge, the shader would meet the "wall"
+// between the near and the far side (the stretched edge of before): there it draws
+// what lies behind instead (the behind texture: colours filled in, alpha = its depth).
+// Auto strength and Smart camera (smart3d.ts): how far and which way each picture moves.
+//
 // Everything stays in memory, in one drawing surface shared by every picture
 // (onesurface.ts): emptied and let go a minute after the last 3D picture, and
 // at once when the vault locks.
@@ -46,7 +52,7 @@ import { useEffect, useRef, useState } from 'react';
 import { inTauri, onLocked, type DepthInfo, type DepthMap, type ViewerSettings } from '../api';
 import {
   cameraAt, depthChoice, depthSetup, depthTag, depthLetGo, depthOf, depthPack, DOLLY, easeToward, framePose, mouseLean, mousePose,
-  NO_DEPTH_PACK, pivotOf, scalePose, sharedCamera, SHIFT,
+  NO_DEPTH_PACK, pivotOf, scalePose, sharedCamera, SHIFT, type CameraPath,
   type FrameFeed, type MotionChoice, type Pose,
 } from '../depth';
 import { TrackPlayer, type TrackIndex } from '../track3d';
@@ -74,7 +80,8 @@ import {
   blurReach, depthAtPoint, depthSpread, farDepth, FLAT_SPREAD, focusPullAt, focusPullMoving,
   sharpRange, wigglePose, wiggleViewPose, type FocusPull, type WiggleOptions,
 } from '../depthlook';
-import { borderFor, borderTag, type Border } from '../looklayers';
+import { behindFor, behindTag, borderFor, borderTag, crispFor, fillTag, type Border } from '../looklayers';
+import { autoStrength, smartMove, type SmartMove } from '../smart3d';
 
 
 interface Props {
@@ -133,6 +140,13 @@ export interface PictureLooks {
     mini: boolean;
   } | null;
   border: { size: number; use: 'zoom' | 'moves'; model: string } | null;
+  /** Crisp edges, with this fill behind near things. */
+  crisp: { model: string } | null;
+  /** Sharper fill, for everything a fill model paints here (not the border). */
+  sharpFill: boolean;
+  /** Auto strength, Smart camera. */
+  auto: boolean;
+  smart: boolean;
   wiggle: WiggleOptions | null;
   /** The outline model is there: the looks use the outline (Focus on the subject). */
   outline: boolean;
@@ -190,6 +204,8 @@ const lifted = { src: '', at: -Infinity };
 /** With the 3D button: where the mouse points (want) and where the camera is (lean), kept from picture to picture. */
 const mouseCam = { lean: { x: 0, y: 0 }, want: { x: 0, y: 0 } };
 const STEPS = 14;
+/** With crisp edges: more steps (a narrow near thing has no soft slope that a step would meet anyway). */
+const STEPS_CRISP = 32;
 
 const VERT = `
 attribute vec2 aPos;
@@ -253,7 +269,12 @@ uniform vec2 uBOff;
 uniform vec2 uBIn;
 // Drawing into the focus pass: alpha carries the depth of what is seen.
 uniform float uOutZ;
-const int N = ${STEPS};
+// Crisp edges: what lies behind near things (rgb, a = depth), one depth texel, how many steps to march.
+uniform float uCrisp;
+uniform sampler2D uBehind;
+uniform vec2 uTexel;
+uniform float uN;
+const int N = ${STEPS_CRISP};
 bool inPic(vec2 s) {
   return s.x >= 0.0 && s.x <= 1.0 && s.y >= 0.0 && s.y <= 1.0;
 }
@@ -311,6 +332,10 @@ float dep(vec2 s) {
   if (uLayer > 0.0 && !(uBorder > 0.0 && !inPic(s))) return plateAt(s).a;
   return depthAt(s);
 }
+float behindZ(vec2 s) {
+  if (uBorder > 0.0 && !inPic(s)) return bordAt(s).a;
+  return texture2D(uBehind, clamp(s, 0.0, 1.0)).a;
+}
 // From the nearest depth to the farthest: where the first surface met is, and its depth.
 vec3 march(vec2 p, vec2 kb) {
   vec2 hit = p + kb * uPivot;
@@ -318,13 +343,25 @@ vec3 march(vec2 p, vec2 kb) {
   float prevZ = 1.0;
   float prevDiff = -1.0;
   for (int i = 0; i <= N; i++) {
-    float z = 1.0 - float(i) / float(N);
+    if (float(i) > uN) break;
+    float z = 1.0 - float(i) / uN;
     vec2 s = p - kb * (z - uPivot);
     float diff = dep(s) - z;
     if (diff >= 0.0) {
       if (i == 0) {
         hit = s;
         hz = z;
+      } else if (uCrisp > 0.0) {
+        // The jump itself lies somewhere in this step: closed in on, so the edge stays straight.
+        float a = prevZ;
+        float b = z;
+        for (int j = 0; j < 6; j++) {
+          float m = (a + b) * 0.5;
+          if (dep(p - kb * (m - uPivot)) >= m) b = m;
+          else a = m;
+        }
+        hz = b;
+        hit = p - kb * (hz - uPivot);
       } else {
         float t = prevDiff / (prevDiff - diff);
         hz = mix(prevZ, z, t);
@@ -336,6 +373,30 @@ vec3 march(vec2 p, vec2 kb) {
     prevZ = z;
   }
   return vec3(hit, 0.0);
+}
+// The same through what lies behind: where the first surface met is, and its depth.
+vec3 marchBehind(vec2 p, vec2 kb) {
+  float prevZ = 1.0;
+  float prevDiff = -1.0;
+  for (int i = 0; i <= N; i++) {
+    if (float(i) > uN) break;
+    float z = 1.0 - float(i) / uN;
+    float diff = behindZ(p - kb * (z - uPivot)) - z;
+    if (diff >= 0.0) {
+      float hz = i == 0 ? z : mix(prevZ, z, prevDiff / (prevDiff - diff));
+      return vec3(p - kb * (hz - uPivot), hz);
+    }
+    prevDiff = diff;
+    prevZ = z;
+  }
+  return vec3(p + kb * uPivot, 0.0);
+}
+vec3 behindPic(vec2 h) {
+  if (uBorder > 0.0 && !inPic(h)) return bordAt(h).rgb;
+  h = clamp(h, 0.0, 1.0);
+  vec4 b = texture2D(uBehind, h);
+  // Its own colours only where something near was in front (elsewhere the picture, at its full sharpness).
+  return mix(pic(h), b.rgb, clamp((depthAt(h) - b.a) * 24.0 - 0.3, 0.0, 1.0));
 }
 // Where the lifted subject at q came from.
 vec2 unmove(vec2 q) {
@@ -387,6 +448,23 @@ void main() {
   vec2 h = uBorder > 0.0 ? r.xy : clamp(r.xy, 0.0, 1.0);
   float hz = r.z;
   vec3 c = uLayer > 0.0 ? mix(pic(h), platePic(h), holeW(h)) : pic(h);
+  if (uCrisp > 0.0) {
+    // At a depth jump: on the near side (kept), or on the wall below it (what lies behind is seen there).
+    vec2 dir = kb / max(length(kb / uTexel), 1e-6) * 1.5;
+    float z1 = dep(h + dir);
+    float z2 = dep(h - dir);
+    float lo = min(min(z1, z2), hz);
+    float hi = max(max(z1, z2), dep(h));
+    if (length(kb) > 1e-5 && hi - lo > 0.05) {
+      float near = smoothstep(0.82, 0.97, (hz - lo) / (hi - lo));
+      if (near < 1.0) {
+        vec3 b = marchBehind(p, kb);
+        // (A real surface right beside the edge is what it is, not a wall.)
+        c = mix(behindPic(b.xy), c, near);
+        hz = mix(b.z, hz, near);
+      }
+    }
+  }
   if (uSubj > 0.0) {
     // The subject moves with the camera at its own depth, then is lifted.
     // Lifted means a little closer: the whole subject comes forward in depth by as much as it grows.
@@ -492,11 +570,13 @@ interface Scene {
   trk: WebGLTexture;
   /** Border fill's texture: only when the card has the texture units for it. */
   bord: WebGLTexture | null;
+  /** Crisp edges' texture (the same). */
+  behind: WebGLTexture | null;
   u: Record<'shift' | 'dolly' | 'scale' | 'pivot' | 'focus' | 'img' | 'depth' | 'px' | 'sharp' | 'mask' | 'subj' | 'asp' | 'cen' | 'lift'
     | 'grow' | 'shadow' | 'shOff' | 'shBlur' | 'zSubj'
     | 'bgStill' | 'plate' | 'layer' | 'fore' | 'foreOn'
     | 'trk' | 'track' | 'tDepth' | 'tMask' | 'tPlate' | 'tPlateD' | 'tFore' | 'tForeD' | 'tIn' | 'holeR'
-    | 'border' | 'bord' | 'bOff' | 'bIn' | 'outZ', WebGLUniformLocation | null>;
+    | 'border' | 'bord' | 'bOff' | 'bIn' | 'outZ' | 'crisp' | 'behind' | 'texel' | 'n', WebGLUniformLocation | null>;
   /** Focus: the blur pass (made the first time it's needed) and the off-screen pictures it reads (and captures draw into). */
   blur: BlurPass | null | undefined;
   targets: Map<string, Target>;
@@ -791,6 +871,8 @@ function makeScene(canvas: HTMLCanvasElement): Scene | null {
   const roomy = units > BLUR_UNIT;
   gl.activeTexture(gl.TEXTURE6);
   const bord = roomy ? texture(gl) : null;
+  gl.activeTexture(gl.TEXTURE7);
+  const behind = roomy ? texture(gl) : null;
   const u = {
     shift: gl.getUniformLocation(prog, 'uShift'),
     dolly: gl.getUniformLocation(prog, 'uDolly'),
@@ -831,6 +913,10 @@ function makeScene(canvas: HTMLCanvasElement): Scene | null {
     bOff: gl.getUniformLocation(prog, 'uBOff'),
     bIn: gl.getUniformLocation(prog, 'uBIn'),
     outZ: gl.getUniformLocation(prog, 'uOutZ'),
+    crisp: gl.getUniformLocation(prog, 'uCrisp'),
+    behind: gl.getUniformLocation(prog, 'uBehind'),
+    texel: gl.getUniformLocation(prog, 'uTexel'),
+    n: gl.getUniformLocation(prog, 'uN'),
   };
   gl.uniform1i(u.img, 0);
   gl.uniform1i(u.depth, 1);
@@ -840,6 +926,9 @@ function makeScene(canvas: HTMLCanvasElement): Scene | null {
   gl.uniform1i(u.trk, 5);
   // (Without the units for them, the looks' samplers share unit 0: they're never switched on then.)
   gl.uniform1i(u.bord, roomy ? 6 : 0);
+  gl.uniform1i(u.behind, roomy ? 7 : 0);
+  gl.uniform1f(u.crisp, 0);
+  gl.uniform1f(u.n, STEPS);
   gl.uniform1f(u.border, 0);
   gl.uniform1f(u.outZ, 0);
   gl.uniform1f(u.track, 0);
@@ -848,7 +937,7 @@ function makeScene(canvas: HTMLCanvasElement): Scene | null {
   gl.uniform1f(u.layer, 0);
   gl.uniform1f(u.bgStill, 0);
   gl.clearColor(0, 0, 0, 0);
-  const s: Scene = { gl, prog, buf, img, depth, mask, plate, fore, trk, bord, u, blur: undefined, targets: new Map() };
+  const s: Scene = { gl, prog, buf, img, depth, mask, plate, fore, trk, bord, behind, u, blur: undefined, targets: new Map() };
   uploadMask(s, { w: 1, h: 1, data: new Uint8Array([0]) });
   uploadPlate(s, { w: 1, h: 1, data: new Uint8Array([0, 0, 0, 0]) });
   uploadFore(s, { w: 1, h: 1, data: new Uint8Array([0, 0, 0, 0]) });
@@ -867,6 +956,7 @@ function dropScene(s: Scene) {
   gl.deleteTexture(s.fore);
   gl.deleteTexture(s.trk);
   if (s.bord) gl.deleteTexture(s.bord);
+  if (s.behind) gl.deleteTexture(s.behind);
   for (const t of s.targets.values()) {
     gl.deleteFramebuffer(t.fb);
     gl.deleteTexture(t.tex);
@@ -1036,10 +1126,22 @@ export function Depth3D(props: Props) {
       const picW = bmp?.width ?? 1;
       const picH = bmp?.height ?? 1;
       // No depth map but a subject effect is on: a flat one, so the effects still work.
-      const map = got ?? (subjWanted() ? flatDepth() : null);
+      let map = got ?? (subjWanted() ? flatDepth() : null);
       // A real depth map of a still picture in the vault: its 3D layers can be saved and used again.
       const realDepth = stillPic && !!got && propsRef.current.depth !== false && got.w > 1;
       if (!map || (!bmp && !vid)) return give(false);
+      // Crisp edges: the map made bigger, its edges on the picture's (a moment, before the picture moves).
+      const crispAsked = realDepth && !!propsRef.current.looks?.crisp;
+      if (crispAsked) {
+        const setup = depthSetup();
+        const c = await crispFor(mapKey(propsRef.current.src, setup ? depthTag(setup) : '?', ''), propsRef.current.src, { w: nw, h: nh }, map);
+        if (!alive) return;
+        if (c) map = c;
+      }
+      const isCrisp = crispAsked && map !== got;
+      // Auto strength and Smart camera go by this picture's depth.
+      const autoFor = realDepth ? { plain: autoStrength(map, false), filled: autoStrength(map, true) } : null;
+      const smartFor: SmartMove | null = realDepth ? smartMove(map, nw, nh) : null;
       const byMouse = !!propsRef.current.mouse;
       scene = taken.surface.scene;
       try {
@@ -1165,6 +1267,8 @@ export function Depth3D(props: Props) {
       // 3D looks: the border (made once, in the background), the depth map's spread and
       // far depth (flat pictures get no focus), the looks' fades, the focus depth as eased.
       let bord: { key: string; got: Border | null } | null = null;
+      /** Crisp edges: what lies behind near things (made once, in the background). */
+      let behind: { key: string; ready: boolean } | null = null;
       let spreadOf: DepthMap | null = null;
       let spread = 0;
       let far = 0;
@@ -1209,7 +1313,8 @@ export function Depth3D(props: Props) {
           }
         }
         const calmCam = !!tr && !!p.calm;
-        const amount = Math.max(0, p.amount ?? 1) * (tr ? trkFade * motionDamp(ti?.mo ?? 0, calmCam) * (calmCam ? 0.75 : 1) : 1);
+        const auto = p.looks?.auto && autoFor && !tr ? (isCrisp || p.layers?.layered ? autoFor.filled : autoFor.plain) : 1;
+        const amount = auto * Math.max(0, p.amount ?? 1) * (tr ? trkFade * motionDamp(ti?.mo ?? 0, calmCam) * (calmCam ? 0.75 : 1) : 1);
         const { gl } = s;
         // Still pictures: the outline (when it has come) and the picture layers that use it.
         const mk = stillPic && maskRef.current && maskRef.current.src === p.src ? maskRef.current : null;
@@ -1262,12 +1367,13 @@ export function Depth3D(props: Props) {
         // nothing is made twice and the saved layers (made the same way) are found.
         const depthFinal = edgeK === 0 || refinedReady;
         const layersId = layerKey(p.src, depthName, p.subjectModel ?? '', edgeK);
-        const plateKey = layerWanted && depthFinal ? `${layersId}|${fillModel}` : '';
+        const sharpFill = !!p.looks?.sharpFill;
+        const plateKey = layerWanted && depthFinal ? `${layersId}|${fillTag(fillModel, sharpFill)}` : '';
         // Made at the picture's own size (at most 1600 px: layerpixels.ts), whatever size it's drawn at.
         const layerSize = { w: p.natural.w || picW, h: p.natural.h || picH };
         // Saved under the depth they were made with: the depth model's, or 'flat' (no 3D motion: the subject effects on a flat picture).
         const vaultId = stillPic && p.subjectModel && (realDepth ? !!ds : map.w === 1) ? savedId(p.src) : null;
-        const tags = vaultId != null ? layerTags(realDepth && ds ? depthTag(ds) : 'flat', p.subjectModel!, edgeK, fillModel) : null;
+        const tags = vaultId != null ? layerTags(realDepth && ds ? depthTag(ds) : 'flat', p.subjectModel!, edgeK, fillModel, sharpFill) : null;
         if (plateKey && fore?.key !== plateKey) {
           const key = plateKey;
           fore = { key, ready: false };
@@ -1288,7 +1394,7 @@ export function Depth3D(props: Props) {
           const outline = mk!.mask;
           const holeOf = mapKey(p.src, '', p.subjectModel ?? '');
           void Promise.all([
-            plateFor(layersId, { src: p.src, ...layerSize, mask: outline, depth: wantDepth, model: fillModel, urgent: true, save: tags && vaultId != null ? { id: vaultId, tag: tags.plate } : undefined }),
+            plateFor(layersId, { src: p.src, ...layerSize, mask: outline, depth: wantDepth, model: fillModel, sharp: sharpFill, urgent: true, save: tags && vaultId != null ? { id: vaultId, tag: tags.plate } : undefined }),
             holeFor(holeOf, outline),
           ]).then(([pl, hl]) => {
             if (!alive || !pl || plate?.key !== key || s.gl.isContextLost()) return;
@@ -1337,6 +1443,25 @@ export function Depth3D(props: Props) {
             kick.current();
           });
         }
+        // Crisp edges: until what lies behind is made, the edges stretch as they did.
+        const cw3 = isCrisp && roomy && ds && lk?.crisp ? lk.crisp : null;
+        const hKey = cw3 ? `${mapKey(p.src, depthName, '')}|${fillTag(cw3.model, sharpFill)}` : '';
+        if (cw3 && behind?.key !== hKey) {
+          const key = hKey;
+          behind = { key, ready: false };
+          void behindFor(mapKey(p.src, depthName, ''), { src: p.src, natural: layerSize, depth: map, model: cw3.model, sharp: sharpFill, urgent: true, save: lookId != null ? { id: lookId, tag: behindTag(depthTag(ds!), cw3.model, sharpFill) } : undefined }).then((g) => {
+            if (!alive || !g || behind?.key !== key || s.gl.isContextLost()) return;
+            try {
+              uploadRgba(s, s.behind, 7, g.w, g.h, g.data);
+              behind.ready = true;
+            } catch {
+              return;
+            }
+            kick.current();
+          });
+        }
+        const hOn = !!cw3 && behind?.key === hKey && behind.ready;
+        if (cw3 && !hOn) pending = true;
         const bOn = !!bdw && bord?.key === bKey && !!bord.got;
         if ((bdw && !bOn) || edgesDue) pending = true;
         // Videos and GIFs: what their prepared 3D holds, for the effects switched on.
@@ -1366,8 +1491,11 @@ export function Depth3D(props: Props) {
           wiggleClock.last = wt;
         }
         const motionAmount = amount * Math.max(0, p.motion?.amount ?? 1);
+        // Smart camera: this picture's own way of moving (the shared camera blends into it).
+        const smart = p.looks?.smart && !tr ? smartFor : null;
+        const path: CameraPath = smart?.shape ?? p.motion?.shape ?? 'random';
         const base = wig ? wigglePose(wiggleClock.ms, wig, motionAmount) : byMouse ? mousePose(lean, amount)
-          : scalePose(cameraAt(sharedCamera, p.motion?.shape ?? ('random' as MotionChoice), (p.motion?.speed ?? 1) * (calmCam ? 0.6 : 1), now(), !halted), amount * Math.max(0, p.motion?.amount ?? 1));
+          : scalePose(cameraAt(sharedCamera, path, (p.motion?.speed ?? 1) * (calmCam ? 0.6 : 1) * (smart?.speed ?? 1), now(), !halted), amount * (smart?.amount ?? 1) * Math.max(0, p.motion?.amount ?? 1));
         // 3D to the beat: a push closer or a little bounce on each beat.
         const b = p.beat;
         const env = b ? beatEnvelope(t - beatAt.current) : 0;
@@ -1391,6 +1519,9 @@ export function Depth3D(props: Props) {
         gl.uniform1f(s.u.sharp, p.sharpen ? 0.35 : 0);
         gl.uniform1f(s.u.layer, layered ? 1 : 0);
         gl.uniform1f(s.u.border, bOn ? 1 : 0);
+        gl.uniform1f(s.u.crisp, hOn ? 1 : 0);
+        gl.uniform1f(s.u.n, hOn ? STEPS_CRISP : STEPS);
+        gl.uniform2f(s.u.texel, 1 / Math.max(1, shownDepth.w), 1 / Math.max(1, shownDepth.h));
         if (bOn && bord?.got) {
           const g = bord.got;
           gl.uniform2f(s.u.bOff, g.b / g.W, g.b / g.H);

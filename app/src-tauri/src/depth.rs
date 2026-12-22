@@ -211,15 +211,18 @@ pub const BEST: &str = "da3-mono-large";
 pub const BEST16: &str = "da3-mono-large-fp16";
 /// The video model (32 frames at once): never picked on its own, only when chosen (videos).
 pub const VIDEO: &str = "vda-small";
+/// MoGe-2 Large (Microsoft; its weights are not for commercial use): crisp edges. Only used when chosen.
+pub const CRISP: &str = "moge2-large";
 /// Models no longer offered: "Balanced" (Depth Anything 3 Base, build 42) had no sky
 /// detection, so skies and back walls came out half-near — flatter than Fast. A
 /// pack left installed is ignored (its folder can be deleted).
 pub const RETIRED: [&str; 1] = ["da3-base"];
-const KNOWN: [(&str, &str, &str, &str); 5] = [
+const KNOWN: [(&str, &str, &str, &str); 6] = [
     (FAST, "Fast", "Depth Anything V2 Small", "MediaVault-depth-windows.zip"),
     (FAST16, "Fast (half precision)", "Depth Anything V2 Small (half precision)", "MediaVault-depth-v2-small-fp16-windows.zip"),
     (BEST, "Best", "Depth Anything 3 Mono Large", "MediaVault-depth-da3-mono-large-windows.zip"),
     (BEST16, "Best (half precision)", "Depth Anything 3 Mono Large (half precision)", "MediaVault-depth-da3-mono-large-fp16-windows.zip"),
+    (CRISP, "Crisp", "MoGe-2 Large", "MediaVault-depth-moge2-large-windows.zip"),
     (VIDEO, "Video (steady)", "Video Depth Anything Small", "MediaVault-depth-vda-small-windows.zip"),
 ];
 /// When nothing is chosen (or the choice isn't installed): the best one there is.
@@ -767,7 +770,8 @@ pub fn finish(raw: &[f32], w: usize, h: usize) -> Vec<u8> {
 
 /// [`finish`] with more or less softening: 1 = as designed, smaller = sharper
 /// edges (more of a good model's detail shows, edges stretch a little more),
-/// larger = softer. Held within 0.25–2.
+/// larger = softer. Held within 0.25–2; exactly 0 = the model's own map, not grown or softened at all
+/// (Crisp edges: crisp.ts puts its edges on the picture's and fills in behind them).
 pub fn finish_soft(raw: &[f32], w: usize, h: usize, soft: f32) -> Vec<u8> {
     let n = w * h;
     if n == 0 || raw.len() != n {
@@ -801,6 +805,9 @@ fn finish_in(raw: &[f32], w: usize, h: usize, soft: f32, lo: f32, hi: f32) -> Ve
     let span = (hi - lo).max(1e-6);
     let mut a: Vec<f32> = raw.iter().map(|&v| if v.is_finite() { ((v - lo) / span).clamp(0.0, 1.0) } else { 0.0 }).collect();
     let mut b = vec![0.0f32; n];
+    if soft == 0.0 {
+        return a.iter().map(|v| (v * 255.0).round() as u8).collect();
+    }
     // Sizes relative to a 518-pixel map.
     let scale = w.max(h) as f32 / 518.0;
     let grow = ((3.0 * scale * soft_k).round() as usize).max(1);
@@ -1260,7 +1267,10 @@ mod tests {
         assert!(steepest(&sharp) > steepest(&normal) && steepest(&normal) >= steepest(&soft), "{} {} {}", steepest(&sharp), steepest(&normal), steepest(&soft));
         // Odd values are held in range.
         assert_eq!(finish_soft(&raw, w, h, f32::NAN), normal);
-        assert_eq!(finish_soft(&raw, w, h, 0.0), sharp);
+        assert_eq!(finish_soft(&raw, w, h, 0.1), sharp);
+        // Crisp edges: nothing in between that the model didn't give.
+        let crisp = finish_soft(&raw, w, h, 0.0);
+        assert!(steepest(&crisp) > steepest(&sharp), "{} {}", steepest(&crisp), steepest(&sharp));
     }
 
     #[test]

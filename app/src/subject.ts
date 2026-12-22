@@ -43,6 +43,7 @@ export const SUBJECT_ZIPS: Record<string, string> = {
   'birefnet-lite-fp16': 'MediaVault-subject-birefnet-lite-fp16-windows.zip',
   birefnet: 'MediaVault-subject-birefnet-windows.zip',
   'birefnet-fp16': 'MediaVault-subject-birefnet-fp16-windows.zip',
+  'birefnet-hr-matting-fp16': 'MediaVault-subject-birefnet-hr-matting-fp16-windows.zip',
 };
 
 // ---- the pack and the chosen model ----------------------------------------------------------

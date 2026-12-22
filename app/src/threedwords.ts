@@ -51,6 +51,22 @@ export const WORDS_3D = {
     name: 'Sharper depth edges', hint: 'follows the outline',
     text: "The depth follows the subject's outline, so the subject and the background move apart cleanly instead of smearing at the edge.",
   },
+  crisp: {
+    name: 'Crisp edges', hint: 'clean cuts, filled in behind',
+    text: "The depth model's own sharp edges are used, put exactly on the picture's edges, and what is behind every near thing is filled in, so edges no longer stretch. Takes over from Sharper depth edges and Depth softness. Each picture's depth is worked out once more for it.",
+  },
+  fillSharp: {
+    name: 'Sharper fill', hint: 'looks closer at what it paints',
+    text: "MI-GAN or LaMa paint from close-ups around the gap instead of the whole picture at once, and the photo's grain is added, so what is filled in looks less soft. A little slower, once per picture. For Layered 3D and Crisp edges.",
+  },
+  auto: {
+    name: 'Auto strength', hint: 'as much as each picture can take',
+    text: 'Each picture moves as much as it can take: calm ones up to half as much again, busy ones (leaves, crowds) down to half. Your amounts still count on top.',
+  },
+  smart: {
+    name: 'Smart camera', hint: 'a movement that suits each picture',
+    text: 'Picks the movement by what is in the picture: a slow arc round a person, a push into a landscape, along a panorama. Takes over from Motion shape while the gentle motion is on.',
+  },
   layered: {
     name: 'Layered 3D', hint: 'fills in behind the subject',
     text: 'The background is filled in behind the subject, so moving the camera shows background there instead of stretched edges.',

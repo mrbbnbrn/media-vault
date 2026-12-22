@@ -30,7 +30,8 @@ use crate::session::Session;
 /// The kinds of saved map: depth maps and outlines (one byte per pixel), and
 /// the 3D picture layers made from them (plate.ts): Layered 3D's background
 /// plate ("plate") and the subject's own layer ("fore"), kept as what differs
-/// from the picture itself, packed (layerpack.ts; starts with "MVL1").
+/// from the picture itself, packed (layerpack.ts; starts with "MVL1"). A picture's SHARP
+/// scene (sharp.rs; starts with "MVG1") is a "plate" too.
 /// "track": a video's or GIF's prepared 3D (see above).
 pub const KINDS: [&str; 5] = ["depth", "outline", "plate", "fore", "track"];
 /// `clear` with this: every kind of still pictures, not the videos' and GIFs' tracks.
@@ -73,7 +74,7 @@ fn check_data(kind: &str, bytes: &[u8]) -> Result<(), String> {
         };
     }
     if kind == "plate" || kind == "fore" {
-        return if bytes.len() >= 16 && bytes.len() <= MAX_LAYER && bytes.starts_with(b"MVL1") {
+        return if bytes.len() >= 16 && bytes.len() <= MAX_LAYER && (bytes.starts_with(b"MVL1") || (kind == "plate" && bytes.starts_with(b"MVG1"))) {
             Ok(())
         } else {
             Err("The 3D layer didn't arrive whole.".into())

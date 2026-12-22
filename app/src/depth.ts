@@ -39,6 +39,7 @@ export const DEPTH_ZIPS: Record<string, string> = {
   'v2-small-fp16': 'MediaVault-depth-v2-small-fp16-windows.zip',
   'da3-mono-large': 'MediaVault-depth-da3-mono-large-windows.zip',
   'da3-mono-large-fp16': 'MediaVault-depth-da3-mono-large-fp16-windows.zip',
+  'moge2-large': 'MediaVault-depth-moge2-large-windows.zip',
 };
 
 // ---- the pack and the chosen model ----------------------------------------------------------
@@ -61,7 +62,7 @@ export interface DepthSetup {
 
 /** Edge softening used when "Edges" is left automatic: Best's more accurate edges are softened half as much. */
 export function autoSoft(model: string): number {
-  return model === 'da3-mono-large' ? 0.5 : 1;
+  return model === 'da3-mono-large' || model === 'moge2-large' ? 0.5 : 1;
 }
 
 /** The "Edges" setting read safely (undefined = automatic). */
@@ -79,13 +80,20 @@ export function depthTag(s: DepthSetup): string {
   return `${s.as ?? s.model}@${s.side}~${s.soft ?? 1}`;
 }
 
-/** The setup from what depth_info said (null when there's no usable model); `edges` = the Edges setting. */
+/** Said instead of an Edges setting: no softening at all (Crisp edges). */
+export const CRISP_EDGES = -1;
+/** The softening the pictures' depth is made with: the Edges setting (undefined = automatic), none at all with Crisp edges. */
+export function softSetting(p: Pick<ViewerSettings, 'depthEdges' | 'depthCrisp'>): number | undefined {
+  return p.depthCrisp ? CRISP_EDGES : edgesSetting(p.depthEdges);
+}
+
+/** The setup from what depth_info said (null when there's no usable model); `edges` = the Edges setting or CRISP_EDGES. */
 export function setupOf(i: DepthInfo | null, edges?: number): DepthSetup | null {
   if (!i?.available) return null;
   const model = i.model ?? '';
   const as = i.savedAs || model;
   return {
-    model, side: i.inputSide && i.inputSide > 0 ? i.inputSide : DEPTH_SIDE, detail: i.detail === 'high' ? 'high' : 'standard', soft: edgesSetting(edges) ?? autoSoft(as),
+    model, side: i.inputSide && i.inputSide > 0 ? i.inputSide : DEPTH_SIDE, detail: i.detail === 'high' ? 'high' : 'standard', soft: edges === CRISP_EDGES ? 0 : edgesSetting(edges) ?? autoSoft(as),
     ...(as !== model ? { as } : {}),
   };
 }
@@ -114,7 +122,7 @@ let infoFor = '';
 export function depthPack(again = false, choice?: { model: string; detail: DepthDetail }): Promise<DepthInfo | null> {
   // Settings passes its own copy of the choice (the shared one follows once it's saved).
   const c = choice ?? depthChoice(viewerPrefs());
-  const edges = edgesSetting(viewerPrefs().depthEdges);
+  const edges = softSetting(viewerPrefs());
   const want = `${c.model}|${c.detail}|${edges ?? 'auto'}`;
   if (!info || again || want !== infoFor) {
     infoFor = want;
@@ -400,8 +408,12 @@ export function speedText(r: SpeedResult): string {
 
 /** The shapes the automatic movement can follow (3D ▾ → 3D settings → Motion shape). */
 export type MotionShape = 'circle' | 'infinity' | 'side' | 'updown' | 'diagonal' | 'zoom' | 'drift' | 'spiral' | 'pendulum';
+/** Smart camera's own ways of moving (smart3d.ts picks one per picture; not in the chooser). */
+export type SmartShape = 'arc' | 'push' | 'sway';
 /** A shape, or Random: wandering about like a hand moving the mouse. */
 export type MotionChoice = MotionShape | 'random';
+/** What the camera can follow. */
+export type CameraPath = MotionChoice | SmartShape;
 
 export const MOTION_SHAPES: MotionShape[] = ['circle', 'infinity', 'side', 'updown', 'diagonal', 'zoom', 'drift', 'spiral', 'pendulum'];
 
@@ -451,7 +463,7 @@ const settle = (u: number) => u - Math.sin(2 * Math.PI * u) / (2 * Math.PI);
  * Zoom in and out is the one exception (as before): it rests at the still
  * picture between zooms.
  */
-export function motionPose(choice: MotionChoice, phase: number): Pose {
+export function motionPose(choice: CameraPath, phase: number): Pose {
   const p = Number.isFinite(phase) ? phase : 0;
   const a = 2 * Math.PI * p;
   const S = SHIFT;
@@ -489,6 +501,14 @@ export function motionPose(choice: MotionChoice, phase: number): Pose {
       const k = Math.sin(a);
       return { x: S * k, y: S * 0.4 * (0.5 - k * k), dolly: 0 };
     }
+    case 'arc':
+      // Round a person or a thing in the middle: from side to side, a little closer at each end.
+      return { x: S * Math.sin(a), y: S * 0.22 * Math.sin(2 * a + 0.6), dolly: DOLLY * 0.22 * (0.5 - 0.5 * Math.cos(2 * a)) };
+    case 'push':
+      // Slowly into a landscape and back out, drifting a little to one side.
+      return { x: S * 0.35 * Math.sin(a * 0.5 + 0.4), y: -S * 0.3 * Math.sin(a), dolly: DOLLY * 0.9 * (0.5 - 0.5 * Math.cos(a)) };
+    case 'sway':
+      return { x: S * 0.8 * Math.sin(a), y: S * 0.35 * Math.sin(a * 0.5 + 1), dolly: DOLLY * 0.2 * (0.5 - 0.5 * Math.cos(a * 0.7)) };
     case 'random':
     default: {
       // Wandering: a few slow swings at unrelated speeds added up, so it never repeats
@@ -532,8 +552,8 @@ const MAX_STEP_MS = 50;
 export interface Camera {
   phase: number;
   last: number;
-  choice: MotionChoice | null;
-  from: MotionChoice | null;
+  choice: CameraPath | null;
+  from: CameraPath | null;
   blendStart: number;
 }
 
@@ -553,7 +573,7 @@ const smooth = (u: number) => {
  * twice at the same moment (two pictures crossfading) moves it once. A new
  * shape blends in from the old one over BLEND_MS, so nothing jumps.
  */
-export function cameraAt(c: Camera, choice: MotionChoice, speed: number, t: number, running: boolean): Pose {
+export function cameraAt(c: Camera, choice: CameraPath, speed: number, t: number, running: boolean): Pose {
   if (Number.isFinite(c.last) && running) {
     const dt = Math.min(MAX_STEP_MS, Math.max(0, t - c.last));
     c.phase += dt / loopMs(speed);

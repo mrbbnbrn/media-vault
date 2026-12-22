@@ -1334,7 +1334,7 @@ export function Player(props: PlayerProps) {
     return () => {
       alive = false;
     };
-  }, [depthAuto, depthMoving, prefs.depthMouse, prefs.depthModel, prefs.depthDetail, prefs.depthEdges]);
+  }, [depthAuto, depthMoving, prefs.depthMouse, prefs.depthModel, prefs.depthDetail, prefs.depthEdges, prefs.depthCrisp]);
   /** The model and size in use: the picture starts again with the new model's depth when it changes. */
   const [depthModelKey, setDepthModelKey] = useState('');
   // Just viewing (no slideshow), the movement goes on for as long as the picture is open; only
@@ -1346,7 +1346,8 @@ export function Player(props: PlayerProps) {
   const depthLift = !!prefs.depthLift;
   // Picture layers (still pictures, with the outline): sharper depth edges, a light that stays put,
   // 3D only on the subject and layered 3D.
-  const depthEdges3d = !!prefs.depthEdges3d;
+  const depthCrisp = !!prefs.depthCrisp;
+  const depthEdges3d = !!prefs.depthEdges3d && !depthCrisp;
   const depthSubjectOnly = !!prefs.depthSubjectOnly;
   const depthLayered = !!prefs.depthLayered;
   // 3D looks (still pictures only; docs/picture-3d-looks-plan.md).
@@ -1454,9 +1455,13 @@ export function Player(props: PlayerProps) {
       } : null,
       border: depthBorder ? { size: p.depthBorderSize ?? 0.08, use: p.depthBorderUse === 'moves' ? 'moves' : 'zoom', model: fill } : null,
       wiggle: wiggleHere ? wiggleOptions(p) : null,
+      crisp: depthCrisp ? { model: fill } : null,
+      sharpFill: !!p.depthFillSharp,
+      auto: !!p.depthAutoAmount,
+      smart: !!p.depthSmart,
       outline: subjectPackOk && looksOutline,
     };
-  }, [stillHere, depthFocus, depthBorder, wiggleHere, faceAt, fill, subjectPackOk, looksOutline,
+  }, [stillHere, depthFocus, depthBorder, wiggleHere, depthCrisp, prefs.depthFillSharp, prefs.depthAutoAmount, prefs.depthSmart, faceAt, fill, subjectPackOk, looksOutline,
     prefs.depthFocusOn, prefs.depthFocusPull, prefs.depthFocusPullSec, prefs.depthFocusBlur, prefs.depthFocusRange, prefs.depthFocusRound, prefs.depthFocusMini,
     prefs.depthBorderSize, prefs.depthBorderUse,
     prefs.depthWiggleViews, prefs.depthWiggleSpeed, prefs.depthWiggleOrder, prefs.depthWiggleDir, prefs.depthWiggleSmooth]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -1498,14 +1503,14 @@ export function Player(props: PlayerProps) {
   useEffect(() => {
     // And the slow part for the next two pictures: their layers and border, once the picture here has its own.
     const still = depthRunning || depthWiggle || depthFocus;
-    if (mini || props.compact || !(depthLift || ((depthLayered || depthSubjectOnly) && still) || (depthBorder && still && depthPackOk))) return;
+    if (mini || props.compact || !(depthLift || ((depthLayered || depthSubjectOnly) && still) || ((depthBorder || depthCrisp) && still && depthPackOk))) return;
     layersAhead(item?.kind === 'image' ? item.src : null, pickAhead(listRef.current?.peek(ahead * 2) ?? [], [], 2));
-  }, [item?.key, depthRunning, depthPackOk, subjectPackOk, depthLift, depthLayered, depthSubjectOnly, depthBorder, depthWiggle, depthFocus, mini]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [item?.key, depthRunning, depthPackOk, subjectPackOk, depthLift, depthLayered, depthSubjectOnly, depthBorder, depthCrisp, depthWiggle, depthFocus, mini]); // eslint-disable-line react-hooks/exhaustive-deps
   // Saved depth maps and outlines: the still pictures here are vault items whose maps can be saved (derived.ts).
   useEffect(() => notePictures(props.items), [props.items]);
   // Prepare while idle: with a 3D or subject effect on, the pictures here are worked out (and saved) after a while
   // without input, one at a time (main viewer only).
-  const idleDepth = (depthAuto || !!prefs.depthMouse || depthSubjectOnly || depthLayered || depthEdges3d) && depthPackOk;
+  const idleDepth = (depthAuto || !!prefs.depthMouse || depthSubjectOnly || depthLayered || depthEdges3d || depthCrisp) && depthPackOk;
   const idleSubject = outlineWanted && subjectPackOk;
   const idleOn = !!props.keys && !mini && prefs.depthIdlePrepare !== false && (idleDepth || idleSubject);
   useEffect(() => {
@@ -1698,6 +1703,10 @@ export function Player(props: PlayerProps) {
       onSelect: () => void toggleDepth({ depthBeat: !prefs.depthBeat }, !prefs.depthBeat, prefs.depthBeat ? `${W.beat.name} off` : `${W.beat.name} on · play some music (the 3D needs to be on too)`) },
     { ...entry(W.wiggle, stillOnly), checked: depthWiggle, disabled: !!stillOnly,
       onSelect: () => void toggleDepth({ depthWiggle: !depthWiggle }, !depthWiggle, depthWiggle ? `${W.wiggle.name} off` : `${W.wiggle.name} on · views and speed in ${SETTINGS_3D}`) },
+    { ...entry(W.smart, stillOnly), checked: !!prefs.depthSmart, disabled: !!stillOnly,
+      onSelect: () => void toggleDepth({ depthSmart: !prefs.depthSmart }, !prefs.depthSmart, prefs.depthSmart ? `${W.smart.name} off` : depthAuto ? `${W.smart.name} on` : `${W.smart.name} on · turn on ${W.motion.name} to see it`) },
+    { ...entry(W.auto, stillOnly), checked: !!prefs.depthAutoAmount, disabled: !!stillOnly,
+      onSelect: () => void toggleDepth({ depthAutoAmount: !prefs.depthAutoAmount }, !prefs.depthAutoAmount, prefs.depthAutoAmount ? `${W.auto.name} off` : seeIt(`${W.auto.name} on`)) },
     // Subject.
     { ...entry(W.lift, stillOnly), checked: depthLift, disabled: !!stillOnly, sepBefore: true,
       onSelect: () => void toggleSubject({ depthLift: !depthLift }, !depthLift, depthLift ? `${W.lift.name} is off` : `${W.lift.name} is on · amount in ${SETTINGS_3D}`) },
@@ -1708,10 +1717,14 @@ export function Player(props: PlayerProps) {
     { ...entry(W.focus, stillOnly), checked: depthFocus, disabled: !!stillOnly, sepBefore: true,
       onSelect: () => void toggleDepth({ depthFocus: !depthFocus }, !depthFocus, depthFocus ? `${W.focus.name} off` : `${W.focus.name} on · what stays sharp and the focus pull in ${SETTINGS_3D}`) },
     // Edges and layers.
-    { ...entry(W.edges, stillOnly), checked: depthEdges3d, disabled: !!stillOnly, sepBefore: true,
+    { ...entry(W.crisp, stillOnly), checked: depthCrisp, disabled: !!stillOnly, sepBefore: true,
+      onSelect: () => void toggleLook({ depthCrisp: !depthCrisp }, !depthCrisp, depthCrisp ? `${W.crisp.name} off` : seeIt(`${W.crisp.name} on`), true) },
+    { ...entry(W.edges, stillOnly ?? (depthCrisp ? 'Crisp edges does it' : undefined)), checked: depthEdges3d, disabled: !!stillOnly || depthCrisp,
       onSelect: () => void toggleLayer({ depthEdges3d: !depthEdges3d }, !depthEdges3d, `${W.edges.name} ${depthEdges3d ? 'off' : 'on'}`, { depth: true }) },
     { ...entry(W.layered, stillOnly), checked: depthLayered, disabled: !!stillOnly,
       onSelect: () => void toggleLayer({ depthLayered: !depthLayered }, !depthLayered, depthLayered ? `${W.layered.name} off` : seeIt(`${W.layered.name} on`), { depth: true, fill: true }) },
+    { ...entry(W.fillSharp, stillOnly ?? (fill ? undefined : 'needs MI-GAN or LaMa')), checked: !!prefs.depthFillSharp, disabled: !!stillOnly || !fill,
+      onSelect: () => void toggleLook({ depthFillSharp: !prefs.depthFillSharp }, !prefs.depthFillSharp, prefs.depthFillSharp ? `${W.fillSharp.name} off` : depthCrisp || depthLayered ? `${W.fillSharp.name} on` : `${W.fillSharp.name} on · for ${W.layered.name} and ${W.crisp.name}`, true) },
     { ...entry(W.border, stillOnly), checked: depthBorder, disabled: !!stillOnly,
       onSelect: () => void toggleLook({ depthBorder: !depthBorder }, !depthBorder, depthBorder ? `${W.border.name} off` : seeIt(`${W.border.name} on · ${prefs.depthBorderUse === 'moves' ? 'bigger moves' : 'less zoom'}`), true) },
     ...(depthBorder && !stillOnly ? [{
@@ -1733,7 +1746,7 @@ export function Player(props: PlayerProps) {
   ];
   /** Something in the 3D ▾ menu is on (the button shows it). */
   const depthMenuOn = depthAuto || !!prefs.depthMouse || depthMoving || !!prefs.depthBeat || depthLift || depthEdges3d || depthSubjectOnly || depthLayered
-    || depthFocus || depthBorder || depthWiggle;
+    || depthFocus || depthBorder || depthWiggle || depthCrisp;
   // ---- 3D photos (end) ------------------------------------------------------------------------
 
   // ---- video and GIF tools ------------------------------------------------------------------

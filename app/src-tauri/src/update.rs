@@ -189,6 +189,7 @@ fn describe<'a>(files: impl Iterator<Item = &'a str>, engine_version: Option<&st
                 Some("upscaler") => "AI upscaler".into(),
                 Some("depth") => "3D photos".into(),
                 Some("runtime") => "AI runtime".into(),
+                Some("sharp") => "SHARP (real 3D)".into(),
                 Some(d) => match d.split_once('-') {
                     Some(("depth", m)) => format!("3D depth model “{m}”"),
                     Some(("subject", m)) => format!("Outline model “{m}”"),
