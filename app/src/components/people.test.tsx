@@ -113,6 +113,18 @@ it('with nobody it looks like Enter names nobody until a row is chosen with the 
   expect(calls('faces_accept')[0][1].person).toBe(1);
 });
 
+it('a weak guess is shown first, but Enter does not take it by itself', async () => {
+  world.folders = [folder(1, 'Anna'), folder(2, 'Bea')];
+  guesses = [[2, 45]];
+  await openLibrary({ kind: 'people' } as any);
+  await until(() => $$('.found').length === 1, 'the group');
+  await click(button('Who is this'));
+  await until(() => $('.who-row.likely'), 'the guess');
+  expect($$('.who-row')[0].textContent).toContain('Bea');
+  await press('Enter');
+  expect([$$('.who-row.at').length, calls('faces_accept').length]).toEqual([0, 0]);
+});
+
 it('a name nobody has: Enter makes the person where most people’s folders are', async () => {
   world.folders = [folder(9, 'Family'), folder(1, 'Anna', 9), folder(2, 'Bea', 9), folder(3, 'Carl')];
   await openLibrary({ kind: 'people' } as any);

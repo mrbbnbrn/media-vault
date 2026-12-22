@@ -30,6 +30,9 @@ export function matching<T>(list: T[], text: string, nameOf: (x: T) => string): 
   return words.length ? list.filter((x) => words.every((w) => foldName(nameOf(x)).includes(w))) : list;
 }
 
+/** From here up (in percent) a face looks like somebody enough to be ticked by itself (faces.rs `confidence`). */
+export const CLEARLY = 66;
+
 /** Ticked faces: your own clicks win over the default (sure = ticked). */
 export function ticks(list: Pick<Suggestion, 'faceId' | 'sure'>[], choices: Map<number, boolean>, allOn = false): { ticked: number[]; unticked: number[] } {
   const ticked: number[] = [];
