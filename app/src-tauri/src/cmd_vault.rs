@@ -492,7 +492,7 @@ pub(crate) fn storage_task(app: AppHandle, state: State<'_, Shared>, task: Strin
     let cancel = begin_task(&inner, "storage")?;
     std::thread::spawn(move || {
         // (Reclaiming takes the gate a round at a time, so an import can go first.)
-        let _turn = (task != "reclaim").then(|| inner.import_gate.lock().unwrap_or_else(|e| e.into_inner()));
+        let _turn = (task != "reclaim").then(|| storage::take_turn(&inner.import_gate));
         let result = if s.is_closed() || cancel.load(Ordering::SeqCst) {
             Err("Stopped.".to_string())
         } else if task == "deleteThumbs" || task == "deletePreviews" {
@@ -523,6 +523,7 @@ pub(crate) fn storage_task(app: AppHandle, state: State<'_, Shared>, task: Strin
             .and_then(|p| storage::tidied(&p))
         } else {
             let waiting = || !inner.imports.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+            let _first = storage::go_first(); // the one by itself waits until this is done
             storage::reclaim_button(&s, &cancel, &inner.import_gate, &waiting).map(|r| {
                 let mut m = format!(
                     "Freed {:.1} MB ({} items moved, {} pack files removed).",

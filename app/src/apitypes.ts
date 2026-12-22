@@ -1233,6 +1233,8 @@ export interface SecondCopy {
   /** What the last check said, and whether all was well. */
   check: string;
   checkOk: boolean;
+  /** A check stopped part way: the next one goes on from there. */
+  checkBegun?: boolean;
   /** The password or the recovery words changed since the last update: the old ones open the copy. */
   oldPassword: boolean;
   /** Originals damaged in the vault that are good in the copy. */

@@ -843,10 +843,39 @@ fn reclaims_by_itself(auto: bool, all: bool) -> Option<bool> {
     (auto || all).then_some(all)
 }
 
+/// How many jobs somebody asked for wait for the imports' turn (or go round by round with it).
+static ASKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// While this is kept, a clean-up nobody asked for ends its round and waits.
+pub(crate) struct First(());
+
+pub(crate) fn go_first() -> First {
+    ASKED.fetch_add(1, Ordering::SeqCst);
+    First(())
+}
+
+impl Drop for First {
+    fn drop(&mut self) {
+        ASKED.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Something you asked for wants the imports' turn.
+pub(crate) fn someone_first() -> bool {
+    ASKED.load(Ordering::SeqCst) > 0
+}
+
+/// The imports' turn, for something you asked for.
+pub(crate) fn take_turn(gate: &std::sync::Mutex<()>) -> std::sync::MutexGuard<'_, ()> {
+    let _first = go_first();
+    gate.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// With "Reclaim space automatically" on: `after` from now, packs that are
 /// mostly unused space are rewritten in the background; every pack holding
 /// anything deleted with "Remove deleted files' bytes right away" on. Steps
-/// aside for imports and while the window is used. Asked for several times
+/// aside for imports, for what you ask for and while the window is used, and
+/// ends when background work is paused (going on after that). Asked for several times
 /// (several deletions in a row): one reclaim, at the earliest time asked for.
 pub(crate) fn reclaim_soon(inner: crate::Shared, s: std::sync::Arc<Session>, after: std::time::Duration) {
     let all = {
@@ -871,8 +900,9 @@ pub(crate) fn reclaim_soon(inner: crate::Shared, s: std::sync::Arc<Session>, aft
             if s.is_closed() {
                 return;
             }
-            if s.vault().packs().is_pinned() {
-                continue; // the second copy is being updated: no pack could go
+            // The second copy is being updated (no pack could go), or background work is paused.
+            if crate::userbusy::now().paused || s.vault().packs().is_pinned() {
+                continue;
             }
             let mut due = s.reclaim_due.lock().unwrap_or_else(|e| e.into_inner());
             if due.is_none_or(|d| std::time::Instant::now() >= d) {
@@ -880,14 +910,25 @@ pub(crate) fn reclaim_soon(inner: crate::Shared, s: std::sync::Arc<Session>, aft
                 break;
             }
         }
-        let waiting = || !inner.imports.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
-        let how = Manners { gate: Some(&inner.import_gate), waiting: Some(&waiting), polite: true, ..Manners::default() };
+        let waiting = || someone_first() || !inner.imports.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        // A pause ends it, so nothing waits for the imports' turn as long as that lasts.
+        // (Asked in the middle of a copy: nothing here may wait for the vault.)
+        let paused = std::cell::Cell::new(false);
+        let on = || {
+            if crate::userbusy::now().paused {
+                paused.set(true);
+            }
+            !paused.get() && !s.is_converting()
+        };
+        let how = Manners { gate: Some(&inner.import_gate), waiting: Some(&waiting), polite: true, only_while: Some(&on), ..Manners::default() };
         if let Err(err) = reclaim_auto_with(&s, all, how) {
             // Also written to diagnostics.log by reclaim_over.
             eprintln!("Reclaiming space didn't finish: {err}");
             if !s.is_closed() {
                 crate::strays::tell_missing(&s);
             }
+        } else if paused.get() && !s.is_closed() {
+            reclaim_soon(inner.clone(), s.clone(), std::time::Duration::from_secs(1)); // the rest when the pause is over
         }
     });
 }
@@ -1558,6 +1599,30 @@ mod tests {
             assert!(job.join().unwrap().unwrap().reclaimed_bytes >= 60_000);
         });
         assert!(gate.try_lock().is_ok());
+    }
+
+    #[test]
+    fn a_clean_up_nobody_asked_for_lets_go_of_the_turn_when_paused_or_when_you_want_it() {
+        let t = tempfile::tempdir().unwrap();
+        let s = filled(t.path(), 6);
+        delete_for_good(&s, "0.bin");
+        let gate = std::sync::Mutex::new(());
+        // Paused from the start: it ends, and the turn is free.
+        let how = Manners { gate: Some(&gate), polite: true, only_while: Some(&|| false), ..Manners::default() };
+        assert_eq!(reclaim_over(&s, 1e-9, &AtomicBool::new(false), how, "test").unwrap().packs_removed, 0);
+        assert!(gate.try_lock().is_ok());
+        // Something you asked for comes first, and it goes on after that.
+        let first = go_first();
+        std::thread::scope(|x| {
+            let job = x.spawn(|| {
+                let how = Manners { gate: Some(&gate), waiting: Some(&someone_first), polite: true, ..Manners::default() };
+                reclaim_over(&s, 1e-9, &AtomicBool::new(false), how, "test")
+            });
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert!(gate.try_lock().is_ok() && !job.is_finished());
+            drop(first);
+            assert!(job.join().unwrap().unwrap().reclaimed_bytes >= 60_000);
+        });
     }
 
     #[test]

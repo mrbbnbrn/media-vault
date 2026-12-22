@@ -336,7 +336,7 @@ pub async fn encryption_off(app: AppHandle, state: State<'_, crate::Shared>, cur
         s.save()?;
         {
             // Not while an import is storing files (it would store them the old way after the list is made).
-            let _turn = inner.import_gate.lock().unwrap_or_else(|e| e.into_inner());
+            let _turn = crate::storage::take_turn(&inner.import_gate);
             s.vault_mut().begin_plain().map_err(session::friendly)?;
         }
         crate::headercopy::keep(&inner.config_dir, &s);
@@ -364,7 +364,7 @@ pub async fn encryption_on(app: AppHandle, state: State<'_, crate::Shared>, pass
         }
         s.save()?;
         let phrase = {
-            let _turn = inner.import_gate.lock().unwrap_or_else(|e| e.into_inner());
+            let _turn = crate::storage::take_turn(&inner.import_gate);
             s.vault_mut().begin_encrypted(password.as_deref()).map_err(session::friendly)?
         };
         let words = phrase.words().iter().map(|w| w.to_string()).collect();
@@ -405,7 +405,7 @@ pub async fn encryption_back(app: AppHandle, state: State<'_, crate::Shared>) ->
         }
         s.save()?;
         {
-            let _turn = inner.import_gate.lock().unwrap_or_else(|e| e.into_inner());
+            let _turn = crate::storage::take_turn(&inner.import_gate);
             s.vault_mut().back_to_encrypted().map_err(session::friendly)?;
         }
         crate::headercopy::keep(&inner.config_dir, &s);

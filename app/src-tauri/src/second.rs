@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use tauri::State;
-use vault_core::second::{self, Ask, Checked, How, Outcome, Why};
+use vault_core::second::{self, Ask, CheckPlace, Checked, How, Outcome, Why};
 use vault_core::vault::VaultHeader;
 use vault_core::{Error, ObjectId, ObjectKind};
 
@@ -104,6 +104,12 @@ pub struct Setup {
     pub reminded_at: i64,
     /// "The old password still opens it" was said for this header.
     pub said_key: String,
+    /// Originals the checks found damaged there and in the vault, that were told about.
+    pub said_bad: Vec<String>,
+    /// What a check nobody asked for has to say, once someone is at the PC.
+    pub say: Option<String>,
+    /// That such a check didn't work was said (once, until one does).
+    pub said_check: bool,
 }
 
 impl Default for Setup {
@@ -131,6 +137,9 @@ impl Default for Setup {
             said_missing: false,
             reminded_at: 0,
             said_key: String::new(),
+            said_bad: Vec::new(),
+            say: None,
+            said_check: false,
         }
     }
 }
@@ -150,6 +159,31 @@ fn write(conn: &Connection, st: &Setup) -> Result<(), String> {
     })
     .map(|_| ())
     .map_err(util::sql_err)
+}
+
+/// How far a check of the copy has come (`second::CheckPlace`).
+const PLACE_KEY: &str = "second:check_place";
+
+fn load_place(s: &Session, copy_id: &str) -> CheckPlace {
+    let json: Option<String> = s.db().query_row("SELECT value FROM settings WHERE key = ?", [PLACE_KEY], |r| r.get(0)).ok();
+    json.and_then(|j| serde_json::from_str::<CheckPlace>(&j).ok()).filter(|p| p.copy_id == copy_id).unwrap_or_default()
+}
+
+/// Kept in the library, unless something else holds it or it is being locked (another time then).
+fn keep_place(s: &Session, place: &CheckPlace) {
+    if s.is_closed() {
+        return;
+    }
+    let (Some(db), Ok(json)) = (s.try_db(), serde_json::to_string(place)) else { return };
+    util::quietly(&db, |c| {
+        let _ = if place.is_begun() {
+            c.execute("INSERT INTO settings(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value", [PLACE_KEY, &json])
+        } else {
+            c.execute("DELETE FROM settings WHERE key = ?", [PLACE_KEY])
+        };
+    });
+    drop(db);
+    s.mark_dirty_soft();
 }
 
 fn load(s: &Session) -> Option<Setup> {
@@ -179,7 +213,7 @@ pub fn carry_over(now: &Connection, back: &Connection) {
 
 /// The library belongs to a vault without a second copy (any more).
 pub fn forget(conn: &Connection) {
-    let _ = conn.execute("DELETE FROM settings WHERE key = ?", [KEY]);
+    let _ = conn.execute("DELETE FROM settings WHERE key IN (?1, ?2)", [KEY, PLACE_KEY]);
 }
 
 /// Changes with the password and the recovery words.
@@ -695,11 +729,17 @@ impl Job<'_> {
         }
     }
 
-    fn check(&self) -> Result<End, String> {
+    /// Going on from where the last check stopped. `most`: one nobody asked for,
+    /// that leaves the rest for another time after so many bytes.
+    fn check(&self, most: Option<u64>) -> Result<End, String> {
         self.pack_first();
         let src = self.s.vault().second_source().map_err(friendly)?;
         let t0 = Instant::now();
-        let c = second::check(&src, &self.dir, &self.st.copy_id, &self.how()).map_err(|e| {
+        let mut place = load_place(self.s, &self.st.copy_id);
+        let c = second::check_on(&src, &self.dir, &self.st.copy_id, &self.how(), &mut place, most, &|p| keep_place(self.s, p));
+        // (Also when it was stopped or went wrong: what was read counts.)
+        keep_place(self.s, &place);
+        let c = c.map_err(|e| {
             diaglog::note(&format!("second copy: check FAILED: {}", log_error(&e)));
             self.explain(e)
         })?;
@@ -712,7 +752,7 @@ impl Job<'_> {
             c.damaged.len() + c.made_damaged,
             if c.needs_update { ", something missing" } else { "" },
             if c.drive.is_some() { ", THE DRIVE STOPPED ANSWERING" } else { "" },
-            if c.stopped { ", stopped" } else { "" },
+            if c.stopped { ", stopped" } else if c.more { ", the rest another time" } else { "" },
         ));
         if c.stopped {
             return Ok(End::Stopped);
@@ -720,16 +760,43 @@ impl Job<'_> {
         if let Some(why) = &c.drive {
             return Err(format!("The second copy's drive stopped answering, so the check couldn't finish ({why}). Is it connected well?"));
         }
-        // What is missing there is copied again at once.
-        let refilled = match c.needs_update.then(|| self.update(None, false)).transpose()? {
+        // What is missing there is copied again at once. (By itself only when updates run by themselves.)
+        let may = most.is_none() || (self.st.when != When::Off && self.st.ask.is_none());
+        let refilled = match (c.needs_update && may).then(|| self.update(None, false)).transpose()? {
             Some(End::Stopped) => return Ok(End::Stopped),
             Some(End::Asks(a)) => return Ok(End::Asks(a)),
             other => other.is_some(),
         };
-        let (text, ok) = verdict(&c, refilled);
+        let bad: Vec<String> = c.damaged.iter().map(|id| id.to_hex()).collect();
+        let missing = c.needs_update && !refilled;
+        if most.is_some() && (missing || bad.iter().any(|b| !self.st.said_bad.contains(b))) {
+            let mut text = "The second copy was checked by itself.".to_string();
+            if !bad.is_empty() {
+                text.push_str(&format!(" {} damaged there and in the vault: “Check for damage” shows which.", is_are(bad.len())));
+            }
+            if missing {
+                text.push_str(" Something is missing there: an update copies it again.");
+            }
+            note(self.s, |st| st.say = Some(text));
+        }
+        if c.more {
+            note(self.s, |st| st.said_bad.extend(bad.into_iter().filter(|b| !self.st.said_bad.contains(b))));
+            return Ok(End::Stopped);
+        }
+        // Its library was damaged, so there was nothing to go by: now there is (the next check reads it all).
+        if c.needs_update && c.objects == 0 {
+            note(self.s, |st| st.checked_at = None);
+            let text = "The second copy's list of files was damaged";
+            return Ok(End::Done(if refilled { Said::ok(format!("{text}, and was written again. Check it once more.")) } else { Said::error(format!("{text}. Update the copy, then check it again.")) }));
+        }
+        let (mut text, mut ok) = verdict(&c, refilled);
+        if missing {
+            (text, ok) = (format!("{text} Something is missing there: update it."), false);
+        }
         note(self.s, |st| {
             st.checked_at = Some(util::now_ms());
             (st.check, st.check_ok) = (text.clone(), ok);
+            st.said_bad = bad;
         });
         Ok(End::Done(if ok { Said::ok(text) } else { Said::error(text) }))
     }
@@ -1015,7 +1082,7 @@ fn by_hand(inner: &Shared, s: &Arc<Session>, what: What, job: impl FnOnce(&Job) 
     let (inner, s) = (inner.clone(), s.clone());
     std::thread::spawn(move || {
         // A repair writes into the vault's packs: not while files are added.
-        let _turn = (what == What::Repair).then(|| inner.import_gate.lock().unwrap_or_else(|e| e.into_inner()));
+        let _turn = (what == What::Repair).then(|| storage::take_turn(&inner.import_gate));
         let ended = run(&inner, &s, &cancel, what, true, None, job);
         // Told in every case: a job without an end would keep the next vault open.
         closing::tell("second-done", if s.is_closed() { Said::default() } else { said(ended) });
@@ -1052,6 +1119,56 @@ pub(crate) fn repair_by_itself(inner: &Shared, s: &Arc<Session>, items: &[i64], 
     // (Without a word: away.rs says it.)
     closing::tell("second-done", if s.is_closed() { Said::default() } else { Said { repaired: repaired.clone(), ..Said::default() } });
     repaired
+}
+
+/// After this long the whole copy is read back again, a part at a time.
+const CHECK_EVERY: i64 = 30 * DAY_MS;
+
+fn check_due(st: &Setup, begun: bool, now: i64) -> bool {
+    // (A date in the future: the clock was wrong then.)
+    st.updated_at.is_some() && (begun || st.checked_at.is_none_or(|at| now - at >= CHECK_EVERY || at > now + DAY_MS))
+}
+
+/// A part of the copy is read back while nobody is at the PC (away.rs), when
+/// it is time for that and its drive is there; `go`: as long as this holds.
+/// `looked`: when it wasn't there, it is only looked for again once a drive
+/// has come (or an hour has passed), so no other drive is kept awake for it.
+/// None: there was nothing to do. False: it didn't work.
+pub(crate) fn check_by_itself(inner: &Shared, s: &Arc<Session>, looked: &mut Option<(u32, Instant)>, go: &dyn Fn() -> bool) -> Option<bool> {
+    let st = load(s)?;
+    if !check_due(&st, load_place(s, &st.copy_id).is_begun(), util::now_ms()) || running().is_some() || not_possible(s).is_some() {
+        return None;
+    }
+    let letters = drives::letters();
+    if looked.is_some_and(|(l, at)| l == letters && at.elapsed() < Duration::from_secs(3600)) {
+        return None;
+    }
+    *looked = None;
+    if find(&st).is_none() {
+        *looked = Some((letters, Instant::now()));
+        return None;
+    }
+    let cancel = begin_task(inner, TASK).ok()?;
+    let ended = run(inner, s, &cancel, What::Check, false, Some(go), |j| j.check(Some(crate::away::part_of(st.bytes))));
+    if !s.is_closed() {
+        match &ended {
+            Ok(End::Asks(a)) => note(s, |st| (st.say, st.said_check) = (Some(format!("The second copy wasn't updated. {}", a.text)), false)),
+            Ok(_) if st.said_check => note(s, |st| st.said_check = false),
+            // (Pulled out in the middle: nothing to say.)
+            Err(e) if !st.said_check && find(&st).is_some() => note(s, |st| (st.say, st.said_check) = (Some(format!("The second copy couldn't be checked. {e}")), true)),
+            _ => {}
+        }
+    }
+    // (Without a word: `news` has it, for when someone is there.)
+    closing::tell("second-done", Said::default());
+    Some(ended.is_ok())
+}
+
+/// What a check nobody asked for has to say, once.
+pub(crate) fn news(s: &Session) -> Option<Said> {
+    let text = load(s)?.say?;
+    note(s, |st| st.say = None);
+    Some(Said::error(text).with("open"))
 }
 
 /// Before the vault's files are all written anew (its encryption is taken
@@ -1221,6 +1338,8 @@ pub struct CopyInfo {
     checked_at: Option<i64>,
     check: String,
     check_ok: bool,
+    /// A check stopped part way: the next one goes on from there.
+    check_begun: bool,
     /// The password (or the recovery words) changed since: the one from before opens the copy.
     old_password: bool,
     /// Originals damaged in the vault that the copy has good.
@@ -1265,6 +1384,7 @@ fn status(s: &Session) -> Status {
             checked_at: st.checked_at,
             check: st.check,
             check_ok: st.check_ok,
+            check_begun: load_place(s, &st.copy_id).is_begun(),
             repairable: st.healed.len(),
             lost: st.lost,
             ask: st.ask.filter(|_| !st.answered).map(|a| Question {
@@ -1470,11 +1590,11 @@ pub fn rescue_trash(s: &Session, cutoff: i64) -> Result<usize, String> {
     }
 }
 
-/// Read the whole copy back and check it.
+/// Read the copy back and check it, from where the last check stopped.
 #[tauri::command]
 pub fn second_check(state: State<'_, Shared>) -> Result<(), String> {
     let s = sess(state.inner())?;
-    by_hand(state.inner(), &s, What::Check, |j| j.check())
+    by_hand(state.inner(), &s, What::Check, |j| j.check(None))
 }
 
 /// Put originals of the vault right from the copy: these items, or (none
@@ -1594,7 +1714,7 @@ mod tests {
         assert!(look(s, &h.drive(), true).unwrap().again, "found again in the folder around it");
         assert!(look(s, &copy, true).unwrap().again);
 
-        let End::Done(x) = h.job(|j| j.check()).unwrap() else { panic!() };
+        let End::Done(x) = h.job(|j| j.check(None)).unwrap() else { panic!() };
         assert!(!x.error && load(s).unwrap().check_ok);
 
         // Damaged in the vault: taken from the copy, for the items asked for.
@@ -1631,7 +1751,7 @@ mod tests {
         let root = s.vault().root().to_path_buf();
         diskspace::set_test_free(&root, Some(200 << 20));
         let full = h.job(|j| j.update(None, false));
-        let looked = h.job(|j| j.check());
+        let looked = h.job(|j| j.check(None));
         let waits = h.job(|j| j.explain(Error::Waiting(1)));
         assert!(waits.contains("1 file from your phone still has to go"), "{waits}");
         diskspace::set_test_free(&root, None);
@@ -1641,7 +1761,7 @@ mod tests {
         s.vault().verify_object(ObjectKind::Media, &late).unwrap();
 
         // With room it goes into a pack before a check too, and is in the copy after the next update.
-        assert!(matches!(h.job(|j| j.check()), Ok(End::Done(_))));
+        assert!(matches!(h.job(|j| j.check(None)), Ok(End::Done(_))));
         assert!(s.vault().is_packed(&late) && !s.vault().is_apart(&late));
         assert!(matches!(h.update(), End::Done(_)));
         assert_eq!(load(s).unwrap().items, 3);
@@ -1691,7 +1811,7 @@ mod tests {
         };
         let j = Job { s: &h.s, st, dir, stop: &stop, between: &|| {}, progress: &|_, _| {} };
         assert!(matches!(j.update(None, false).unwrap(), End::Done(_)));
-        assert!(matches!(j.check().unwrap(), End::Done(_)));
+        assert!(matches!(j.check(None).unwrap(), End::Done(_)));
         assert!(!held.load(Ordering::SeqCst));
     }
 
