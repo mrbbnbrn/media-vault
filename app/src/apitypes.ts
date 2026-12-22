@@ -998,6 +998,14 @@ export interface ImportProgress {
   source: string;
 }
 
+/** What bringing items back from the trash did. */
+export interface Restored {
+  /** How many of them are in the library now (the others were deleted for good). */
+  there: number;
+  /** How many of those are outside the folders now, because their folder is gone. */
+  homeless: number;
+}
+
 export interface ImportReport {
   job: number;
   imported: number;

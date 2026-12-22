@@ -5,7 +5,7 @@ import { useEffect, useRef, useState } from 'react';
 import { type FolderCard, type TagCount } from '../../api';
 import { ClockIcon, CloseIcon, FolderIcon, FaceIcon, SearchIcon, TagIcon } from '../../components/Icons';
 import { peopleInText } from '../../peoplelogic';
-import { lastSearches, type Search } from '../../searches';
+import { lastSearches, nameWords, type Search } from '../../searches';
 import { searchTitle } from './helpers';
 
 export type SearchValue = Search;
@@ -64,7 +64,8 @@ export function SearchBar(props: {
     | { t: 'tag'; name: string; hint: string }
     | { t: 'folder'; id: number; name: string; hint: string }
     | { t: 'past'; search: Search; name: string }
-    | { t: 'name'; text: string };
+    | { t: 'name'; words: string[] };
+  const words = nameWords(text);
   const any = tags.length || names.length || people.length;
   const opts: Opt[] = [
     // (The last searches, as long as nothing is typed or chosen; inside a folder those of that folder.)
@@ -78,7 +79,7 @@ export function SearchBar(props: {
       hint: `${t.items ? `${t.items} items` : ''}${t.items && t.folders ? ' · ' : ''}${t.folders ? `${t.folders} folders` : ''}`,
     })),
     ...folderHits.map((f): Opt => ({ t: 'folder', id: f.id, name: f.name, hint: f.path.length ? f.path.map((c) => c.name).join(' › ') : 'open folder' })),
-    ...(q ? [{ t: 'name', text: text.trim() } as Opt] : []),
+    ...(words.length ? [{ t: 'name', words } as Opt] : []),
   ];
   const change = (v: Partial<SearchValue>) => props.onChange({ tags, names, people, ...(within != null ? { within } : {}), ...v });
   /** Search everywhere again. */
@@ -94,7 +95,7 @@ export function SearchBar(props: {
     else if (o.t === 'tag') change({ tags: [...tags, o.name] });
     else if (o.t === 'folder') props.onOpenFolder(o.id);
     else if (o.t === 'past') props.onChange(o.search);
-    else change({ names: [...names, o.text] });
+    else change({ names: [...names, ...o.words.filter((w) => !names.includes(w))] });
     setText('');
     setHi(0);
   };
@@ -162,7 +163,7 @@ export function SearchBar(props: {
                 : o.t === 'tag' ? <><TagIcon size={13} /> {o.name}<span className="hint">{o.hint}</span></>
                 : o.t === 'folder' ? <><FolderIcon size={13} /> {o.name}<span className="hint">{o.hint}</span></>
                 : o.t === 'past' ? <><ClockIcon size={13} /> <span className="past">{o.name}</span><span className="hint">last searched</span></>
-                : <><SearchIcon size={13} /> File name contains “{o.text}”{within != null ? <span className="hint">in “{folderName(within)}”</span> : null}</>}
+                : <><SearchIcon size={13} /> File name contains {o.words.map((w) => `“${w}”`).join(' and ')}{within != null || o.words.length > 1 ? <span className="hint">{[o.words.length > 1 ? 'in any order; "in quotes" stays together' : '', within != null ? `in “${folderName(within)}”` : ''].filter(Boolean).join(' · ')}</span> : null}</>}
             </button>
           ))}
         </div>

@@ -868,6 +868,7 @@ pub fn run() {
             winshell::clipboard_put_files,
             winshell::clipboard_clear_ours,
             winshell::clipboard_read,
+            winshell::clipboard_number,
             // duel mode (duel.rs)
             cmd_misc::duel_ratings,
             cmd_misc::duel_result,

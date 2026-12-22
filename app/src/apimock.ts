@@ -89,7 +89,7 @@ export const mock = {
     if (cmd === 'delete_folders' || cmd === 'restore_folders') {
       let n = 0;
       for (const id of a.ids as number[]) n += Number((await this.call(cmd.slice(0, -1), { id })) ?? 0);
-      return n;
+      return cmd === 'restore_folders' ? (a.ids as number[]).length : n;
     }
     await new Promise((r) => setTimeout(r, cmd.startsWith('unlock') || cmd === 'create_vault' ? 600 : 50));
     // Wi-Fi transfer with a pretend phone (mocktransfer.ts).
@@ -504,6 +504,10 @@ export const mock = {
         return null;
       case 'playable_copy':
         return null;
+      case 'suggest_folders':
+        return [];
+      case 'clipboard_number':
+        return 0;
       case 'make_viewable':
         return { copying: (a.ids as number[]).length, shown: 0, already: 0, noTool: false };
       case 'copy_into':

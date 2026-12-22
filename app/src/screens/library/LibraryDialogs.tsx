@@ -7,8 +7,10 @@ import { createPortal } from 'react-dom';
 import { api, mediaUrl, thumbUrl, type DropSummary, type FolderCard, type ImportReport, type Item, type Kind } from '../../api';
 import { Modal } from '../../components/Dialogs';
 import { showArrived, sortArrived, tagArrived } from '../../arrived';
+import { nameWords } from '../../searches';
 import { formatBytes } from '../../theme';
 import { emptyWhenGone } from '../../videopool';
+import { NO_FOLDER } from '../../words';
 
 const COVER_PAGE = 600;
 
@@ -75,7 +77,7 @@ export function ImportSummary({ r, where, onClose }: {
         <button type="button" className="link" onClick={onClose}>Dismiss</button>
       </div>
       <div style={{ fontSize: 13, lineHeight: 1.6 }}>
-        {count(r.imported)} imported{where ? ` into “${where}”` : (r.folders ?? 0) > 1 ? ` into ${count(r.folders!)} folders` : ''} ({formatBytes(r.bytes)} in {Math.max(1, Math.round(r.seconds))} s)
+        {count(r.imported)} imported{where ? ` into “${where}”` : (r.folders ?? 0) > 1 ? ` into ${count(r.folders!)} folders` : r.folders === 1 && r.folder == null ? ` into “${NO_FOLDER}”` : ''} ({formatBytes(r.bytes)} in {Math.max(1, Math.round(r.seconds))} s)
         {r.duplicates > 0 && <> · {r.duplicates} already in that folder{had.length > 0 && <> (<button type="button" className="link" aria-expanded={which} onClick={() => setWhich((x) => !x)}>{which ? 'hide' : 'which?'}</button>)</>}</>}
         {r.skippedCount > 0 && <> · {r.skippedCount} system files (like Thumbs.db) skipped</>}
       </div>
@@ -121,7 +123,7 @@ export function CoverPicker(props: { folder: FolderCard; onClose: () => void; on
     setBig(null);
     setLimit(COVER_PAGE);
     const media: Kind[] = ['image', 'gif', 'video'];
-    const words = q.trim().split(/\s+/).filter(Boolean);
+    const words = nameWords(q);
     const t = setTimeout(() => {
       const filter = source === 'here' ? { folder: f.id, recursive: true }
         : source === 'person' ? { people: [f.id], kinds: media }

@@ -65,6 +65,8 @@ export interface ViewPrefs {
   scroll?: boolean;
   /** How the folder cards here are sorted (default: like the sidebar). */
   folderSort?: FolderSort;
+  /** All folders: every folder (as usual), or only the main ones. */
+  everyFolder?: boolean;
 }
 
 let prefs: Record<string, ViewPrefs> = {};

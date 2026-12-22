@@ -126,10 +126,12 @@ mock.call = async (cmd: string, a: any) => {
       case 'ui_set': world.ui[a.key] = a.value; return null;
       case 'continue_watching': return world.items.filter((i) => i.resumeMs != null).sort((x, y) => y.views - x.views);
       case 'get_item': return world.items.find((i) => i.id === a.id);
-      case 'move_items': set(a.ids, { folderId: a.folder }); return a.ids.length;
+      case 'move_items':
+        if (a.folder != null && !world.folders.some((f) => f.id === a.folder)) throw new Error('The target folder no longer exists.');
+        set(a.ids, { folderId: a.folder }); return a.ids.length;
       case 'set_favourite': set(a.ids, { favourite: a.favourite ?? a.on }); return null;
       case 'delete_items': a.ids.forEach((x: number) => world.trash.add(x)); return null;
-      case 'restore_items': a.ids.forEach((x: number) => world.trash.delete(x)); return a.ids.length;
+      case 'restore_items': a.ids.forEach((x: number) => world.trash.delete(x)); return { there: world.items.filter((i) => a.ids.includes(i.id)).length, homeless: 0 };
       case 'move_folders': for (const [id, p] of a.moves) world.folders.find((f) => f.id === id)!.parentId = p; return { done: a.moves.length, error: null };
       case 'create_folder': {
         const id = 1 + Math.max(0, ...world.folders.map((f) => f.id));

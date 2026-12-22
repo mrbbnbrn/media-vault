@@ -27,7 +27,7 @@ use windows::Win32::System::Com::{
     STREAM_SEEK_SET, TYMED_HGLOBAL, TYMED_ISTREAM,
 };
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
+    CloseClipboard, GetClipboardData, GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::{
@@ -688,6 +688,11 @@ fn clip_bytes(format: u32) -> Option<Vec<u8>> {
         let h: HANDLE = GetClipboardData(format).ok()?;
         bytes_of(HGLOBAL(h.0))
     }
+}
+
+/// Goes up with every change of the clipboard's content (it needn't be opened for that).
+pub fn clipboard_number() -> u32 {
+    unsafe { GetClipboardSequenceNumber() }
 }
 
 pub fn clipboard_read() -> Result<ClipboardContent, String> {
