@@ -326,8 +326,8 @@ export const api = {
   secondBring: () => call<void>('second_bring'),
   /** Items whose file is missing in the vault: those the copy has. */
   secondMissing: () => call<SecondMissing>('second_missing'),
-  /** Read the copy back and check it. */
-  secondCheck: () => call<void>('second_check'),
+  /** Read the copy back and check it: from where the last check stopped, or `fromStart`. */
+  secondCheck: (fromStart = false) => call<void>('second_check', { fromStart }),
   /** Put damaged originals of the vault right from the copy: these items, or (null) those the updates found. */
   secondRepair: (ids: number[] | null) => call<void>('second_repair', { ids }),
   secondSettings: (when: SecondWhen, remindDays: number) => call<void>('second_settings', { when, remindDays }),

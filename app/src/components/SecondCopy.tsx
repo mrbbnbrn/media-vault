@@ -224,6 +224,9 @@ export function CopyCard({ status, copy: c, run }: { status: SecondStatus; copy:
           title={`Reads the ${c.checkBegun ? 'rest of the copy' : 'whole copy'} back. What is damaged there is written again from the vault.`}>
           <ShieldIcon /> {c.checkBegun ? 'Go on checking it' : 'Check it'}
         </button>
+        {c.checkBegun && !r && (
+          <button type="button" className="btn" disabled={!c.here} onClick={() => void run(() => api.secondCheck(true))} title="Reads the whole copy back, also what was checked already.">Check from the start</button>
+        )}
         {r && <span className="muted">{runningText(r)}</span>}
         {r && <button type="button" className="btn" onClick={() => void api.cancelTask('second')}>Stop</button>}
       </div>
