@@ -56,7 +56,7 @@ several vaults can exist, one is open at a time.
 Main features:
 - **Library:** folders with covers, tags (folder tags are inherited), favourites, weights (0–1000), notes, trash
   (30 days), sorting, search, free copies, duplicate detection, rubber-band selection, tabs, drag in/out of Explorer.
-- **Import:** files, folders, `.7z` and split archives (including password-protected) and `.zip` (without a password), all
+- **Import:** files, folders, `.7z` and split archives and `.zip` (all also password-protected), all
   streamed straight into the vault. Duplicates in the same folder are skipped by SHA-256.
 - **Viewer:** pictures, GIFs, videos, PDF, text; zoom, bookmarks, an editor that saves copies, MP4 cutter, GIF maker,
   AI upscaler, rotate, info panel.
@@ -153,7 +153,7 @@ app/src-tauri/           Rust backend (crate media-vault-app, binary MediaVault)
   src/once.rs            "Keep in every folder, store once": identical files become free copies
   src/takeplace.rs       a converted item takes the original's place (marks, faces, covers), with undo
   src/unfinished.rs      imports cut short by a lock: noted in the library, offered again (cutshort.ts)
-  src/unzip.rs           .zip files unpacked into the vault
+  src/unzip.rs           .zip files unpacked into the vault (Zip64, WinZip AES, ZipCrypto)
   src/storage.rs         reclaiming space, compaction, storage reports
   src/videotool.rs       ffmpeg runs (input from the in-app server, output to stdout)
   src/faces*.rs, faceid*.rs   face detection and recognition; facescan.rs = what was asked to be scanned, progress, the end
@@ -189,6 +189,8 @@ app/src/                 React window
   track3d.ts, trackformat.ts   prepared 3D: saved format, finding it, TrackPlayer (frame-exact decoding)
   components/Prepare3D.tsx     "Prepare 3D" dialog + Settings → AI & 3D → Videos and GIFs
   (plan and as-built notes: docs/video-3d-plan.md)
+  switches.ts            the window's small switches, kept in config.json (`remembered`): never new localStorage keys
+  wholepicture.ts        a whole picture in memory: says so when there isn't room
   settingsindex.ts       what the settings search looks through; written by a test: after any change of a settings text run
                          `npx vitest run -u src/screens/Settings.test.tsx`. New page: SETTINGS_PAGES + settingslink.ts
   libsort.ts, view.filter   sorts and the Filter panel; words.ts = the app's words; undo.ts = undo and redo
@@ -382,6 +384,11 @@ How to record changes:
   build only after "go" (small bug fixes right away); ask questions directly; push once per finished batch.
 
 ### Recent changes
+- 2026-12-22 (Claude Code on the user's PC, later; the user: "finish the rest"): **what the review had left open.** `.zip` with a password (WinZip AES
+  and ZipCrypto; `start_import` takes `passwords` per archive); the second copy checks itself a part at a time with the vault's own check and puts
+  damage right from the vault (`second:check_place`); the automatic clean-up makes way when background work is paused or something is asked for by hand;
+  Settings > Security "Keep nothing of the web engine on the disk" (`enginePrivate`, off by default: an InPrivate window, **never opened by anyone yet**).
+  The phone's half (waits 10 minutes for "stored") is Baro Alarm 0.58. No schema, format or wire change.
 - 2026-12-22 (Claude Code on the user's PC; the user: "I want everything in the list fixed"): **a fresh review of build-118 (130 items) and all
   of them built in one release.** Built by eight builders side by side, read by three reviewers, their findings fixed. In short:
   - **3D:** the half-size (`-fp16`) twins are used for "Best" when installed, else said once; preparing only when nobody uses the PC or our
@@ -400,8 +407,6 @@ How to record changes:
   - **App:** one copy at a time; panic key can be changed; a password that fits another listed vault opens that one; recovery words can be checked.
   - **Photo dates:** the camera's clock was read as UTC. Put right once per library in the background (`taken:zone`).
   - No schema or format change: build-118 can still open the vault (files from the phone may lie in `media/` for a while: known to old builds).
-  - **Left open:** the web engine can still write a picture to disk when memory is short (InPrivate not used: it can't be judged without the
-    real card); the second copy's own check runs by button only; `.zip` with a password stays packed; the phone's half of waiting longer.
   - **Not tried by anyone:** the real app, vault, phone, graphics card. The user wants to test later, together.
 - 2026-12-22 (Claude Code on the user's PC): **the big review, round 2, released as build-118** (as-built notes: `docs/review-2026-12.md`, second part):
   - **Library schema 23** (one-way): fingerprints 517 instead of 2,048 bytes, smart-search data emptied. A copy `…-before-upgrade` must exist
