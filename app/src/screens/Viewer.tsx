@@ -73,6 +73,8 @@ export function Viewer(props: {
   onShowFolder?: (item: PlayItem) => void;
   /** Each item it shows (the river and the museum look at those again when it closes). */
   onSeen?: (item: PlayItem) => void;
+  /** Opened over the river or the museum: when that is in full screen, the viewer is too, and gives it back so. */
+  overShow?: boolean;
   /** Everything of a person (their person folder id), from a face box. */
   onShowPerson?: (folderId: number) => void;
   onOpenPerson?: (folderId: number) => void;
@@ -225,8 +227,7 @@ export function Viewer(props: {
   const [presets, setPresets] = useState<Named<PlaybackSettings>[]>([]);
   const [presetName, setPresetName] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
-  // (Opened over a river or a museum in full screen: it stays in it, and so does what is underneath afterwards.)
-  const [overFull] = useState(isCleanFullscreen);
+  const [overFull] = useState(() => !!props.overShow && isCleanFullscreen());
   const [clean, setClean] = useState(overFull);
 
   useEffect(() => {
