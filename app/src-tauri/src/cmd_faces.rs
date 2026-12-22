@@ -277,6 +277,12 @@ pub(crate) async fn faces_accept(state: State<'_, Shared>, face_ids: Vec<i64>, p
     .await
 }
 
+/// "Confirm the ticked ones of everybody": (person, their faces).
+#[tauri::command]
+pub(crate) async fn faces_accept_all(state: State<'_, Shared>, answers: Vec<(i64, Vec<i64>)>) -> Result<usize, String> {
+    edit_db(state.inner(), move |c| faces::accept_all(c, &answers)).await
+}
+
 /// "See all" of a found group, the least typical faces first.
 #[tauri::command]
 pub(crate) async fn faces_group(state: State<'_, Shared>, face_ids: Vec<i64>, skip: usize, take: usize) -> Result<Vec<faces::Suggestion>, String> {

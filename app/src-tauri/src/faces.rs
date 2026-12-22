@@ -697,6 +697,8 @@ struct Facts {
     names: HashMap<i64, String>,
     rejects: HashSet<(i64, i64)>,
     not_same: HashSet<(i64, i64)>,
+    /// The library as it was when this was read (util::conn_state).
+    state: (u64, u64),
 }
 
 fn facts(conn: &Connection) -> R<Facts> {
@@ -766,7 +768,7 @@ fn facts(conn: &Connection) -> R<Facts> {
             .collect::<rusqlite::Result<_>>()
             .map_err(e)
     };
-    Ok(Facts { faces, people, names, rejects: pairs("SELECT face_id, folder_id FROM face_rejects")?, not_same: pairs("SELECT a, b FROM face_not_same")? })
+    Ok(Facts { faces, people, names, rejects: pairs("SELECT face_id, folder_id FROM face_rejects")?, not_same: pairs("SELECT a, b FROM face_not_same")?, state: (0, 0) })
 }
 
 fn blobs(conn: &Connection, ids: &[i64]) -> R<Vec<(i64, Vec<f32>)>> {
@@ -823,7 +825,9 @@ fn analyse_all(lib: &dyn Lib) -> R<(Vec<ModelView>, Facts)> {
             conn.execute_batch("DELETE FROM temp.faces_dirty").map_err(e)?;
             *cache = Some(Cache { key, models: HashMap::new(), saved_at: None, removed: false });
         }
-        (facts(&conn)?, take_dirty(&conn)?)
+        let (mut facts, dirty) = (facts(&conn)?, take_dirty(&conn)?);
+        facts.state = crate::util::conn_state(&conn);
+        (facts, dirty)
     };
     let cache = cache.as_mut().expect("set above");
     let mut views = Vec::new();
@@ -866,13 +870,16 @@ fn analyse_all(lib: &dyn Lib) -> R<(Vec<ModelView>, Facts)> {
         views.push(ModelView { model, analysis });
     }
     if unsaved && cache.saved_at.is_none_or(|t| t.elapsed() >= SAVE_GRAPH_EVERY) {
-        save_graphs(lib, &lib.conn(), cache)?;
+        // (Says nothing new about anybody.)
+        crate::util::quietly(&lib.conn(), |c| save_graphs(lib, c, cache))?;
     }
     Ok((views, facts))
 }
 
 /// Name faces automatically (and take back names that no longer fit; keep
 /// "not important" people hidden). Returns how many faces changed.
+/// The library was let go while this was worked out: what you said meanwhile
+/// ("this isn't them", a person folder that went) comes first.
 fn apply(conn: &Connection, views: &[ModelView]) -> R<usize> {
     let t = now();
     let tx = crate::util::Step::begin(conn).map_err(e)?;
@@ -882,7 +889,9 @@ fn apply(conn: &Connection, views: &[ModelView]) -> R<usize> {
             n += tx
                 .execute(
                     "UPDATE faces SET person_id = ?1, auto = 1, named_at = ?2 WHERE id = ?3 AND hidden = 0 \
-                     AND (person_id IS NULL OR (auto = 1 AND person_id <> ?1))",
+                     AND (person_id IS NULL OR (auto = 1 AND person_id <> ?1)) \
+                     AND NOT EXISTS (SELECT 1 FROM face_rejects WHERE face_id = ?3 AND folder_id = ?1) \
+                     AND EXISTS (SELECT 1 FROM folders WHERE id = ?1 AND person = 1 AND deleted_at IS NULL)",
                     params![person, t, face],
                 )
                 .map_err(e)?;
@@ -908,13 +917,24 @@ pub fn refresh(lib: &dyn Lib) -> R<usize> {
     if LAST_REFRESH.lock().unwrap_or_else(|x| x.into_inner()).contains(&before) {
         return Ok(0);
     }
-    let (views, _) = analyse_all(lib)?;
-    let n = apply(&lib.conn(), &views)?;
-    // What this pass wrote itself doesn't count as a change.
-    let after = refresh_key(lib);
+    let (views, facts) = analyse_all(lib)?;
+    name_and_remember(lib, &views, facts.state, before.2)
+}
+
+/// Write the names down. The pass counts as done for the library as it was
+/// when its facts were read (`read`): what was changed or scanned while it
+/// thought is looked at by the next one. What it writes itself is no change.
+fn name_and_remember(lib: &dyn Lib, views: &[ModelView], read: (u64, u64), rule: String) -> R<usize> {
+    let (n, after) = {
+        let conn = lib.conn();
+        let same = crate::util::conn_state(&conn) == read;
+        let n = apply(&conn, views)?;
+        (n, same.then(|| crate::util::conn_state(&conn)))
+    };
+    let key = lib.key();
     let mut last = LAST_REFRESH.lock().unwrap_or_else(|x| x.into_inner());
-    last.retain(|k| k.0 != after.0);
-    last.push(after);
+    last.retain(|k| k.0 != key);
+    last.extend(after.map(|state| (key, state, rule)));
     if last.len() > 8 {
         last.remove(0);
     }
@@ -1162,6 +1182,38 @@ fn one_per_photo(faces: &[(i64, f32)], places: &HashMap<i64, Shown>, n: usize) -
     faces.iter().filter(|(f, _)| places.get(f).is_some_and(|p| seen.insert(p.media))).take(n).copied().collect()
 }
 
+/// Per person: faces you confirmed, faces named automatically, and photos
+/// showing them (in their folder, or named anywhere). For everybody at once:
+/// two questions to the library, the rest is matched in memory.
+fn everyones_counts(conn: &Connection, people: &[PersonMeta]) -> R<HashMap<i64, (usize, usize, usize)>> {
+    let mut in_folder: HashMap<i64, usize> = HashMap::new();
+    let mut st = conn.prepare("SELECT folder_id, COUNT(*) FROM media WHERE deleted_at IS NULL AND folder_id IS NOT NULL GROUP BY folder_id").map_err(e)?;
+    for row in st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))).map_err(e)? {
+        let (folder, n) = row.map_err(e)?;
+        in_folder.insert(folder, n as usize);
+    }
+    let of: HashMap<i64, &PersonMeta> = people.iter().map(|p| (p.id, p)).collect();
+    let mut out: HashMap<i64, (usize, usize, usize)> =
+        people.iter().map(|p| (p.id, (0, 0, p.inside.iter().filter_map(|f| in_folder.get(f)).sum()))).collect();
+    // Photos of them that aren't in their folder, each once.
+    let mut outside: HashSet<(i64, i64)> = HashSet::new();
+    let mut st = conn
+        .prepare("SELECT f.person_id, f.auto, f.media_id, m.folder_id FROM faces f JOIN media m ON m.id = f.media_id WHERE f.person_id IS NOT NULL AND m.deleted_at IS NULL")
+        .map_err(e)?;
+    let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? != 0, r.get::<_, i64>(2)?, r.get::<_, Option<i64>>(3)?))).map_err(e)?;
+    for row in rows {
+        let (person, auto, media, folder) = row.map_err(e)?;
+        let (Some(p), Some(n)) = (of.get(&person), out.get_mut(&person)) else { continue };
+        if auto { n.1 += 1 } else { n.0 += 1 }
+        if !folder.is_some_and(|f| p.inside.contains(&f)) && outside.insert((person, media)) {
+            n.2 += 1;
+        }
+    }
+    Ok(out)
+}
+
+/// The same for one person, asked the plain way (to check `everyones_counts`).
+#[cfg(test)]
 fn person_counts(conn: &Connection, p: &PersonMeta) -> R<(usize, usize, usize)> {
     let known: i64 = conn.query_row("SELECT COUNT(*) FROM faces f JOIN media m ON m.id = f.media_id WHERE f.person_id = ? AND f.auto = 0 AND m.deleted_at IS NULL", [p.id], |r| r.get(0)).map_err(e)?;
     let auto: i64 = conn.query_row("SELECT COUNT(*) FROM faces f JOIN media m ON m.id = f.media_id WHERE f.person_id = ? AND f.auto = 1 AND m.deleted_at IS NULL", [p.id], |r| r.get(0)).map_err(e)?;
@@ -1234,9 +1286,10 @@ pub fn review(lib: &dyn Lib, req: &ReviewRequest) -> R<Review> {
     wanted.extend(poor_rows.iter().map(|x| x.0));
     let b = Builder::new(&conn, &wanted)?;
 
+    let counts = everyones_counts(&conn, &facts.people)?;
     let mut out_people = Vec::new();
     for p in &people {
-        let (known, recognised, photos) = person_counts(&conn, p)?;
+        let (known, recognised, photos) = counts.get(&p.id).copied().unwrap_or_default();
         let mut list = sugg.remove(&p.id).unwrap_or_default();
         list.sort_by(|a, b| b.2.cmp(&a.2).then(b.1.total_cmp(&a.1)));
         let total = list.len();
@@ -1450,6 +1503,17 @@ pub fn accept(conn: &Connection, face_ids: &[i64], person: i64) -> R<Accepted> {
     }
     tx.commit().map_err(e)?;
     Ok(Accepted { named: n, ..Default::default() })
+}
+
+/// "Confirm the ticked ones of everybody": (person, their faces), all of them or none.
+pub fn accept_all(conn: &Connection, answers: &[(i64, Vec<i64>)]) -> R<usize> {
+    let tx = crate::util::Step::begin(conn).map_err(e)?;
+    let mut n = 0;
+    for (person, faces) in answers {
+        n += accept(&tx, faces, *person)?.named;
+    }
+    tx.commit().map_err(e)?;
+    Ok(n)
 }
 
 /// How like the middle of their group these faces are: (face, model,
@@ -3470,5 +3534,87 @@ mod tests {
         let before = said_about(&l.conn(), &all).unwrap();
         assert!(new_person(&l.conn(), "Taken", None, &all, true).is_err());
         assert_eq!(said_about(&l.conn(), &all).unwrap(), before);
+    }
+
+    #[test]
+    fn an_answer_given_while_names_are_worked_out_counts() {
+        let _serial = serial();
+        let l = lib(db::create_empty().unwrap());
+        let (p, faces);
+        {
+            let c = l.conn();
+            p = people(&c, &["Anna", "Bea"]);
+            for (k, who) in p.iter().enumerate() {
+                for seed in 0..2 {
+                    let f = photo_of(&c, Some(*who), k + 1, 10 * k as u64 + seed).1;
+                    accept(&c, &[f], *who).unwrap();
+                }
+            }
+            faces = (0..2).map(|k| photo_of(&c, None, 1, 40 + k).1).chain([photo_of(&c, None, 2, 50).1]).collect::<Vec<i64>>();
+        }
+        // Worked out: two faces are Anna, one is Bea. Before that is written down…
+        let rule = refresh_key(&l).2;
+        let (views, facts) = analyse_all(&l).unwrap();
+        assert_eq!(views[0].analysis.auto_set.len(), 3);
+        let late = {
+            let c = l.conn();
+            reject(&c, &faces[..1], p[0]).unwrap(); // …"this isn't Anna",
+            set_person(&c, p[1], false).unwrap(); // Bea's folder is no person folder any more,
+            photo_of(&c, None, 1, 60).1 // and a video scan stores a face.
+        };
+        assert_eq!(name_and_remember(&l, &views, facts.state, rule).unwrap(), 1);
+        let who = |l: &Mutex<Connection>, id: i64| said_about(&l.conn(), &[id]).unwrap()[0].person;
+        assert_eq!((who(&l, faces[0]), who(&l, faces[1]), who(&l, faces[2]), who(&l, late)), (None, Some(p[0]), None, None));
+        // The next pass doesn't take the library for done: the late face gets its name.
+        assert_eq!(refresh(&l).unwrap(), 1);
+        assert_eq!((who(&l, faces[0]), who(&l, late)), (None, Some(p[0])));
+        // With nothing said meanwhile it is done.
+        let before = l.conn().total_changes();
+        assert_eq!((refresh(&l).unwrap(), l.conn().total_changes()), (0, before));
+    }
+
+    #[test]
+    fn everybody_counted_at_once_is_the_same_as_one_by_one() {
+        let c = db::create_empty().unwrap();
+        let p = people(&c, &["Anna", "Bea", "Carl", "Nobody"]);
+        // Carl's folder is inside Anna's, with a folder of its own in it.
+        c.execute("UPDATE folders SET parent_id = ? WHERE id = ?", [p[0], p[2]]).unwrap();
+        let deep = library::create_folder(&c, Some(p[2]), "Deep").unwrap();
+        let places = [None, Some(p[0]), Some(p[1]), Some(p[2]), Some(deep)];
+        let mut x = 7u64;
+        for k in 0..200 {
+            let m = add(&c, places[k % 5]);
+            for _ in 0..k % 4 {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let who = [Some(p[0]), Some(p[1]), Some(p[2]), None][(x >> 40) as usize % 4];
+                c.execute(
+                    "INSERT INTO faces(media_id, x, y, w, h, score, descriptor, person_id, auto) VALUES (?1, 0, 0, 1, 1, 0.9, x'00', ?2, ?3)",
+                    params![m, who, (x >> 50) as i64 % 2],
+                )
+                .unwrap();
+            }
+            if k % 9 == 0 {
+                library::trash_items(&c, &[m]).unwrap();
+            }
+        }
+        let people = facts(&c).unwrap().people;
+        let all = everyones_counts(&c, &people).unwrap();
+        assert_eq!(all.len(), 4);
+        for one in &people {
+            assert_eq!(all[&one.id], person_counts(&c, one).unwrap(), "person {}", one.id);
+        }
+        assert_eq!(all[&p[3]], (0, 0, 0));
+        assert!(all[&p[0]].0 > 5 && all[&p[0]].1 > 5);
+    }
+
+    #[test]
+    fn everybodys_ticked_faces_are_confirmed_together_or_not_at_all() {
+        let c = db::create_empty().unwrap();
+        let p = people(&c, &["Anna", "Bea"]);
+        let f: Vec<i64> = (0..3).map(|k| photo_of(&c, None, 1, k).1).collect();
+        assert!(accept_all(&c, &[(p[0], vec![f[0]]), (9999, vec![f[1]])]).is_err());
+        assert!(said_about(&c, &f).unwrap().iter().all(|w| w.person.is_none()));
+        assert_eq!(accept_all(&c, &[(p[0], vec![f[0], f[1]]), (p[1], vec![f[2]])]).unwrap(), 3);
+        assert_eq!(said_about(&c, &f).unwrap().iter().map(|w| w.person).collect::<Vec<_>>(), vec![Some(p[0]), Some(p[0]), Some(p[1])]);
     }
 }
