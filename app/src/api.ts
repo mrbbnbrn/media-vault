@@ -122,9 +122,9 @@ export const api = {
   unlockWithRecovery: (path: string, words: string, takeOver = false) => call<SessionInfo>('unlock_with_recovery', { path, words, takeOver }).then(keepLogin),
   setNewPassword: (password: string) => call<SessionInfo>('set_new_password', { password }),
   changePassword: (current: string, password: string) => call<void>('change_password', { current, password }),
-  /** `sure` false: the drive stopped answering while they were being saved (the old ones may still count). */
   /** Are these this vault's recovery words? Nothing changes. */
   checkRecovery: (words: string) => call<boolean>('check_recovery', { words }),
+  /** `sure` false: the drive stopped answering while they were being saved (the old ones may still count). */
   resetRecovery: (current: string) => call<{ words: string[]; sure: boolean }>('reset_recovery', { current }),
   /** Locks. A reason comes back (and nothing is locked) when the last changes can't be saved, unless `force`. Use lockVault (locking.ts). */
   lock: (force = false) => call<string | null | undefined>('lock_vault', { force }),
@@ -332,10 +332,10 @@ export const api = {
   secondSettings: (when: SecondWhen, remindDays: number) => call<void>('second_settings', { when, remindDays }),
   /** No second copy any more; its folder stays as it is. */
   secondForget: () => call<void>('second_forget'),
-  /** Files in the vault no item points to, and items whose file is gone. */
   /** Bytes the removed smart search left in the app's folder (0: nothing). */
   oldModels: () => call<number>('old_models'),
   oldModelsDelete: () => call<number>('old_models_delete'),
+  /** Files in the vault no item points to, and items whose file is gone. */
   straysInfo: () => call<Strays>('strays_info'),
   straysLeave: () => call<void>('strays_leave'),
   /** Ctrl+S: write everything to disk now. */
