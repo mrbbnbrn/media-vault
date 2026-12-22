@@ -639,6 +639,11 @@ fn export_restores_names_folders_and_handles_awkward_names() {
     // The file's own date; without one the date taken.
     conn.execute("UPDATE media SET file_mtime = 1500000000, taken_at = 1400000000 WHERE id = ?", [clip]).unwrap();
     conn.execute("UPDATE media SET file_mtime = NULL, taken_at = 1300000000 WHERE original_name = 'CON.png'", []).unwrap();
+    conn.execute("INSERT INTO folders(name, created_at) VALUES ('trash', 0)", []).unwrap();
+    for (folder, body) in [(None, &b"deleted at the top"[..]), (Some(people), b"deleted in People")] {
+        let id = add_media(&conn, &v, "clip.mp4", folder, body);
+        conn.execute("UPDATE media SET deleted_at = 5 WHERE id = ?", [id]).unwrap();
+    }
     v.save_db(&db::serialize(&conn).unwrap()).unwrap();
     drop(v);
 
@@ -649,8 +654,11 @@ fn export_restores_names_folders_and_handles_awkward_names() {
     let items = export::list_items(&conn, None).unwrap();
     let out = t.path().join("out");
     let report = export::export_items(&v, &conn, &items, &out, |_, _, _| {}).unwrap();
-    assert_eq!(report.exported, 5);
+    assert_eq!(report.exported, 7);
     assert!(report.failed.is_empty());
+    // What is in the trash comes too, not among the others; "trash" is taken by a folder.
+    assert_eq!(fs::read(out.join("Trash (2)").join("clip.mp4")).unwrap(), b"deleted at the top");
+    assert_eq!(fs::read(out.join("Trash (2)").join("People").join("clip.mp4")).unwrap(), b"deleted in People");
 
     let alex_dir = out.join("People").join("Alex_ best_worst");
     let mut got: Vec<(String, Vec<u8>)> = fs::read_dir(&alex_dir)
