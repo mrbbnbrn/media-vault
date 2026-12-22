@@ -65,6 +65,10 @@ jobs:
           if [ "$RUNNER_OS" = Linux ]; then
             step "rust tests" cargo test --workspace --locked --no-fail-fast
           fi
+          if [ "$RUNNER_OS" = Windows ]; then
+            step "windows: vault-core" cargo test -p vault-core --locked --lib --test vault_tests
+            step "windows: app" cargo test -p media-vault-app --lib --locked -- transfer:: access:: engine:: session::
+          fi
           echo "bad=$bad" >> "$GITHUB_OUTPUT"
       - name: Send the log back
         if: always()
