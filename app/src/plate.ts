@@ -98,7 +98,12 @@ export interface PlateRequest {
   model: string;
   /** A picture in the vault: its saved layer is used (and a new one saved) under this tag. `wait`: saved before it is given (preparing). */
   save?: { id: number; tag: string; wait?: boolean };
+  /** For the picture on screen. */
+  urgent?: boolean;
 }
+
+/** What was asked for ahead and isn't there yet: it becomes urgent when its picture comes on screen. */
+const asked = new WeakMap<object, { urgent?: boolean }>();
 
 /** The plate for this picture (made once per key and fill, a few kept in memory). */
 export function plateFor(layers: string, r: PlateRequest): Promise<Plate | null> {
@@ -106,11 +111,15 @@ export function plateFor(layers: string, r: PlateRequest): Promise<Plate | null>
   const known = plates.get(key);
   if (known) {
     keep(plates, key, known, PLATES_KEEP);
+    const before = asked.get(known);
+    if (r.urgent && before) before.urgent = true;
     return known;
   }
   const p: Promise<Plate | null> = savedOrMade('plate', r, () => makePlate(r), (x) => x.model === r.model, () => plates.get(key) === p && plates.delete(key)).catch(() => null);
+  asked.set(p, r);
   keep(plates, key, p, PLATES_KEEP);
   void p.then((x) => {
+    asked.delete(p);
     // (One whose fill model failed shows now with Simple, but the model gets another chance next time.)
     if ((!x || x.failed) && plates.get(key) === p) plates.delete(key);
   });
@@ -299,7 +308,7 @@ async function makePlate(r: PlateRequest): Promise<Plate | null> {
         const sq = await pixelsOffThread(r.src, s, s);
         if (sq) {
           const mb = await runLayerJob({ op: 'holeSquare', mask: r.mask, side: s });
-          const out = await api.inpaintEstimate({ width: s, height: s, model: info.model ?? r.model }, new Uint8Array(sq.data.buffer, sq.data.byteOffset, sq.data.byteLength), mb);
+          const out = await api.inpaintEstimate({ width: s, height: s, model: info.model ?? r.model, urgent: !!r.urgent }, new Uint8Array(sq.data.buffer, sq.data.byteOffset, sq.data.byteLength), mb);
           fill = { data: new Uint8ClampedArray(out.data), w: out.w, h: out.h };
           used = info.model ?? r.model;
         }

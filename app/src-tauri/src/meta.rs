@@ -14,6 +14,7 @@ use std::time::Duration;
 use rusqlite::{Connection, OptionalExtension, params};
 use vault_core::{ObjectId, ObjectKind};
 
+use crate::integrity;
 use crate::session::Session;
 use crate::util::{Step, conn_token, sql_err as e};
 
@@ -392,6 +393,23 @@ fn start_of(s: &Session, object: &str) -> Option<(Vec<u8>, impl Read + Seek)> {
     Some((head, r))
 }
 
+/// The vault's drive doesn't answer: what can't be read now isn't damaged.
+struct DriveAway;
+
+/// [`start_of`], read once more when it fails. None: it really can't be read.
+fn start_if_there(s: &Session, object: &str) -> Result<Option<(Vec<u8>, impl Read + Seek)>, DriveAway> {
+    for _ in 0..2 {
+        let start = start_of(s, object);
+        if start.is_some() {
+            return Ok(start);
+        }
+        if !integrity::drive_answers(s) {
+            return Err(DriveAway);
+        }
+    }
+    Ok(None)
+}
+
 // ---- photo dates of older builds, put right once -----------------------------------------------
 
 /// Settings key: how far that is ("last item looked at/last item to look at"),
@@ -413,7 +431,8 @@ fn right_left(conn: &Connection) -> Result<Option<(i64, i64)>, String> {
 
 /// Photos added by build 118 and older have their camera's clock as if it had
 /// been UTC. Puts the next `many` of them right; `Some(changed)`: call it
-/// again, `None`: all are done (or the vault was closed).
+/// again, `None`: all are done (or the vault was closed, or its drive doesn't
+/// answer: nothing is noted then, and these get their turn when it is back).
 ///
 /// Only a date that is exactly what the photo's own clock says is touched, so
 /// a date put right already never moves again. Videos say UTC themselves. What
@@ -448,10 +467,12 @@ fn put_right(s: &Session, zone: &dyn Fn(i64) -> i64, many: usize) -> Result<Opti
     for p in &photos {
         // While you use the window, wait between items (userbusy.rs).
         crate::userbusy::give_way(&|| s.is_closed());
-        let said = start_of(s, &p.object).and_then(|(head, _)| camera_time(&p.ext, &head));
+        let start = start_if_there(s, &p.object);
         if s.is_closed() {
             return Ok(None); // (perhaps that is why it couldn't be read)
         }
+        let Ok(start) = start else { return Ok(None) };
+        let said = start.and_then(|(head, _)| camera_time(&p.ext, &head));
         if let Some(t) = said.filter(|t| t.clock == p.taken) {
             let right = t.utc(zone);
             if right != p.taken {
@@ -506,6 +527,31 @@ fn put_right(s: &Session, zone: &dyn Fn(i64) -> i64, many: usize) -> Result<Opti
 /// Items whose date taken hasn't been looked for yet (reads only those: db.rs "speed indexes").
 pub(crate) const BACKFILL_SQL: &str = "SELECT id, object_id, ext, file_mtime FROM media WHERE taken_at IS NULL ORDER BY id LIMIT 40";
 
+type Undated = (i64, String, String, Option<i64>);
+
+/// Look for the dates of these items. False: the vault was closed or its drive
+/// doesn't answer, and the rest is still to do.
+fn find_dates(s: &Session, todo: Vec<Undated>) -> bool {
+    for (id, obj, ext, _mtime) in todo {
+        // While you use the window, wait between items (userbusy.rs).
+        crate::userbusy::give_way(&|| s.is_closed());
+        if s.is_closed() {
+            return false;
+        }
+        let Ok(start) = start_if_there(s, &obj) else { return false };
+        let date = start.and_then(|(head, mut r)| media_date(&ext, &head, Some(&mut r)));
+        // (The end of a video is read later than its start.)
+        if date.is_none() && (s.is_closed() || !integrity::drive_answers(s)) {
+            return false;
+        }
+        let _ = s.db().prepare_cached("UPDATE media SET taken_at = ? WHERE id = ? AND taken_at IS NULL").and_then(|mut st| {
+            st.execute(rusqlite::params![date.unwrap_or(0), id])
+        });
+        s.mark_dirty_bg();
+    }
+    true
+}
+
 /// Fill in `taken_at` for items that haven't been looked at yet (older
 /// vaults, and videos whose header is at the end of the file). Runs in the
 /// background while the vault is open.
@@ -513,8 +559,17 @@ pub fn backfill(s: Arc<Session>) {
     std::thread::spawn(move || {
         crate::analyse::polite_thread();
         let (mut righted, mut trouble) = (0, false);
+        // A few seconds until the next look.
+        let rest = || {
+            for _ in 0..10 {
+                if s.is_closed() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        };
         while !s.is_closed() {
-            let todo: Vec<(i64, String, String, Option<i64>)> = {
+            let todo: Vec<Undated> = {
                 let db = s.db();
                 let Ok(mut st) = db.prepare_cached(BACKFILL_SQL) else {
                     return;
@@ -541,25 +596,11 @@ pub fn backfill(s: Arc<Session>) {
                         crate::diaglog::note(&format!("photo dates couldn't be put right: {x}"));
                     }
                 }
-                for _ in 0..10 {
-                    if s.is_closed() {
-                        return;
-                    }
-                    std::thread::sleep(Duration::from_millis(500));
-                }
+                rest();
                 continue;
             }
-            for (id, obj, ext, _mtime) in todo {
-                // While you use the window, wait between items (userbusy.rs).
-                crate::userbusy::give_way(&|| s.is_closed());
-                if s.is_closed() {
-                    return;
-                }
-                let date = start_of(&s, &obj).and_then(|(head, mut r)| media_date(&ext, &head, Some(&mut r)));
-                let _ = s.db().prepare_cached("UPDATE media SET taken_at = ? WHERE id = ? AND taken_at IS NULL").and_then(|mut st| {
-                    st.execute(rusqlite::params![date.unwrap_or(0), id])
-                });
-                s.mark_dirty_bg();
+            if !find_dates(&s, todo) {
+                rest(); // (a drive that is away: they are looked at again when it is back)
             }
         }
     });
@@ -786,6 +827,46 @@ mod tests {
         s.close();
         assert_eq!(put_right(&s, &three_ahead, 2).unwrap(), None);
         assert!(right_left(&s.db()).unwrap().is_some());
+    }
+
+    /// A photo that can't be read is passed over; a drive that is away for a moment isn't taken for that.
+    #[test]
+    fn a_drive_that_is_away_for_a_moment_costs_no_dates() {
+        use crate::{import, session};
+        let t = tempfile::tempdir().unwrap();
+        let (s, _) = session::create(t.path().to_str().unwrap(), "V", "long enough pw", vault_core::KdfParams::TEST_ONLY).unwrap();
+        let ids: Vec<i64> = ["a", "b", "c"].iter().map(|n| import::add_bytes(&s, None, &format!("{n}.jpg"), &photo(SHOT, None, n)).unwrap()).collect();
+        s.save().unwrap();
+        s.db().execute("UPDATE media SET taken_at = ?1, file_mtime = 500 + id", [CLOCK]).unwrap();
+        let dates = || -> Vec<Option<i64>> { ids.iter().map(|id| s.db().query_row("SELECT taken_at FROM media WHERE id = ?", [id], |r| r.get(0)).unwrap()).collect() };
+        let object = |id: i64| -> String { s.db().query_row("SELECT object_id FROM media WHERE id = ?", [id], |r| r.get(0)).unwrap() };
+        // The second one is damaged for good.
+        let (path, off, len) = s.vault().object_location(ObjectKind::Media, &ObjectId::from_hex(&object(ids[1])).unwrap()).unwrap();
+        let mut raw = std::fs::read(&path).unwrap();
+        raw[(off + len / 2) as usize] ^= 1;
+        std::fs::write(&path, raw).unwrap();
+
+        #[cfg(unix)] // Windows doesn't rename a folder with an open file in it
+        {
+            let root = s.vault().root().to_path_buf();
+            let away = t.path().join("unplugged");
+            let undated = || ids.iter().map(|&id| (id, object(id), "jpg".to_string(), None)).collect::<Vec<Undated>>();
+            std::fs::rename(&root, &away).unwrap();
+            assert_eq!(put_right(&s, &three_ahead, 100).unwrap(), None);
+            assert_eq!(right_left(&s.db()).unwrap(), Some((0, ids[2])), "nothing is noted as looked at");
+            s.db().execute("UPDATE media SET taken_at = NULL", []).unwrap();
+            assert!(!find_dates(&s, undated()));
+            assert_eq!(dates(), vec![None; 3], "nor as having no date");
+            std::fs::rename(&away, &root).unwrap();
+            assert!(find_dates(&s, undated()));
+            let right = Some(local_to_utc(CLOCK));
+            assert_eq!(dates(), vec![right, Some(0), right]);
+            s.db().execute("UPDATE media SET taken_at = ?", [CLOCK]).unwrap();
+        }
+        while put_right(&s, &three_ahead, 100).unwrap().is_some() {}
+        let right = Some(CLOCK - 10_800);
+        assert_eq!(dates(), vec![right, Some(CLOCK), right]);
+        assert_eq!(right_left(&s.db()).unwrap(), None);
     }
 
     #[test]

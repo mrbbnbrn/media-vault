@@ -3,7 +3,7 @@
 //! Each import is written down inside the encrypted library when it starts
 //! (what, where to, how far it is) and taken out when it ends or is stopped by
 //! hand. What is still there after an unlock was cut short: the window offers
-//! once to go on (resumeimport.ts). An archive's password is never kept.
+//! once to go on (cutshort.ts). An archive's password is never kept.
 
 use std::sync::Mutex;
 
