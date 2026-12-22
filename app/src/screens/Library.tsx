@@ -16,6 +16,7 @@ import { ViewedLine } from './library/ViewedLine';
 import { count, errText } from '../text';
 import { MESSAGE_SLOT } from '../components/Messages';
 import { dismiss, say } from '../messages';
+import { infoKeptBy, infoKeptText } from '../infokept';
 import { onTransferArrived, sendHint, sendTitle, sendToPhone, usePhoneLink } from '../transfer';
 import { importAsked, jobList } from '../jobs';
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
@@ -137,7 +138,7 @@ export type LibView = (
   | { kind: 'viewed' }
   /** Everything by month; with `person`, only that person (person timeline). */
   | { kind: 'timeline'; person?: number }
-  | { kind: 'trash' }
+  | { kind: 'trash'; folder?: number; name?: string }
   | { kind: 'stats' }
   /** `within`: only in this folder and its subfolders. */
   | { kind: 'search'; tags: string[]; names: string[]; people: number[]; within?: number }
@@ -624,6 +625,7 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
   }, [s.path]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // "Tag them" and "Quick sort" on what an import or the phone brought.
+  const trashThese = useRef<(ids: number[]) => Promise<unknown>>(async () => {});
   useEffect(() => {
     setArrivedHost({
       tag: (ids) => {
@@ -636,6 +638,7 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
         if (wasCovered.current) openLibraryView(null);
         setDialog({ t: 'moveItems', ids });
       },
+      trash: (ids) => trashThese.current(ids),
       goOn: async (left) => {
         try {
           for (const u of left) {
@@ -807,6 +810,15 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
             const fits = new Set((await api.queryItems({ ids: list.map((i) => i.id), narrow: view.filter })).map((i) => i.id));
             setItems(list.filter((i) => fits.has(i.id)), list.length);
           }
+        } else if (view.kind === 'trash' && view.folder != null) {
+          // Inside a deleted folder. (Nothing left in it: back to the trash.)
+          const list = await api.trashFolderItems(view.folder);
+          if (!list.length) {
+            if (!stale()) setView({ kind: 'trash' });
+            return;
+          }
+          setTrash({ folders: [], items: list, totalItems: list.length, totalBytes: list.reduce((s, i) => s + i.size, 0) });
+          setItems(list);
         } else if (view.kind === 'trash') {
           const t2 = await api.trashView();
           setTrash(t2);
@@ -1332,6 +1344,7 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
     await deleteMany(fs, ids);
   };
   const trashItems = (ids: number[]) => askTrash([], ids);
+  trashThese.current = trashItems;
   /**
    * Before folders go to the trash: do they hold favourites or free copies? Then the question offers to keep them.
    * The question shows at once; its Delete stays off until that answer is there (a busy library can take a while,
@@ -1520,7 +1533,7 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
         return;
       }
       if (!summary.files && !summary.archives.length) {
-        setError(summary.unsupported
+        setError(summary.problems?.length && summary.problems[0][1] !== 'not found' ? `“${summary.problems[0][0]}” can’t be imported: ${summary.problems[0][1]}.` : summary.unsupported
           ? 'Nothing to import there: only files Windows makes by itself (like Thumbs.db or desktop.ini), or files that are gone.'
           : 'Nothing to import there.');
         return;
@@ -1601,10 +1614,10 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
     };
   }, [reload]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  /** `packed`: .7z archives are stored as they are (one file each), not unpacked. */
+  /** `packed`: archives are stored as they are (one file each), not unpacked. */
   const pickAndImport = async (directory: boolean, packed = false) => {
     if (!inTauri) return;
-    const r = await open({ directory, multiple: true, title: directory ? 'Import folders' : packed ? 'Import files, keeping archives packed' : 'Import files or .7z archives',
+    const r = await open({ directory, multiple: true, title: directory ? 'Import folders' : packed ? 'Import files, keeping archives packed' : 'Import files or archives (.7z, .zip)',
       filters: directory ? undefined : IMPORT_FILTERS });
     const paths = Array.isArray(r) ? r : r ? [r] : [];
     if (!paths.length) return;
@@ -2525,6 +2538,8 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
   const dragOut = (e: React.PointerEvent, ids: number[], fs: number[]) => {
     if (!inTauri || e.button !== 0) return;
     maybeDragOut(e.nativeEvent, ids, fs, askDragOut).then((r) => {
+      const kept = (r === 'copied' || r === 'copying') && cfg.stripMetadata ? infoKeptText(infoKeptBy(ids.map((id) => itemById(id)?.name ?? ''))) : null;
+      if (kept) say(`${kept}.`);
       if (r === 'confirmed') setNote({ text: 'Now drag them out of the window again to copy them.', at: 0 });
       else if (r === 'copied') setNote({ text: 'Copied out of the vault.', at: 0 });
       else if (r === 'copying') setNote({ text: 'Windows is copying them out of the vault. Leave it unlocked until that is done.', at: 0 });
@@ -3110,9 +3125,9 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
       title="Play everything shown here as a slideshow"><PlayIcon size={14} /> Slideshow</button> },
     multi: { label: 'Multi-screen', node: <button type="button" className="btn btn-sm" onClick={() => nav.go({ name: 'multi', back: view })}><GridIcon /> Multi-screen</button> },
     import: { label: 'Import', node: <Dropdown className="btn btn-sm btn-primary" label={<><ImportIcon /> Import</>} items={[
-      { label: 'Files (any kind) or .7z archives…', onSelect: () => pickAndImport(false) },
+      { label: 'Files (any kind) or archives (.7z, .zip)…', onSelect: () => pickAndImport(false) },
       { label: 'Folders…', onSelect: () => pickAndImport(true) },
-      { label: 'Files, keeping .7z archives packed…', hint: 'stored as they are', onSelect: () => pickAndImport(false, true) },
+      { label: 'Files, keeping archives packed…', hint: 'stored as they are', onSelect: () => pickAndImport(false, true) },
     ]} /> },
     tags: { label: 'Tags', node: <button type="button" className="btn btn-icon btn-sm" aria-label="Tags" title="Tags: rename, merge, colour, delete" onClick={() => setDialog({ t: 'tags' })}><TagIcon /></button> },
     stats: { label: 'Statistics', node: <button type="button" className={`btn btn-icon btn-sm${view.kind === 'stats' ? ' accent-soft' : ''}`} aria-label="Statistics" title="Statistics"
@@ -3636,7 +3651,15 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
                     ]} />
                 </>
               )}
-              {inTrash && trash && (trash.totalItems > 0 || trash.folders.length > 0) && (
+              {view.kind === 'trash' && view.folder != null && (
+                <>
+                  <button type="button" className="btn btn-sm" onClick={() => setView({ kind: 'trash' })}>← Trash</button>
+                  <button type="button" className="btn btn-sm" onClick={() => void restoreFolder(view.folder!, view.name ?? 'Folder')}>
+                    <RestoreIcon /> Restore the folder
+                  </button>
+                </>
+              )}
+              {inTrash && view.folder == null && trash && (trash.totalItems > 0 || trash.folders.length > 0) && (
                 <button type="button" className="btn btn-sm btn-danger" onClick={() => setDialog({ t: 'emptyTrash' })}><TrashIcon /> Empty trash</button>
               )}
               {/* In item views the size is in View ▾ (and Ctrl + wheel). */}
@@ -3676,14 +3699,18 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
 
           {inTrash && (
             <p className="faint" style={{ margin: '0 0 12px', fontSize: 13 }}>
-              Deleted things stay here for 30 days, then they are removed for good. Restore puts them back where they were.
+              {view.folder != null ? 'What was deleted with this folder. Select what you want back and press Restore: it comes back without the folder, or restore the folder with everything in it.'
+                : 'Deleted things stay here for 30 days, then they are removed for good. Restore puts them back where they were. Click a folder to look inside.'}
             </p>
           )}
           {inTrash && trash && trash.folders.length > 0 && (
             <div className="fgrid" style={{ gridTemplateColumns: `repeat(${cardsPer}, minmax(0, 1fr))` }}>
               {trash.folders.map((f) => (
                 <div key={f.id} className="fcard trashed">
-                  <div className="fcover">{f.cover ? <img src={thumbUrl(f.cover)} alt="" draggable={false} /> : <FolderIcon size={40} />}</div>
+                  <div className="fcover" role="button" tabIndex={0} style={{ cursor: 'pointer' }} title="Look inside" aria-label={`Look inside “${f.name}”`} onClick={() => setView({ kind: 'trash', folder: f.id, name: f.name })}
+                    onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); setView({ kind: 'trash', folder: f.id, name: f.name }); } }}>
+                    {f.cover ? <img src={thumbUrl(f.cover)} alt="" draggable={false} /> : <FolderIcon size={40} />}
+                  </div>
                   <div className="fmeta" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 6 }}>
                     <div style={{ minWidth: 0 }}>
                       <div className="fname ellipsis">{f.name}</div>
@@ -3749,7 +3776,7 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
             <div className="dropzone">
               <ImportIcon size={28} />
               <b>Your vault is empty</b>
-              <span className="muted">Drag any files, folders or .7z archives here, or use Import. Folders and archives keep their structure; music plays here, other files are kept and exported.</span>
+              <span className="muted">Drag any files, folders or archives (.7z, .zip) here, or use Import. Folders and archives keep their structure; music plays here, other files are kept and exported.</span>
               <button type="button" className="btn" onClick={() => setDialog({ t: 'newFolder', parent: null })}><PlusIcon /> New folder</button>
             </div>
           )}

@@ -7,10 +7,10 @@ import type { LibView } from '../Library';
 
 /** The line in bold and the one under it, for a page with nothing on it. */
 export function emptyText(view: LibView): [string, string] {
-  const drag = 'Drag any files, folders or .7z archives from Windows onto any folder to import them.';
+  const drag = 'Drag any files, folders or archives (.7z, .zip) from Windows onto any folder to import them.';
   switch (view.kind) {
     case 'trash': return ['The trash is empty', 'Deleted things wait here for 30 days before they go for good.'];
-    case 'folder': return ['This folder is empty', 'Drag any files, folders or .7z archives from Windows here, or move things in from other folders.'];
+    case 'folder': return ['This folder is empty', 'Drag any files, folders or archives (.7z, .zip) from Windows here, or move things in from other folders.'];
     case 'search': return ['Nothing matches this search', 'Every tag, name and person in the search has to match. Take one away to find more.'];
     case 'favourites': return ['No favourites yet', 'Press F on a picture (or right-click it) to keep it here.'];
     case 'recent': return ['Nothing was added lately', 'What you import shows here for two weeks.'];

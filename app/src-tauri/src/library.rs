@@ -57,6 +57,56 @@ pub struct Item {
     pub sketch: Option<String>,
 }
 
+/// Many items on their way to the window: the names of the fields once, then
+/// only their values ("All items" of a big vault is half as much text that way,
+/// read four times as fast). The window makes items of them again (api.ts `itemsOf`).
+pub struct Rows(pub Vec<Item>);
+
+const ROW_FIELDS: [&str; 25] = [
+    "id", "kind", "name", "ext", "size", "width", "height", "durationMs", "favourite", "weight", "thumb", "thumbV", "importedAt", "folderId", "takenAt",
+    "views", "lastViewedAt", "deletedAt", "preview", "tiny", "copyOf", "linked", "note", "resumeMs", "sketch",
+];
+
+struct Row<'a>(&'a Item);
+
+impl Serialize for Row<'_> {
+    fn serialize<S: serde::Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeTuple;
+        let i = self.0;
+        let mut t = to.serialize_tuple(ROW_FIELDS.len())?;
+        macro_rules! put {
+            ($($f:ident)*) => { $(t.serialize_element(&i.$f)?;)* };
+        }
+        put!(id kind name ext size width height duration_ms favourite weight thumb thumb_v imported_at folder_id taken_at
+            views last_viewed_at deleted_at preview tiny copy_of linked note resume_ms sketch);
+        t.end()
+    }
+}
+
+impl Serialize for Rows {
+    fn serialize<S: serde::Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut s = to.serialize_struct("Rows", 2)?;
+        s.serialize_field("fields", &ROW_FIELDS)?;
+        s.serialize_field("rows", &self.0.iter().map(Row).collect::<Vec<_>>())?;
+        s.end()
+    }
+}
+
+/// Does another item share this one's stored file?
+const LINKED: &str = "EXISTS(SELECT 1 FROM media x WHERE x.object_id = m.object_id AND x.id <> m.id AND x.deleted_at IS NULL)";
+
+/// The items for which that is so, from the few that have copies. (Of the items
+/// sharing a file, all but one say whose copy they are.)
+fn linked_items(conn: &Connection) -> R<HashSet<i64>> {
+    conn.prepare_cached(&format!("SELECT m.id FROM media m WHERE m.object_id IN (SELECT object_id FROM media WHERE copy_of IS NOT NULL) AND {LINKED}"))
+        .map_err(e)?
+        .query_map([], |r| r.get(0))
+        .map_err(e)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(e)
+}
+
 const ITEM_COLS: &str = "m.id, m.kind, m.original_name, m.ext, m.size, m.width, m.height, m.duration_ms, \
      m.favourite, m.weight, m.thumb_object_id, m.imported_at, m.folder_id, \
      COALESCE(NULLIF(m.taken_at, 0), NULLIF(m.file_mtime, 0), m.imported_at), m.views, m.deleted_at, \
@@ -768,13 +818,21 @@ pub fn query_items(conn: &Connection, f: &ItemFilter) -> R<Vec<Item>> {
     } else {
         "m.imported_at DESC, m.id DESC".into()
     };
-    let sql = format!("SELECT {ITEM_COLS} FROM media m WHERE {wh} ORDER BY {order}");
+    // The whole library or a wide search: asking for each item whether it is shared would take a third of the time.
+    let linked = if f.folder.is_none() && f.folders.is_empty() && f.ids.is_none() { Some(linked_items(conn)?) } else { None };
+    let cols = if linked.is_some() { ITEM_COLS.replace(LINKED, "0") } else { ITEM_COLS.to_string() };
+    let sql = format!("SELECT {cols} FROM media m WHERE {wh} ORDER BY {order}");
     let mut st = conn.prepare(&sql).map_err(e)?;
     let mut items = st
         .query_map(params_from_iter(args), item_row)
         .map_err(e)?
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(e)?;
+    if let Some(l) = linked.filter(|l| !l.is_empty()) {
+        for i in &mut items {
+            i.linked = l.contains(&i.id);
+        }
+    }
     // Name search is done here rather than in SQL so that Turkish letters
     // match regardless of case (SQLite only folds A–Z).
     let names: Vec<String> = f
@@ -2402,6 +2460,38 @@ mod tests {
             delete_forever(&c, &[early]).unwrap().media.is_empty(),
             "only things in the trash"
         );
+    }
+
+    #[test]
+    fn rows_say_the_same_as_items() {
+        let c = db::create_empty().unwrap();
+        let f = create_folder(&c, None, "F").unwrap();
+        let a = add(&c, "a", Some(f), "video");
+        add(&c, "b", None, "image");
+        c.execute(
+            "UPDATE media SET width = 4, height = 3, duration_ms = 9, favourite = 1, weight = 2.5, thumb_object_id = '0123456789', last_viewed_at = 7, \
+             preview_object_id = 'p', tiny_object_id = 't', note = 'n', resume_ms = 5, sketch = 'ab', views = 6 WHERE id = ?",
+            [a],
+        )
+        .unwrap();
+        let free = crate::organize::free_copy(&c, &[a], None).unwrap()[0];
+        let items = query_items(&c, &ItemFilter::default()).unwrap();
+        assert!(ITEM_COLS.contains(LINKED));
+        // Shared or not, whichever way it was worked out (also when one of the two is in the trash).
+        for trashed in [false, true] {
+            if trashed {
+                trash_items(&c, &[free]).unwrap();
+            }
+            for i in query_items(&c, &ItemFilter::default()).unwrap() {
+                assert_eq!((i.linked, &i), ([a, free].contains(&i.id) && !trashed, &get_item(&c, i.id).unwrap()));
+            }
+        }
+        let v = serde_json::to_value(Rows(items.clone())).unwrap();
+        for (i, row) in items.iter().zip(v["rows"].as_array().unwrap()) {
+            let fields = v["fields"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string());
+            let back: serde_json::Map<String, serde_json::Value> = fields.zip(row.as_array().unwrap().iter().cloned()).collect();
+            assert_eq!(serde_json::Value::Object(back), serde_json::to_value(i).unwrap());
+        }
     }
 
     #[test]

@@ -1,5 +1,6 @@
 // Safety tools: export decrypted copies, check for damage, login history.
 
+import { infoKeptText } from '../infokept';
 import { errText } from '../text';
 import { inPlace } from '../words';
 import { dismissShare } from '../tasks';
@@ -192,6 +193,7 @@ export function TaskCards(props: { paused?: boolean }) {
             {t.exportDone.error ?? `${plural(t.exportDone.exported, 'file')} (${formatBytes(t.exportDone.bytes)}) written to ${t.exportDone.folder}`}
             {t.exportDone.failed.length > 0 && ` · ${t.exportDone.failed.length} couldn't be exported (${t.exportDone.failed.slice(0, 3).map((f) => f[0]).join(', ')}${t.exportDone.failed.length > 3 ? '…' : ''})`}
           </span>
+          {infoKeptText(t.exportDone.infoKept) && <span className="muted" style={{ fontSize: 13 }}>{infoKeptText(t.exportDone.infoKept)}.</span>}
           {t.exportDone.exported > 0 && <div className="row" style={{ marginTop: 8 }}><MadeButton what="export" label="Open folder" /></div>}
         </div>
       )}

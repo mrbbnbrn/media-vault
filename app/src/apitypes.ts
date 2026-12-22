@@ -395,6 +395,8 @@ export interface ExportDone {
   bytes: number;
   failed: [string, string][];
   folder: string;
+  /** Files whose camera info couldn't be removed although the setting asks for it, by kind ("HEIC"). */
+  infoKept?: Record<string, number>;
   cancelled: boolean;
   error: string | null;
 }
@@ -424,6 +426,7 @@ export interface ShareDone {
   archiveBytes: number;
   parts: string[];
   failed: [string, string][];
+  infoKept?: Record<string, number>;
   cancelled: boolean;
   error: string | null;
 }
@@ -1036,6 +1039,8 @@ export interface DropSummary {
   folders: number;
   archives: ArchiveInfo[];
   unsupported: number;
+  /** What can't be imported, and why. */
+  problems?: [string, string][];
 }
 
 export interface ImportProgress {
@@ -1072,6 +1077,11 @@ export interface ImportReport {
   /** How many folders they are in (not in a folder counts as one), and which it is when it is only one (null: not in a folder). */
   folders?: number;
   folder?: number | null;
+  /** Added, but not as one might expect: (name, what happened instead). */
+  notes?: [string, string][];
+  /** New items whose very same file was in another folder before: (the new one, the one there), and their size together. */
+  elsewhere?: [number, number][];
+  elsewhereBytes?: number;
   /** The folders it made, each after the one it is in. */
   newFolders?: number[];
 }

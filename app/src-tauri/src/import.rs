@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use sevenz_rust2::{ArchiveReader, EncoderMethod, Password};
 use vault_core::multipart::{MultiPartReader, find_parts};
@@ -429,6 +429,9 @@ pub struct Report {
     /// How many folders the new items are in (not in a folder counts as one), and which it is when it is only one.
     pub folders: usize,
     pub folder: Option<i64>,
+    /// New items whose very same file was in another folder before: (the new one, the one there), and their size together.
+    pub elsewhere: Vec<(i64, i64)>,
+    pub elsewhere_bytes: i64,
     /// The folders it made, each after the one it is in (for Ctrl+Z).
     pub new_folders: Vec<i64>,
     /// Items the window can't show itself (HEIC, MOV…), new or there already
@@ -1375,8 +1378,28 @@ pub fn run_with(
         let homes = library::homes_of(&s.db(), &ctx.report.ids).unwrap_or_default();
         ctx.report.folders = homes.len();
         ctx.report.folder = if let [(one, _)] = homes[..] { one } else { None };
+        (ctx.report.elsewhere, ctx.report.elsewhere_bytes) = there_before(&s.db(), &ctx.report.ids).unwrap_or_default();
     }
     ctx.report
+}
+
+/// Which of these new items were in the vault already, in another folder: (the
+/// new one, the one there before), and how much space the new ones take.
+fn there_before(conn: &Connection, ids: &[i64]) -> rusqlite::Result<(Vec<(i64, i64)>, i64)> {
+    // (The same file twice in one import isn't meant: those came together.)
+    let Some(first) = ids.iter().min() else { return Ok(Default::default()) };
+    let mut st = conn.prepare(
+        "SELECT o.id, n.size FROM media n JOIN media o ON o.sha256 = n.sha256 AND o.size = n.size \
+         WHERE n.id = ?1 AND n.size > 0 AND o.id < ?2 AND o.deleted_at IS NULL AND o.object_id <> n.object_id ORDER BY o.copy_of IS NOT NULL, o.id LIMIT 1",
+    )?;
+    let mut out = (Vec::new(), 0);
+    for id in ids {
+        if let Some((there, size)) = st.query_row([id, first], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))).optional()? {
+            out.0.push((*id, there));
+            out.1 += size;
+        }
+    }
+    Ok(out)
 }
 
 /// What Ctrl+Z after an import put in the trash (for doing it again).
@@ -2328,6 +2351,30 @@ mod tests {
         let extra = Extra { copies: true, ..Default::default() };
         let r = run_with(&s, &j, &extra, &AtomicBool::new(false), &mut |_| {});
         assert_eq!((r.duplicates, r.need_copy), (2, vec![first.ids[0]]));
+    }
+
+    #[test]
+    fn says_what_was_in_other_folders_before_and_stores_it_once() {
+        let t = tempfile::tempdir().unwrap();
+        let s = vault(t.path());
+        let old = library::create_folder(&s.db(), None, "Old").unwrap();
+        let there = add_bytes(&s, Some(old), "first.jpg", b"the same picture").unwrap();
+        let gone = add_bytes(&s, Some(old), "gone.jpg", b"deleted meanwhile").unwrap();
+        library::trash_items(&s.db(), &[gone]).unwrap();
+        let src = t.path().join("New");
+        fs::create_dir_all(src.join("sub")).unwrap();
+        for (n, b) in [("a.jpg", &b"the same picture"[..]), ("b.jpg", b"new"), ("c.jpg", b"deleted meanwhile"), ("empty.txt", b""), ("sub/b2.jpg", b"new")] {
+            fs::write(src.join(n), b).unwrap();
+        }
+        let r = run(&s, &job(vec![src.display().to_string()], None), &AtomicBool::new(false), &mut |_| {});
+        assert_eq!((r.imported, r.elsewhere.clone(), r.elsewhere_bytes), (5, vec![(r.ids[0], there)], 16));
+        // "Keep them as copies that take no space": the one that was there stays the original.
+        let once = crate::once::store_once(&s, &[vec![there, r.ids[0]]], &|| false, &mut |_, _| {}).unwrap();
+        assert_eq!((once.items, once.bytes), (1, 16));
+        let copy = library::get_item(&s.db(), r.ids[0]).unwrap();
+        assert_eq!((copy.copy_of, copy.name.as_str()), (Some(there), "a.jpg"));
+        // Those share their file now: nothing more to say about them.
+        assert_eq!(there_before(&s.db(), &r.ids).unwrap(), (vec![], 0));
     }
 
     #[test]
