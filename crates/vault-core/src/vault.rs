@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -383,6 +383,11 @@ pub struct Vault {
     files: std::sync::RwLock<std::collections::HashMap<ObjectId, PlainFile>>,
     /// What came from the phone since the last save (received.rs).
     notes: Arc<Mutex<received::Notes>>,
+    /// Some objects may be files of their own (a vault from the first version,
+    /// or from the phone while the pack was busy), also ones the index has.
+    apart: AtomicBool,
+    /// Being changed between encrypted and not (see [`Vault::converting_flag`]).
+    converting: Arc<AtomicBool>,
 }
 
 fn now_secs() -> u64 {
@@ -434,6 +439,35 @@ fn rename_patiently(from: &Path, to: &Path) -> std::io::Result<()> {
         std::thread::sleep(Duration::from_millis(100));
     }
     Ok(())
+}
+
+/// How long a file that has to go is waited for while another program has it open.
+const PATIENCE: Duration = Duration::from_secs(1);
+
+/// Delete a file (fine when it isn't there), trying until `until` while another program has it open.
+fn remove_patiently(path: &Path, until: Instant) -> std::io::Result<()> {
+    loop {
+        match fs::remove_file(path) {
+            Err(e) if held_elsewhere(&e) && Instant::now() < until => std::thread::sleep(Duration::from_millis(50)),
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => return Ok(()),
+        }
+    }
+}
+
+/// The file of an object that isn't in a pack.
+pub(crate) fn own_file(root: &Path, kind: ObjectKind, id: &ObjectId) -> PathBuf {
+    let hex = id.to_hex();
+    let dir = match kind {
+        ObjectKind::Media => MEDIA_DIR,
+        ObjectKind::Thumbnail => THUMB_DIR,
+        ObjectKind::Database => return root.join(DB_FILE),
+    };
+    root.join(dir).join(&hex[..2]).join(format!("{hex}.bin"))
+}
+
+fn has_own_folders(root: &Path) -> bool {
+    [MEDIA_DIR, THUMB_DIR].iter().any(|d| root.join(d).is_dir())
 }
 
 fn tmp_path(path: &Path) -> PathBuf {
@@ -738,6 +772,8 @@ impl Vault {
             write_plain: AtomicBool::new(plain),
             files: Default::default(),
             notes: Default::default(),
+            apart: AtomicBool::new(false),
+            converting: Default::default(),
         };
         vault.write_header()?;
         vault.acquire_lock()?;
@@ -824,6 +860,7 @@ impl Vault {
         };
         let packs = PackStore::new(root, access == Access::ReadWrite);
         packs.set_key(&master);
+        let converting = Arc::new(AtomicBool::new(header.converting.is_some()));
         let mut v = Vault {
             root: root.to_path_buf(),
             header,
@@ -842,6 +879,8 @@ impl Vault {
             write_plain: AtomicBool::new(plain),
             files: Default::default(),
             notes: Default::default(),
+            apart: AtomicBool::new(has_own_folders(root)),
+            converting,
         };
         if access == Access::ReadWrite {
             v.acquire_lock()?;
@@ -1007,6 +1046,7 @@ impl Vault {
     fn change_header(&mut self, new: VaultHeader) -> Result<()> {
         match self.land_header(&new)? {
             Landed::Yes => {
+                self.converting.store(new.converting.is_some(), Ordering::SeqCst);
                 self.header = new;
                 Ok(())
             }
@@ -1061,7 +1101,7 @@ impl Vault {
         let was_open = h.open_slot.take().is_some();
         if was_open && h.version >= NO_PASSWORD_VERSION {
             // Readable by older programs again.
-            h.version = if self.has_loose_objects()? { 1 } else { PACKED_VERSION };
+            h.version = if self.is_first_version()? { 1 } else { PACKED_VERSION };
         }
         self.change_header(h)?;
         if was_open {
@@ -1106,12 +1146,15 @@ impl Vault {
 
     /// What a second copy of this vault is made from, checked against and
     /// repaired from (second.rs). A long job keeps this instead of the vault
-    /// itself, so nothing waits for it.
+    /// itself, so nothing waits for it. Only what is in packs is copied: files
+    /// that came from the phone just now go into one first
+    /// ([`PackStore::take_in`]); one that can't doesn't keep the rest from
+    /// being copied.
     pub fn second_source(&self) -> Result<crate::second::Source> {
         if self.header.plain || self.header.converting.is_some() {
             return Err(Error::Invalid("this vault isn't encrypted (or is being changed)".into()));
         }
-        if self.has_loose_objects()? {
+        if self.is_first_version()? && self.has_loose_objects()? {
             return Err(Error::Invalid("some items are still stored one file each".into()));
         }
         Ok(crate::second::Source::new(&self.root, &self.header, &self.master, self.packs.clone()))
@@ -1142,16 +1185,7 @@ impl Vault {
 
     /// Where an object lived in format 1 (one file per object). Still read.
     pub fn object_path(&self, kind: ObjectKind, id: &ObjectId) -> PathBuf {
-        let hex = id.to_hex();
-        let dir = match kind {
-            ObjectKind::Media => MEDIA_DIR,
-            ObjectKind::Thumbnail => THUMB_DIR,
-            ObjectKind::Database => return self.root.join(DB_FILE),
-        };
-        self.root
-            .join(dir)
-            .join(&hex[..2])
-            .join(format!("{hex}.bin"))
+        own_file(&self.root, kind, id)
     }
 
     /// Encrypt everything read from `source` into a new object (appended to
@@ -1394,6 +1428,13 @@ impl Vault {
         self.header.converting.as_deref()
     }
 
+    /// Whether [`Vault::conversion`] says anything, for those who can't ask
+    /// the vault itself: work that is writing to a pack mustn't wait for the
+    /// vault, because whoever has the vault may be waiting for that pack.
+    pub fn converting_flag(&self) -> Arc<AtomicBool> {
+        self.converting.clone()
+    }
+
     /// Start removing the encryption: from now on everything new is written
     /// plain. Then [`Vault::conversion_todo`] / [`Vault::convert_one`] for
     /// everything (saving the database in between), then [`Vault::finish_conversion`].
@@ -1560,11 +1601,11 @@ impl Vault {
     /// Remove a file left by [`Vault::convert_one`] (only after the database was saved).
     pub fn remove_converted(&self, path: &Path) -> Result<()> {
         self.require_write()?;
-        match fs::remove_file(path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
+        self.remove_media_file(path, Instant::now() + PATIENCE)
+    }
+
+    fn remove_media_file(&self, path: &Path, until: Instant) -> Result<()> {
+        remove_patiently(path, until)?;
         let base = self.files_dir();
         let mut dir = path.parent().map(Path::to_path_buf);
         while let Some(d) = dir {
@@ -1721,16 +1762,22 @@ impl Vault {
         result
     }
 
+    /// Whether a file of its own is looked for first: the index has no other
+    /// place (a look through every pack is the last resort), or it may be in
+    /// both, and then only the file is known to have reached the drive.
+    fn own_file_first(&self, id: &ObjectId) -> bool {
+        self.apart.load(Ordering::SeqCst) || !self.packs.contains(id)
+    }
+
     fn open_raw(&self, kind: ObjectKind, id: &ObjectId) -> Result<Slice> {
-        if let Some(s) = self.packs.open(kind, id)? {
-            return Ok(s);
+        if self.own_file_first(id) {
+            match File::open(self.object_path(kind, id)) {
+                Ok(f) => return Ok(Slice::whole(f)?),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound || self.packs.contains(id) => {}
+                Err(e) => return Err(e.into()),
+            }
         }
-        let path = self.object_path(kind, id);
-        let f = File::open(&path).map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => Error::NotFound(format!("{kind:?} {id}")),
-            _ => Error::Io(e),
-        })?;
-        Ok(Slice::whole(f)?)
+        self.packs.open(kind, id)?.ok_or_else(|| Error::NotFound(format!("{kind:?} {id}")))
     }
 
     /// Open an object for random-access reading.
@@ -1756,38 +1803,37 @@ impl Vault {
     /// Forget an object. Its space inside a pack is freed by [`Vault::compact`].
     pub fn delete_object(&self, kind: ObjectKind, id: &ObjectId) -> Result<()> {
         self.require_write()?;
-        let own = self.remove_own_file(kind, id);
+        let own = self.remove_own_file(kind, id, Instant::now() + PATIENCE);
         self.packs.remove(id);
         own
     }
 
     /// After a save of a library that lists neither these objects nor their
     /// place any more (see `known_packs` for the order): the vault forgets
-    /// them as well. Nothing about it is left to save.
-    pub fn forget_saved(&self, gone: &[(ObjectKind, ObjectId)]) {
+    /// them as well. Nothing about it is left to save. Returned are those with
+    /// a file of their own that couldn't be deleted (another program has it
+    /// open): ask again for them, or they turn up as files without an item.
+    #[must_use]
+    pub fn forget_saved(&self, gone: &[(ObjectKind, ObjectId)]) -> Vec<(ObjectKind, ObjectId)> {
         if self.require_write().is_err() {
-            return;
+            return Vec::new();
         }
-        for (kind, id) in gone {
-            let _ = self.remove_own_file(*kind, id);
-        }
+        let until = Instant::now() + PATIENCE;
+        let left = gone.iter().filter(|(kind, id)| self.remove_own_file(*kind, id, until).is_err()).copied().collect();
         self.packs.forget_saved(&gone.iter().map(|(_, id)| *id).collect());
+        left
     }
 
     /// The file of an object that has one of its own (a vault without
     /// encryption, or one from before the packs).
-    fn remove_own_file(&self, kind: ObjectKind, id: &ObjectId) -> Result<()> {
+    fn remove_own_file(&self, kind: ObjectKind, id: &ObjectId, until: Instant) -> Result<()> {
         if kind == ObjectKind::Media
             && let Some(p) = self.media_file(id)
         {
-            self.remove_converted(&p)?;
+            self.remove_media_file(&p, until)?;
             self.set_media_file(*id, None);
         }
-        match fs::remove_file(self.object_path(kind, id)) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e.into()),
-        }
+        Ok(remove_patiently(&self.object_path(kind, id), until)?)
     }
 
     /// Check every byte of an object decrypts and authenticates.
@@ -1911,18 +1957,38 @@ impl Vault {
             let len = fs::metadata(&p).ok()?.len();
             return Some((p, 0, len));
         }
-        if self.packs.open(kind, id).ok().flatten().is_some()
-            && let Some(l) = self.packs.location(id)
-        {
-            return Some((self.packs.path(l.kind, l.pack), l.offset, l.len));
+        if self.own_file_first(id) {
+            let p = self.object_path(kind, id);
+            if let Ok(m) = fs::metadata(&p) {
+                return Some((p, 0, m.len()));
+            }
         }
-        let p = self.object_path(kind, id);
-        let len = fs::metadata(&p).ok()?.len();
-        Some((p, 0, len))
+        self.packs.open(kind, id).ok().flatten()?;
+        let l = self.packs.location(id)?;
+        Some((self.packs.path(l.kind, l.pack), l.offset, l.len))
     }
 
     pub fn is_packed(&self, id: &ObjectId) -> bool {
         self.packs.contains(id)
+    }
+
+    /// This vault was made by the first version of the app and still keeps
+    /// every object in a file of its own (it says version 3 when its password
+    /// was turned off, but then its thumbnails are files too). In any other,
+    /// such a file came from the phone just now and is about to go into a pack.
+    pub fn is_first_version(&self) -> Result<bool> {
+        Ok(self.header.version < 2 || !self.loose_objects(ObjectKind::Thumbnail)?.is_empty())
+    }
+
+    /// Objects that are a file of their own, and that file. `packed`: those
+    /// that are in a pack as well, or else those that aren't.
+    pub fn own_files(&self, packed: bool) -> Result<Vec<(ObjectKind, ObjectId, PathBuf)>> {
+        let mut out = Vec::new();
+        for kind in [ObjectKind::Media, ObjectKind::Thumbnail] {
+            let ids = self.loose_objects(kind)?.into_iter().filter(|id| self.packs.contains(id) == packed);
+            out.extend(ids.map(|id| (kind, id, self.object_path(kind, &id))));
+        }
+        Ok(out)
     }
 
     /// True if objects are still stored one file each (format 1).
@@ -1934,53 +2000,20 @@ impl Vault {
     /// Step 1 of converting a format-1 vault: copy every loose object into
     /// packs (unchanged, still encrypted). `progress(done, total)`.
     /// Then save the database, then call [`Vault::remove_packed_loose_files`].
-    pub fn pack_loose_objects(&self, progress: impl FnMut(usize, usize)) -> Result<usize> {
-        self.pack_loose_objects_until(progress, &|| false)
+    pub fn pack_loose_objects(&self, mut progress: impl FnMut(usize, usize)) -> Result<usize> {
+        let todo = self.own_files(false)?;
+        for (i, (kind, id, _)) in todo.iter().enumerate() {
+            self.pack_loose_object(*kind, id, &|| false)?;
+            progress(i + 1, todo.len());
+        }
+        Ok(todo.len())
     }
 
-    /// Like [`Vault::pack_loose_objects`], stopping early when `stop` says so
-    /// (safe: what was copied is kept; the rest stay separate files). Returns
-    /// how many were copied.
-    pub fn pack_loose_objects_until(&self, mut progress: impl FnMut(usize, usize), stop: &dyn Fn() -> bool) -> Result<usize> {
-        self.require_write()?;
-        let mut todo = Vec::new();
-        for kind in [ObjectKind::Media, ObjectKind::Thumbnail] {
-            for id in self.loose_objects(kind)? {
-                if !self.packs.contains(&id) {
-                    todo.push((kind, id));
-                }
-            }
-        }
-        let total = todo.len();
-        for (i, (kind, id)) in todo.into_iter().enumerate() {
-            if stop() {
-                return Ok(i);
-            }
-            if !self.pack_loose_object(kind, &id, stop)? {
-                return Ok(i);
-            }
-            progress(i + 1, total);
-        }
-        Ok(total)
-    }
-
-    /// Copy one object that is a file of its own into a pack. The file stays
-    /// until [`Vault::drop_packed_loose`]. False: stopped; only the file counts then.
+    /// Copy one object that is a file of its own into a pack (see
+    /// [`PackStore::take_in`]). The file stays until
+    /// [`Vault::drop_packed_loose`]. False: stopped; only the file counts then.
     pub fn pack_loose_object(&self, kind: ObjectKind, id: &ObjectId, stop: &dyn Fn() -> bool) -> Result<bool> {
-        let path = self.object_path(kind, id);
-        let copied = File::open(&path)
-            .map_err(Error::from)
-            .and_then(|f| self.packs.append_raw(kind, *id, incoming::Until { inner: f, stop }))
-            // Make sure the packed copy is complete and decrypts.
-            .and_then(|_| self.open_object(kind, id)?.verify_until(stop));
-        // (No file any more: it was deleted for good while it was being copied.)
-        if !matches!(copied, Ok(true)) || !path.is_file() {
-            self.packs.remove(id);
-        }
-        match copied {
-            Err(_) if stop() => Ok(false),
-            r => r,
-        }
+        Ok(self.packs.take_in(kind, *id, &self.object_path(kind, id), stop)?.is_some())
     }
 
     /// Whether this original is a file of its own at the moment (it came from
@@ -1993,30 +2026,35 @@ impl Vault {
     /// recording the packed locations has been saved). Marks the vault as format 2.
     pub fn remove_packed_loose_files(&mut self) -> Result<usize> {
         let removed = self.drop_packed_loose()?;
+        self.mark_packed()?;
+        Ok(removed)
+    }
+
+    /// Nothing of a vault from the first version is a file of its own any more: it is format 2.
+    pub fn mark_packed(&mut self) -> Result<()> {
         if self.header.version < 2 && !self.has_loose_objects()? {
             let mut h = self.header.clone();
             h.version = 2;
             self.change_header(h)?;
         }
-        Ok(removed)
+        Ok(())
     }
 
-    /// Delete the files whose copy in a pack the saved library knows.
+    /// Delete the files whose copy in a pack the saved library knows, and the
+    /// drive gives back whole (see [`PackStore::drop_files`]).
     pub fn drop_packed_loose(&self) -> Result<usize> {
         self.require_write()?;
-        let mut removed = 0;
-        for kind in [ObjectKind::Media, ObjectKind::Thumbnail] {
-            for id in self.loose_objects(kind)? {
-                if self.packs.contains(&id) {
-                    fs::remove_file(self.object_path(kind, &id))?;
-                    removed += 1;
-                }
-            }
-            let dir = self.root.join(if kind == ObjectKind::Media {
-                MEDIA_DIR
-            } else {
-                THUMB_DIR
-            });
+        let out = self.packs.drop_files(&self.own_files(true)?, &|| false);
+        self.clear_own_folders();
+        Ok(out.removed)
+    }
+
+    /// The folders of objects with a file of their own go when they are empty.
+    pub fn clear_own_folders(&self) {
+        // (First: one that is stored right now says it again.)
+        self.apart.store(false, Ordering::SeqCst);
+        for name in [MEDIA_DIR, THUMB_DIR] {
+            let dir = self.root.join(name);
             if let Ok(rd) = fs::read_dir(&dir) {
                 for sub in rd.flatten() {
                     let _ = fs::remove_dir(sub.path()); // only removes empty folders
@@ -2024,7 +2062,9 @@ impl Vault {
             }
             let _ = fs::remove_dir(&dir);
         }
-        Ok(removed)
+        if has_own_folders(&self.root) {
+            self.apart.store(true, Ordering::SeqCst);
+        }
     }
 
     /// The master key, for tests that build old-format files.

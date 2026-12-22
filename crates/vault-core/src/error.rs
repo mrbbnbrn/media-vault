@@ -35,6 +35,9 @@ pub enum Error {
     #[error("a file of {0} bytes is too big for this drive")]
     FileTooBig(u64),
 
+    #[error("{0} files still have to go into a pack file first")]
+    Waiting(usize),
+
     /// An older library was upgraded (in memory), and nothing is saved over
     /// it before a copy of it is there (see `Vault::keep_before_upgrade`).
     #[error("the library as it was before the upgrade couldn't be kept: {0}")]

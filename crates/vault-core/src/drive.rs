@@ -15,6 +15,12 @@ const STEP: usize = 4096;
 /// Read at a time.
 const WINDOW: usize = 1 << 20;
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: how many windows were read on this thread.
+    pub(crate) static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A file, or a part of it, as the drive has it.
 pub(crate) struct DriveFile {
     file: File,
@@ -74,6 +80,8 @@ impl DriveFile {
     }
 
     fn fill_window(&mut self, from: u64) -> io::Result<()> {
+        #[cfg(test)]
+        READS.set(READS.get() + 1);
         self.at = from - from % STEP as u64;
         self.have = 0;
         self.file.seek(SeekFrom::Start(self.at))?;

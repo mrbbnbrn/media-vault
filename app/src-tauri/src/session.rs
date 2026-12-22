@@ -89,6 +89,11 @@ pub struct Session {
     /// by new ones), unless something uses them by then. A crash or a failed
     /// save before that leaves library and files as they were.
     retired: Mutex<Vec<Stored>>,
+    /// The vault is being changed between encrypted and not (see [`Session::is_converting`]).
+    converting: std::sync::Arc<AtomicBool>,
+    /// Files put into a pack twice, and the drive gave back something else both
+    /// times: they stay files of their own until the vault is opened again.
+    pub not_kept: Mutex<std::collections::HashSet<vault_core::ObjectId>>,
     /// How many times the library was replaced by a backup of it.
     replaced: std::sync::atomic::AtomicU64,
 }
@@ -385,6 +390,8 @@ fn open_session(mut vault: Vault, needs_new_password: bool) -> Result<Session, S
     static OPENED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let s = Session {
         serial: OPENED.fetch_add(1, Ordering::SeqCst) + 1,
+        converting: vault.converting_flag(),
+        not_kept: Default::default(),
         vault: RwLock::new(vault),
         db: Library::new(conn),
         needs_new_password: AtomicBool::new(needs_new_password),
@@ -470,6 +477,14 @@ impl Session {
     /// closed and another one opened meanwhile, where the same item number is something else.
     pub fn is_still(&self, serial: u64) -> Result<(), String> {
         if self.serial == serial && !self.is_closed() { Ok(()) } else { Err("The vault was closed meanwhile.".into()) }
+    }
+
+    /// As `vault().conversion().is_some()`, without waiting for the vault.
+    /// What asks while it writes to a pack (every "stop?" does) must never
+    /// wait for the vault: someone who has it may be waiting for that pack,
+    /// and behind someone who wants to change it nobody gets it any more.
+    pub fn is_converting(&self) -> bool {
+        self.converting.load(Ordering::SeqCst)
     }
 
     pub fn is_closed(&self) -> bool {
@@ -870,8 +885,14 @@ impl Session {
         }
         if let Some(gone) = gone.filter(|_| !retired.is_empty()) {
             // (The library that was just saved has no place for them any more.)
-            self.vault().forget_saved(&gone);
-            self.retired.lock().unwrap_or_else(|e| e.into_inner()).drain(..retired.len());
+            let left = self.vault().forget_saved(&gone);
+            if !left.is_empty() {
+                diaglog::note(&format!("save: {} deleted files are still open in another program; they go with the next save", left.len()));
+            }
+            // (Those stay on the list: off it, they would count as files without an item.)
+            let mut waiting = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+            waiting.drain(..retired.len());
+            waiting.extend(left);
         }
         Ok(held)
     }

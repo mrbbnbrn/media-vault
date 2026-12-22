@@ -89,8 +89,8 @@ export interface BorderFill {
   failed: boolean;
 }
 
-/** What the fill model paints around the picture (`input`: its square picture and hole; null = nothing to paint). */
-export async function modelFill(model: string, input: () => Promise<{ rgba: Uint8Array; hole: Uint8Array } | null>): Promise<BorderFill> {
+/** What the fill model paints around the picture (`input`: its square picture and hole; null = nothing to paint). `urgent`: asked when it is the model's turn. */
+export async function modelFill(model: string, input: () => Promise<{ rgba: Uint8Array; hole: Uint8Array } | null>, urgent: () => boolean = () => false): Promise<BorderFill> {
   if (!model) return { fill: null, asAsked: true, failed: false };
   const info = await inpaintPack(model).catch(() => null);
   if (!info?.available) return { fill: null, asAsked: false, failed: false };
@@ -98,7 +98,7 @@ export async function modelFill(model: string, input: () => Promise<{ rgba: Uint
     const got = await input();
     if (!got) return { fill: null, asAsked: true, failed: false };
     const s = Math.round(Math.sqrt(got.hole.length));
-    const out = await api.inpaintEstimate({ width: s, height: s, model: info.model ?? model }, got.rgba, got.hole);
+    const out = await api.inpaintEstimate({ width: s, height: s, model: info.model ?? model, urgent: urgent() }, got.rgba, got.hole);
     return { fill: { data: new Uint8ClampedArray(out.data), w: out.w, h: out.h }, asAsked: true, failed: false };
   } catch {
     return { fill: null, asAsked: false, failed: true };
@@ -134,7 +134,12 @@ export interface BorderRequest {
   model: string;
   /** `wait`: saved before it is given (preparing). */
   save?: { id: number; tag: string; wait?: boolean };
+  /** For the picture on screen. */
+  urgent?: boolean;
 }
+
+/** What was asked for ahead and isn't there yet: it becomes urgent when its picture comes on screen. */
+const asked = new WeakMap<object, { urgent?: boolean }>();
 
 /** The border tag (its depth model's tag, size, fill). */
 export function borderTag(depthTag: string, size: number, fill: string): string {
@@ -147,11 +152,15 @@ export function borderFor(layers: string, r: BorderRequest): Promise<Border | nu
   const known = borders.get(key);
   if (known) {
     keep(borders, key, known, 3);
+    const before = asked.get(known);
+    if (r.urgent && before) before.urgent = true;
     return known;
   }
   const p: Promise<Border | null> = makeOrLoadBorder(r, () => borders.get(key) === p && borders.delete(key)).catch(() => null);
+  asked.set(p, r);
   keep(borders, key, p, 3);
   void p.then((x) => {
+    asked.delete(p);
     if ((!x || x.failed) && borders.get(key) === p) borders.delete(key);
   });
   return p;
@@ -184,7 +193,7 @@ async function makeOrLoadBorder(r: BorderRequest, unsaved: () => void): Promise<
   }
   const epoch = forgetEpoch();
   const side = await modelSide(r.model);
-  const painted = await modelFill(r.model, () => run({ op: 'borderInput', orig: pic.data, w, h, b, side }));
+  const painted = await modelFill(r.model, () => run({ op: 'borderInput', orig: pic.data, w, h, b, side }), () => !!r.urgent);
   const data = await run<Uint8Array>({ op: 'border', orig: pic.data, w, h, b, depth: r.depth, fill: painted.fill });
   const made: Border = { w, h, b, W, H, data, failed: painted.failed };
   // (Not when the picture's file was replaced meanwhile: this was made from the old one.)

@@ -21,11 +21,13 @@ afterEach(() => off());
 
 describe('what asks before the window closes', () => {
   it('is everything you started, with what becomes of it', () => {
-    for (const id of ['import-3', 'transfer-receive', 'export', 'share', 'copy', 'convert', 'storage', 'check', 'video3d', 'prepare-3d', 'encryption']) start(id);
-    expect(longJobs().map((j) => j.id)).toHaveLength(11);
+    for (const id of ['import-3', 'transfer-receive', 'export', 'share', 'copy', 'once', 'transfer-send', 'convert', 'storage', 'check', 'video3d', 'prepare-3d', 'encryption']) start(id);
+    expect(longJobs().map((j) => j.id)).toHaveLength(13);
     for (const j of longJobs()) expect(j.after.length, j.id).toBeGreaterThan(20);
     expect(longJobs().find((j) => j.id === 'video3d')!.after).toContain('goes on by itself');
     expect(longJobs().find((j) => j.id === 'import-3')!.after).toContain("isn't added");
+    expect(longJobs().find((j) => j.id === 'transfer-send')!.after).toContain('goes by itself');
+    expect(longJobs().find((j) => j.id === 'check')!.after).toContain('go on from there');
   });
 
   it("isn't the app's own background work", () => {

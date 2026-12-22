@@ -1412,6 +1412,8 @@ export interface InpaintRequest {
   width: number;
   height: number;
   model?: string;
+  /** For the picture on screen (else what is asked for ahead lets those go first). */
+  urgent?: boolean;
 }
 
 /** A picture's pixels: w × h × 4 bytes (RGBA). */

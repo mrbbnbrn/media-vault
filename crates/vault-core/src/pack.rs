@@ -83,6 +83,31 @@ enum Trusted {
     Bad,
 }
 
+/// What the drive has of an object that is in a pack and a file of its own.
+#[derive(Debug, PartialEq)]
+enum Held {
+    Good,
+    /// The pack doesn't have it: only the file counts.
+    Bad,
+    /// It can't be told now (the drive is gone, the file can't be read): both stay.
+    Unsure,
+    Stopped,
+}
+
+/// What became of files whose object is in a pack too ([`PackStore::drop_files`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Dropped {
+    pub removed: usize,
+    /// The drive didn't give the packed copy back as it was written: it is
+    /// forgotten, the file stays (and can be put into a pack again).
+    pub bad: Vec<ObjectId>,
+    /// Left for the next time (held by another program, or not readable now).
+    pub left: usize,
+}
+
+/// The pack read last, as the drive has it: opened once for all the objects in it.
+type LastPack = Option<((u8, u32), DriveFile)>;
+
 /// Takes the checksum of what is read through it.
 struct Summing<'a, R> {
     from: R,
@@ -1312,6 +1337,161 @@ impl PackStore {
         }
     }
 
+    // ---- objects that are files of their own ------------------------------------------
+
+    /// Copy an object that is a file of its own in, unchanged, checking its
+    /// seal on the way. One that is damaged (read twice) is carried in byte for
+    /// byte all the same (true), as it is when space is reclaimed. None:
+    /// stopped, and the pack is as it was. The file stays until
+    /// [`PackStore::drop_files`].
+    pub fn take_in(&self, kind: ObjectKind, id: ObjectId, file: &Path, stop: &dyn Fn() -> bool) -> Result<Option<bool>> {
+        let taken = self.take_in_as_it_is(kind, id, file, stop)?;
+        if taken.is_some() && !file.is_file() {
+            self.remove(&id); // deleted for good while it was being copied
+        }
+        Ok(taken)
+    }
+
+    fn take_in_as_it_is(&self, kind: ObjectKind, id: ObjectId, file: &Path, stop: &dyn Fn() -> bool) -> Result<Option<bool>> {
+        let key = locked(&self.key).clone();
+        let mut damaged = false;
+        // (Twice before it is called damaged: one bad read isn't damage.)
+        for key in key.iter().chain(key.iter()) {
+            match ObjectReader::open_with(Slice::whole(File::open(file)?)?, key, id, Some(kind), true) {
+                Ok(r) if r.is_plain() => {
+                    damaged = false;
+                    break; // no seal to check
+                }
+                Ok(mut r) => match self.append_sealed(kind, id, &mut r, stop) {
+                    Ok(true) => return Ok(Some(false)),
+                    Ok(false) => return Ok(None),
+                    Err(Error::Corrupt(_)) => damaged = true,
+                    Err(e) => return Err(e),
+                },
+                Err(Error::Io(e)) => return Err(e.into()),
+                Err(_) => damaged = true,
+            }
+        }
+        let src = File::open(file)?;
+        let len = src.metadata()?.len();
+        match self.copy_in(kind, id, Entry::New, len, src, stop)? {
+            Ok(_) => Ok(Some(damaged)),
+            Err(NotCopied::Stopped) => Ok(None),
+            Err(NotCopied::Unreadable(e)) => Err(e.into()),
+        }
+    }
+
+    /// Delete those of these files whose object is in a pack too, after the
+    /// library saying so was saved (one whose place isn't saved yet stays).
+    /// Each copy is read back from the drive itself first: after a power cut a
+    /// pack can have an entry of the right length without what belongs in it.
+    /// One that isn't good is forgotten, and its file stays.
+    pub fn drop_files(&self, files: &[(ObjectKind, ObjectId, PathBuf)], stop: &dyn Fn() -> bool) -> Dropped {
+        let mut out = Dropped::default();
+        // In the order they are stored, so each pack is read once from its beginning to its end.
+        let mut files: Vec<_> = files.iter().collect();
+        files.sort_by_cached_key(|(_, id, _)| self.location(id).map(|l| (l.kind as u8, l.pack, l.offset)));
+        let mut open = None;
+        'files: for (kind, id, file) in files {
+            let (at, held) = loop {
+                let Some(at) = self.location(id).filter(|l| l.kind == *kind) else { continue 'files };
+                if self.is_unsaved(id) {
+                    continue 'files;
+                }
+                let held = self.held(&mut open, id, &at, file, stop);
+                // (Reclaiming space may have moved it meanwhile: then the other place counts.)
+                if held == Held::Stopped || self.location(id) == Some(at) {
+                    break (at, held);
+                }
+            };
+            match held {
+                Held::Good => match fs::remove_file(file) {
+                    Ok(()) => out.removed += 1,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(_) => out.left += 1,
+                },
+                Held::Bad => {
+                    self.forget_copy(id, &at);
+                    out.bad.push(*id);
+                }
+                Held::Unsure => out.left += 1,
+                Held::Stopped => return out,
+            }
+        }
+        if !out.bad.is_empty() {
+            self.note(format!("{} files put into a pack weren't on the drive as they were written: their own files stay", out.bad.len()));
+        }
+        out
+    }
+
+    /// Whether the drive has this object at `at`: its seal is good, or (one
+    /// without a seal, or damaged before it was put there) every byte is as in `file`.
+    fn held(&self, open: &mut LastPack, id: &ObjectId, at: &Location, file: &Path, stop: &dyn Fn() -> bool) -> Held {
+        let Some(key) = locked(&self.key).clone() else { return Held::Stopped }; // the vault was let go
+        // (Twice: a read can go wrong as well.)
+        for _ in 0..2 {
+            let sealed = self.entry_on_drive(open, id, at).map_err(Error::from).and_then(|entry| {
+                let mut r = ObjectReader::open_with(entry, &key, *id, Some(at.kind), true)?;
+                if r.is_plain() { Ok(None) } else { r.verify_until(stop).map(Some) }
+            });
+            match sealed {
+                Ok(Some(true)) => return Held::Good,
+                Ok(Some(false)) => return Held::Stopped,
+                Ok(None) => break,
+                Err(_) => *open = None, // read anew
+            }
+        }
+        let theirs = match DriveFile::open(file).and_then(|mut f| f.checksum(stop)) {
+            Ok(Some(sum)) => sum,
+            Ok(None) => return Held::Stopped,
+            Err(_) => return Held::Unsure,
+        };
+        match self.entry_on_drive(open, id, at).and_then(|entry| entry.checksum(stop)) {
+            Ok(Some(sum)) if sum == theirs => Held::Good,
+            Ok(None) => Held::Stopped,
+            // (The file could be read just now, so the drive is there.)
+            _ => Held::Bad,
+        }
+    }
+
+    /// An object in a pack as the drive has it, with the right entry header in front.
+    fn entry_on_drive<'a>(&self, open: &'a mut LastPack, id: &ObjectId, at: &Location) -> io::Result<&'a mut DriveFile> {
+        let from = at.offset.checked_sub(ENTRY_HEADER_LEN).ok_or(io::ErrorKind::InvalidData)?;
+        let f = self.pack_on_drive(open, at)?;
+        f.part(from, ENTRY_HEADER_LEN);
+        let mut h = [0u8; ENTRY_HEADER_LEN as usize];
+        f.read_exact(&mut h)?;
+        if h != entry_header(id, at.len) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        f.part(at.offset, at.len);
+        Ok(f)
+    }
+
+    /// The pack this place is in, read from the drive itself.
+    fn pack_on_drive<'a>(&self, open: &'a mut LastPack, at: &Location) -> io::Result<&'a mut DriveFile> {
+        let which = (at.kind as u8, at.pack);
+        if open.as_ref().is_none_or(|(w, _)| *w != which) {
+            *open = Some((which, DriveFile::open(&self.path(at.kind, at.pack))?));
+        }
+        open.as_mut().map(|(_, f)| f).ok_or_else(|| io::ErrorKind::NotFound.into())
+    }
+
+    /// The copy at this place doesn't count (only what is somewhere else does).
+    fn forget_copy(&self, id: &ObjectId, at: &Location) {
+        let mut idx = locked(&self.index);
+        if idx.get(id) == Some(at) {
+            idx.remove(id);
+            locked(&self.removed).insert(*id); // (what is there isn't found again)
+            locked(&self.changes).push(IndexChange::Remove(*id));
+        }
+    }
+
+    /// The place of this object isn't in the library yet.
+    fn is_unsaved(&self, id: &ObjectId) -> bool {
+        locked(&self.changes).iter().any(|c| matches!(c, IndexChange::Put(i, _) if i == id))
+    }
+
     /// Copy `src` (about `len` bytes) in as object `id`, a few megabytes at a
     /// time, asking `stop` in between.
     fn copy_in(
@@ -1415,14 +1595,9 @@ impl PackStore {
         Ok(Ok((Copied { id, from, to, sum: sum.finalize().to_vec(), sealed: false }, damaged)))
     }
 
-    /// The checksum of what is at this place, read from the drive itself.
-    /// `open`: the pack read last. None: stopped.
-    fn sum_on_drive(&self, open: &mut Option<((u8, u32), DriveFile)>, at: &Location, stop: &dyn Fn() -> bool) -> io::Result<Option<Vec<u8>>> {
-        let which = (at.kind as u8, at.pack);
-        if open.as_ref().is_none_or(|(w, _)| *w != which) {
-            *open = Some((which, DriveFile::open(&self.path(at.kind, at.pack))?));
-        }
-        let Some((_, f)) = open.as_mut() else { return Ok(None) };
+    /// The checksum of what is at this place, read from the drive itself. None: stopped.
+    fn sum_on_drive(&self, open: &mut LastPack, at: &Location, stop: &dyn Fn() -> bool) -> io::Result<Option<Vec<u8>>> {
+        let f = self.pack_on_drive(open, at)?;
         f.part(at.offset, at.len);
         f.checksum(stop)
     }
@@ -1946,6 +2121,30 @@ mod tests {
         std::fs::remove_dir(&bad).unwrap();
         assert!(set.sync().is_ok());
         assert!(set.unsynced.lock().unwrap().is_empty());
+    }
+
+    /// 300 small files in one pack: it is read through once, not a megabyte for each of them.
+    #[test]
+    fn many_small_copies_are_read_back_in_one_go() {
+        use crate::crypto::KdfParams;
+        use crate::stream::ObjectWriter;
+        let t = tempfile::tempdir().unwrap();
+        let (v, _) = crate::Vault::create(&t.path().join("v"), "long enough pw", KdfParams::TEST_ONLY).unwrap();
+        let kind = ObjectKind::Thumbnail;
+        for n in 0..300u32 {
+            let id = ObjectId::random();
+            let path = v.object_path(kind, &id);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let mut w = ObjectWriter::new(File::create(&path).unwrap(), id, kind, 20).unwrap();
+            w.write_all(&vec![n as u8; 5000]).unwrap();
+            w.finish(v.test_master()).unwrap();
+        }
+        assert_eq!(v.pack_loose_objects(|_, _| {}).unwrap(), 300);
+        v.packs().sync().unwrap();
+        v.drain_index_changes();
+        crate::drive::READS.set(0);
+        assert_eq!(v.drop_packed_loose().unwrap(), 300);
+        assert!(crate::drive::READS.get() <= 4, "{} megabytes read", crate::drive::READS.get());
     }
 
     #[test]

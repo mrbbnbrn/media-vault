@@ -153,11 +153,15 @@ struct Checker<'a> {
     silent: u32,
 }
 
+/// The vault's folder is there and can be listed.
+pub(crate) fn drive_answers(s: &Session) -> bool {
+    let root = s.vault().root().to_path_buf();
+    std::fs::read(root.join(vault_core::vault::HEADER_FILE)).is_ok() || std::fs::read_dir(&root).is_ok_and(|mut d| d.next().is_some())
+}
+
 impl Checker<'_> {
-    /// The vault's folder is there and can be listed.
     fn drive_answers(&self) -> bool {
-        let root = self.s.vault().root().to_path_buf();
-        std::fs::read(root.join(vault_core::vault::HEADER_FILE)).is_ok() || std::fs::read_dir(&root).is_ok_and(|mut d| d.next().is_some())
+        drive_answers(self.s)
     }
 
     fn look(&mut self, kind: ObjectKind, hex: &str) -> Found {

@@ -236,13 +236,18 @@ pub(crate) fn ready_for_new(conn: &Connection) -> R<bool> {
 /// scan queue: whatever way they came in (an import, the phone, a copy the
 /// app made). Not in folders where face search is off, nor what was left
 /// unscanned on purpose. Returns how many.
+///
+/// Builds up to 118 kept no list of the latter. What face data was deleted for
+/// still names the model that had scanned it (`faces_model`), and so does a
+/// copy of it: those stay out too. ("Stop" left no trace there: what waited
+/// then and was never scanned looks like anything new, and joins once.)
 pub(crate) fn queue_new(conn: &Connection, after: i64, upto: i64) -> R<usize> {
     conn.execute_batch(LEFT_OUT_SQL).map_err(e)?;
     // (Nothing shown on a folder card changes by it.)
     crate::util::quietly(conn, |c| {
         c.execute(
             &format!(
-                "UPDATE media SET faces_state = 2 WHERE id > ?1 AND id <= ?2 AND faces_state = 0 AND {SCANNABLE}{} \
+                "UPDATE media SET faces_state = 2 WHERE id > ?1 AND id <= ?2 AND faces_state = 0 AND faces_model = 0 AND {SCANNABLE}{} \
                  AND id NOT IN (SELECT media_id FROM faces_left_out)",
                 off_sql()
             ),
@@ -3394,6 +3399,29 @@ mod tests {
         assert_eq!(add(&c, None), after);
         assert_eq!(new(&c), 1);
         set_folder_off(&c, off, false).unwrap();
+    }
+
+    #[test]
+    fn face_data_deleted_by_an_older_build_is_not_looked_for_again() {
+        let _serial = serial();
+        let _turn = crate::facescan::TEST_TURN.lock().unwrap_or_else(|x| x.into_inner());
+        crate::facescan::forget();
+        let c = db::create_empty().unwrap();
+        let (kept, deleted) = (add(&c, None), add(&c, None));
+        for m in [kept, deleted] {
+            save(&c, m, &[arc(0, m as u64, 0.2)], ARCFACE).unwrap();
+        }
+        delete_item_faces(&c, &[deleted]).unwrap();
+        // As build 118 left it: nothing says that this was on purpose.
+        c.execute_batch("DROP TABLE faces_left_out").unwrap();
+        let never = add(&c, None);
+        let copy = crate::organize::free_copy(&c, &[deleted], None).unwrap()[0];
+        assert!(ready_for_new(&c).unwrap());
+        assert_eq!(queue_new(&c, 0, newest(&c).unwrap()).unwrap(), 1);
+        assert_eq!(waiting(&c, &[kept, deleted, never, copy]).unwrap(), vec![never]);
+        // Asked for by hand it is.
+        assert_eq!(queue(&c, &ScanRequest { ids: vec![deleted], ..Default::default() }).unwrap(), 1);
+        crate::facescan::forget();
     }
 
     #[test]

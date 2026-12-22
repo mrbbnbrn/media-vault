@@ -488,15 +488,29 @@ pub(crate) fn save_open(app: &AppHandle) {
 
 /// Windows writes a memory dump of a program that crashes (when that is
 /// switched on: some graphics drivers do) and may send a report. A dump of
-/// this app can hold pictures and keys, so none is made, neither of it nor of
-/// the programs it starts (the video tool), which take this over from it. Its
-/// own lines in diagnostics.log stay.
+/// this app can hold pictures and keys, so Windows is asked not to make one,
+/// neither of it nor of the programs it starts (the video tool), which take
+/// the first of these over from it. Its own lines in diagnostics.log stay.
+///
+/// Two things are asked: no error report after an ordinary crash, and none
+/// when a library of the graphics runtime gives up by itself (C `abort`).
+/// Not covered: a "fail fast" end (damaged memory found by Windows, Rust's own
+/// abort). Windows documents no way for a program to turn dumps off for those,
+/// only settings of the whole PC, which this app leaves alone.
 fn no_crash_dumps() {
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode};
-        // SAFETY: only sets flags of this process.
-        unsafe { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX) };
+        const CALL_REPORTFAULT: u32 = 2;
+        unsafe extern "C" {
+            /// Of the C runtime, which the app and the AI runtime share.
+            fn _set_abort_behavior(flags: u32, mask: u32) -> u32;
+        }
+        // SAFETY: both only set flags of this process.
+        unsafe {
+            SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+            _set_abort_behavior(0, CALL_REPORTFAULT);
+        }
     }
 }
 
