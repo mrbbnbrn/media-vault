@@ -56,8 +56,8 @@ several vaults can exist, one is open at a time.
 Main features:
 - **Library:** folders with covers, tags (folder tags are inherited), favourites, weights (0–1000), notes, trash
   (30 days), sorting, search, free copies, duplicate detection, rubber-band selection, tabs, drag in/out of Explorer.
-- **Import:** files, folders, `.7z` and split archives (including password-protected), all streamed straight into the
-  vault. Duplicates in the same folder are skipped by SHA-256.
+- **Import:** files, folders, `.7z` and split archives (including password-protected) and `.zip` (without a password), all
+  streamed straight into the vault. Duplicates in the same folder are skipped by SHA-256.
 - **Viewer:** pictures, GIFs, videos, PDF, text; zoom, bookmarks, an editor that saves copies, MP4 cutter, GIF maker,
   AI upscaler, rotate, info panel.
 - **Slideshows:** many transitions (including edit-style ones), beat sync to the PC's own sound, beat drop, montage,
@@ -109,6 +109,9 @@ crates/vault-core/       the vault: crypto, packs, encrypted objects, SQLite sch
   src/db.rs              library schema (SCHEMA_VERSION = 23) and in-place upgrades
   src/export.rs          list and export items (used by vault-export)
   src/multipart.rs       reading split archives as one stream
+  src/drive.rs           reading a file back from the drive itself, past Windows' memory
+  src/received.rs        incoming/received.notes: name, folder, dates, tags of phone files until the library is saved
+  src/keylock.rs         the master key in a memory page of its own
   examples/make_demo_vault.rs   makes a test vault (used by CI)
 crates/vault-export/     vault-export.exe: info / verify / export / dump-db without the app
 tools/reference_decrypt.py   independent Python decrypter written only from FORMAT.md (CI compares it)
@@ -126,7 +129,7 @@ app/src-tauri/           Rust backend (crate media-vault-app, binary MediaVault)
   selftest/              sample media for the built-in self-test
   src/main.rs            entry point (mimalloc)
   src/lib.rs             setup, generate_handler! (every command), unlock/lock plumbing
-  src/session.rs         the open vault: Session (db, vault, save, is_closed)
+  src/session.rs         the open vault: Session (db, vault, save, is_closed); edits are gathered for about 1 s before a save
   src/closing.rs         locking and closing: hide first, then save; what couldn't be saved is told
   src/dbguard.rs         the library's lock: who holds it long goes into diagnostics.log
   src/strays.rs          originals no item points to ("Recovered"), what an older library needs
@@ -144,6 +147,13 @@ app/src-tauri/           Rust backend (crate media-vault-app, binary MediaVault)
   src/mappack.rs         depth maps and outlines stored as PNG; stores old ones again once
   src/viewable.rs        viewable JPG/MP4 copies of MOV, HEIC… added on the PC
   src/util.rs            Step / whole (several changes or none), quietly (a write no list depends on)
+  src/onecopy.rs         one running copy: a second start brings the first window up (data\running.lock)
+  src/panickey.rs        the panic key: changeable, says when another program has it
+  src/away.rs            while nobody is at the PC: the vault checks itself a part at a time, small amounts of unused space go
+  src/once.rs            "Keep in every folder, store once": identical files become free copies
+  src/takeplace.rs       a converted item takes the original's place (marks, faces, covers), with undo
+  src/unfinished.rs      imports cut short by a lock: noted in the library, offered again (cutshort.ts)
+  src/unzip.rs           .zip files unpacked into the vault
   src/storage.rs         reclaiming space, compaction, storage reports
   src/videotool.rs       ffmpeg runs (input from the in-app server, output to stdout)
   src/faces*.rs, faceid*.rs   face detection and recognition; facescan.rs = what was asked to be scanned, progress, the end
@@ -343,9 +353,15 @@ Everything here follows `docs/transfer-protocol.md` (MVTP/1 r2). Summary:
     layers, Depth light.
 12. **Keys:** F = favourite everywhere, F11 = full screen. Text fields have `autoComplete="off"` (`textfields.test.ts`), and no
     key typed into a field is ever logged.
-13. **The library:** small notes nothing depends on use `note_db` / `util::quietly`; background work never waits for the
+13. **Never ask the vault or the library inside a stop check or reader given to the pack store:** it runs while the pack writer
+    is held, and an import plus a waiting header change then freeze for good (found three times in 2026-12). Use
+    `s.is_closed()`, `s.is_converting()` and plain flags.
+14. **A stored file is only deleted** after the library that no longer needs it is saved, and after its new copy was read back
+    from the drive (`drop_files`, `trust_copies`, `delete_after_save`).
+15. **Undo:** background jobs that end put their step below your newer ones (undo.ts); overlays undo only their own steps.
+16. **The library:** small notes nothing depends on use `note_db` / `util::quietly`; background work never waits for the
     graphics card or the library while locking (`try_db`).
-14. **Shell:** stop processes by exact pid (never `pkill -f` / `pgrep -f`); no `git reset --hard`; don't mass-reformat.
+17. **Shell:** stop processes by exact pid (never `pkill -f` / `pgrep -f`); no `git reset --hard`; don't mass-reformat.
 
 ## 8. Notes, state and how to record changes
 
@@ -366,6 +382,27 @@ How to record changes:
   build only after "go" (small bug fixes right away); ask questions directly; push once per finished batch.
 
 ### Recent changes
+- 2026-12-22 (Claude Code on the user's PC; the user: "I want everything in the list fixed"): **a fresh review of build-118 (130 items) and all
+  of them built in one release.** Built by eight builders side by side, read by three reviewers, their findings fixed. In short:
+  - **3D:** the half-size (`-fp16`) twins are used for "Best" when installed, else said once; preparing only when nobody uses the PC or our
+    window is in front and untouched; on-screen depth first; every saved map names its vault's session; saves that fail count as failed;
+    times shown before preparing; outlines only when an effect needs them (switch in Saved 3D data).
+  - **Vault:** copies are read back before an old pack goes; saves gather for 1 s; backups survive a clock that jumped and are thinned when the
+    drive is full; the damage check goes on where it stopped and runs by itself (`selfCheck`); encryption changes go past damaged files.
+  - **Library:** Ctrl + click never takes the open folder; cut beats an old clipboard; failed undos stay; quick sort by keyboard and for any
+    selection; search by words; the trash opens folders; imports can be undone, go on after a lock, say what is elsewhere; `.zip`.
+  - **Faces:** everything new is queued by itself; look-alikes never mark favourites or copies kept in other folders; store once; sorting moves
+    and copies in one go; only typical faces of a named group teach; naming by keyboard.
+  - **Viewer / multi-screen:** dialogs belong to the item they were opened for; walls, river and music count as playing; the screen stays on;
+    panels start apart and come back where they were; F on wall tiles; PDFs keep their page.
+  - **Phone:** what waits for the phone survives a lock; received files keep name, folder and dates through a power cut; dates and tags
+    right; two phones don't throw each other out. No wire change.
+  - **App:** one copy at a time; panic key can be changed; a password that fits another listed vault opens that one; recovery words can be checked.
+  - **Photo dates:** the camera's clock was read as UTC. Put right once per library in the background (`taken:zone`).
+  - No schema or format change: build-118 can still open the vault (files from the phone may lie in `media/` for a while: known to old builds).
+  - **Left open:** the web engine can still write a picture to disk when memory is short (InPrivate not used: it can't be judged without the
+    real card); the second copy's own check runs by button only; `.zip` with a password stays packed; the phone's half of waiting longer.
+  - **Not tried by anyone:** the real app, vault, phone, graphics card. The user wants to test later, together.
 - 2026-12-22 (Claude Code on the user's PC): **the big review, round 2, released as build-118** (as-built notes: `docs/review-2026-12.md`, second part):
   - **Library schema 23** (one-way): fingerprints 517 instead of 2,048 bytes, smart-search data emptied. A copy `…-before-upgrade` must exist
     before the upgraded library is saved (else the red bar asks); kept about 4 weeks. Going back: packaging/README.txt.
