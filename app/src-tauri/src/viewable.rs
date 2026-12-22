@@ -270,7 +270,7 @@ fn ask(s: &Session, ids: &[i64], tool: bool) -> R<(Asked, Vec<i64>)> {
             let db = s.db();
             db.execute(
                 "UPDATE media SET kind = ?2, taken_at = NULL, thumb_object_id = NULL, preview_object_id = NULL, tiny_object_id = NULL, sketch = NULL, \
-                 faces_state = 0, phash_state = 0, clip_state = 0 WHERE id = ?1 AND kind = 'file'",
+                 faces_state = 0, faces_model = 0, phash_state = 0, clip_state = 0 WHERE id = ?1 AND kind = 'file'",
                 params![id, k],
             )
             .map_err(e)?;
