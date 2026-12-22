@@ -1013,6 +1013,26 @@ pub fn say(text: &str) {
     }
 }
 
+/// Write the line about a run down. For the graphics card Windows is asked how full it is, which can take a
+/// while: on a thread of its own, as the picture on screen waits for whoever calls this. (One at a time: while
+/// Windows is still thinking about the last one, the next line goes without.)
+fn write_line(entry: Run, count: usize, around: Around) {
+    static ASKING: AtomicBool = AtomicBool::new(false);
+    if entry.device != "gpu" || ASKING.swap(true, Ordering::SeqCst) {
+        return say(&line_of(&entry, count, around));
+    }
+    let plain = line_of(&entry, count, around);
+    let asked = std::thread::Builder::new().name("card-line".into()).spawn(move || {
+        let whole_mb = whole_card_mb();
+        ASKING.store(false, Ordering::SeqCst);
+        say(&line_of(&entry, count, Around { whole_mb, ..around }));
+    });
+    if asked.is_err() {
+        ASKING.store(false, Ordering::SeqCst);
+        say(&plain);
+    }
+}
+
 /// `count`: pictures (frames) in this run.
 #[allow(clippy::too_many_arguments)]
 pub fn log(kind: Kind, model: &str, gpu: bool, wait: Duration, load_ms: f64, run: Duration, count: usize, note: &str, card: Option<(u64, u64)>) {
@@ -1034,8 +1054,7 @@ pub fn log(kind: Kind, model: &str, gpu: bool, wait: Duration, load_ms: f64, run
     }
     if worth_a_line(&entry, count) {
         let peak_mb = size_of(model).map(|s| s.peak_mb).filter(|p| gpu && *p > 0);
-        let around = Around { peak_mb, whole_mb: if gpu { whole_card_mb() } else { None }, behind: RANK.get() == Rank::Behind };
-        say(&line_of(&entry, count, around));
+        write_line(entry.clone(), count, Around { peak_mb, whole_mb: None, behind: RANK.get() == Rank::Behind });
     }
     let mut l = LOG.lock().unwrap_or_else(|e| e.into_inner());
     l.push_back(entry);
