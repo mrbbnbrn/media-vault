@@ -317,10 +317,14 @@ pub fn smart_data_delete(s: &Session) -> Result<u64, String> {
     Ok(freed)
 }
 
+/// Separate files go into packs one job at a time.
+static PACKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Move items stored as separate files into packs. Safe to interrupt: the
 /// separate files are only deleted after the packed copies are verified and
 /// the library recording them has been saved.
 pub fn convert(s: &Session, progress: &mut dyn FnMut(usize, usize), cancel: &AtomicBool) -> Result<usize, String> {
+    let _one = PACKING.lock().unwrap_or_else(|e| e.into_inner());
     let stop = || cancel.load(Ordering::SeqCst) || s.is_closed();
     let n = s
         .vault()
@@ -332,6 +336,61 @@ pub fn convert(s: &Session, progress: &mut dyn FnMut(usize, usize), cancel: &Ato
         .remove_packed_loose_files()
         .map_err(|e| e.to_string())?;
     Ok(n)
+}
+
+/// Files that came from the phone while the pack was busy (each is a file of
+/// its own, see `Vault::add_received`) go into a pack. As safe to interrupt as
+/// [`convert`]; those of a vault from the first version wait for that button.
+pub fn pack_apart(s: &Session) -> Result<(), String> {
+    let _one = PACKING.lock().unwrap_or_else(|e| e.into_inner());
+    let stop = || s.is_closed();
+    let all = {
+        let v = s.vault();
+        if v.header().version < 2 {
+            return Ok(());
+        }
+        v.loose_objects(ObjectKind::Media).map_err(|e| e.to_string())?
+    };
+    if all.is_empty() {
+        return Ok(());
+    }
+    let mut packed = 0;
+    for id in all {
+        if stop() {
+            return Ok(());
+        }
+        let v = s.vault();
+        let size = v.object_path(ObjectKind::Media, &id).metadata().map_or(0, |m| m.len());
+        if v.is_packed(&id) || !crate::diskspace::has_room(v.root(), size, 256 << 20) {
+            continue;
+        }
+        match v.pack_loose_object(ObjectKind::Media, &id, &stop) {
+            Ok(true) => {
+                s.mark_dirty_bg();
+                packed += 1;
+            }
+            Ok(false) => {} // stopped
+            // It stays as it is; "Check for damage" tells about it if it is damaged.
+            Err(e) => crate::diaglog::note(&format!("a file from the phone couldn't be put into a pack: {}", crate::session::log_error(&e))),
+        }
+    }
+    s.save()?;
+    s.vault().drop_packed_loose().map_err(|e| e.to_string())?;
+    if packed > 0 {
+        crate::diaglog::note(&format!("{packed} files from the phone that had waited beside the packs are in a pack now"));
+    }
+    Ok(())
+}
+
+/// [`pack_apart`] in the background.
+pub fn pack_apart_soon(s: std::sync::Arc<Session>) {
+    let _ = std::thread::Builder::new().name("pack-apart".into()).spawn(move || {
+        if let Err(e) = pack_apart(&s)
+            && !s.is_closed()
+        {
+            crate::diaglog::note(&format!("files from the phone couldn't be put into a pack: {e}"));
+        }
+    });
 }
 
 /// Compare the pack files with the library when they don't fit together

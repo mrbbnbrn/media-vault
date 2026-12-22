@@ -7,7 +7,7 @@ import { noteCall, noteEvent } from './perf';
 import { open, save } from '@tauri-apps/plugin-dialog';
 export * from './apitypes';
 import type { CoverPos } from './coverframe';
-import type { Copied, FacesAccepted, FacesBefore, FoldersProtected, KeptTrash, Restored, StoredOnce, Suggestion, TagsOn, UnfinishedImport, ViewableAsked, Viewed } from './apitypes';
+import type { Copied, FacesAccepted, FacesBefore, FoldersProtected, KeptTrash, PanicKeyState, Restored, StoredOnce, Suggestion, TagsOn, UnfinishedImport, ViewableAsked, Viewed } from './apitypes';
 import type { RiverFace } from './riverplay';
 import { lockListeners, mockListeners, mockUpscaleListeners } from './mockbus';
 // The browser preview's stand-in for the backend: loaded only outside the app.
@@ -122,6 +122,8 @@ export const api = {
   resetRecovery: (current: string) => call<{ words: string[]; sure: boolean }>('reset_recovery', { current }),
   /** Locks. A reason comes back (and nothing is locked) when the last changes can't be saved, unless `force`. Use lockVault (locking.ts). */
   lock: (force = false) => call<string | null | undefined>('lock_vault', { force }),
+  panicKey: () => call<PanicKeyState | null>('panic_key'),
+  panicKeyPressed: () => call<void>('panic_key_pressed'),
   unsavedSeen: () => call<void>('unsaved_seen'),
   closeQuestionShown: () => call<void>('close_question_shown'),
   closeAnswer: (anyway: boolean) => call<void>('close_answer', { anyway }),

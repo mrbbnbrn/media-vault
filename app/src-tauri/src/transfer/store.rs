@@ -2,6 +2,8 @@
 //! library: this vault's identity key, the paired phones and the landing
 //! folder. Nothing about pairing is visible while the vault is locked.
 
+use std::collections::BTreeMap;
+
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -11,6 +13,7 @@ use super::mvtp::{self, KeyPair};
 const K_IDENTITY: &str = "transfer.identity";
 const K_PEERS: &str = "transfer.peers";
 const K_LANDING: &str = "transfer.landing";
+const K_UNSENT: &str = "transfer.unsent";
 
 /// One paired phone.
 #[derive(Clone, Serialize, Deserialize)]
@@ -108,6 +111,66 @@ pub fn forget(conn: &Connection, id: &str) -> Result<bool, String> {
         save_peers(conn, &all)?;
     }
     Ok(removed)
+}
+
+/// Items that wait for a phone, as they are kept while the vault is locked.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Unsent {
+    /// The phone's short id; none = the first that comes.
+    #[serde(default)]
+    pub peer: Option<String>,
+    /// Item and its stored file: an item's number can belong to another one
+    /// later (after it was deleted for good, or in an older library).
+    pub items: Vec<(i64, String)>,
+    #[serde(default)]
+    pub breaks: BTreeMap<i64, u8>,
+}
+
+/// Phone (none = the first that comes), item numbers, how often each broke off.
+pub type Waits = (Option<String>, Vec<i64>, BTreeMap<i64, u8>);
+
+/// What `list` looks like when it is kept. "" = nothing.
+pub fn unsent_text(conn: &Connection, list: Vec<Waits>) -> Result<String, String> {
+    let mut st = conn.prepare("SELECT object_id FROM media WHERE id = ? AND deleted_at IS NULL").map_err(|e| e.to_string())?;
+    let mut out: Vec<Unsent> = Vec::new();
+    for (peer, ids, breaks) in list {
+        let mut items = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(object) = st.query_row([id], |r| r.get(0)).optional().map_err(|e| e.to_string())? {
+                items.push((id, object));
+            }
+        }
+        if !items.is_empty() {
+            out.push(Unsent { peer, items, breaks });
+        }
+    }
+    if out.is_empty() { Ok(String::new()) } else { serde_json::to_string(&out).map_err(|e| e.to_string()) }
+}
+
+pub fn keep_unsent(conn: &Connection, text: &str) -> Result<(), String> {
+    if text.is_empty() {
+        return conn.execute("DELETE FROM settings WHERE key = ?", [K_UNSENT]).map(|_| ()).map_err(|e| e.to_string());
+    }
+    put(conn, K_UNSENT, text)
+}
+
+/// What was kept (see [`read_unsent`]); "" = nothing.
+pub fn kept_unsent(conn: &Connection) -> String {
+    get(conn, K_UNSENT).unwrap_or_default()
+}
+
+/// Kept items that are still what they were, and not in the trash.
+pub fn read_unsent(conn: &Connection, text: &str) -> Vec<Unsent> {
+    let mut all: Vec<Unsent> = serde_json::from_str(text).unwrap_or_default();
+    for u in &mut all {
+        u.items.retain(|(id, object)| {
+            conn.prepare_cached("SELECT 1 FROM media WHERE id = ?1 AND object_id = ?2 AND deleted_at IS NULL")
+                .and_then(|mut st| st.exists(params![id, object]))
+                .unwrap_or(false)
+        });
+    }
+    all.retain(|u| !u.items.is_empty());
+    all
 }
 
 /// Still there, not in the trash?

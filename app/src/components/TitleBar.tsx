@@ -8,6 +8,7 @@ import { PhoneIcon } from './Icons';
 import { useTransfer } from '../transfer';
 import { progressText, waitingShort } from '../transferlogic';
 import { openSettings } from '../settingslink';
+import { panicKeyNow } from '../panickey';
 import '../phonetransfer.css';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
@@ -55,7 +56,7 @@ export function TitleBar({ tabs, onTab, onLock, closeOnly, jobs }: {
   tabs: LibraryTabs | null;
   /** A tab was chosen (the app shows the library if it was elsewhere). */
   onTab?: () => void;
-  /** With a vault open, the lock mark locks it (like Ctrl+Shift+L). */
+  /** With a vault open, the lock mark locks it (like the panic key). */
   onLock?: () => void;
   /** The vault has no password: the mark closes it (back to the vault list) instead of locking it. */
   closeOnly?: boolean;
@@ -120,7 +121,7 @@ function LockMark({ onLock, closeOnly }: { onLock: () => void; closeOnly?: boole
     return () => clearTimeout(t);
   }, [snap]);
   return (
-    <button type="button" className={`wt-mark wt-lock${snap ? ' snap' : ''}`} aria-label={closeOnly ? 'Close the vault' : 'Lock the vault'} title={closeOnly ? 'Close the vault, back to the vault list (Ctrl+Shift+L)' : 'Lock (Ctrl+Shift+L)'} tabIndex={-1}
+    <button type="button" className={`wt-mark wt-lock${snap ? ' snap' : ''}`} aria-label={closeOnly ? 'Close the vault' : 'Lock the vault'} title={`${closeOnly ? 'Close the vault, back to the vault list' : 'Lock'} (${panicKeyNow()})`} tabIndex={-1}
       onDoubleClick={(e) => { e.preventDefault(); e.stopPropagation(); }}
       onClick={() => {
         setSnap(Date.now());

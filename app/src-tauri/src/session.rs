@@ -744,6 +744,8 @@ impl Session {
         // too, and how far the packs went just before (in this order).
         let known = self.vault().known_packs();
         let changes = self.vault().drain_index_changes();
+        // (Files from the phone noted by now are in the library that is copied below.)
+        let noted = self.vault().notes_so_far();
         // The library is held only while it is copied into memory; encrypting
         // and writing the copy happen after it is let go, so the window and
         // background work carry on meanwhile.
@@ -807,6 +809,9 @@ impl Session {
             SaveError::new(e)
         })?;
         drop(bytes);
+        if let Some(noted) = noted {
+            self.vault().forget_notes(noted);
+        }
         let made = if room { made } else { BackupMade::Failed("The drive is nearly full.".into()) };
         self.note_backup(&made);
         let took = t0.elapsed();

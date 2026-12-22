@@ -21,7 +21,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
 use crate::known::KnownPacks;
@@ -1092,15 +1093,26 @@ impl PackStore {
         entry: Entry,
         write: impl FnOnce(&mut EntryWriter) -> Result<T>,
     ) -> Result<(T, Location)> {
-        let read_only = || Error::Invalid("vault was opened read-only".into());
-        if !self.writable.load(Ordering::SeqCst) {
-            return Err(read_only());
-        }
-        let mut guard = locked(self.writer_slot(kind)?);
+        self.may_write()?;
+        let guard = locked(self.writer_slot(kind)?);
+        self.append_held(guard, kind, id, entry, write)
+    }
+
+    fn may_write(&self) -> Result<()> {
+        if self.writable.load(Ordering::SeqCst) { Ok(()) } else { Err(Error::Invalid("vault was opened read-only".into())) }
+    }
+
+    /// Append one object to the pack whose turn is `guard`.
+    fn append_held<T>(
+        &self,
+        mut guard: MutexGuard<'_, Option<Writer>>,
+        kind: ObjectKind,
+        id: ObjectId,
+        entry: Entry,
+        write: impl FnOnce(&mut EntryWriter) -> Result<T>,
+    ) -> Result<(T, Location)> {
         // The vault may have been let go while this waited for its turn.
-        if !self.writable.load(Ordering::SeqCst) {
-            return Err(read_only());
-        }
+        self.may_write()?;
         // After a drive was unplugged and came back, the old handle is no use any more.
         if guard.as_ref().is_some_and(|w| w.file.metadata().is_err()) {
             *guard = None;
@@ -1184,6 +1196,47 @@ impl PackStore {
             Ok(loc) => Ok(loc),
             Err(NotCopied::Unreadable(e)) => Err(e.into()),
             Err(NotCopied::Stopped) => Err(Error::Invalid("stopped".into())),
+        }
+    }
+
+    /// Like [`PackStore::append_raw`], but waits at most `patience` for its
+    /// turn (an import can be putting a very big file into the pack). None:
+    /// the pack is still busy, nothing was read or written.
+    pub fn append_raw_within(&self, kind: ObjectKind, id: ObjectId, mut src: impl Read, patience: Duration) -> Result<Option<Location>> {
+        self.may_write()?;
+        let slot = self.writer_slot(kind)?;
+        let until = Instant::now() + patience;
+        let guard = loop {
+            match slot.try_lock() {
+                Ok(g) => break g,
+                Err(TryLockError::Poisoned(p)) => break p.into_inner(),
+                Err(TryLockError::WouldBlock) if Instant::now() < until => std::thread::sleep(Duration::from_millis(5)),
+                Err(TryLockError::WouldBlock) => return Ok(None),
+            }
+        };
+        let ((), loc) = self.append_held(guard, kind, id, Entry::New, |w| {
+            let mut buf = vec![0u8; 1 << 20];
+            loop {
+                match src.read(&mut buf) {
+                    Ok(0) => return Ok(()),
+                    Ok(n) => w.write_all(&buf[..n])?,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        })?;
+        Ok(Some(loc))
+    }
+
+    /// Flush the pack this object is in, now. (The next save flushes it again:
+    /// it mustn't rely on a flush that may still be running here.)
+    pub fn flush(&self, id: &ObjectId) -> Result<()> {
+        let Some(l) = self.location(id) else { return Ok(()) };
+        match OpenOptions::new().write(true).open(self.path(l.kind, l.pack)) {
+            Ok(f) => Ok(f.sync_all()?),
+            // Reclaiming space moved it just now, and flushed what it wrote.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
         }
     }
 

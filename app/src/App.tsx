@@ -9,6 +9,7 @@ import { continueIfNeeded, listenForEncryption } from './encryptionjob';
 import { api, DEFAULT_LOOK, inTauri, onLocked, type AppState, type LockReason } from './api';
 const inTauriNow = () => inTauri;
 import { applyAccent } from './theme';
+import { startPanicKey, tellPanicKey } from './panickey';
 import { requestLock, setLockAsker, startKeepOpen } from './keepopen';
 import { SaveGuard } from './components/SaveGuard';
 import { CloseWhileRunning, LockWhileRunning } from './components/RunningWork';
@@ -243,6 +244,7 @@ export function App() {
       // library first), ready by the time the password is in (lazypart.tsx).
       .finally(() => setTimeout(preloadParts, 300));
     const stopTracking = startActivityTracking();
+    const stopPanicKey = startPanicKey();
     // Ctrl+S: save everything now (changes are also saved by themselves right away).
     const onSaveKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 's') {
@@ -295,6 +297,7 @@ export function App() {
     });
     return () => {
       stopTracking();
+      stopPanicKey();
       window.removeEventListener('keydown', onSaveKey);
       window.removeEventListener('keydown', onPerfKey, true);
       window.removeEventListener('keydown', onAltKey);
@@ -312,6 +315,8 @@ export function App() {
   useEffect(() => {
     if (app?.session?.converting) void continueIfNeeded(app.session);
   }, [app?.session?.path, app?.session?.converting]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => (openVault == null ? undefined : void tellPanicKey()), [openVault]);
 
   // Thumbnails are made in the background while a vault is open.
   const open = !!app?.session && !app.session.needsNewPassword && !app.session.name.startsWith('SelfTest');

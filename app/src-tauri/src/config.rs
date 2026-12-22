@@ -22,6 +22,8 @@ pub struct LockSettings {
     /// Lock after this many minutes without mouse/keyboard input, even while
     /// something is playing. 0 = off.
     pub safety_net_minutes: u32,
+    /// The combination that locks from anywhere (panickey.rs), like "Ctrl+Shift+L".
+    pub panic_key: String,
 }
 
 impl Default for LockSettings {
@@ -31,6 +33,7 @@ impl Default for LockSettings {
             on_system_lock: true,
             on_minimize: false,
             safety_net_minutes: 0,
+            panic_key: crate::panickey::USUAL.into(),
         }
     }
 }
@@ -566,6 +569,9 @@ impl AppConfig {
         v.river_face_min = v.river_face_min.min(5000);
         self.lock.idle_minutes = self.lock.idle_minutes.min(24 * 60);
         self.lock.safety_net_minutes = self.lock.safety_net_minutes.min(24 * 60);
+        if !crate::panickey::valid(&self.lock.panic_key) {
+            self.lock.panic_key = crate::panickey::USUAL.into();
+        }
         let mut seen = std::collections::HashSet::new();
         self.vaults
             .retain(|v| !v.path.trim().is_empty() && seen.insert(v.path.to_lowercase()));
@@ -687,6 +693,17 @@ mod tests {
             let mut c = AppConfig::default();
             c.look.sidebar_width = w;
             assert_eq!(c.sanitized().look.sidebar_width, want, "{w}");
+        }
+    }
+
+    #[test]
+    fn the_panic_key_reads_old_files_and_refuses_nonsense() {
+        for (json, want) in [
+            (r#"{"lock":{"idleMinutes":3}}"#, "Ctrl+Shift+L"),
+            (r#"{"lock":{"panicKey":"Ctrl+F9"}}"#, "Ctrl+F9"),
+            (r#"{"lock":{"panicKey":"Ctrl+C"}}"#, "Ctrl+Shift+L"),
+        ] {
+            assert_eq!(serde_json::from_str::<AppConfig>(json).unwrap().sanitized().lock.panic_key, want);
         }
     }
 

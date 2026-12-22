@@ -5,6 +5,7 @@
 use std::collections::{HashMap, HashSet};
 
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
 
 use super::mvtp::{Answer, AnswerOne, Mark, Offer, OfferFolder, OfferItem, ans};
 use crate::import::ext_of;
@@ -168,7 +169,9 @@ pub fn outbox(conn: &Connection, media: &[i64], folders: &[i64], first_ref: u32)
         type Row = (String, Option<i64>, String, String, i64, Option<i64>, Option<i64>, Option<i64>, String, Option<i64>, bool);
         let row: Option<Row> = conn
             .query_row(
-                "SELECT object_id, folder_id, kind, original_name, size, width, height, duration_ms, sha256, taken_at, favourite \
+                // The date the app itself shows (library.rs): a screenshot or a download has none inside.
+                "SELECT object_id, folder_id, kind, original_name, size, width, height, duration_ms, sha256, \
+                 COALESCE(NULLIF(taken_at, 0), NULLIF(file_mtime, 0), imported_at), favourite \
                  FROM media WHERE id = ? AND deleted_at IS NULL",
                 [id],
                 |r| {
@@ -248,7 +251,7 @@ pub fn outbox(conn: &Connection, media: &[i64], folders: &[i64], first_ref: u32)
                 w: w.unwrap_or(0),
                 h: h.unwrap_or(0),
                 dur_ms: dur.unwrap_or(0),
-                // Seconds in the library; 0 or none = unknown.
+                // Seconds in the library.
                 taken: taken.filter(|t| *t > 0).map(|t| t * 1000),
                 fav,
                 tags: own_tags(
@@ -410,6 +413,66 @@ impl Tree {
         }
         Ok(parent)
     }
+}
+
+/// What belongs to a received file, noted beside the library before the phone hears
+/// "stored" (`Vault::note_received`): enough to do `place` and `insert_received` again.
+#[derive(Serialize, Deserialize)]
+pub struct Note {
+    /// The stored file.
+    object: String,
+    /// When it arrived (seconds since 1970).
+    at: i64,
+    /// The offer's folders above it.
+    folders: Vec<OfferFolder>,
+    item: OfferItem,
+}
+
+impl Note {
+    /// The stored file, and its SHA-256.
+    pub fn about(&self) -> (&str, &str) {
+        (&self.object, &self.item.sha256)
+    }
+}
+
+impl Tree {
+    pub fn note(&self, object_id: &str, it: &OfferItem) -> Note {
+        let mut folders: Vec<OfferFolder> = Vec::new();
+        let mut cur = it.folder;
+        while let Some(f) = self.folders.get(&cur).filter(|_| folders.len() <= 64) {
+            folders.push(f.clone());
+            cur = f.parent;
+        }
+        let at = now_secs();
+        let mut item = it.clone();
+        // None = when it arrived (as in `insert_received`).
+        item.taken = it.taken.filter(|t| *t > 0).or(Some(at * 1000));
+        Note { object: object_id.into(), at, folders, item }
+    }
+}
+
+/// Notes left by a crash or a power cut: files the library doesn't know
+/// (`without_item`) get their name, folder, dates and tags. Returns the new items.
+pub fn bring_back(conn: &Connection, notes: &[Note], without_item: &mut HashSet<String>) -> Vec<i64> {
+    let mut ids = Vec::new();
+    for n in notes {
+        if !without_item.contains(&n.object) {
+            continue; // saved in time, or deleted since
+        }
+        let put = crate::util::whole(conn, |c| {
+            let mut tree = Tree::default();
+            tree.add(&n.folders);
+            let folder = tree.place(c, n.item.folder)?;
+            let id = insert_received(c, folder, &n.object, &n.item, &n.item.sha256.to_ascii_lowercase(), n.item.size)?;
+            c.execute("UPDATE media SET imported_at = ? WHERE id = ?", [n.at, id]).map_err(|e| e.to_string())?;
+            Ok(id)
+        });
+        if let Ok(id) = put {
+            without_item.remove(&n.object);
+            ids.push(id);
+        }
+    }
+    ids
 }
 
 /// Record a received, already stored item. Returns the new media id.
@@ -675,6 +738,26 @@ mod tests {
         let there = t.place(&c, 2).unwrap();
         c.execute("UPDATE folders SET parent_id = NULL WHERE id = ?", [there]).unwrap();
         assert_eq!(t.place(&c, 2).unwrap(), there);
+    }
+
+    /// A screenshot or a download has no date inside: the phone gets the one the app shows, not "today".
+    #[test]
+    fn an_item_without_a_camera_date_goes_with_the_date_shown() {
+        let c = db();
+        for (n, taken, mtime) in [("a", Some(0), Some(500)), ("b", None, Some(600)), ("c", None, None), ("d", Some(40), Some(600))] {
+            c.execute(
+                "INSERT INTO media(object_id, kind, original_name, ext, size, sha256, imported_at, taken_at, file_mtime) \
+                 VALUES (?1, 'image', ?1, 'png', 9, '', 7000, ?2, ?3)",
+                params![n, taken, mtime],
+            )
+            .unwrap();
+        }
+        let ob = outbox(&c, &[1, 2, 3, 4], &[], 1).unwrap();
+        let shown = crate::library::query_items(&c, &crate::library::ItemFilter::default()).unwrap();
+        for (o, want) in ob.items.iter().zip([500, 600, 7000, 40]) {
+            assert_eq!(o.item.taken, Some(want * 1000), "{}", o.item.name);
+            assert_eq!(shown.iter().find(|i| i.id == o.media_id).unwrap().taken_at, want);
+        }
     }
 
     #[test]

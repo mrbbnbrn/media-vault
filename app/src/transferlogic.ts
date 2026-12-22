@@ -103,7 +103,7 @@ export function copiesMessage(d: TransferCopiesDone): { short: string; problem: 
 
 /** Said when something is sent while the phone is away. */
 export const waitingText = (n: number) =>
-  `${many(n, 'item')} ${n === 1 ? 'waits' : 'wait'} for your phone and ${n === 1 ? 'goes' : 'go'} as soon as it connects. ${PHONE_HINT}. Locking this vault forgets ${n === 1 ? 'it' : 'them'}.`;
+  `${many(n, 'item')} ${n === 1 ? 'waits' : 'wait'} for your phone and ${n === 1 ? 'goes' : 'go'} as soon as it connects, also after this vault was locked and opened again. ${PHONE_HINT}.`;
 
 /** The status line and the title bar while something waits: "34 waiting for your phone". */
 export const waitingShort = (n: number) => `${n.toLocaleString('en-US')} waiting for your phone`;
