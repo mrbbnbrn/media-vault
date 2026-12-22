@@ -350,7 +350,7 @@ longer lists More layers groups (`derived.ts` `isMoreLayersTag`).
 - The shared drawing surface goes a minute after its last use and on lock (`onesurface.ts`).
 - Border size, Edges and Edge strength apply when the slider is let go.
 
-### 2026-12-22: crisp edges, sharper fill, auto strength, smart camera, SHARP, two more models
+### 2026-12-22: crisp edges, sharper fill, auto strength, smart camera, SHARP, MoGe-2
 
 Asked for by the user as **options to compare** (all off by default, still pictures only).
 
@@ -364,6 +364,7 @@ Asked for by the user as **options to compare** (all off by default, still pictu
   `<depth>_h5_<fill>[-s]`; the enlarged map is made again each session. Shader: `uCrisp`, `uBehind` (unit 7), 32 steps closed in on by halving; a hit on the
   "wall" between two depths draws `marchBehind`. A real surface is told from a wall by the map's own pixel there. The picture keeps still until what lies behind
   is made, then eases in. Takes over from Sharper depth edges and Depth softness. Videos don't use it.
+- Best together: Crisp edges + Sharper fill + Layered 3D (the subject from its outline, everything else from the crisp depth).
 - **Sharper fill** (`depthFillSharp`): the fill model gets square cut-outs of 512 px and more around the hole (halved while every piece still sees 60 % picture, at
   most 12), blended, with the photo's grain on top. For Layered 3D and Crisp edges; tags `…_lama-s`.
 - **Auto strength** (`depthAutoAmount`), **Smart camera** (`depthSmart`): `smart3d.ts`, from the depth map alone (how many full-depth edges a line
@@ -372,7 +373,9 @@ Asked for by the user as **options to compare** (all off by default, still pictu
   second at 2536 × 1348 on the user's RTX 4060). 13 s a picture without DirectML's memory pool (35 s with it, 14 GB). Saved as `plate`, tag `sharp@1536` ("MVG1", 23 MB).
   **Its licence only allows non-commercial research: never put the model in a release.** It goes by hand into `tools\sharp\sharp_fp16.onnx`
   (huggingface.co/pearsonkyle/Sharp-onnx). A slideshow never starts it, only shows what is saved.
-- **Models:** depth "Crisp" = MoGe-2 Large (`mogemodel.yml`; weights CC BY-NC-SA 4.0, not for commercial use), outline "Fine hair" = BiRefNet HR matting
-  (`subjectmodels.yml`, MIT). Both graphics card only, only used when chosen.
+- **Depth model "Crisp"** = MoGe-2 Large (`mogemodel.yml`; weights CC BY-NC-SA 4.0, not for commercial use), half precision at 560 px, graphics card only, only used
+  when chosen; nothing stands in for it (another model's map would be saved under its name).
+- **BiRefNet HR matting (for hair) was tried and left out:** on the user's 8 GB card 32 s a picture at 2048 px, and at 1536 px the card stopped responding and Windows
+  reset it three times (2026-12-22 19:21). `subject.rs HANGS` refuses the pack. Its zips are still in the release subject-models-2026-12-22.
 - Tried: the window tests, and the drawing in Chromium with the user's installed models on Windows' wallpapers and one public photo, side by side with the old
   drawing. **Not tried in the real app, nor on the user's own photos.**

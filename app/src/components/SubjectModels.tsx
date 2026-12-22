@@ -21,7 +21,6 @@ const ABOUT: Record<string, string> = {
   birefnet: 'the cleanest outlines (hair, fingers), needs a good graphics card',
   'birefnet-lite-fp16': 'the same outlines as Fast in about half the memory, on the graphics card only',
   'birefnet-fp16': 'the same outlines as Best in about half the memory, on the graphics card only',
-  'birefnet-hr-matting-fp16': 'looks more than twice as closely, for hair and fur; slow, on the graphics card only',
 };
 
 /** `value` / `onChange`: the settings to show and change (Settings passes its own copy); `speedTests` adds "Test speed". */

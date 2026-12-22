@@ -161,16 +161,16 @@ pub const BEST: &str = "birefnet";
 /// The same two in half precision, for the graphics card only (much quicker there).
 pub const FAST16: &str = "birefnet-lite-fp16";
 pub const BEST16: &str = "birefnet-fp16";
-/// BiRefNet HR matting at 1536 px, for hair and other fine edges; graphics card only. Only used when chosen.
-pub const HAIR: &str = "birefnet-hr-matting-fp16";
+/// Packs that are never used, even if somebody installs one. BiRefNet HR matting (for hair): at 1536 px it made an 8 GB
+/// card stop responding (Windows reset it, 2026-12-22), at 2048 px it took 32 s a picture.
+const HANGS: [&str; 1] = ["birefnet-hr-matting-fp16"];
 /// The models the app knows about, so the ones not installed can be offered
 /// too: (id, name, model, download).
-const KNOWN: [(&str, &str, &str, &str); 5] = [
+const KNOWN: [(&str, &str, &str, &str); 4] = [
     (FAST, "Fast", "BiRefNet lite", "MediaVault-subject-birefnet-lite-windows.zip"),
     (FAST16, "Fast (half precision)", "BiRefNet lite (half precision)", "MediaVault-subject-birefnet-lite-fp16-windows.zip"),
     (BEST, "Best", "BiRefNet", "MediaVault-subject-birefnet-windows.zip"),
     (BEST16, "Best (half precision)", "BiRefNet (half precision)", "MediaVault-subject-birefnet-fp16-windows.zip"),
-    (HAIR, "Fine hair", "BiRefNet HR matting (half precision)", "MediaVault-subject-birefnet-hr-matting-fp16-windows.zip"),
 ];
 /// When nothing is chosen (or the choice isn't installed): the best one there is
 /// (in half precision where the graphics card can run it).
@@ -235,7 +235,7 @@ pub fn scan(base: Option<&Path>, any_name: bool, single: Option<&Path>, others: 
     let mut packs: Vec<Pack> = Vec::new();
     let mut add = |p: Pack| {
         // The first folder with an id wins (a copy left beside it is ignored).
-        if !packs.iter().any(|q| q.manifest.id == p.manifest.id) {
+        if !HANGS.contains(&p.manifest.id.as_str()) && !packs.iter().any(|q| q.manifest.id == p.manifest.id) {
             packs.push(p);
         }
     };
@@ -386,7 +386,7 @@ pub fn catalogue(packs: &[Pack], base: Option<&Path>) -> Vec<ModelEntry> {
                 zip: Some(zip.into()),
                 input_side: DEFAULT_SIDE,
                 licence: Some("MIT".into()),
-                gpu_only: id == FAST16 || id == BEST16 || id == HAIR,
+                gpu_only: id == FAST16 || id == BEST16,
             },
         })
         .collect();
@@ -665,18 +665,7 @@ fn run_once(m: &mut Loaded, rgba: &[u8], w: usize, h: usize) -> Result<Mask, Str
     Ok(Mask { w: ow, h: oh, data })
 }
 
-/// Fine hair isn't offered in full precision: another model's outlines would be saved under its name.
-fn no_stand_in(wanted: &str, got: &str) -> Result<(), String> {
-    if wanted == HAIR && got != HAIR { Err("The Fine hair outline model can't run right now. It is tried again in a few minutes; another outline model can be picked meanwhile.".into()) } else { Ok(()) }
-}
-
 fn pack_for(wanted: &str) -> Result<Pack, String> {
-    let p = any_pack_for(wanted)?;
-    no_stand_in(wanted, &p.manifest.id)?;
-    Ok(p)
-}
-
-fn any_pack_for(wanted: &str) -> Result<Pack, String> {
     let all = packs();
     let broken = BROKEN.now();
     let ready: Vec<Pack> = all.iter().filter(|p| !broken.contains_key(&p.manifest.id)).cloned().collect();
@@ -1112,9 +1101,10 @@ mod tests {
     }
 
     #[test]
-    fn nothing_stands_in_for_the_hair_model() {
-        assert!(no_stand_in(HAIR, BEST).is_err());
-        assert!(no_stand_in(HAIR, HAIR).is_ok() && no_stand_in(BEST16, BEST).is_ok() && no_stand_in("", FAST).is_ok());
+    fn a_model_that_hangs_the_card_is_never_used() {
+        let t = tempfile::tempdir().unwrap();
+        make_pack(t.path(), "subject-birefnet-hr-matting-fp16", Some(&manifest_for(HANGS[0], "Fine hair")), &["model.onnx", runtime_file()]);
+        assert!(scan(Some(t.path()), false, None, &[]).is_empty());
     }
 
     #[test]
@@ -1126,7 +1116,7 @@ mod tests {
         let packs = scan(Some(base), false, None, &[]);
         let list = catalogue(&packs, Some(base));
         let ids: Vec<&str> = list.iter().map(|e| e.id.as_str()).collect();
-        assert_eq!(ids, [FAST, FAST16, BEST, BEST16, HAIR, "extra"]);
+        assert_eq!(ids, [FAST, FAST16, BEST, BEST16, "extra"]);
         let fast = &list[0];
         assert!(fast.installed && fast.problem.is_none() && fast.size_bytes > 0);
         assert_eq!((fast.input_side, fast.zip.as_deref(), fast.name.as_str()), (512, Some("MediaVault-subject-birefnet-lite-windows.zip"), "Fast"));
@@ -1138,8 +1128,7 @@ mod tests {
         assert!(best.folder.as_deref().unwrap().ends_with("subject-birefnet"));
         assert_eq!((best.input_side, best.name.as_str(), best.model.as_str()), (DEFAULT_SIDE, "Best", "BiRefNet"));
         assert!(!best.gpu_only && list[3].gpu_only);
-        assert!(!list[4].installed && list[4].gpu_only && list[4].zip.as_deref() == Some("MediaVault-subject-birefnet-hr-matting-fp16-windows.zip"));
-        assert!(list[5].zip.is_none() && list[5].installed);
+        assert!(list[4].zip.is_none() && list[4].installed);
         // camelCase for the window.
         let j = serde_json::to_value(&list[0]).unwrap();
         for k in ["id", "name", "model", "folder", "installed", "problem", "sizeBytes", "zip", "inputSide", "licence"] {
@@ -1147,7 +1136,7 @@ mod tests {
         }
         // Without any pack: all the known models, not installed.
         let none = catalogue(&[], None);
-        assert_eq!(none.len(), 5);
+        assert_eq!(none.len(), 4);
         assert!(none.iter().all(|e| !e.installed && e.folder.is_none()));
     }
 

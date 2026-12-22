@@ -388,8 +388,8 @@ How to record changes:
 
 ### Recent changes
 - 2026-12-22 (Claude Code on the user's PC; asked by the user after a review of the 3D photos): **3D options to compare, all off by default, still pictures
-  only:** Crisp edges, Sharper fill, Auto strength, Smart camera (3D ▾ and 3D settings), Real 3D (SHARP) as an experiment, and two models that are only
-  used when chosen: depth "Crisp" (MoGe-2) and outline "Fine hair" (BiRefNet HR matting, 1536 px). How and why, tags, measurements: end of
+  only:** Crisp edges, Sharper fill, Auto strength, Smart camera (3D ▾ and 3D settings), Real 3D (SHARP) as an experiment, and the depth
+  model "Crisp" (MoGe-2), only used when chosen. BiRefNet HR matting (hair) was tried and left out: it made the user's graphics card hang (`subject.rs HANGS`). How and why, tags, measurements: end of
   `docs/picture-3d-looks-plan.md`. New files: `crisp.ts`, `smart3d.ts`, `splat.ts`, `splatdraw.ts`, `components/Splat3D.tsx`, `src/sharp.rs`, `mogemodel.yml`,
   `moge_export.py`. No schema, vault format or wire change (`plate` rows may now also start with "MVG1"). **SHARP's model must never be put in a release**
   (research-only licence): it is copied by hand to `tools\sharp\sharp_fp16.onnx`. The user said flat pictures (documents, screenshots) don't matter for 3D.
