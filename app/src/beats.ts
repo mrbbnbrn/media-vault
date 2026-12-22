@@ -5,7 +5,7 @@
 //   // when beat.silent is true, keep using the normal slideshow timer
 
 import { errText } from './text';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useReducer, useRef, useState } from 'react';
 import { api, inTauri, onEvent, type BeatEvent, type BeatLevelEvent, type BeatStatus } from './api';
 import { DROP_MIN_GAP_MS, DropDetector, MontagePacer } from './beatdrop';
 
@@ -35,8 +35,8 @@ export interface BeatSync {
   silent: boolean;
   /** Tempo estimate, once there is a steady one. */
   bpm: number | null;
-  /** Loudness 0..1 for a small meter. */
-  level: number;
+  /** The loudness and the beats as they come (many times a second): only what shows them follows them. */
+  live: BeatLive;
   /** Call after advancing some other way (arrow key, fallback timer) so the
    *  beat count and the minimum wait start over from now. */
   markAdvanced: () => void;
@@ -44,10 +44,31 @@ export interface BeatSync {
   status: BeatStatus | null;
   /** Listening couldn't even start. */
   error: string | null;
-  /** Counts beats heard, so a dot can flash on each. */
-  pulse: number;
   /** Beats per item right now (everyBeats, or what Montage picked). */
   every: number;
+}
+
+/** What changes too often for the screens that listen: kept outside their state. */
+export class BeatLive {
+  /** Loudness 0..1 for a small meter. */
+  level = 0;
+  /** Counts beats heard, so a dot can flash on each. */
+  pulse = 0;
+  private subs = new Set<() => void>();
+  on = (cb: () => void) => {
+    this.subs.add(cb);
+    return () => void this.subs.delete(cb);
+  };
+  set(patch: { level?: number; pulse?: number }) {
+    Object.assign(this, patch);
+    this.subs.forEach((f) => f());
+  }
+}
+/** Draws the (small) component that calls it again with every beat and level. */
+export function useBeatLive(live: BeatLive): BeatLive {
+  const [, again] = useReducer((n: number) => n + 1, 0);
+  useEffect(() => live.on(again), [live]);
+  return live;
 }
 
 /** The counting rule on its own (no timers, no events), so it can be tested. */
@@ -94,10 +115,9 @@ export function useBeatSync(opts: BeatSyncOptions): BeatSync {
   const [listening, setListening] = useState(false);
   const [silent, setSilent] = useState(true);
   const [bpm, setBpm] = useState<number | null>(null);
-  const [level, setLevel] = useState(0);
+  const [live] = useState(() => new BeatLive());
   const [status, setStatus] = useState<BeatStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [pulse, setPulse] = useState(0);
   const optsRef = useRef(opts);
   optsRef.current = opts;
   const counter = useRef(new BeatCounter(performance.now()));
@@ -116,7 +136,7 @@ export function useBeatSync(opts: BeatSyncOptions): BeatSync {
       const now = performance.now();
       drops.level(now, level);
       pacer.levelAt(now, level);
-      setLevel(level);
+      live.set({ level });
     };
 
     const tick = window.setInterval(() => {
@@ -130,8 +150,8 @@ export function useBeatSync(opts: BeatSyncOptions): BeatSync {
         const now = performance.now();
         lastBeat = now;
         setSilent(false);
-        setBpm(b.bpm);
-        setPulse((p) => p + 1);
+        setBpm(b.bpm == null ? null : Math.round(b.bpm)); // (whole beats: it wavers a little all the time)
+        live.set({ pulse: live.pulse + 1 });
         const o = optsRef.current;
         const isDrop = drops.beat(now, b.strength);
         const picked = pacer.beat(now, b.strength);
@@ -181,13 +201,13 @@ export function useBeatSync(opts: BeatSyncOptions): BeatSync {
       setListening(false);
       setSilent(true);
       setBpm(null);
-      setLevel(0);
+      live.set({ level: 0 });
       setStatus(null);
     };
   }, [opts.enabled]);
 
   const markAdvanced = useCallback(() => counter.current.reset(performance.now()), []);
-  return { listening, silent: silent || !listening, bpm, level, markAdvanced, status, error, pulse, every: opts.montage ? every : opts.everyBeats };
+  return { listening, silent: silent || !listening, bpm, live, markAdvanced, status, error, every: opts.montage ? every : opts.everyBeats };
 }
 
 /** Browser preview only (?beatdemo): pretend music at 120 BPM is playing, in a
