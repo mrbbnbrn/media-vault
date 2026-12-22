@@ -571,6 +571,11 @@ impl Job<'_> {
                 size_text(need - free.min(need))
             ),
             Error::FileTooBig(n) => too_big(n),
+            Error::Waiting(n) => format!(
+                "The old copy isn't deleted yet: {} from your phone still {} to go into a pack file first (the vault's drive may be too full for that). Free some space on the vault's drive and update again.",
+                files(n),
+                if n == 1 { "has" } else { "have" }
+            ),
             Error::Invalid(m) if m.contains("already open") => "The second copy is open in another program. Close it there and try again.".into(),
             Error::Io(_) if !self.s.vault().root().is_dir() => "The vault's drive isn't there any more.".into(),
             Error::Io(_) if !is_it(&self.dir, &self.st.copy_id) => "The second copy's drive isn't there any more. What was copied is kept; the next update goes on from there.".into(),
@@ -968,7 +973,7 @@ fn run(inner: &Shared, s: &Arc<Session>, cancel: &AtomicBool, what: What, by_han
             closing::tell("second-progress", r);
         }
     };
-    let stop = || cancel.load(Ordering::SeqCst) || s.is_closed() || s.vault().conversion().is_some();
+    let stop = || cancel.load(Ordering::SeqCst) || s.is_closed() || s.is_converting();
     let between = || {
         // A repair holds the imports' turn itself.
         let adding = || what != What::Repair && !inner.imports.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
@@ -1595,6 +1600,8 @@ mod tests {
         diskspace::set_test_free(&root, Some(200 << 20));
         let full = h.job(|j| j.update(None, false));
         let looked = h.job(|j| j.check());
+        let waits = h.job(|j| j.explain(Error::Waiting(1)));
+        assert!(waits.contains("1 file from your phone still has to go"), "{waits}");
         diskspace::set_test_free(&root, None);
         let End::Done(x) = full.unwrap() else { panic!() };
         assert!(x.error && x.text.as_deref().unwrap().contains("1 file from your phone isn't in it yet: the vault's drive is too full"), "{:?}", x.text);

@@ -671,8 +671,11 @@ mod tests {
         let gate = std::sync::Mutex::new(());
         s.vault_mut().begin_plain().unwrap();
         assert_eq!(run(&s, &gate, &HashSet::new(), &mut Left::default(), |_, _| {}), Ok(None));
+        assert!(s.is_converting());
         s.vault_mut().back_to_encrypted().unwrap();
+        assert!(s.is_converting());
         assert_eq!(change(&s, &gate), Ok(Some(0)));
+        assert!(!s.is_converting());
         assert!(!s.vault().header().plain && s.has_password() && !s.vault().files_dir().exists());
         assert!(s.vault().is_packed(&object), "still there, for a repair");
         assert!(s.vault().second_source().is_ok(), "a second copy can be used again");

@@ -385,6 +385,8 @@ pub struct Vault {
     /// Some objects may be files of their own (a vault from the first version,
     /// or from the phone while the pack was busy), also ones the index has.
     apart: AtomicBool,
+    /// Being changed between encrypted and not (see [`Vault::converting_flag`]).
+    converting: Arc<AtomicBool>,
 }
 
 fn now_secs() -> u64 {
@@ -770,6 +772,7 @@ impl Vault {
             files: Default::default(),
             notes: Default::default(),
             apart: AtomicBool::new(false),
+            converting: Default::default(),
         };
         vault.write_header()?;
         vault.acquire_lock()?;
@@ -838,6 +841,7 @@ impl Vault {
         };
         let packs = PackStore::new(root, access == Access::ReadWrite);
         packs.set_key(&master);
+        let converting = Arc::new(AtomicBool::new(header.converting.is_some()));
         let mut v = Vault {
             root: root.to_path_buf(),
             header,
@@ -857,6 +861,7 @@ impl Vault {
             files: Default::default(),
             notes: Default::default(),
             apart: AtomicBool::new(has_own_folders(root)),
+            converting,
         };
         if access == Access::ReadWrite {
             v.acquire_lock()?;
@@ -1022,6 +1027,7 @@ impl Vault {
     fn change_header(&mut self, new: VaultHeader) -> Result<()> {
         match self.land_header(&new)? {
             Landed::Yes => {
+                self.converting.store(new.converting.is_some(), Ordering::SeqCst);
                 self.header = new;
                 Ok(())
             }
@@ -1401,6 +1407,13 @@ impl Vault {
     /// "plain" or "encrypted" while the vault is being changed to that.
     pub fn conversion(&self) -> Option<&str> {
         self.header.converting.as_deref()
+    }
+
+    /// Whether [`Vault::conversion`] says anything, for those who can't ask
+    /// the vault itself: work that is writing to a pack mustn't wait for the
+    /// vault, because whoever has the vault may be waiting for that pack.
+    pub fn converting_flag(&self) -> Arc<AtomicBool> {
+        self.converting.clone()
     }
 
     /// Start removing the encryption: from now on everything new is written

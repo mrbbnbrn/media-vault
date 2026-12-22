@@ -1045,8 +1045,13 @@ impl Job<'_> {
     fn wipe(&mut self, new: &Library, size: u64, free: u64) -> Run<()> {
         let sizes = self.src.packs.sizes()?;
         let missing = new.index.iter().any(|(id, l)| l.kind == ObjectKind::Media && !self.src.packs.in_place(id, &sizes));
-        if missing || !new.homeless.is_empty() || !self.src.answers() {
+        // (Files from the phone that aren't in a pack yet are in the vault all the same.)
+        let waiting = new.homeless.iter().filter(|id| own_file(&self.src.root, ObjectKind::Media, id).is_file()).count();
+        if missing || waiting < new.homeless.len() || !self.src.answers() {
             return Err(Error::Invalid("the vault misses files that may be good in the second copy: get them back first".into()).into());
+        }
+        if waiting > 0 {
+            return Err(Error::Waiting(waiting).into());
         }
         let packs = self.dir.join(PACK_DIR);
         let all_packs = || -> io::Result<Vec<PathBuf>> { fs::read_dir(&packs)?.map(|e| e.map(|e| e.path())).collect() };

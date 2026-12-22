@@ -383,9 +383,9 @@ fn pack_files(s: &Session, files: &[OwnFile], stop: &dyn Fn() -> bool, progress:
 }
 
 /// Delete the separate files whose copy in a pack is saved and comes back
-/// whole from the drive itself. Returns how many copies didn't: those are
+/// whole from the drive itself. Returned are those whose copy didn't: it is
 /// forgotten, and their files stay.
-pub fn drop_packed(s: &Session, stop: &dyn Fn() -> bool) -> Result<usize, String> {
+pub fn drop_packed(s: &Session, stop: &dyn Fn() -> bool) -> Result<Vec<ObjectId>, String> {
     let (packs, files) = {
         let v = s.vault();
         (v.packs(), v.own_files(true).map_err(|e| e.to_string())?)
@@ -394,7 +394,7 @@ pub fn drop_packed(s: &Session, stop: &dyn Fn() -> bool) -> Result<usize, String
     if !s.is_closed() {
         s.vault().clear_own_folders();
     }
-    if done.bad > 0 {
+    if !done.bad.is_empty() {
         s.mark_dirty_bg();
     }
     for n in packs.take_notes() {
@@ -413,7 +413,7 @@ pub fn convert(s: &Session, progress: &mut dyn FnMut(usize, usize), cancel: &Ato
     let mut done = pack_files(s, &files, &stop, progress);
     s.mark_dirty();
     s.save()?;
-    done.bad = drop_packed(s, &stop)?;
+    done.bad = drop_packed(s, &stop)?.len();
     if done.bad > 0 {
         s.save()?;
     }
@@ -446,36 +446,46 @@ pub fn tidied(p: &Packed) -> Result<String, String> {
 pub fn pack_apart(s: &Session, stop: &dyn Fn() -> bool) -> Result<Packed, String> {
     let _one = PACKING.lock().unwrap_or_else(|e| e.into_inner());
     // (While the encryption is changed they are changed from where they are.)
-    let stop = || stop() || s.is_closed() || s.vault().conversion().is_some();
+    let stop = || stop() || s.is_closed() || s.is_converting();
     let mut out = Packed::default();
     // Twice: a copy that isn't good (the power went while it was made) is made again.
-    for _ in 0..2 {
+    // (Not for ever: what the drive didn't keep then either waits for the next unlock.)
+    for again in [false, true] {
         if stop() {
             break;
         }
-        let (files, both) = {
+        let (files, both, not_kept) = {
             let v = s.vault();
             if v.is_first_version().map_err(|e| e.to_string())? {
                 break;
             }
             let mut files = v.own_files(false).map_err(|e| e.to_string())?;
             files.retain(|(_, id, _)| !s.is_retired(id));
-            (files, !v.own_files(true).map_err(|e| e.to_string())?.is_empty())
+            let all = files.len();
+            let not_kept = s.not_kept.lock().unwrap_or_else(|e| e.into_inner());
+            files.retain(|(_, id, _)| !not_kept.contains(id));
+            let left = all - files.len();
+            (files, !v.own_files(true).map_err(|e| e.to_string())?.is_empty(), left)
         };
+        out.bad = not_kept;
         if files.is_empty() && !both {
             break;
         }
         let now = pack_files(s, &files, &stop, &mut |_, _| {});
-        out = Packed { packed: out.packed + now.packed, damaged: out.damaged + now.damaged, ..now };
+        out = Packed { packed: out.packed + now.packed, damaged: out.damaged + now.damaged, bad: not_kept, ..now };
         if s.is_closed() {
             break;
         }
         if s.is_dirty() {
             s.save()?;
         }
-        out.bad = drop_packed(s, &stop)?;
-        if out.bad == 0 {
+        let bad = drop_packed(s, &stop)?;
+        out.bad += bad.len();
+        if bad.is_empty() {
             break;
+        }
+        if again {
+            s.not_kept.lock().unwrap_or_else(|e| e.into_inner()).extend(bad);
         }
     }
     if out.packed > 0 {
@@ -1281,6 +1291,83 @@ mod tests {
         let path = s.info().path;
         drop(s);
         assert!(whole(&session::unlock(&path, "long enough pw").unwrap()));
+    }
+
+    /// A drive that never gives back what was written: the file is tried
+    /// twice, and then stays as it is until the vault is opened again.
+    #[test]
+    fn a_drive_that_keeps_nothing_isnt_filled_with_copies() {
+        use std::io::{Seek, SeekFrom, Write};
+        let t = tempfile::tempdir().unwrap();
+        let s = filled(t.path(), 2);
+        let bytes: Vec<u8> = (0..3_500_000u32).map(|n| (n * 7 / 5) as u8).collect();
+        import::add_bytes(&s, None, "big.mp4", &bytes).unwrap();
+        s.save().unwrap();
+        let id = object_of(&s, "big.mp4");
+        as_from_the_phone(&s, &id);
+        let packs = s.vault().packs();
+        // Its end is lost as soon as it is in a pack.
+        let loses_it = || {
+            if let Some(at) = packs.location(&id) {
+                let mut f = std::fs::OpenOptions::new().write(true).open(packs.path(at.kind, at.pack)).unwrap();
+                f.seek(SeekFrom::Start(at.offset + at.len - 5000)).unwrap();
+                f.write_all(&[0; 5000]).unwrap();
+            }
+            false
+        };
+        let first = pack_apart(&s, &loses_it).unwrap();
+        assert_eq!((first.packed, first.bad), (2, 1));
+        assert_eq!(pack_apart(&s, &|| false).unwrap(), Packed { bad: 1, ..Packed::default() }, "not again, and still told");
+        assert!(s.vault().is_apart(&id) && !s.vault().is_packed(&id));
+        assert!(s.vault().read_object(ObjectKind::Media, &id).unwrap()[..] == bytes[..]);
+        s.save().unwrap();
+        let path = s.info().path;
+        drop(s);
+        let s = session::unlock(&path, "long enough pw").unwrap();
+        assert_eq!(pack_apart(&s, &|| false).unwrap(), Packed { packed: 1, ..Packed::default() });
+        assert!(s.vault().read_object(ObjectKind::Media, &id).unwrap()[..] == bytes[..]);
+    }
+
+    /// A file goes into a pack, an import (which has the vault) waits for that
+    /// pack, and a new password waits for the vault: nobody waits for ever.
+    #[test]
+    fn packing_never_waits_for_the_vault_while_it_has_the_pack() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let t = tempfile::tempdir().unwrap();
+        let s = std::sync::Arc::new(filled(t.path(), 2));
+        let id = object_of(&s, "1.bin");
+        as_from_the_phone(&s, &id);
+        let (done, all) = mpsc::channel();
+        let (begun, has_begun) = mpsc::channel();
+        let (s1, done1) = (s.clone(), done.clone());
+        std::thread::spawn(move || {
+            // Asked the third time, it is copying: then the others get time to queue up.
+            let asked = std::cell::Cell::new(0);
+            let stop = || {
+                asked.set(asked.get() + 1);
+                if asked.get() == 3 {
+                    let _ = begun.send(());
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+                false
+            };
+            let _ = done1.send(pack_apart(&s1, &stop).unwrap().packed);
+        });
+        has_begun.recv_timeout(Duration::from_secs(60)).unwrap();
+        let (s2, done2) = (s.clone(), done.clone());
+        std::thread::spawn(move || {
+            s2.vault().add_object(ObjectKind::Media, &[9u8; 5000][..]).unwrap();
+            let _ = done2.send(1);
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        std::thread::spawn(move || {
+            drop(s.vault_mut());
+            let _ = done.send(1);
+        });
+        for _ in 0..3 {
+            assert_eq!(all.recv_timeout(Duration::from_secs(60)), Ok(1), "they wait for each other");
+        }
     }
 
     /// Another program has a file open that is to go: it is deleted with a
