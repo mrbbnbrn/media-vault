@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { TransferDone, TransferStatus } from './apitypes';
 import { setFolderOpener } from './folderlink';
+import { jobList } from './jobs';
 import { act, dismiss, messagesNow } from './messages';
 import { mockListeners } from './mockbus';
 import { listenForTransfer, onTransferArrived, phoneLink } from './transfer';
@@ -45,6 +46,38 @@ describe('what the window makes of the transfer events', () => {
     dismiss(bad.id);
     emit('transfer-done', done({ have: 2, folder: 77 }));
     expect(messagesNow().map((m) => m.actions)).toEqual([undefined]);
+  });
+
+  it('a big send from the phone, a thousand files at a time, is one message and one list', () => {
+    vi.useFakeTimers();
+    try {
+      const ids = (from: number, n: number) => Array.from({ length: n }, (_, i) => from + i);
+      emit('transfer-done', done({ done: 998, have: 1, failed: [['a', 'x']], folder: 5, landing: 1, ids: ids(0, 998) }));
+      expect(messagesNow()).toEqual([]);
+      emit('transfer-progress', { dir: 'receive', done: 40, total: 1000, bytes: 4, totalBytes: 100, current: 'b.jpg' });
+      const job = jobList().find((j) => j.id === 'transfer-receive')!;
+      expect([job.done, job.total, job.endedAt]).toEqual([1040, 2000, undefined]);
+      vi.advanceTimersByTime(60_000); // it takes its time: still nothing said
+      emit('transfer-done', done({ done: 1000, folder: 6, landing: 1, ids: ids(1000, 1000) }));
+      expect(messagesNow()).toEqual([]);
+      emit('transfer-done', done({ done: 3, folder: 6, landing: 1, ids: ids(2000, 3) }));
+      const [m] = messagesNow();
+      expect(messagesNow().length).toBe(1);
+      expect(m.text).toMatch(/^2,001 items arrived .*1 you already had, 1 failed/);
+      const opened = vi.fn();
+      setFolderOpener(opened);
+      act(m);
+      expect(opened.mock.calls[0][0]).toBe(1); // they are in different folders: the one above them
+      // Exactly a thousand and nothing more: said after a while. A small batch: at once.
+      messagesNow().slice().forEach((x) => dismiss(x.id));
+      emit('transfer-done', done({ done: 1000, folder: 5 }));
+      vi.advanceTimersByTime(9000);
+      expect(messagesNow().map((x) => x.text)).toEqual([expect.stringMatching(/^1,000 items/)]);
+      emit('transfer-done', done({ done: 2, folder: 5 }));
+      expect(messagesNow().length).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('after locking nothing about the vault is shown', () => {

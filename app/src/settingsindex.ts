@@ -56,6 +56,7 @@ export const SETTINGS_INDEX: SettingEntry[] = [
   {"page":"security","title":"Panic key","text":"Locks instantly and minimises the window, even mid-video. Works while the app is in the background."},
   {"page":"security","title":"Encryption","text":"This vault is encrypted: without the password nobody can see what's in it."},
   {"page":"security","title":"Change password","text":"Instant: your files aren’t re-encrypted. Your recovery words keep working."},
+  {"page":"security","title":"Check my recovery words","text":"Type the 24 words from your paper to see whether you wrote them down right. Nothing changes, and they aren’t kept."},
   {"page":"security","title":"New recovery key","text":"Makes 24 new words and turns the old ones off. Use this if your paper copy was lost or someone may have seen it."},
   {"page":"security","title":"Turn the password off","text":"The vault then opens without asking and never locks by itself. Anyone who has the vault folder can open it — no password needed. Your files aren’t re-encrypted, and your recovery words keep working. You can set a password again any time."},
   {"page":"security","title":"Privacy","text":""},

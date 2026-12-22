@@ -209,6 +209,8 @@ export const mock = {
       case 'tag_items':
       case 'untag_items':
         return [];
+      case 'check_recovery':
+        return String(a.words).toLowerCase().match(/[a-z]+/g)?.join(' ') === WORDS.join(' ');
       case 'reset_recovery':
         return { words: WORDS, sure: true };
       // Deleting folders but keeping their favourites and free copies (the demo answers with its own items).

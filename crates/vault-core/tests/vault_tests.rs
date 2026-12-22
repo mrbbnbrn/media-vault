@@ -760,3 +760,31 @@ fn schema_v2_has_weights_and_upgrades_v1_libraries() {
     up.execute("UPDATE folders SET cover_media_id = NULL", [])
         .unwrap();
 }
+
+#[test]
+fn a_password_or_the_words_are_checked_without_touching_the_vault() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("v");
+    let (v, words) = Vault::create(&root, "the right password", KdfParams::TEST_ONLY).unwrap();
+    let files = || {
+        let mut l: Vec<_> = std::fs::read_dir(&root).unwrap().flatten().map(|e| (e.file_name(), std::fs::read(e.path()).ok())).collect();
+        l.sort();
+        l
+    };
+    let before = files();
+    let header = vault_core::read_header(&root).unwrap();
+    // (Also while the vault is open here: no lock is asked for.)
+    assert!(Vault::password_fits(&header, "the right password").unwrap());
+    assert!(!Vault::password_fits(&header, "the wrong password").unwrap());
+    assert!(v.recovery_fits(words.as_str()));
+    assert!(v.recovery_fits(&words.as_str().to_uppercase()));
+    let mut other = words.words();
+    let last = other.len() - 1;
+    other.swap(0, last);
+    assert!(!v.recovery_fits(&other.join(" ")));
+    assert!(!v.recovery_fits("hello") && !v.recovery_fits(""));
+    assert_eq!(files(), before);
+    // A vault without a password has none that fits.
+    let (open, _) = Vault::create_without_password(&t.path().join("o"), KdfParams::TEST_ONLY).unwrap();
+    assert!(!Vault::password_fits(open.header(), "").unwrap());
+}

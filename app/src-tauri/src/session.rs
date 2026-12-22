@@ -191,11 +191,20 @@ pub struct VaultEntry {
     pub second_copy: bool,
 }
 
+const WRONG_PASSWORD: &str = "That password doesn't match this vault.";
+const BAD_WORDS: &str = "Those recovery words aren't valid";
+
+/// Whether a failed unlock (its message) was a wrong password or wrong words,
+/// and not a drive, a lock or anything else in the way.
+pub fn was_wrong_key(message: &str) -> bool {
+    message == WRONG_PASSWORD || message.starts_with(BAD_WORDS)
+}
+
 pub fn friendly(e: Error) -> String {
     match e {
-        Error::WrongKey => "That password doesn't match this vault.".into(),
+        Error::WrongKey => WRONG_PASSWORD.into(),
         Error::NoPassword => "This vault has no password. It opens without one.".into(),
-        Error::BadRecoveryPhrase(m) => format!("Those recovery words aren't valid: {m}."),
+        Error::BadRecoveryPhrase(m) => format!("{BAD_WORDS}: {m}."),
         Error::NotAVault(p) => format!("{} is not a Media Vault folder.", p.display()),
         Error::AlreadyExists(p) => format!("There is already a vault in {}.", p.display()),
         Error::UnsupportedVersion(v) => {

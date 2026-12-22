@@ -123,6 +123,8 @@ export const api = {
   setNewPassword: (password: string) => call<SessionInfo>('set_new_password', { password }),
   changePassword: (current: string, password: string) => call<void>('change_password', { current, password }),
   /** `sure` false: the drive stopped answering while they were being saved (the old ones may still count). */
+  /** Are these this vault's recovery words? Nothing changes. */
+  checkRecovery: (words: string) => call<boolean>('check_recovery', { words }),
   resetRecovery: (current: string) => call<{ words: string[]; sure: boolean }>('reset_recovery', { current }),
   /** Locks. A reason comes back (and nothing is locked) when the last changes can't be saved, unless `force`. Use lockVault (locking.ts). */
   lock: (force = false) => call<string | null | undefined>('lock_vault', { force }),

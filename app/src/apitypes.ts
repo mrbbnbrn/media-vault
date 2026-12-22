@@ -1341,6 +1341,8 @@ export interface TransferPairing {
 export interface TransferStatus {
   listening: boolean;
   port: number | null;
+  /** False: another program has the port the phone looks for this PC on (tried again by itself). */
+  findable?: boolean;
   peers: TransferPeer[];
   /** Name of the connected phone. */
   connected: string | null;
@@ -1383,6 +1385,8 @@ export interface TransferDone {
   locked?: boolean;
   /** Where the received items are: their folder when it is one, else "Received from phone". */
   folder: number | null;
+  /** The folder "Received from phone". */
+  landing?: number | null;
   /** The received items. */
   ids?: number[];
 }
@@ -1406,6 +1410,8 @@ export interface TransferQueued {
   items: number;
   /** Left out: the phone's vault takes only pictures, GIFs and videos. */
   skipped?: number;
+  /** Left out: a file and its viewable copy go only once. */
+  doubles?: number;
   /** The phone isn't here: they go when it connects. */
   waiting?: boolean;
 }

@@ -88,6 +88,22 @@ export function doneMessage(d: TransferDone, phone: string | null): DoneText {
   return { text, kind, short: shortDone(d) };
 }
 
+/** The phone sends its files this many at a time: as long as a batch is full, more may follow. */
+export const FULL_BATCH = 1000;
+export const batchSize = (d: TransferDone) => d.done + d.have + d.cant + d.failed.length;
+
+/** Two batches that followed each other, told as one. */
+export function joinBatches(a: TransferDone, b: TransferDone): TransferDone {
+  const none = (d: TransferDone) => !d.ids?.length;
+  return {
+    ...b,
+    done: a.done + b.done, have: a.have + b.have, cant: a.cant + b.cant,
+    failed: [...a.failed, ...b.failed],
+    ids: [...(a.ids ?? []), ...(b.ids ?? [])],
+    folder: none(b) ? a.folder : none(a) || a.folder === b.folder ? b.folder : b.landing ?? a.landing ?? null,
+  };
+}
+
 /** "3 files didn’t arrive" (with a button that lists them). */
 export const failedTitle = (dir: TransferDone['dir'], n: number) =>
   dir === 'receive' ? `${many(n, 'file')} didn’t arrive` : `${many(n, 'file')} ${n === 1 ? 'wasn’t' : 'weren’t'} sent`;

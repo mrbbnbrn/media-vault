@@ -55,7 +55,11 @@ export function PhoneTransferSection() {
   const peers = status.peers;
   const pairing = status.pairing;
   const waiting = status.connected ? 0 : status.waiting ?? 0;
-  const line = waiting
+  // (A connected phone has found it.)
+  const hidden = status.listening && status.findable === false && !status.connected && peers.length > 0;
+  const line = hidden
+    ? `Your phone can’t find this PC right now: another program is using the port for that. Media Vault tries again by itself${waiting ? ` (${waitingShort(waiting)})` : ''}`
+    : waiting
     ? `${waitingShort(waiting)}: ${waiting === 1 ? 'it goes' : 'they go'} as soon as it connects (this vault has to be open)`
     : status.connected
     ? progress ? `Connected to ${status.connected} · ${progressText(progress)}` : `Connected to ${status.connected}`

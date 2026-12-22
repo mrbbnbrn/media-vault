@@ -174,6 +174,29 @@ pub fn copy_for(conn: &Connection, original: i64) -> rusqlite::Result<Option<i64
     .optional()
 }
 
+/// Originals the phone's own viewer shows too: there, the original is the better one of the two.
+const PHONE_SHOWS: &[&str] = &["heic", "heif", "hif", "avif", "bmp", "mov", "3gp", "3g2"];
+
+/// Of these items, those that are the other half of a pair: an original and
+/// the viewable copy made of it don't both go to the phone. Left out is the
+/// copy, or the original when the phone couldn't show it (AVI, MKV…).
+pub fn doubles(conn: &Connection, ids: &[i64]) -> rusqlite::Result<Vec<i64>> {
+    let picked: std::collections::HashSet<i64> = ids.iter().copied().collect();
+    let mut st = conn.prepare(
+        "SELECT CAST(s.value AS INTEGER), o.ext FROM media o JOIN settings s ON s.key = 'playable:' || o.id \
+         JOIN media c ON c.id = CAST(s.value AS INTEGER) \
+         WHERE o.id = ?1 AND c.id <> o.id AND o.deleted_at IS NULL AND c.deleted_at IS NULL",
+    )?;
+    let mut out = Vec::new();
+    for id in ids {
+        let pair: Option<(i64, String)> = st.query_row([id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        if let Some((copy, ext)) = pair.filter(|(copy, _)| picked.contains(copy)) {
+            out.push(if PHONE_SHOWS.contains(&clean_ext(&ext).as_str()) { copy } else { *id });
+        }
+    }
+    Ok(out)
+}
+
 /// The copy gets what the original has ([`carry_marks`]), and the link
 /// between them is recorded.
 fn carry_over(conn: &Connection, original: i64, copy: i64) -> rusqlite::Result<()> {
