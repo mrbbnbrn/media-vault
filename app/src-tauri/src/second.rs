@@ -958,8 +958,9 @@ fn arrive(s: &Session) -> Result<(Setup, PathBuf), String> {
 }
 
 /// Run a job to its end and tell the window. `by_hand`: you pressed a button
-/// (it waits less for the window, and says when all went well).
-fn run(inner: &Shared, s: &Arc<Session>, cancel: &AtomicBool, what: What, by_hand: bool, job: impl FnOnce(&Job) -> Result<End, String>) -> Result<End, String> {
+/// (it waits less for the window, and says when all went well). `only_while`:
+/// it ends as soon as this doesn't hold any more, instead of waiting for the window.
+fn run(inner: &Shared, s: &Arc<Session>, cancel: &AtomicBool, what: What, by_hand: bool, only_while: Option<&dyn Fn() -> bool>, job: impl FnOnce(&Job) -> Result<End, String>) -> Result<End, String> {
     static RUNS: AtomicU64 = AtomicU64::new(0);
     let number = RUNS.fetch_add(1, Ordering::SeqCst) + 1;
     let tell = Mutex::new(throttle::Throttle::new());
@@ -973,7 +974,7 @@ fn run(inner: &Shared, s: &Arc<Session>, cancel: &AtomicBool, what: What, by_han
             closing::tell("second-progress", r);
         }
     };
-    let stop = || cancel.load(Ordering::SeqCst) || s.is_closed() || s.is_converting();
+    let stop = || cancel.load(Ordering::SeqCst) || s.is_closed() || s.is_converting() || only_while.is_some_and(|w| !w());
     let between = || {
         // A repair holds the imports' turn itself.
         let adding = || what != What::Repair && !inner.imports.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
@@ -981,7 +982,7 @@ fn run(inner: &Shared, s: &Arc<Session>, cancel: &AtomicBool, what: What, by_han
             std::thread::sleep(Duration::from_millis(300));
         }
         // (Background work that is paused: what you start by hand still runs.)
-        if !(by_hand && userbusy::now().paused) {
+        if only_while.is_none() && !(by_hand && userbusy::now().paused) {
             userbusy::give_way_for(if by_hand { Work::Asked } else { Work::Quiet }, &stop);
         }
     };
@@ -1015,7 +1016,7 @@ fn by_hand(inner: &Shared, s: &Arc<Session>, what: What, job: impl FnOnce(&Job) 
     std::thread::spawn(move || {
         // A repair writes into the vault's packs: not while files are added.
         let _turn = (what == What::Repair).then(|| inner.import_gate.lock().unwrap_or_else(|e| e.into_inner()));
-        let ended = run(&inner, &s, &cancel, what, true, job);
+        let ended = run(&inner, &s, &cancel, what, true, None, job);
         // Told in every case: a job without an end would keep the next vault open.
         closing::tell("second-done", if s.is_closed() { Said::default() } else { said(ended) });
     });
@@ -1025,16 +1026,25 @@ fn by_hand(inner: &Shared, s: &Arc<Session>, what: What, job: impl FnOnce(&Job) 
 /// A check nobody asked for found these items damaged (away.rs): those the
 /// copy has good are put right from it, when its drive is there and nothing
 /// else is being done with it. (Every part is authenticated before it is
-/// taken, and what was stored is read back.) Returns the items that are good now.
-pub(crate) fn repair_by_itself(inner: &Shared, s: &Arc<Session>, items: &[i64]) -> Vec<i64> {
+/// taken, and what was stored is read back.) It ends as soon as `go` doesn't
+/// hold any more. Returns the items that are good now.
+pub(crate) fn repair_by_itself(inner: &Shared, s: &Arc<Session>, items: &[i64], go: &dyn Fn() -> bool) -> Vec<i64> {
     let there = load(s).is_some_and(|st| st.updated_at.is_some() && find(&st).is_some());
     if !there || running().is_some() || not_possible(s).is_some() {
         return Vec::new();
     }
+    // It writes into the vault's packs: not while files are added (or anything
+    // else has that turn: another time then), and not for longer than nobody needs it.
+    if !go() {
+        return Vec::new();
+    }
+    let _turn = match inner.import_gate.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return Vec::new(),
+    };
     let Ok(cancel) = begin_task(inner, TASK) else { return Vec::new() };
-    // It writes into the vault's packs: not while files are added.
-    let _turn = inner.import_gate.lock().unwrap_or_else(|e| e.into_inner());
-    let ended = run(inner, s, &cancel, What::Repair, false, |j| j.repair(Some(items)));
+    let ended = run(inner, s, &cancel, What::Repair, false, Some(go), |j| j.repair(Some(items)));
     let repaired = match ended {
         Ok(End::Done(x)) => x.repaired,
         _ => Vec::new(),
@@ -1134,7 +1144,7 @@ fn look_after(inner: &Shared, s: &Arc<Session>, w: &mut Watch) -> Option<Said> {
         if here {
             w.missing_at = None;
             let cancel = begin_task(inner, TASK).ok()?;
-            let ended = run(inner, s, &cancel, What::Update, false, |j| j.update(None, false));
+            let ended = run(inner, s, &cancel, What::Update, false, None, |j| j.update(None, false));
             return match ended {
                 Ok(End::Done(x)) => {
                     w.done = true;

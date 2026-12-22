@@ -161,20 +161,23 @@ fn look_after(inner: &Shared, s: &Arc<Session>, check_after: &mut Option<Instant
         }
         return;
     }
-    let free = || !userbusy::now().paused && !s.is_closed() && !s.in_trouble() && !s.waits_for_yes() && s.vault().conversion().is_none();
+    // Asked before each job, and not while one runs: these look at the vault.
+    let ready = || !s.in_trouble() && !s.waits_for_yes();
     let importing = || !inner.imports.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
-    if !free() || importing() {
-        return;
-    }
-    // Asked for every few megabytes; the settings and the rest a little less often.
+    // Asked for every few megabytes (looked at a little less often), also in the
+    // middle of a copy, while the pack is held that is written to. So nothing here
+    // may wait for the vault: whoever has it may be waiting for that pack.
     let (last, still) = (Cell::new(Instant::now()), Cell::new(true));
     let go = || {
         if last.get().elapsed() >= Duration::from_millis(250) {
             last.set(Instant::now());
-            still.set(userbusy::away() && free());
+            still.set(userbusy::away() && !userbusy::now().paused && !s.is_closed() && !s.is_converting());
         }
         still.get()
     };
+    if userbusy::now().paused || s.is_converting() || importing() || !ready() {
+        return;
+    }
     let now = util::now_ms();
     if cfg().0 && deep_due(get(&s.db(), DEEP_KEY), now) {
         match storage::reclaim_away(s, &inner.import_gate, &importing, &go) {
@@ -185,12 +188,14 @@ fn look_after(inner: &Shared, s: &Arc<Session>, check_after: &mut Option<Instant
         }
     }
     let wanted = || go() && cfg().1;
-    if !wanted() || importing() || check_after.is_some_and(|t| Instant::now() < t) || !integrity::check_is_due(s, |last, begun| check_due(last, begun, now)) {
+    if !wanted() || importing() || !ready() || check_after.is_some_and(|t| Instant::now() < t) || !integrity::check_is_due(s, |last, begun| check_due(last, begun, now)) {
         return;
     }
     let Some(_turn) = integrity::turn(false) else { return };
     let size: u64 = s.vault().pack_usage().map(|p| p.iter().map(|u| u.size).sum()).unwrap_or(0);
-    let ok = check_part(s, PART.max(size / PARTS), &wanted, &|ids| second::repair_by_itself(inner, s, ids));
+    // (A repair makes way for an import as well: it has the imports' turn.)
+    let repair = |ids: &[i64]| second::repair_by_itself(inner, s, ids, &|| go() && !importing());
+    let ok = check_part(s, PART.max(size / PARTS), &wanted, &repair);
     // Interrupted by you: it goes on the next time you are away.
     *check_after = match ok {
         Ok(true) if !wanted() => None,
