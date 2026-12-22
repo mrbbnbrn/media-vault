@@ -651,8 +651,8 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
             const summary = await api.inspectDrop(u.paths);
             if (!summary.files && !summary.archives.length) {
               say('The files of that import aren’t there now (is their drive plugged in?). It is offered again after the next unlock.', 'problem');
-            } else if (!u.keepArchives && summary.archives.some((a) => a.needsPassword)) {
-              // (The password isn't kept, so it is asked for again.)
+            } else if (!u.keepArchives && summary.archives.some((a) => a.needsPassword && (u.password || !a.zip))) {
+              // (The password isn't kept, so it is asked for again. Not for a .zip that was to go in as it is.)
               ask.push({ paths: u.paths, target: u.target, summary, rest: u });
             } else {
               importAsked(await api.startImport(u.paths, u.target, null, u.archiveFolder, u.keepArchives, u.id));
@@ -4140,7 +4140,7 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
       {ctx && <ContextMenu x={ctx.x} y={ctx.y} title={ctx.title} items={ctx.items} onClose={() => setCtx(null)} />}
       {dialog?.t === 'archivePassword' && (
         <ArchivePasswordDialog key={dialog.rest?.id ?? 0} summary={dialog.summary} onClose={() => setDialog(askPasswords(dialog.next ?? []))}
-          onImport={async (pw) => importAsked(await api.startImport(dialog.paths, dialog.target, pw, dialog.rest?.archiveFolder, false, dialog.rest?.id))} />
+          onImport={async (pws) => importAsked(await api.startImport(dialog.paths, dialog.target, pws, dialog.rest?.archiveFolder, false, dialog.rest?.id))} />
       )}
     </div>
   );

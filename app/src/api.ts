@@ -289,8 +289,9 @@ export const api = {
   inspectDrop: (paths: string[]) => call<DropSummary>('inspect_drop', { paths }),
   checkArchivePassword: (path: string, password: string) => call<void>('check_archive_password', { path, password }),
   /** `keepArchives`: .7z archives are stored as they are (one file each) instead of unpacked. */
-  startImport: (paths: string[], target: number | null, password: string | null, archiveFolder = true, keepArchives = false, rest: number | null = null) =>
-    call<number>('start_import', { paths, target, password, archiveFolder, keepArchives, rest }),
+  /** `passwords`: of locked archives, by their path (never saved). A .zip without its own is added as it is. */
+  startImport: (paths: string[], target: number | null, passwords: Record<string, string> | null, archiveFolder = true, keepArchives = false, rest: number | null = null) =>
+    call<number>('start_import', { paths, target, passwords, archiveFolder, keepArchives, rest }),
   cancelImport: (job: number) => call<void>('cancel_import', { job }),
   /** Ctrl+Z after an import: its items to the trash, and the folders it made that hold nothing else. Returns which. */
   importUndo: (ids: number[], folders: number[]) => call<{ items: number[]; folders: number[] }>('import_undo', { ids, folders }),
