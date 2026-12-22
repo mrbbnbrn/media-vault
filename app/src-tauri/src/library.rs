@@ -1222,6 +1222,17 @@ pub fn restore_items(conn: &Connection, ids: &[i64]) -> R<usize> {
     Ok(homeless)
 }
 
+/// A free name for a folder beside others: "Name", else "Name (2)", "Name (3)", …
+pub fn numbered_name(conn: &Connection, parent: Option<i64>, name: &str) -> R<String> {
+    let mut candidate = name.to_string();
+    let mut n = 2;
+    while find_child(conn, parent, &candidate)?.is_some() {
+        candidate = format!("{name} ({n})");
+        n += 1;
+    }
+    Ok(candidate)
+}
+
 /// A free name for a folder coming back: "Name", else "Name (restored)", …
 pub fn free_name(conn: &Connection, parent: Option<i64>, name: &str, except: i64) -> R<String> {
     let mut candidate = name.to_string();
@@ -1269,12 +1280,7 @@ pub fn extract_folder(conn: &Connection, id: i64) -> R<Extracted> {
         .collect::<rusqlite::Result<_>>()
         .map_err(e)?;
     for (kid, name) in kids {
-        let mut candidate = name.clone();
-        let mut n = 2;
-        while find_child(&tx, parent, &candidate)?.is_some() {
-            candidate = format!("{name} ({n})");
-            n += 1;
-        }
+        let candidate = numbered_name(&tx, parent, &name)?;
         tx.execute("UPDATE folders SET parent_id = ?, name = ? WHERE id = ?", params![parent, candidate, kid])
             .map_err(e)?;
         if candidate != name {
@@ -1448,6 +1454,19 @@ pub fn trash_view(conn: &Connection) -> R<TrashView> {
     })
 }
 
+/// What was deleted with this folder (its own items and those of the folders deleted with it).
+pub fn trash_folder_items(conn: &Connection, id: i64) -> R<Vec<Item>> {
+    let stamp: Option<i64> = conn.query_row("SELECT deleted_at FROM folders WHERE id = ?", [id], |r| r.get(0)).optional().map_err(e)?.flatten();
+    let Some(stamp) = stamp else { return Ok(Vec::new()) };
+    let (list, args) = id_list(&descendants(conn, &[id])?);
+    conn.prepare(&format!("SELECT {ITEM_COLS} FROM media m WHERE m.deleted_at = ? AND m.folder_id IN ({list}) ORDER BY m.folder_id, m.id"))
+        .map_err(e)?
+        .query_map(params_from_iter(std::iter::once(Value::Integer(stamp)).chain(args)), item_row)
+        .map_err(e)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(e)
+}
+
 /// Remove folder rows that are in the trash and no longer hold anything.
 fn drop_empty_trashed_folders(conn: &Connection) -> R<()> {
     loop {
@@ -1484,7 +1503,9 @@ pub fn delete_forever(conn: &Connection, ids: &[i64]) -> R<Orphans> {
     unused_only(conn, orphans)
 }
 
-/// Delete a folder in the trash (and what was deleted with it) for good.
+/// Delete a folder in the trash (and what was deleted with it) for good. A
+/// folder inside it that went to the trash another time (or never) has a card
+/// of its own there: it stays as it is, with everything in it.
 pub fn delete_folder_forever(conn: &Connection, id: i64) -> R<Orphans> {
     let stamp: Option<i64> = conn
         .query_row("SELECT deleted_at FROM folders WHERE id = ?", [id], |r| {
@@ -1496,7 +1517,22 @@ pub fn delete_folder_forever(conn: &Connection, id: i64) -> R<Orphans> {
     let Some(stamp) = stamp else {
         return Err("Only folders in the trash can be deleted for good.".into());
     };
-    let tree = descendants(conn, &[id])?;
+    // Only folders deleted in the same moment, from the top down: below any other one nothing is touched.
+    let mut tree = vec![id];
+    {
+        let mut kids = conn.prepare("SELECT id FROM folders WHERE parent_id = ?1 AND deleted_at = ?2 AND id <> ?1").map_err(e)?;
+        let mut seen = HashSet::from([id]);
+        let mut next = 0;
+        while let Some(&f) = tree.get(next) {
+            next += 1;
+            for k in kids.query_map([f, stamp], |r| r.get::<_, i64>(0)).map_err(e)? {
+                let k = k.map_err(e)?;
+                if seen.insert(k) {
+                    tree.push(k);
+                }
+            }
+        }
+    }
     let (ph, args) = id_list(&tree);
     let mut a = vec![Value::Integer(stamp)];
     a.extend(args.iter().cloned());
@@ -1511,13 +1547,19 @@ pub fn delete_folder_forever(conn: &Connection, id: i64) -> R<Orphans> {
         params_from_iter(args.iter().cloned()),
     )
     .map_err(e)?;
-    tx.execute(
-        &format!(
-            "UPDATE folders SET parent_id = NULL WHERE parent_id IN ({ph}) AND id NOT IN ({ph})"
-        ),
-        params_from_iter(args.iter().cloned().chain(args.iter().cloned())),
-    )
-    .map_err(e)?;
+    // The folders inside that stay have no folder above them any more. (One that isn't in the
+    // trash must not have the name of another one there.)
+    let stay: Vec<(i64, String, bool)> = tx
+        .prepare(&format!("SELECT id, name, deleted_at IS NULL FROM folders WHERE parent_id IN ({ph}) AND id NOT IN ({ph}) ORDER BY id"))
+        .map_err(e)?
+        .query_map(params_from_iter(args.iter().cloned().chain(args.iter().cloned())), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .map_err(e)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(e)?;
+    for (f, name, live) in stay {
+        let name = if live { free_name(&tx, None, &name, f)? } else { name };
+        tx.execute("UPDATE folders SET parent_id = NULL, name = ?1 WHERE id = ?2", params![name, f]).map_err(e)?;
+    }
     tx.execute(
         &format!("UPDATE folders SET deleted_at = ?, parent_id = NULL WHERE id IN ({ph})"),
         params_from_iter(std::iter::once(Value::Integer(stamp)).chain(args.iter().cloned())),
@@ -2331,6 +2373,88 @@ mod tests {
             delete_forever(&c, &[early]).unwrap().media.is_empty(),
             "only things in the trash"
         );
+    }
+
+    #[test]
+    fn a_subfolder_deleted_before_keeps_its_card() {
+        let c = db::create_empty().unwrap();
+        let trip = create_folder(&c, None, "Trip").unwrap();
+        let day = create_folder(&c, Some(trip), "Day 1").unwrap();
+        let noon = create_folder(&c, Some(day), "Noon").unwrap();
+        let day2 = create_folder(&c, Some(trip), "Day 2").unwrap();
+        let (a, b) = (add(&c, "a", Some(day), "image"), add(&c, "b", Some(noon), "image"));
+        let (x, y, loose) = (add(&c, "x", Some(trip), "image"), add(&c, "y", Some(day2), "image"), add(&c, "loose", Some(trip), "image"));
+        trash_items(&c, &[loose]).unwrap();
+        trash_folder(&c, day).unwrap();
+        trash_folder(&c, trip).unwrap();
+        // Looking inside: only what went with it.
+        let inside = |f: i64| trash_folder_items(&c, f).unwrap().iter().map(|i| i.id).collect::<HashSet<_>>();
+        assert_eq!((inside(trip), inside(day)), (HashSet::from([x, y]), HashSet::from([a, b])));
+        // One picture out of it: at the top, and the rest stays.
+        restore_items(&c, &[y]).unwrap();
+        assert_eq!((inside(trip), get_item(&c, y).unwrap().folder_id), (HashSet::from([x]), None));
+        assert!(inside(9999).is_empty());
+
+        let o = delete_folder_forever(&c, trip).unwrap();
+        assert_eq!(o.media.len(), 1);
+        let t = trash_view(&c).unwrap();
+        assert_eq!(t.folders.iter().map(|f| (f.id, f.items)).collect::<Vec<_>>(), vec![(day, 2)]);
+        assert_eq!(t.items.iter().map(|i| i.id).collect::<Vec<_>>(), vec![loose]);
+        // It comes back whole, with the folder inside it.
+        restore_folder(&c, day).unwrap();
+        assert_eq!(find_child(&c, None, "Day 1").unwrap(), Some(day));
+        assert_eq!(find_child(&c, Some(day), "Noon").unwrap(), Some(noon));
+        assert_eq!((get_item(&c, a).unwrap().folder_id, get_item(&c, b).unwrap().folder_id), (Some(day), Some(noon)));
+        assert!(trash_folder_items(&c, day).unwrap().is_empty(), "not in the trash");
+    }
+
+    /// Folders and items put in the trash in every possible order, then one
+    /// folder after the other deleted for good: each time exactly what its card
+    /// showed goes, and everything else is as it was.
+    #[test]
+    fn deleting_a_folder_for_good_takes_only_what_its_card_shows() {
+        let mut seed = 7u64;
+        let mut random = move |n: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % n
+        };
+        for round in 0..150 {
+            let c = db::create_empty().unwrap();
+            let mut folders: Vec<i64> = Vec::new();
+            for k in 0..8 {
+                let parent = (k > 0 && random(5) > 0).then(|| folders[random(folders.len() as u64) as usize]);
+                folders.push(create_folder(&c, parent, &format!("F{k}")).unwrap());
+            }
+            let items: Vec<i64> = (0..16).map(|k| add(&c, &format!("i{k}"), Some(folders[random(8) as usize]), "image")).collect();
+            for _ in 0..random(9) {
+                // (Some are in the trash by then: that fails, as it does in the window.)
+                if random(2) == 0 {
+                    let _ = trash_folder(&c, folders[random(8) as usize]);
+                } else {
+                    trash_items(&c, &[items[random(16) as usize]]).unwrap();
+                }
+            }
+            loop {
+                let cards = trash_view(&c).unwrap();
+                let Some(f) = cards.folders.get(random(8) as usize % cards.folders.len().max(1)) else { break };
+                let state = || -> HashMap<i64, Option<i64>> {
+                    let mut st = c.prepare("SELECT id, deleted_at FROM media").unwrap();
+                    st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+                };
+                let mut want = state();
+                let shown: HashSet<i64> = trash_folder_items(&c, f.id).unwrap().iter().map(|i| i.id).collect();
+                assert_eq!(shown.len() as i64, f.items);
+                let gone = delete_folder_forever(&c, f.id).unwrap();
+                assert_eq!(gone.media.len(), shown.len(), "round {round}");
+                want.retain(|id, _| !shown.contains(id));
+                assert_eq!(state(), want, "round {round}");
+                // The other cards: the same folders with as many items.
+                let left = |v: &TrashView| v.folders.iter().filter(|x| x.id != f.id).map(|x| (x.id, x.items)).collect::<HashSet<_>>();
+                assert_eq!(left(&trash_view(&c).unwrap()), left(&cards), "round {round}");
+                let bad: i64 = c.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r.get(0)).unwrap();
+                assert_eq!(bad, 0);
+            }
+        }
     }
 
     #[test]

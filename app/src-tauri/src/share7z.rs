@@ -80,6 +80,8 @@ pub struct ShareDone {
     pub parts: Vec<String>,
     /// (name, what went wrong) for items that were skipped.
     pub failed: Vec<(String, String)>,
+    /// Files whose camera info couldn't be removed although the setting asks for it.
+    pub info_kept: crate::stripmeta::InfoKept,
     pub cancelled: bool,
     pub error: Option<String>,
 }
@@ -538,6 +540,7 @@ fn write_archive(
             return Err(write_err(&e));
         }
         done.files += 1;
+        crate::stripmeta::note_kept(&mut done.info_kept, &f.name, req.strip);
         done.bytes += read_now;
         bytes_before += read_now;
     }

@@ -103,6 +103,7 @@ mod upscale_img;
 mod winshell;
 mod transfer; // Wi-Fi transfer with the phone (MVTP/1)
 mod takeplace; // "Convert and replace the original": the new item takes its place, with undo
+mod unzip; // .zip archives, unpacked straight into the vault
 mod unfinished; // imports cut short by a lock: offered again after the next unlock
 mod viewable; // viewable copies of MOV, HEIC… files added on the PC
 mod windowstate;
@@ -678,6 +679,7 @@ pub fn run() {
             cmd_library::trash_view,
             cmd_library::delete_forever,
             cmd_library::delete_folder_forever,
+            cmd_library::trash_folder_items,
             cmd_library::empty_trash,
             cmd_library::set_pinned,
             cmd_library::set_folder_look,

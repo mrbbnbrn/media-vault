@@ -250,6 +250,12 @@ pub(crate) async fn delete_forever(state: State<'_, Shared>, ids: Vec<i64>) -> R
     delete_and_clean(state.inner(), move |c| library::delete_forever(c, &ids)).await
 }
 
+/// What is inside a folder in the trash.
+#[tauri::command]
+pub(crate) async fn trash_folder_items(state: State<'_, Shared>, id: i64) -> Result<Vec<library::Item>, String> {
+    read_db(state.inner(), move |c| library::trash_folder_items(c, id)).await
+}
+
 #[tauri::command]
 pub(crate) async fn delete_folder_forever(state: State<'_, Shared>, id: i64) -> Result<usize, String> {
     delete_and_clean(state.inner(), move |c| {

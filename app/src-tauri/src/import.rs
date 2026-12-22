@@ -1,4 +1,4 @@
-//! Importing: files, folders, .7z archives and split archives (.7z.001…).
+//! Importing: files, folders, .7z archives, split ones (.7z.001…) and .zip archives.
 //!
 //! Everything streams straight into the vault. Nothing decrypted is ever
 //! written to disk, including archive contents.
@@ -20,7 +20,7 @@ use crate::library::{self, now_secs};
 use crate::session::Session;
 use crate::transfer::playable;
 use crate::unfinished::{self, Unfinished};
-use crate::viewable;
+use crate::{unzip, viewable};
 
 /// Pictures the web engine shows itself.
 pub const IMAGE_EXT: &[&str] = &["jpg", "jpeg", "jpe", "jfif", "png", "apng", "webp", "avif", "bmp"];
@@ -126,6 +126,10 @@ pub fn is_archive_name(name: &str) -> bool {
     l.ends_with(".7z") || is_split_part(&l)
 }
 
+fn is_zip_name(name: &str) -> bool {
+    ext_of(name) == "zip"
+}
+
 fn is_split_part(lower: &str) -> bool {
     match lower.rsplit_once('.') {
         Some((base, num)) => {
@@ -135,7 +139,7 @@ fn is_split_part(lower: &str) -> bool {
     }
 }
 
-/// "Beach 2024.7z" and "Beach 2024.7z.003" both become "Beach 2024".
+/// "Beach 2024.7z", "Beach 2024.7z.003" and "Beach 2024.zip" all become "Beach 2024".
 pub fn archive_stem(name: &str) -> String {
     let mut n = name.to_string();
     if is_split_part(&n.to_ascii_lowercase())
@@ -145,6 +149,8 @@ pub fn archive_stem(name: &str) -> String {
     }
     if n.to_ascii_lowercase().ends_with(".7z") {
         n.truncate(n.len() - 3);
+    } else if is_zip_name(&n) {
+        n.truncate(n.len() - 4);
     }
     if n.trim().is_empty() {
         "Archive".into()
@@ -173,16 +179,31 @@ pub struct DropSummary {
     pub folders: usize,
     pub archives: Vec<ArchiveInfo>,
     pub unsupported: usize,
+    /// What can't be imported, and why ("part .003 is missing").
+    pub problems: Vec<(String, String)>,
 }
 
 enum Source {
     File(PathBuf),
     Dir(PathBuf),
     Archive { first: PathBuf, parts: Vec<PathBuf> },
+    /// A .zip that can be unpacked, with its list of files.
+    Zip(PathBuf, Vec<unzip::Entry>),
+    /// One that can't, and why: added as it is.
+    PackedZip(PathBuf, String),
+}
+
+fn zip_source(path: PathBuf) -> Source {
+    let list = File::open(&path).map_err(|e| e.to_string()).and_then(|f| unzip::list(&mut io::BufReader::new(f)));
+    match list {
+        Ok(l) if l.iter().any(|e| e.kind == unzip::Kind::File && !is_junk(&e.name)) => Source::Zip(path, l),
+        Ok(_) => Source::PackedZip(path, "there are no files in it".into()),
+        Err(why) => Source::PackedZip(path, why),
+    }
 }
 
 /// What was dropped. With `keep_archives`, a .7z (or each part of a split
-/// one) is an ordinary file to store as it is.
+/// one) or .zip is an ordinary file to store as it is.
 fn classify(paths: &[String], keep_archives: bool) -> (Vec<Source>, Vec<(String, String)>) {
     let mut out = Vec::new();
     let mut errors = Vec::new();
@@ -212,6 +233,8 @@ fn classify(paths: &[String], keep_archives: bool) -> (Vec<Source>, Vec<(String,
                 first: parts[0].clone(),
                 parts,
             });
+        } else if path.is_file() && !keep_archives && is_zip_name(&name) {
+            out.push(zip_source(path));
         } else if path.is_file() {
             out.push(Source::File(path));
         } else {
@@ -321,6 +344,7 @@ pub fn inspect(paths: &[String]) -> DropSummary {
     let (sources, errors) = classify(paths, false);
     let mut s = DropSummary {
         unsupported: errors.len(),
+        problems: errors,
         ..Default::default()
     };
     for src in sources {
@@ -343,6 +367,15 @@ pub fn inspect(paths: &[String]) -> DropSummary {
                 }
             }
             Source::Archive { first, parts } => s.archives.push(archive_info(&first, &parts)),
+            Source::PackedZip(..) => s.files += 1,
+            Source::Zip(path, list) => s.archives.push(ArchiveInfo {
+                name: display_name(&path.to_string_lossy()),
+                path: path.display().to_string(),
+                parts: 1,
+                needs_password: false,
+                media: list.iter().filter(|e| e.kind == unzip::Kind::File && !is_junk(&e.name)).count(),
+                error: None,
+            }),
         }
     }
     s
@@ -386,6 +419,8 @@ pub struct Report {
     pub skipped: Vec<String>,
     pub skipped_count: usize,
     pub failed: Vec<(String, String)>,
+    /// Added, but not as one might expect: (name, what happened instead).
+    pub notes: Vec<(String, String)>,
     pub cancelled: bool,
     pub bytes: u64,
     pub seconds: f64,
@@ -409,7 +444,7 @@ pub struct Job {
     pub password: Option<String>,
     /// Put each archive's contents in a new folder named after it (default).
     pub archive_folder: bool,
-    /// Store .7z archives as they are (one file each) instead of unpacking them.
+    /// Store .7z and .zip archives as they are (one file each) instead of unpacking them.
     pub keep_archives: bool,
 }
 
@@ -1128,6 +1163,67 @@ fn import_archive(
     }
 }
 
+/// The files of a .zip, one after the other. (Each is packed on its own: a damaged one doesn't take the others with it.)
+fn import_zip(ctx: &mut Ctx, target: Option<i64>, path: &Path, list: &[unzip::Entry], own_folder: bool) {
+    let shown = display_name(&path.to_string_lossy());
+    let mut f = match File::open(path) {
+        Ok(f) => f,
+        Err(e) => return ctx.report.failed.push((shown, e.to_string())),
+    };
+    let base = if own_folder {
+        match ctx.folder(target, &archive_stem(&shown)) {
+            Ok(id) => Some(id),
+            Err(e) => return ctx.report.failed.push((shown, e)),
+        }
+    } else {
+        target
+    };
+    let mut cache = HashMap::new();
+    for e in list {
+        if ctx.stopped() || ctx.folder_gone(base) {
+            return;
+        }
+        // Names that lead elsewhere ("../", "/", "C:\\") only ever become folders inside this one.
+        let full = e.name.replace('\\', "/");
+        let mut segs: Vec<String> = full.split('/').filter(|s| !s.is_empty() && *s != "." && *s != "..").map(String::from).collect();
+        let Some(name) = segs.pop() else { continue };
+        match e.kind {
+            unzip::Kind::Dir => continue,
+            unzip::Kind::Link => {
+                ctx.report.failed.push((full, "a link to somewhere else, so it was left out".into()));
+                continue;
+            }
+            unzip::Kind::File => {}
+        }
+        if is_junk(&name) {
+            ctx.skip(&name);
+            ctx.done += 1;
+            continue;
+        }
+        let folder = match folder_for(ctx, base, &segs, &mut cache) {
+            Ok(f) => f,
+            Err(why) => {
+                ctx.report.failed.push((full, why));
+                ctx.done += 1;
+                continue;
+            }
+        };
+        if ctx.folder_gone(folder) {
+            ctx.done += 1;
+            continue;
+        }
+        let r = unzip::open(&mut f, e).and_then(|mut rd| add_one(ctx, folder, &name, &mut rd, e.mtime));
+        if let (Err(why), Some(f)) = (&r, folder)
+            && why == FOLDER_GONE
+        {
+            ctx.note_gone(f);
+            ctx.done += 1;
+            continue;
+        }
+        record(ctx, &name, r);
+    }
+}
+
 /// Run one import job. `progress` is called a few times a second.
 pub fn run(
     s: &Session,
@@ -1193,6 +1289,14 @@ pub fn run_with(
                     i.media
                 }
             }
+            Source::Zip(_, list) => {
+                need = list.iter().fold(need, |n, e| n.saturating_add(e.size));
+                list.iter().filter(|e| e.kind == unzip::Kind::File).count()
+            }
+            Source::PackedZip(p, _) => {
+                need += size_of(p);
+                1
+            }
         };
     }
     // Not enough room for it all: one clear message before anything is added.
@@ -1230,6 +1334,17 @@ pub fn run_with(
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 import_dir(&mut ctx, job.target, d)
+            }
+            Source::Zip(p, list) => {
+                ctx.source = display_name(&p.to_string_lossy());
+                import_zip(&mut ctx, job.target, p, list, job.archive_folder)
+            }
+            Source::PackedZip(p, why) => {
+                let one: Vec<FileJob> = file_job(&mut ctx, job.target, p, true).into_iter().collect();
+                import_files(&mut ctx, one);
+                if !ctx.stopped() {
+                    ctx.report.notes.push((display_name(&p.to_string_lossy()), format!("added as it is, not unpacked: {why}")));
+                }
             }
             Source::Archive { first, parts } => {
                 ctx.source = first
@@ -2260,6 +2375,94 @@ mod tests {
         // Nothing left to take: nothing happens.
         take_back(&db, &r.ids, &r.new_folders).unwrap();
         assert_eq!(take_back(&db, &r.ids, &r.new_folders).unwrap(), TakenBack::default());
+    }
+
+    #[test]
+    fn a_zip_is_unpacked_into_a_folder_of_its_own() {
+        use crate::update::zip::make;
+        let t = tempfile::tempdir().unwrap();
+        let s = vault(t.path());
+        let zip = t.path().join("Trip 2024.ZIP");
+        let big: Vec<u8> = (0..300_000u32).map(|i| (i / 9) as u8).collect();
+        fs::write(&zip, make(&[
+            ("day 1/", b"", false), ("day 1/a.jpg", b"aaa", false), ("day 1/big.bin", &big, true), ("Thumbs.db", b"x", false),
+            ("../../out.jpg", b"tricky", true), ("C:\\Windows\\w.jpg", b"tricky too", false), ("empty.txt", b"", false), ("day 1/twin.jpg", b"aaa", true),
+        ])).unwrap();
+        let j = job(vec![zip.display().to_string()], None);
+        let d = inspect(&j.paths);
+        assert_eq!((d.files, d.archives.len(), d.archives[0].media, d.archives[0].needs_password), (0, 1, 6, false));
+        let r = run(&s, &j, &AtomicBool::new(false), &mut |_| {});
+        assert!(r.failed.is_empty() && r.notes.is_empty(), "{:?} {:?}", r.failed, r.notes);
+        assert_eq!((r.imported, r.duplicates, r.skipped_count), (5, 1, 1));
+        let find = |p: Option<i64>, n: &str| library::find_child(&s.db(), p, n).unwrap();
+        let trip = find(None, "Trip 2024");
+        assert_eq!(names(&s, trip), vec!["empty.txt", "out.jpg"]);
+        assert_eq!(names(&s, find(trip, "day 1")), vec!["a.jpg", "big.bin"]);
+        // Nothing got out of the folder: "C:" is only a name inside it.
+        assert_eq!(names(&s, find(find(trip, "C:"), "Windows")), vec!["w.jpg"]);
+        assert_eq!(library::all_folders(&s.db()).unwrap().iter().filter(|f| f.parent_id.is_none()).count(), 1);
+        let oid: String = s.db().query_row("SELECT object_id FROM media WHERE original_name = 'big.bin'", [], |r| r.get(0)).unwrap();
+        assert!(s.vault().read_object(ObjectKind::Media, &ObjectId::from_hex(&oid).unwrap()).unwrap().to_vec() == big);
+        // Again: all there already. Kept packed when asked, and inside a folder.
+        assert_eq!(run(&s, &j, &AtomicBool::new(false), &mut |_| {}).imported, 0);
+        let packed = run(&s, &Job { keep_archives: true, ..job(j.paths.clone(), None) }, &AtomicBool::new(false), &mut |_| {});
+        assert_eq!((packed.imported, names(&s, None)), (1, vec!["Trip 2024.ZIP".to_string()]));
+    }
+
+    #[test]
+    fn a_zip_that_cant_be_unpacked_is_added_as_it_is() {
+        use crate::update::zip::make;
+        let t = tempfile::tempdir().unwrap();
+        let s = vault(t.path());
+        let good = make(&[("a.jpg", b"aaa", false), ("b.jpg", b"bbbb", false)]);
+        let list_at = u32::from_le_bytes(good[good.len() - 6..good.len() - 2].try_into().unwrap()) as usize;
+        let mut locked = good.clone();
+        locked[list_at + 8] = 1;
+        let files = [("locked.zip", locked), ("cut.zip", good[..good.len() - 9].to_vec()), ("none.zip", make(&[]))];
+        let paths: Vec<String> = files
+            .iter()
+            .map(|(n, b)| {
+                fs::write(t.path().join(n), b).unwrap();
+                t.path().join(n).display().to_string()
+            })
+            .collect();
+        let r = run(&s, &job(paths.clone(), None), &AtomicBool::new(false), &mut |_| {});
+        assert_eq!((r.imported, r.failed.len(), r.notes.len()), (3, 0, 3), "{r:?}");
+        assert!(r.notes[0].1.contains("password") && r.notes[0].0 == "locked.zip");
+        assert_eq!(names(&s, None), vec!["cut.zip", "locked.zip", "none.zip"]);
+        // One damaged file inside: the others come in, and nothing of it is left behind.
+        let mut bad = good.clone();
+        bad[36] ^= 1;
+        fs::write(t.path().join("bad.zip"), bad).unwrap();
+        let before = s.vault().list_objects(ObjectKind::Media).unwrap().len();
+        let r = run(&s, &job(vec![t.path().join("bad.zip").display().to_string()], None), &AtomicBool::new(false), &mut |_| {});
+        assert_eq!((r.imported, r.failed.len()), (1, 1), "{r:?}");
+        assert!(r.failed[0].0 == "a.jpg" && r.failed[0].1.contains("damaged"));
+        assert_eq!(s.vault().list_objects(ObjectKind::Media).unwrap().len(), before + 1);
+        // Locked in the middle: it stops, without an error.
+        let many: Vec<(String, Vec<u8>)> = (0..20).map(|i| (format!("{i:02}.jpg"), format!("file {i}").into_bytes())).collect();
+        let entries: Vec<(&str, &[u8], bool)> = many.iter().map(|(n, b)| (n.as_str(), b.as_slice(), true)).collect();
+        fs::write(t.path().join("many.zip"), make(&entries)).unwrap();
+        let mut calls = 0;
+        let r = run(&s, &job(vec![t.path().join("many.zip").display().to_string()], None), &AtomicBool::new(false), &mut |_| {
+            std::thread::sleep(crate::throttle::GAP * 2);
+            calls += 1;
+            if calls == 5 {
+                s.close();
+            }
+        });
+        assert!(r.cancelled && r.failed.is_empty() && r.imported < 20, "{r:?}");
+    }
+
+    #[test]
+    fn a_missing_part_is_named() {
+        let t = tempfile::tempdir().unwrap();
+        for n in ["001", "002", "004"] {
+            fs::write(t.path().join(format!("x.7z.{n}")), b"part").unwrap();
+        }
+        let d = inspect(&[t.path().join("x.7z.001").display().to_string()]);
+        assert_eq!((d.files, d.archives.len(), d.problems.len()), (0, 0, 1));
+        assert!(d.problems[0].1.contains("x.7z.003 is missing"), "{:?}", d.problems);
     }
 
     #[test]

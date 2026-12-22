@@ -56,6 +56,8 @@ pub struct ExportDone {
     /// (name, what went wrong)
     pub failed: Vec<(String, String)>,
     pub folder: String,
+    /// Files whose camera info couldn't be removed although the setting asks for it.
+    pub info_kept: crate::stripmeta::InfoKept,
     pub cancelled: bool,
     pub error: Option<String>,
 }
@@ -258,6 +260,7 @@ pub fn run(s: &Session, req: &ExportRequest, cancel: &AtomicBool, progress: &mut
         match res {
             Ok(n) => {
                 done.exported += 1;
+                crate::stripmeta::note_kept(&mut done.info_kept, &row.name, req.strip);
                 done.bytes += n;
             }
             Err(e) if e == "cancelled" => {
@@ -400,11 +403,17 @@ mod tests {
         std::fs::write(&src, &original).unwrap();
         let job = import::Job { id: 1, paths: vec![src.display().to_string()], target: None, password: None, archive_folder: true, keep_archives: false };
         import::run(&s, &job, &AtomicBool::new(false), &mut |_| {});
+        for name in ["a.HEIC", "b.heic", "c.mkv", "d.txt"] {
+            import::add_bytes(&s, None, name, name.as_bytes()).unwrap();
+        }
         let out = t.path().join("out");
         std::fs::create_dir_all(&out).unwrap();
         for strip in [false, true] {
             let d = run(&s, &ExportRequest { ids: vec![], folder: None, all: true, dest: out.display().to_string(), strip }, &AtomicBool::new(false), &mut |_| {});
-            assert_eq!(d.exported, 1, "{d:?}");
+            assert_eq!(d.exported, 5, "{d:?}");
+            // Those that can't be cleaned are counted, when the setting is on.
+            let kept: Vec<(&str, usize)> = d.info_kept.iter().map(|(k, n)| (k.as_str(), *n)).collect();
+            assert_eq!(kept, if strip { vec![("HEIC", 2), ("MKV", 1)] } else { vec![] });
             let got = std::fs::read(PathBuf::from(&d.folder).join("cam.jpg")).unwrap();
             if strip {
                 assert!(!got.windows(5).any(|w| w == b"Canon"));

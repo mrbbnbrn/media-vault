@@ -539,7 +539,8 @@ pub(crate) fn may_be_needed(s: &Session, db: &Connection) -> Result<bool, String
     Ok(crate::strays::trash_is_held(db) || crate::storage::misses_originals(s, db)?)
 }
 
-/// When a vault opens: files kept for undoing rotations of an earlier session go.
+/// When a vault opens: files kept for undoing rotations of an earlier session
+/// go, and the 3D data that was made for them (undoing would have made it good again).
 /// (Not while nothing can be saved, see `Session::waits_for_yes`: the next time.)
 pub fn clean_retired(s: &Session) -> Result<usize, String> {
     if s.waits_for_yes() {
@@ -547,11 +548,18 @@ pub fn clean_retired(s: &Session) -> Result<usize, String> {
     }
     let orphans = {
         let db = s.db();
-        let keep = retired(&db)?;
-        if (keep.media.is_empty() && keep.thumbs.is_empty()) || may_be_needed(s, &db)? {
+        let mut keep = retired(&db)?;
+        let stale: bool = db
+            .query_row("SELECT EXISTS(SELECT 1 FROM derived d JOIN media m ON m.id = d.media_id WHERE d.source <> m.object_id)", [], |r| r.get(0))
+            .map_err(e)?;
+        if (keep.media.is_empty() && keep.thumbs.is_empty() && !stale) || may_be_needed(s, &db)? {
             return Ok(0);
         }
-        set_retired(&db, &Orphans::default())?;
+        crate::util::whole(&db, |c| {
+            set_retired(c, &Orphans::default())?;
+            keep.thumbs.extend(crate::derived::drop_stale(c)?);
+            Ok(())
+        })?;
         library::unused_only(&db, keep)?
     };
     import::remove_objects(s, &orphans)?;
@@ -867,6 +875,42 @@ mod tests {
         assert_eq!(jpeg_orientation(&read_item(&s, id).unwrap()), Some(8));
         assert!(undo(&s, &third).is_err(), "too late to undo");
         assert_eq!(clean_retired(&s).unwrap(), 0);
+    }
+
+    /// 3D data belongs to the file it was made for: undoing a rotation makes it good again, the next session deletes it.
+    #[test]
+    fn saved_3d_goes_with_the_file_it_was_made_for() {
+        let t = tempfile::tempdir().unwrap();
+        let s = vault(&t);
+        let (id, _) = picture(&s);
+        let (other, _) = picture(&s);
+        let save = |item: i64, what: &[u8]| {
+            let (o, w) = s.vault().add_object(ObjectKind::Thumbnail, what).unwrap();
+            s.db()
+                .execute(
+                    "INSERT INTO derived(media_id, kind, model, object_id, source, bytes, made_at) SELECT id, 'track', 't', ?2, object_id, ?3, 0 FROM media WHERE id = ?1",
+                    params![item, o.to_hex(), w.plaintext_len as i64],
+                )
+                .unwrap();
+            o.to_hex()
+        };
+        let (mine, theirs) = (save(id, b"prepared"), save(other, b"of another"));
+        let count = |item: i64| -> i64 { s.db().query_row("SELECT COUNT(*) FROM derived WHERE media_id = ?", [item], |r| r.get(0)).unwrap() };
+        let turned = turn_jpeg_item(&s, id, 1).unwrap();
+        assert_eq!(count(id), 1, "undoing makes it good again");
+        undo(&s, &turned).unwrap();
+        // Undone: its own file again, so it stays.
+        assert_eq!(clean_retired(&s).unwrap(), 0);
+        assert_eq!((count(id), thumb_exists(&s, &mine)), (1, true));
+        turn_jpeg_item(&s, id, 1).unwrap();
+        assert_eq!(clean_retired(&s).unwrap(), 1);
+        assert_eq!((count(id), thumb_exists(&s, &mine)), (0, false));
+        assert_eq!((count(other), thumb_exists(&s, &theirs)), (1, true));
+        // What an older build left behind goes too.
+        let left = save(id, b"left behind");
+        s.db().execute("UPDATE derived SET source = 'long gone' WHERE media_id = ?", [id]).unwrap();
+        clean_retired(&s).unwrap();
+        assert_eq!((count(id), thumb_exists(&s, &left)), (0, false));
     }
 
     /// A library from when a picture was turned, after the turn was undone:

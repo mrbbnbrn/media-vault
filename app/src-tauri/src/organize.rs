@@ -351,7 +351,7 @@ fn copy_folder(work: &mut Copying, f: i64, parent: Option<i64>, made: Option<&mu
         .map_err(e)?;
     let new_f = {
         let db = s.db();
-        let free = library::free_name(&db, parent, &name, -1)?;
+        let free = library::numbered_name(&db, parent, &name)?;
         let id = library::create_folder(&db, parent, &free)?;
         db.execute("UPDATE folders SET color = ?, emoji = ? WHERE id = ?", params![color, emoji, id]).map_err(e)?;
         db.execute("INSERT OR IGNORE INTO folder_tags(folder_id, tag_id) SELECT ?2, tag_id FROM folder_tags WHERE folder_id = ?1", params![f, id])
@@ -1206,6 +1206,8 @@ mod tests {
         let out = copy_into(&s, &[], &[top], None, &go, &mut |_| {}).unwrap();
         assert_eq!((out.folders.len(), out.error), (1, None));
         assert!(library::find_child(&s.db(), Some(out.folders[0]), "Inner").unwrap().is_some());
+        let name: String = s.db().query_row("SELECT name FROM folders WHERE id = ?", [out.folders[0]], |r| r.get(0)).unwrap();
+        assert_eq!(name, "Top (2)");
     }
 
     #[test]

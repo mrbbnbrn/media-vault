@@ -78,6 +78,14 @@ fn local_to_utc(clock: i64) -> i64 {
     clock
 }
 
+/// A date and time on this PC's clock → seconds since 1970 (None: no sensible date).
+pub(crate) fn local_time(y: i64, mo: i64, d: i64, h: i64, mi: i64, s: i64) -> Option<i64> {
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 {
+        return None;
+    }
+    plausible(days_from_civil(y, mo, d) * 86_400 + h * 3600 + mi * 60 + s).map(local_to_utc)
+}
+
 /// The same for any zone; None: this PC's.
 #[cfg(windows)]
 fn zone_to_utc(zone: Option<&windows_sys::Win32::System::Time::DYNAMIC_TIME_ZONE_INFORMATION>, clock: i64) -> Option<i64> {
