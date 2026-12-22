@@ -806,8 +806,19 @@ impl Job<'_> {
         if (self.how.stop)() { Err(End::Stopped) } else { Ok(()) }
     }
 
-    fn save_state(&self) -> Run<()> {
+    /// Asked right before the copy's folder is written to: a drive may have
+    /// been pulled out since, and another one (with another copy, or anything
+    /// else) may have its letter now.
+    fn step_there(&self) -> Run<()> {
         self.step()?;
+        if marks(self.dir).is_some_and(|m| m.copy_id == self.state.copy_id) {
+            return Ok(());
+        }
+        Err(Error::Io(io::Error::new(io::ErrorKind::NotFound, "the second copy's folder isn't there any more")).into())
+    }
+
+    fn save_state(&self) -> Run<()> {
+        self.step_there()?;
         write_whole(&self.dir.join(STATE_FILE), &serde_json::to_vec_pretty(&self.state).map_err(Error::from)?)?;
         Ok(())
     }
@@ -1024,7 +1035,7 @@ impl Job<'_> {
 
     /// The new library goes next to the copy's, and is read back.
     fn put_next(&self, bytes: &[u8], saved_at: Option<SystemTime>) -> Run<()> {
-        self.step()?;
+        self.step_there()?;
         let to = self.dir.join(NEXT_DB);
         let mut dst = patiently(|| File::create(&to))?;
         for part in bytes.chunks(PIECE as usize) {
@@ -1092,7 +1103,7 @@ impl Job<'_> {
         let backups = list_backups(self.dir)?;
         let own = [HEADER_FILE, HEADER_BACKUP_FILE, DB_FILE, NEXT_DB].iter().map(|n| self.dir.join(n));
         for p in own.chain(backups).chain(all_packs()?) {
-            self.step()?;
+            self.step_there()?;
             match patiently(|| fs::remove_file(&p)) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
                 _ => {}
@@ -1243,7 +1254,7 @@ impl Job<'_> {
             };
             self.save_state()?;
         }
-        self.step()?;
+        self.step_there()?;
         if f.from == 0 {
             // With its header at once: one that isn't a pack would stop everyone who looks through the packs.
             write_whole(&path, &pack_header(f.kind))?;
@@ -1435,7 +1446,7 @@ impl Job<'_> {
         }
         let Some(from) = self.src.packs.open(loc.kind, id).ok().flatten().filter(|s| s.size() == loc.len) else { return Ok(false) };
         let Ok(mut r) = ObjectReader::open(from, &self.src.master, *id, Some(loc.kind)) else { return Ok(false) };
-        self.step()?;
+        self.step_there()?;
         let mut f = OpenOptions::new().write(true).open(&path)?;
         f.seek(SeekFrom::Start(loc.offset - ENTRY_HEADER_LEN))?;
         f.write_all(&entry_header(id, loc.len))?;
@@ -1470,10 +1481,10 @@ impl Job<'_> {
         self.state.next = id.clone();
         self.take_places()?;
         if main.is_file() {
-            self.step()?;
+            self.step_there()?;
             self.back_up(&main)?;
         }
-        self.step()?;
+        self.step_there()?;
         put_in_place(&next, &main)?;
         // (Its new name too is on the disk before anything is removed.)
         if let Ok(f) = OpenOptions::new().write(true).open(&main) {
@@ -1502,9 +1513,9 @@ impl Job<'_> {
         }
         self.save_state()?;
         for (name, aside) in self.state.moved.clone() {
-            self.step()?;
+            self.step_there()?;
             put_in_place(&packs.join(&name), &packs.join(aside))?;
-            self.step()?;
+            self.step_there()?;
             put_in_place(&packs.join(format!("{name}{NEW}")), &packs.join(name))?;
         }
         Ok(())
@@ -1537,7 +1548,7 @@ impl Job<'_> {
 
     /// The header follows the library, and then the note that all is done.
     fn finish(&mut self, id: Option<String>) -> Run<()> {
-        self.step()?;
+        self.step_there()?;
         let json = self.header()?;
         for (name, bytes) in [(HEADER_FILE, &json[..]), (HEADER_BACKUP_FILE, &json[..]), (FORMAT_DOC_FILE, FORMAT_DOC.as_bytes())] {
             let path = self.dir.join(name);
@@ -1584,7 +1595,7 @@ impl Job<'_> {
             {
                 continue;
             }
-            self.step()?;
+            self.step_there()?;
             // (One that can't be removed now goes next time.)
             if patiently(|| fs::remove_file(e.path())).is_ok() {
                 self.out.packs_removed += 1;
@@ -1602,7 +1613,7 @@ impl Job<'_> {
                 })
             };
             if i < spare || other_key() {
-                self.step()?;
+                self.step_there()?;
                 let _ = fs::remove_file(b);
             }
         }
@@ -1647,6 +1658,8 @@ pub struct CheckPlace {
     mended: usize,
     damaged: Vec<String>,
     made_damaged: usize,
+    /// For whoever keeps this: that something is missing was told already.
+    pub told_missing: bool,
 }
 
 impl CheckPlace {
@@ -1679,6 +1692,8 @@ enum One {
     Done,
     /// Its pack is gone or cut short.
     Gone,
+    /// Its pack is something else altogether.
+    Other,
     /// The drive doesn't answer.
     Silent,
 }
@@ -1763,12 +1778,13 @@ impl Job<'_> {
             let loc = &part[0].1;
             let name = pack_file_name(loc.kind, loc.pack);
             let made = made_at(&self.file_of(loc));
-            let mut end = place.packs.get(&name).map_or(0, |s| s.end);
+            // (It is as old as its first part.)
+            let (mut end, at) = place.packs.get(&name).map_or((0, now), |s| (s.end, s.at));
             // (Nothing after a gap counts as read.)
             let mut whole = true;
             let mut result = Ok(One::Done);
-            let seen = |end: u64| Seen { end, names: names_of(part, end), made, at: now };
-            for (id, loc) in *part {
+            let seen = |end: u64| Seen { end, names: names_of(part, end), made, at };
+            for (i, (id, loc)) in part.iter().enumerate() {
                 let known = end_of(loc) <= end;
                 if known && !again.contains(id) {
                     out.objects += 1;
@@ -1783,7 +1799,21 @@ impl Job<'_> {
                 result = self.check_one(out, place, &index, noted, id, loc, &mut in_a_row);
                 match result {
                     Ok(One::Done) => {}
-                    Ok(One::Gone) => whole = false,
+                    // What isn't there doesn't count as read: the next part gets past it.
+                    // (Read before, and gone or another one now: that doesn't count either.)
+                    Ok(One::Gone | One::Other) => {
+                        whole = false;
+                        if known {
+                            end = 0;
+                            place.packs.remove(&name);
+                        }
+                        if matches!(result, Ok(One::Other)) {
+                            let rest: u64 = part[i..].iter().map(|(_, l)| l.len).sum();
+                            self.count.done.set(self.count.done.get() + rest);
+                            break;
+                        }
+                        continue;
+                    }
                     Ok(One::Silent) | Err(_) => break,
                 }
                 if known {
@@ -1813,12 +1843,12 @@ impl Job<'_> {
         if out.drive.is_some() {
             return Ok(());
         }
+        if out.needs_update {
+            self.save_state()?;
+        }
         if !out.more {
             *place = CheckPlace::default();
             (self.how.progress)(self.count.total.get(), self.count.total.get());
-        }
-        if out.needs_update {
-            self.save_state()?;
         }
         Ok(())
     }
@@ -1863,6 +1893,7 @@ impl Job<'_> {
                 // Something else altogether is in its place: all of it is copied again.
                 out.needs_update = true;
                 self.forget(loc);
+                return Ok(One::Other);
             } else if self.mended_for_sure(id, loc)? {
                 place.mended += 1;
             } else if loc.kind == ObjectKind::Media {
@@ -1947,7 +1978,11 @@ impl Job<'_> {
     /// the other (both: from the vault's, whose key opens this library).
     fn check_headers(&self) -> Run<()> {
         let read = |name: &str| fs::read(self.dir.join(name)).ok().filter(|b| serde_json::from_slice::<VaultHeader>(b).is_ok());
-        match (read(HEADER_FILE), read(HEADER_BACKUP_FILE)) {
+        let there = (read(HEADER_FILE), read(HEADER_BACKUP_FILE));
+        if !matches!(there, (Some(_), Some(_))) {
+            self.step_there()?;
+        }
+        match there {
             (Some(_), Some(_)) => {}
             (Some(b), None) => write_whole(&self.dir.join(HEADER_BACKUP_FILE), &b)?,
             (None, Some(b)) => write_whole(&self.dir.join(HEADER_FILE), &b)?,

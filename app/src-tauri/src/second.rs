@@ -176,7 +176,7 @@ fn keep_place(s: &Session, place: &CheckPlace) {
     }
     let (Some(db), Ok(json)) = (s.try_db(), serde_json::to_string(place)) else { return };
     util::quietly(&db, |c| {
-        let _ = if place.is_begun() {
+        let _ = if place.is_begun() || place.told_missing {
             c.execute("INSERT INTO settings(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value", [PLACE_KEY, &json])
         } else {
             c.execute("DELETE FROM settings WHERE key = ?", [PLACE_KEY])
@@ -736,6 +736,7 @@ impl Job<'_> {
         let src = self.s.vault().second_source().map_err(friendly)?;
         let t0 = Instant::now();
         let mut place = load_place(self.s, &self.st.copy_id);
+        let told_missing = place.told_missing;
         let c = second::check_on(&src, &self.dir, &self.st.copy_id, &self.how(), &mut place, most, &|p| keep_place(self.s, p));
         // (Also when it was stopped or went wrong: what was read counts.)
         keep_place(self.s, &place);
@@ -769,7 +770,8 @@ impl Job<'_> {
         };
         let bad: Vec<String> = c.damaged.iter().map(|id| id.to_hex()).collect();
         let missing = c.needs_update && !refilled;
-        if most.is_some() && (missing || bad.iter().any(|b| !self.st.said_bad.contains(b))) {
+        // (That something is missing: once for the whole check, not after every part.)
+        if most.is_some() && (missing && !told_missing || bad.iter().any(|b| !self.st.said_bad.contains(b))) {
             let mut text = "The second copy was checked by itself.".to_string();
             if !bad.is_empty() {
                 text.push_str(&format!(" {} damaged there and in the vault: “Check for damage” shows which.", is_are(bad.len())));
@@ -778,6 +780,10 @@ impl Job<'_> {
                 text.push_str(" Something is missing there: an update copies it again.");
             }
             note(self.s, |st| st.say = Some(text));
+        }
+        if missing && !told_missing && most.is_some() && (c.more || c.objects == 0) {
+            place.told_missing = true;
+            keep_place(self.s, &place);
         }
         if c.more {
             note(self.s, |st| st.said_bad.extend(bad.into_iter().filter(|b| !self.st.said_bad.contains(b))));
@@ -1590,11 +1596,16 @@ pub fn rescue_trash(s: &Session, cutoff: i64) -> Result<usize, String> {
     }
 }
 
-/// Read the copy back and check it, from where the last check stopped.
+/// Read the copy back and check it, from where the last check stopped or from the start.
 #[tauri::command]
-pub fn second_check(state: State<'_, Shared>) -> Result<(), String> {
+pub fn second_check(state: State<'_, Shared>, from_start: Option<bool>) -> Result<(), String> {
     let s = sess(state.inner())?;
-    by_hand(state.inner(), &s, What::Check, |j| j.check(None))
+    by_hand(state.inner(), &s, What::Check, move |j| {
+        if from_start == Some(true) {
+            j.s.db().execute("DELETE FROM settings WHERE key = ?", [PLACE_KEY]).map_err(util::sql_err)?;
+        }
+        j.check(None)
+    })
 }
 
 /// Put originals of the vault right from the copy: these items, or (none
