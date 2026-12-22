@@ -71,11 +71,11 @@ export function SlideRing({ read, beats, children }: {
   useEffect(() => {
     let last = beats.pulse;
     return beats.on(() => {
-    const el = root.current;
-    const came = beats.pulse !== last;
-    last = beats.pulse;
-    if (!el || !came || el.dataset.mode !== 'beat' || typeof el.animate !== 'function') return;
-    el.animate([{ transform: 'scale(1.16)' }, { transform: 'scale(1)' }], { duration: 220, easing: 'cubic-bezier(0.2, 0.8, 0.3, 1)' });
+      const el = root.current;
+      const came = beats.pulse !== last;
+      last = beats.pulse;
+      if (!el || !came || el.dataset.mode !== 'beat' || typeof el.animate !== 'function') return;
+      el.animate([{ transform: 'scale(1.16)' }, { transform: 'scale(1)' }], { duration: 220, easing: 'cubic-bezier(0.2, 0.8, 0.3, 1)' });
     });
   }, [beats]);
 
