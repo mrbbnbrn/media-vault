@@ -159,6 +159,7 @@ app/src-tauri/           Rust backend (crate media-vault-app, binary MediaVault)
   src/faces*.rs, faceid*.rs   face detection and recognition; facescan.rs = what was asked to be scanned, progress, the end
   src/depth.rs, subject.rs, inpaint.rs, upscale*.rs   ONNX models; gpuroom.rs + cardturn.rs share the graphics card
   src/derived.rs         saved depth maps, outlines, plates, videos' prepared 3D ("track") (encrypted)
+  src/sharp.rs           Real 3D (SHARP), an experiment: a picture as a scene of 3D blobs; its model is never in a release
   src/video3d.rs         prepared 3D for videos: ffmpeg decodes frames (+ exact times) for the window
   src/encryption.rs, plainfiles.rs   turning encryption on/off; vaults without encryption
   src/picture.rs, thumbpages.rs, sketch.rs   native decoding, thumbnails, thumbnail pages
@@ -185,6 +186,8 @@ app/src/                 React window
   screens/MultiScreen.tsx, Settings.tsx, Start.tsx, CreateVault.tsx, Recover.tsx
   components/PhoneTransfer.tsx, transfer.ts, transferlogic.ts, mocktransfer.ts, phoneoriginal.ts   phone transfer UI
   presets.ts             PlaybackSettings (normalize old saves)
+  crisp.ts, smart3d.ts   crisp depth edges, what lies behind them, sharper fill; auto strength, smart camera
+  splat.ts, splatdraw.ts, components/Splat3D.tsx   Real 3D (SHARP): the scenes, drawing them (WebGL2)
   video3d.ts, video3dworker.ts, video3dmath.ts   preparing 3D for videos/GIFs (queue, calming, tiles, encoding)
   track3d.ts, trackformat.ts   prepared 3D: saved format, finding it, TrackPlayer (frame-exact decoding)
   components/Prepare3D.tsx     "Prepare 3D" dialog + Settings → AI & 3D → Videos and GIFs
@@ -384,6 +387,13 @@ How to record changes:
   build only after "go" (small bug fixes right away); ask questions directly; push once per finished batch.
 
 ### Recent changes
+- 2026-12-22 (Claude Code on the user's PC; asked by the user after a review of the 3D photos): **3D options to compare, all off by default, still pictures
+  only:** Crisp edges, Sharper fill, Auto strength, Smart camera (3D ▾ and 3D settings), Real 3D (SHARP) as an experiment, and two models that are only
+  used when chosen: depth "Crisp" (MoGe-2) and outline "Fine hair" (BiRefNet HR matting, 1536 px). How and why, tags, measurements: end of
+  `docs/picture-3d-looks-plan.md`. New files: `crisp.ts`, `smart3d.ts`, `splat.ts`, `splatdraw.ts`, `components/Splat3D.tsx`, `src/sharp.rs`, `mogemodel.yml`,
+  `moge_export.py`. No schema, vault format or wire change (`plate` rows may now also start with "MVG1"). **SHARP's model must never be put in a release**
+  (research-only licence): it is copied by hand to `tools\sharp\sharp_fp16.onnx`. The user said flat pictures (documents, screenshots) don't matter for 3D.
+  Seen in Chromium with the user's own models on sample pictures; **not tried in the real app or on the user's photos.**
 - 2026-12-22 (Claude Code on the user's PC, later; the user: "finish the rest"): **what the review had left open.** `.zip` with a password (WinZip AES
   and ZipCrypto; `start_import` takes `passwords` per archive); the second copy checks itself a part at a time with the vault's own check and puts
   damage right from the vault (`second:check_place`); the automatic clean-up makes way when background work is paused or something is asked for by hand;
