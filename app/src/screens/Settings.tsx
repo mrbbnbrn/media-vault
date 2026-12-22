@@ -25,6 +25,7 @@ import { UpdateSection } from '../components/UpdateSection';
 import { setNotifyWhenDone, useJobs } from '../jobs';
 import { setFaceBoxes, useFaceBoxes, useAppConfig, saveAppConfig } from '../prefs';
 import { PanicKeyRow } from '../components/PanicKey';
+import { CheckWords } from '../components/CheckWords';
 import { keyText, USUAL_PANIC_KEY } from '../panickey';
 import { useLayer } from '../keylayers';
 import type { SettingsPage } from '../settingslink';
@@ -478,6 +479,11 @@ function VaultSection({ nav }: { nav: Nav }) {
   }
 
   const recoveryForm = (
+    <>
+    <CheckWords />
+
+    <div className="divider" />
+
     <form className="section" onSubmit={newRecovery} style={{ maxWidth: 520 }}>
       <h2>New recovery key</h2>
       <p className="muted" style={{ margin: 0, lineHeight: 1.6 }}>
@@ -496,6 +502,7 @@ function VaultSection({ nav }: { nav: Nav }) {
         </button>
       </div>
     </form>
+    </>
   );
 
   // Not encrypted (or being changed): only the encryption choice applies.

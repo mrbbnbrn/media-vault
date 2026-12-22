@@ -51,7 +51,7 @@ export function settingThere(e: SettingEntry, v: VaultNow): boolean {
   if (rowOf(e)) return v.rows ? v.rows.has(e.title) : !RARE.includes(e.title);
   if (e.page !== 'security') return true;
   if (e.title === 'Change password' || e.title === 'Turn the password off') return v.password && v.encrypted;
-  return e.title !== 'New recovery key' || v.encrypted;
+  return !['New recovery key', 'Check my recovery words'].includes(e.title) || v.encrypted;
 }
 
 const LAST = 'mv-settings-page';

@@ -9,7 +9,8 @@ import { UnsavedNotice } from '../components/SaveGuard';
 import { UpgradeNote, useUpgrading } from '../components/Upgrading';
 import { SecondCopyPanel } from '../components/SecondCopy';
 import { formatBytes } from '../theme';
-import { pickAction, vaultBadge } from '../vaultpick';
+import { neighbour, pickAction, samePath, vaultBadge } from '../vaultpick';
+import { say } from '../messages';
 
 export function Start({ nav, select }: { nav: Nav; select?: string }) {
   const { app } = nav;
@@ -52,6 +53,21 @@ export function Start({ nav, select }: { nav: Nav; select?: string }) {
     box.current?.select();
   }, [selected, wrong, takeOver]);
 
+  // ↑ / ↓ in the password box (or on a vault's Open button): the vault before or after this one.
+  const openButton = useRef<HTMLButtonElement>(null);
+  const [stepped, setStepped] = useState(0);
+  useEffect(() => {
+    if (stepped) openButton.current?.focus();
+  }, [stepped]);
+  function step(e: React.KeyboardEvent) {
+    if ((e.key !== 'ArrowUp' && e.key !== 'ArrowDown') || e.ctrlKey || e.altKey || e.metaKey || e.shiftKey || busy) return;
+    const next = neighbour(app.vaults, selected, e.key === 'ArrowDown' ? 1 : -1);
+    e.preventDefault();
+    if (!next) return;
+    setSelected(next);
+    setStepped((n) => n + 1);
+  }
+
   async function unlock(e: React.FormEvent) {
     e.preventDefault();
     if (!vault || !password || busy) return;
@@ -59,10 +75,11 @@ export function Start({ nav, select }: { nav: Nav; select?: string }) {
     setError(null);
     beginStep('Unlock', 'until the first page of the library shows');
     try {
-      await api.unlock(vault.path, password, takeOver === vault.path);
+      const opened = await api.unlock(vault.path, password, takeOver === vault.path);
       setPassword('');
       await nav.refresh();
       nav.go({ name: 'library' });
+      if (!samePath(opened.path, vault.path)) say(`Opened “${opened.name}”: that is its password.`, 'note');
     } catch (err) {
       dropStep('Unlock');
       setError((err as Error).message);
@@ -163,7 +180,7 @@ export function Start({ nav, select }: { nav: Nav; select?: string }) {
           </div>
         </section>
 
-        <section className="card unlock" aria-label="Unlock">
+        <section className="card unlock" aria-label="Unlock" onKeyDown={step}>
           {!vault ? (
             <>
               <div className="field" style={{ gap: 6 }}>
@@ -208,7 +225,7 @@ export function Start({ nav, select }: { nav: Nav; select?: string }) {
                 This vault opens without a password. Click it in the list, or here.
               </p>
               <ErrorBox error={error} />
-              <button type="button" className="btn btn-primary" disabled={busy} onClick={() => openNow(vault)}>
+              <button type="button" ref={openButton} className="btn btn-primary" disabled={busy} onClick={() => openNow(vault)}>
                 {busy ? <Busy label={upgrading ? 'Updating the library…' : 'Opening…'} /> : 'Open'}
               </button>
               <UpgradeNote on={upgrading} />

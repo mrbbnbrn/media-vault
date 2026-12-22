@@ -10,10 +10,10 @@ import type { TransferCopies, TransferCopiesDone } from './apitypes';
 import { sortArrived, tagArrived } from './arrived';
 import { openFolder } from './folderlink';
 import { endJob, updateJob } from './jobs';
-import { PHONE_HINT, phoneSkippedText } from './kinds';
+import { doublesText, PHONE_HINT, phoneSkippedText } from './kinds';
 import { say } from './messages';
 import { errText } from './text';
-import { copiesMessage, doneMessage, failedTitle, progressFraction, progressLabel, waitingText } from './transferlogic';
+import { batchSize, copiesMessage, doneMessage, failedTitle, FULL_BATCH, joinBatches, progressFraction, progressLabel, waitingText } from './transferlogic';
 
 export interface TransferState {
   /** null until the backend answered the first time. */
@@ -75,6 +75,38 @@ export function showFailures(f: TransferFailures | null) {
 }
 export const useFailures = (): TransferFailures | null => useSyncExternalStore(subscribe, () => failures);
 
+// A big send from the phone comes as several batches: full ones are kept here until the last one
+// is in (or nothing more came for a while), and told as one.
+let batches: TransferDone | null = null;
+let batchTimer: ReturnType<typeof setTimeout> | null = null;
+const NEXT_BATCH_MS = 8000;
+
+function tellBatches() {
+  if (batchTimer) clearTimeout(batchTimer);
+  batchTimer = null;
+  const all = batches;
+  batches = null;
+  if (all) finished(all);
+}
+
+function batchDone(d: TransferDone) {
+  if (d.dir !== 'receive') return finished(d);
+  batches = batches ? joinBatches(batches, d) : d;
+  if (d.locked || d.stopped || batchSize(d) < FULL_BATCH) return tellBatches();
+  if (batchTimer) clearTimeout(batchTimer);
+  batchTimer = setTimeout(tellBatches, NEXT_BATCH_MS);
+}
+
+/** The next batch is on its way: goes on where the ones before ended. */
+function withBatches(p: TransferProgress): TransferProgress {
+  if (p.dir !== 'receive' || !batches) return p;
+  if (batchTimer) clearTimeout(batchTimer);
+  batchTimer = null;
+  const before = batchSize(batches);
+  // (The bytes of the batches before aren't known here: it counts files.)
+  return { ...p, done: before + p.done, total: before + p.total, totalBytes: 0 };
+}
+
 function finished(d: TransferDone) {
   set({ progress: state.progress?.dir === d.dir ? null : state.progress });
   const m = doneMessage(d, phoneName());
@@ -101,7 +133,8 @@ export function listenForTransfer() {
   if (!listening) {
     listening = true;
     onEvent<TransferStatus>('transfer-status', (s) => set({ status: s, progress: s.busy ? state.progress : null }));
-    onEvent<TransferProgress>('transfer-progress', (p) => {
+    onEvent<TransferProgress>('transfer-progress', (step) => {
+      const p = withBatches(step);
       set({ progress: p });
       updateJob(`transfer-${p.dir}`, { done: p.done, total: p.total, fraction: progressFraction(p), detail: p.current || undefined }, {
         label: progressLabel(p.dir), unit: 'items', long: true, cancel: () => void api.transferCancel().catch(() => {}), cancelLabel: 'Stop',
@@ -109,7 +142,7 @@ export function listenForTransfer() {
     });
     // Every few seconds while a batch runs, and once all of it is there.
     onEvent('transfer-arrived', arrived);
-    onEvent<TransferDone>('transfer-done', finished);
+    onEvent<TransferDone>('transfer-done', batchDone);
     onEvent<TransferCopies>('transfer-copies', (p) => {
       updateJob('transfer-copies', { done: p.done, total: p.total }, {
         label: 'Making viewable copies', unit: 'items', long: true, cancel: () => void api.transferCopiesStop().catch(() => {}), cancelLabel: 'Stop',
@@ -141,6 +174,8 @@ export function refreshTransfer() {
 /** Forget everything (the vault was locked: it stops listening). */
 export function clearTransfer() {
   failures = null;
+  if (batchTimer) clearTimeout(batchTimer);
+  batchTimer = batches = null;
   set({ status: null, progress: null });
 }
 
@@ -169,6 +204,7 @@ export async function sendToPhone(media: number[], folders: number[]): Promise<v
     if (!r.items) say('There is nothing in there to send.');
     else if (r.waiting) say(waitingText(r.items), 'note', { label: "Don't send", run: () => void api.transferCancel().catch(() => {}) });
     if (r.skipped) say(phoneSkippedText(r.skipped));
+    if (r.doubles) say(doublesText(r.doubles));
   } catch (e) {
     say(errText(e), 'problem');
   }

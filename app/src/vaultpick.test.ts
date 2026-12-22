@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { SessionInfo, VaultEntry } from './api';
-import { autoLocks, canCreate, pickAction, vaultBadge } from './vaultpick';
+import { autoLocks, canCreate, neighbour, pickAction, samePath, vaultBadge } from './vaultpick';
 
 const vault = (over: Partial<VaultEntry> = {}): VaultEntry => ({
   path: 'D:\\Vaults\\Photos', name: 'Photos', status: 'ready', sizeBytes: 1, passwordless: false, ...over,
@@ -46,5 +46,16 @@ describe('vaults without a password', () => {
     expect(canCreate({ ...base, noPassword: true })).toBe(true);
     expect(canCreate({ ...base, noPassword: true, name: '  ' })).toBe(false);
     expect(canCreate({ ...base, noPassword: true, parent: null })).toBe(false);
+  });
+});
+
+describe('↑ and ↓ on the start screen', () => {
+  const list = [vault({ path: 'a' }), vault({ path: 'b', status: 'missing' }), vault({ path: 'c', secondCopy: true }), vault({ path: 'd', passwordless: true })];
+  it('goes round the vaults that are there', () => {
+    expect([neighbour(list, 'a', 1), neighbour(list, 'd', 1), neighbour(list, 'a', -1), neighbour(list, 'b', 1)]).toEqual(['d', 'a', 'd', 'd']);
+    expect([neighbour(list.slice(0, 3), 'a', 1), neighbour([], undefined, 1), neighbour(list, undefined, -1)]).toEqual([null, null, 'd']);
+  });
+  it('knows the same folder', () => {
+    expect([samePath('D:\\V\\', 'd:\\v'), samePath('D:\\V', 'D:\\W')]).toEqual([true, false]);
   });
 });
