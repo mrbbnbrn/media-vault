@@ -13,6 +13,7 @@ use zeroize::Zeroizing;
 
 use crate::crypto::{self, KEY_LEN, KdfParams, Key, NONCE_LEN};
 use crate::error::{Error, Result};
+use crate::keylock::LockedKey;
 use crate::known::{self, KnownPacks};
 use crate::pack::{self, CompactPlan, IndexChange, IndexCheck, Location, PackStore, PackUsage, Slice};
 use crate::stream::{
@@ -342,7 +343,7 @@ impl Encrypted {
 pub struct Vault {
     root: PathBuf,
     header: VaultHeader,
-    master: Key,
+    master: LockedKey,
     access: Access,
     /// Shared, so a long job (reclaiming space) can go on without holding
     /// the whole vault.
@@ -710,7 +711,7 @@ impl Vault {
         let mut vault = Vault {
             root: root.to_path_buf(),
             header,
-            master,
+            master: LockedKey::new(master),
             access: Access::ReadWrite,
             packs: Arc::new(PackStore::new(root, true)),
             _lock: None,
@@ -748,6 +749,24 @@ impl Vault {
         let master = open_slot(&kek, slot, &slot_aad("password", &header.vault_id))?
             .ok_or(Error::WrongKey)?;
         Self::finish_unlock(root, header, master, access)
+    }
+
+    /// Whether this password belongs to the vault with this header (from
+    /// [`read_header`]). As slow as unlocking on purpose, and nothing of the
+    /// vault is opened, read or changed.
+    pub fn password_fits(header: &VaultHeader, password: &str) -> Result<bool> {
+        let Some(slot) = header.password_slot.as_ref() else { return Ok(false) };
+        let salt = hex::decode(&slot.salt).map_err(|_| Error::Corrupt("vault.json: salt".into()))?;
+        let kek = crypto::derive_password_key(password, &salt, &header.kdf)?;
+        Ok(open_slot(&kek, slot, &slot_aad("password", &header.vault_id))?.is_some())
+    }
+
+    /// Whether these are the recovery words of this (open) vault. Nothing changes.
+    pub fn recovery_fits(&self, phrase: &str) -> bool {
+        let slot = &self.header.recovery_slot;
+        let (Ok(entropy), Ok(salt)) = (crypto::words_to_entropy(phrase), hex::decode(&slot.salt)) else { return false };
+        let kek = crypto::derive_recovery_key(&entropy, &salt);
+        matches!(open_slot(&kek, slot, &slot_aad("recovery", &self.header.vault_id)), Ok(Some(k)) if *k == **self.master)
     }
 
     /// Open a vault that has no password (see [`Vault::create_without_password`]).
@@ -794,7 +813,7 @@ impl Vault {
         let mut v = Vault {
             root: root.to_path_buf(),
             header,
-            master,
+            master: LockedKey::new(master),
             access,
             packs: Arc::new(PackStore::new(root, access == Access::ReadWrite)),
             _lock: None,

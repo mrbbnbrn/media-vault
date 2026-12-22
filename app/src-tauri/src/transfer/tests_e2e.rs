@@ -35,6 +35,10 @@ fn vault_with(playable: PlayableFn) -> (tempfile::TempDir, Arc<Session>, Events)
 
 /// The transfer starts with this vault, as after an unlock.
 fn unlocked(s: &Arc<Session>, playable: PlayableFn) -> Events {
+    unlocked_on(s, playable, Ports { tcp: 0, udp: 0 })
+}
+
+fn unlocked_on(s: &Arc<Session>, playable: PlayableFn, ports: Ports) -> Events {
     let ev: Events = Arc::default();
     let ev2 = ev.clone();
     server::on_unlock(
@@ -44,7 +48,7 @@ fn unlocked(s: &Arc<Session>, playable: PlayableFn) -> Events {
             keep_awake: Box::new(|| {}),
             playable,
         },
-        Ports { tcp: 0, udp: 0 },
+        ports,
     );
     ev
 }
@@ -366,7 +370,7 @@ fn pair_find_connect_and_transfer_both_ways() {
     let c = bytes(150_000, 3);
     let top = crate::library::get_or_create_folder(&s.db(), None, "Trips").unwrap();
     let new_id = crate::import::add_bytes(&s, Some(top), "c.jpg", &c).unwrap();
-    assert_eq!(server::send(&[got_id, new_id], &[]).unwrap(), Queued { items: 2, skipped: 0, waiting: false });
+    assert_eq!(server::send(&[got_id, new_id], &[]).unwrap(), Queued { items: 2, skipped: 0, doubles: 0, waiting: false });
     let off = ph.recv_json(ty::OFFER);
     assert_eq!(off["last"], true);
     let items = off["items"].as_array().unwrap();
@@ -861,8 +865,8 @@ fn a_send_waits_for_a_phone_that_is_away() {
     assert!(server::send(&[a], &[]).unwrap_err().contains("No phone is paired"));
     let pp = pair(true, true).unwrap();
     let b = add(&s, "b.jpg", &bytes(4000, 121));
-    assert_eq!(server::send(&[a], &[]).unwrap(), Queued { items: 1, skipped: 0, waiting: true });
-    assert_eq!(server::send(&[b], &[]).unwrap(), Queued { items: 1, skipped: 0, waiting: true });
+    assert_eq!(server::send(&[a], &[]).unwrap(), Queued { items: 1, skipped: 0, doubles: 0, waiting: true });
+    assert_eq!(server::send(&[b], &[]).unwrap(), Queued { items: 1, skipped: 0, doubles: 0, waiting: true });
     assert_eq!(server::status().waiting, 2);
     let mut ph = Phone::connect(&pp);
     for (name, data) in [("a.jpg", bytes(3000, 120)), ("b.jpg", bytes(4000, 121))] {
@@ -1240,5 +1244,69 @@ fn a_big_import_doesnt_keep_the_phone_waiting() {
     crate::storage::pack_apart(&s3).unwrap();
     assert!(same(&s3) && !cut.path().join("media").exists());
     assert!(same(&s) && s.vault().second_source().is_ok());
+    server::on_lock();
+}
+
+/// Locking right after "Pair a phone": nothing keeps the vault (and its key) in memory.
+#[test]
+fn pairing_doesnt_keep_a_locked_vault() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (_t, s, _ev) = vault();
+    server::pair_start().unwrap();
+    assert!(Arc::strong_count(&s) > 1);
+    s.close();
+    server::on_lock();
+    wait_for("the vault to be let go", || Arc::strong_count(&s) == 1);
+}
+
+/// Another program has the port for being found: the window can say so, and
+/// it is taken as soon as it is free.
+#[test]
+fn the_port_is_asked_for_again_until_it_is_free() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (_t, s, _ev) = vault();
+    let pp = pair(true, true).unwrap();
+    server::on_lock();
+    let taken = UdpSocket::bind(("0.0.0.0", 0)).unwrap();
+    let udp = taken.local_addr().unwrap().port();
+    let _ev = unlocked_on(&s, Box::new(|_, _, _, _| (0, vec![])), Ports { tcp: 0, udp });
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(server::status().listening && !server::status().findable);
+    drop(taken);
+    wait_for("the port", || server::status().findable);
+    drop(Phone::connect(&pp)); // found through that port
+    server::on_lock();
+}
+
+/// Two phones: one doesn't throw the other out in the middle of a send.
+#[test]
+fn a_second_phone_waits_while_the_first_is_busy() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (_t, s, ev) = vault();
+    let (one, two) = (pair(true, true).unwrap(), pair(true, true).unwrap());
+    let id = add(&s, "a.jpg", &bytes(50_000, 210));
+    let mut ph = Phone::connect(&one);
+    wait_for("connected", || server::status().connected.is_some());
+    server::send(&[id], &[]).unwrap();
+    let off = ph.recv_offer();
+    // The other one says hello meanwhile: turned away, and nothing breaks off.
+    let hello = |p: &PhonePairing| {
+        let (tcp, _) = server::test_ports().unwrap();
+        let mut s = TcpStream::connect(("127.0.0.1", tcp)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let (eph, np) = (KeyPair::generate(), mvtp::random::<32>());
+        let hint = mvtp::hint(&mvtp::disc_key(&p.pair_key), &np);
+        mvtp::write_plain(&mut s, ty::HELLO1, &[&[1u8][..], &eph.public, &np, &hint].concat()).unwrap();
+        mvtp::read_plain(&mut s, ty::HELLO2).is_ok()
+    };
+    assert!(!hello(&two));
+    ph.answer(&off, "want");
+    assert_eq!(ph.take_file(off.1[0].0), bytes(50_000, 210));
+    wait_for("sent", || !done_events(&ev, "send").is_empty());
+    assert!(!hello(&two), "not in the short pause after it either");
+    // The same phone may always come back, and the other one when nothing goes on.
+    let _again = Phone::connect(&one);
+    std::thread::sleep(Duration::from_millis(1200));
+    let _other = Phone::connect(&two);
     server::on_lock();
 }

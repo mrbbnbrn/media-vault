@@ -268,7 +268,7 @@ ITEM_END ref sha256  ───────▶  check: total == size, sha == ITEM
 - **CANCEL ref** (either side): stop that item; the receiver discards it and replies ITEM_FAILED 4. `FFFFFFFF` cancels all items in both directions on this connection; the connection stays open.
   *Clarified 2026-12 (no wire change):* after `FFFFFFFF` nothing is owed for the cancelled items. The side that sent it has forgotten them and may say nothing more about them; the other side must not wait for an ITEM_OK / ITEM_FAILED, may still send ITEM_FAILED 4 for them, and drops frames of them that were already on their way without answering. Either side may send its next OFFER right away.
 - **Resuming:** an interrupted item starts again from 0 next time. Finished items are skipped through `have` (same target folder, §9.2).
-  *Media Vault, 2026-12 (no wire change):* when the connection breaks off during a send, the PC keeps the unsent rest in memory and offers it again, in a new OFFER, when the same phone is back (gone when the PC's vault locks or someone presses Stop). A send made while the phone is away waits the same way.
+  *Media Vault, 2026-12 (no wire change):* when the connection breaks off during a send, the PC keeps the unsent rest and offers it again, in a new OFFER, when the same phone is back (also after its vault was locked and opened again: the list is kept inside the vault; gone when someone presses Stop or the phone is forgotten). A send made while the phone is away waits the same way.
 
 ## 12. Locking and errors
 

@@ -158,8 +158,29 @@ pub(crate) async fn create_vault(
 }
 
 /// A wrong password (or wrong recovery words) for a real vault is counted.
-fn note_failure(path: &str) {
-    access::record_failure(std::path::Path::new(path));
+/// Nothing else is: a drive with an error, or a vault that is open elsewhere.
+fn note_failure(path: &str, why: &str) {
+    if session::was_wrong_key(why) {
+        access::record_failure(std::path::Path::new(path));
+    }
+}
+
+/// Unlock this vault. When the password isn't its own but another listed
+/// vault's, that one is opened (and nothing counts as a wrong password).
+fn unlock_or_other(inner: &Inner, path: &str, password: &str) -> Result<session::Session, String> {
+    let why = match session::unlock(path, password) {
+        Err(e) if session::was_wrong_key(&e) => e,
+        r => return r,
+    };
+    let others: Vec<String> = inner.config.lock().unwrap_or_else(|e| e.into_inner()).vaults.iter().map(|v| v.path.clone()).filter(|p| !p.eq_ignore_ascii_case(path)).collect();
+    match access::fits_another(&others, password) {
+        Some(other) => session::unlock(&other, password)
+            .map_err(|e| format!("That is the password of “{}”, which can't be opened now: {e}", session::folder_name(std::path::Path::new(&other)))),
+        None => {
+            note_failure(path, &why);
+            Err(why)
+        }
+    }
 }
 
 #[tauri::command]
@@ -174,10 +195,9 @@ pub(crate) async fn unlock(
     blocking(move || {
         closing::wait_for_locked();
         let s = match take_over {
-            Some(true) => session::take_over(&path, session::Key::Password(&password)),
-            _ => session::unlock(&path, &password),
-        }
-        .inspect_err(|_| note_failure(&path))?;
+            Some(true) => session::take_over(&path, session::Key::Password(&password)).inspect_err(|e| note_failure(&path, e))?,
+            _ => unlock_or_other(&inner, &path, &password)?,
+        };
         Ok(install_session(&inner, s))
     })
     .await
@@ -198,6 +218,14 @@ pub(crate) async fn open_vault(state: State<'_, Shared>, path: String, take_over
     .await
 }
 
+/// Settings → Security: are these this vault's recovery words? Nothing changes.
+#[tauri::command]
+pub(crate) async fn check_recovery(state: State<'_, Shared>, words: String) -> Result<bool, String> {
+    let words = zeroize::Zeroizing::new(words);
+    let s = sess(state.inner())?;
+    blocking(move || Ok(s.vault().recovery_fits(&words))).await
+}
+
 #[tauri::command]
 pub(crate) async fn unlock_with_recovery(
     state: State<'_, Shared>,
@@ -212,7 +240,8 @@ pub(crate) async fn unlock_with_recovery(
             Some(true) => session::take_over(&path, session::Key::Words(&words)),
             _ => session::unlock_with_recovery(&path, &words),
         }
-        .inspect_err(|_| note_failure(&path))?;
+        .inspect_err(|e| note_failure(&path, e))
+        .map_err(|e| if e.contains("password doesn't match") { "Those words don't open this vault.".into() } else { e })?;
         Ok(install_session(&inner, s))
     })
     .await

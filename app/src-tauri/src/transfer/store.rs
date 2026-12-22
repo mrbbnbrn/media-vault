@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use super::mvtp::{self, KeyPair};
 
@@ -24,6 +24,12 @@ pub struct Peer {
     /// The shared pairing secret (32 bytes, hex).
     pub pair_key: String,
     pub paired_at: i64,
+}
+
+impl Drop for Peer {
+    fn drop(&mut self) {
+        self.pair_key.zeroize();
+    }
 }
 
 impl Peer {
@@ -82,6 +88,7 @@ pub fn identity_or_new(conn: &Connection) -> Result<KeyPair, String> {
 
 pub fn peers(conn: &Connection) -> Vec<Peer> {
     get(conn, K_PEERS)
+        .map(Zeroizing::new)
         .and_then(|j| serde_json::from_str::<Vec<Peer>>(&j).ok())
         .unwrap_or_default()
         .into_iter()
@@ -90,7 +97,7 @@ pub fn peers(conn: &Connection) -> Vec<Peer> {
 }
 
 fn save_peers(conn: &Connection, peers: &[Peer]) -> Result<(), String> {
-    put(conn, K_PEERS, &serde_json::to_string(peers).map_err(|e| e.to_string())?)
+    put(conn, K_PEERS, &Zeroizing::new(serde_json::to_string(peers).map_err(|e| e.to_string())?))
 }
 
 /// Add a paired phone; one already known by the same key is replaced (r2).

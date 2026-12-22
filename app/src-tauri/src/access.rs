@@ -7,8 +7,11 @@
 //! the encrypted library.
 
 use std::path::Path;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use vault_core::Vault;
 
 use crate::session::Session;
 
@@ -77,6 +80,37 @@ pub fn record_failure(vault: &Path) {
     write_attempts(vault, &a);
 }
 
+/// How long the other vaults' headers are waited for (a network drive that is
+/// away can take half a minute to say so).
+const HEADERS_WITHIN: Duration = Duration::from_secs(1);
+
+/// The password didn't fit the vault it was typed for: which of these does it
+/// open? Only their headers are read, and nothing in them changes. Each one
+/// takes as long as an unlock, so guessing gets no quicker. Drives that aren't
+/// there are left out.
+pub fn fits_another(vaults: &[String], password: &str) -> Option<String> {
+    let (tx, rx) = mpsc::channel();
+    for (i, path) in vaults.iter().enumerate() {
+        let (tx, path) = (tx.clone(), path.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send((i, vault_core::read_header(Path::new(&path)).ok()));
+        });
+    }
+    drop(tx);
+    let until = Instant::now() + HEADERS_WITHIN;
+    let mut found = Vec::new();
+    while let Ok(x) = rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+        found.push(x);
+    }
+    found.sort_by_key(|(i, _)| *i);
+    found
+        .into_iter()
+        .filter_map(|(i, h)| Some((i, h?)))
+        // (A second copy isn't opened by itself.)
+        .find(|(_, h)| h.second_copy.is_none() && Vault::password_fits(h, password).unwrap_or(false))
+        .map(|(i, _)| vaults[i].clone())
+}
+
 /// After a successful unlock: what to tell the user, then start a fresh count.
 pub fn on_unlock(s: &Session) -> LoginInfo {
     let root = s.vault().root().to_path_buf();
@@ -111,6 +145,37 @@ pub fn on_unlock(s: &Session) -> LoginInfo {
 mod tests {
     use super::*;
     use crate::session;
+
+    #[test]
+    fn a_password_is_tried_on_the_other_vaults_without_touching_them() {
+        let t = tempfile::tempdir().unwrap();
+        let make = |name: &str, pw: &str| {
+            let (s, _) = session::create(t.path().to_str().unwrap(), name, pw, vault_core::KdfParams::TEST_ONLY).unwrap();
+            s.vault().root().display().to_string()
+        };
+        let (a, b) = (make("A", "password of a"), make("B", "password of b"));
+        let look = |p: &str| {
+            let mut l: Vec<_> = std::fs::read_dir(p).unwrap().flatten().map(|e| (e.file_name(), e.metadata().unwrap().modified().unwrap())).collect();
+            l.sort();
+            l
+        };
+        let before = (look(&a), look(&b));
+        let gone = t.path().join("drive that is away").display().to_string();
+        let all = [gone, a.clone(), b.clone()];
+        assert_eq!(fits_another(&all, "password of b"), Some(b.clone()));
+        assert_eq!(fits_another(&all, "nobody's password"), None);
+        assert_eq!(fits_another(&[], "password of b"), None);
+        assert_eq!((look(&a), look(&b)), before);
+        // Only a wrong password counts as one.
+        let e = session::unlock(&a, "password of b").err().unwrap();
+        assert!(session::was_wrong_key(&e));
+        let open = session::unlock(&a, "password of a").unwrap();
+        let e = session::unlock(&a, "password of a").err().unwrap();
+        assert!(!session::was_wrong_key(&e), "{e}");
+        drop(open);
+        assert!(!session::was_wrong_key(&session::unlock(&all[0], "x").err().unwrap()));
+        assert!(session::was_wrong_key(&session::unlock_with_recovery(&a, "not the words").err().unwrap()));
+    }
 
     #[test]
     fn counts_wrong_passwords_between_unlocks() {

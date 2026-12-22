@@ -521,6 +521,7 @@ pub fn run() {
     let profiles = engine::profiles(&config_dir);
     engine::forget_typed_text(&config_dir, &profiles);
     engine::delete_crash_dumps(&profiles);
+    engine::delete_blob_files(&profiles);
     std::thread::spawn(|| diaglog::note(&format!("graphics card: {}", engine::graphics_cards())));
     let inner: Shared = Arc::new(Inner {
         config_dir,
@@ -659,6 +660,7 @@ pub fn run() {
             cmd_vault::create_vault,
             cmd_vault::unlock,
             cmd_vault::unlock_with_recovery,
+            cmd_vault::check_recovery,
             cmd_vault::open_vault,
             cmd_vault::turn_password_off,
             cmd_vault::set_password,

@@ -37,6 +37,8 @@ const ANSWER_WAIT: Duration = Duration::from_secs(15 * 60);
 const ITEM_WAIT: Duration = Duration::from_secs(600);
 /// After a Stop: how long the phone's last word about the cut-off item is waited for.
 const STOP_WAIT: Duration = Duration::from_secs(5);
+/// Between two batches the other phone still doesn't get its turn for this long.
+const PAUSE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 });
 /// Saying goodbye never holds up locking for longer than this.
 const BYE_WAIT: Duration = Duration::from_millis(200);
 /// Received items are saved into the library at least this often.
@@ -147,6 +149,8 @@ pub struct Conn {
     sending: Mutex<Sending>,
     /// The sender thread runs (the same as `sending.tx.is_some()`, readable without waiting).
     send_busy: AtomicBool,
+    /// When the last batch, either way, was done.
+    worked: Mutex<Option<Instant>>,
     /// How often everything was stopped, by either side.
     stops: AtomicU64,
     stopped_by_phone: AtomicBool,
@@ -185,6 +189,7 @@ impl Conn {
             dropped: Mutex::new(HashSet::new()),
             sending: Mutex::new(Sending { queue: VecDeque::new(), tx: None, doing: VecDeque::new() }),
             send_busy: AtomicBool::new(false),
+            worked: Mutex::new(None),
             stops: AtomicU64::new(0),
             stopped_by_phone: AtomicBool::new(false),
             stop_unsent: AtomicUsize::new(0),
@@ -227,6 +232,12 @@ impl Conn {
         self.recv_busy.load(Ordering::SeqCst)
             || self.send_busy.load(Ordering::SeqCst)
             || self.finishing.load(Ordering::SeqCst) > 0
+    }
+
+    /// Something is under way, or was a moment ago: the phone sends its files
+    /// a thousand at a time, with a short pause in between.
+    pub fn in_use(&self) -> bool {
+        self.busy() || lock(&self.worked).is_some_and(|t| t.elapsed() < PAUSE)
     }
 
     /// Send one encrypted frame.
@@ -733,6 +744,8 @@ impl Conn {
         }
         done.folder = batch.folder(&s);
         done.ids = batch.ids.clone();
+        done.landing = super::store::landing_if_any(&s.db());
+        *lock(&self.worked) = Some(Instant::now());
         self.finishing.fetch_sub(1, Ordering::SeqCst);
         self.rt.emit_done(&done);
         if batch.apart {
@@ -854,14 +867,14 @@ impl Conn {
     // ---- sending ---------------------------------------------------------------------------
 
     /// Queue items to send to the phone. Returns how many, and how many were
-    /// left out because the phone's vault can't keep them. `breaks`: see [`Job`].
-    pub fn queue_send(self: &Arc<Self>, media: &[i64], folders: &[i64], breaks: HashMap<i64, u8>) -> Result<(usize, usize), String> {
+    /// left out because the phone's vault can't keep them, or as doubles. `breaks`: see [`Job`].
+    pub fn queue_send(self: &Arc<Self>, media: &[i64], folders: &[i64], breaks: HashMap<i64, u8>) -> Result<(usize, usize, usize), String> {
         let ob = {
             let s = self.rt.session();
             let db = s.db();
             items::outbox(&db, media, folders, 1)?
         };
-        let (n, skipped) = (ob.items.len(), ob.skipped);
+        let (n, skipped, doubles) = (ob.items.len(), ob.skipped, ob.doubles);
         if n == 0 {
             return Err(items::nothing_to_send(skipped));
         }
@@ -871,7 +884,7 @@ impl Conn {
             self.rt.keep_for_later(Some(&self.peer_id), ids, breaks);
         }
         self.rt.keep_list();
-        Ok((n, skipped))
+        Ok((n, skipped, doubles))
     }
 
     /// False when the connection is closed (nothing was queued).
@@ -978,6 +991,7 @@ impl Conn {
                 self.rt.emit_done(&done);
                 break;
             }
+            *lock(&self.worked) = Some(Instant::now());
             self.rt.emit_done(&done);
             self.rt.keep_list();
         }
