@@ -1,10 +1,23 @@
 import { describe, expect, it } from 'vitest';
 import { pickWeighted, wallGrid } from './components/Wall';
+import { Pointed } from './components/gridmedia';
 import type { PlayItem } from './media';
 
 const item = (key: string, weight: number): PlayItem => ({ key, name: key, added: 0, size: 1, weight, kind: 'image', src: '', thumb: null, durationMs: null, itemId: null, folderId: null, favourite: false });
 
 describe('wall', () => {
+  it('the piece you point at counts only while the mouse has just moved', () => {
+    const p = new Pointed();
+    p.over(3);
+    expect(p.now(0)).toBeNull(); // it came along under a mouse that rests
+    p.moved({ clientX: 5, clientY: 5 }, 1000);
+    expect([p.now(1500), p.now(3900), p.now(4000)]).toEqual([3, 3, null]);
+    p.moved({ clientX: 5, clientY: 5 }, 5000); // (the same spot: no move)
+    expect(p.now(5001)).toBeNull();
+    p.moved({ clientX: 6, clientY: 5 }, 6000);
+    p.over(null);
+    expect(p.now(6001)).toBeNull();
+  });
   it('picks by weight, never weight 0, and avoids what is on the wall', () => {
     const items = [item('a', 1), item('b', 4), item('z', 0)];
     const counts: Record<string, number> = { a: 0, b: 0, z: 0 };

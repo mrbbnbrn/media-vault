@@ -9,7 +9,7 @@ import type { PlayItem } from '../media';
 import { pickWeighted, swapKey } from './Wall';
 import { beatStatusText, useBeatLive, useBeatSync } from '../beats';
 import { CALM_WAVE_MS, PULSE_SIZES, SWEEP_MS, swapOnWave, tileToSwap, waveDelays, waveLook, type PulseSettings } from '../pulse';
-import { GRID_MAX_VIDEOS, GridMedia, useBad, useHidden, usePauseVideos } from './gridmedia';
+import { GRID_MAX_VIDEOS, GridMedia, useBad, useHidden, usePauseVideos, usePointed } from './gridmedia';
 
 interface Tile { item: PlayItem; gen: number }
 
@@ -27,7 +27,7 @@ export function PulseGrid(props: { items: PlayItem[]; settings: PulseSettings; p
   const [tiles, setTiles] = useState<Tile[]>([]);
   const gen = useRef(0);
   const { usable, bad } = useBad(props.items, (key) => setTiles((cur) => swapKey(cur, key, usable(), () => gen.current++)));
-  const hover = useRef<number | null>(null);
+  const pointed = usePointed();
   const lastSwap = useRef(0);
   const lastWave = useRef(0);
 
@@ -72,7 +72,7 @@ export function PulseGrid(props: { items: PlayItem[]; settings: PulseSettings; p
     });
     if (swapOnWave(now, lastSwap.current, strength)) {
       lastSwap.current = now;
-      const i = tileToSwap(delays, hover.current);
+      const i = tileToSwap(delays, pointed.now());
       setTimeout(() => swapTile(i), (delays[i] ?? 0) * sweep + BUMP_MS * 0.25);
     }
   };
@@ -101,10 +101,10 @@ export function PulseGrid(props: { items: PlayItem[]; settings: PulseSettings; p
 
   return (
     <div ref={ref} className="pulse-grid" style={{ gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))`, gridTemplateRows: `repeat(${rows}, minmax(0, 1fr))` }}
-      onPointerLeave={() => { hover.current = null; }}>
+      onPointerMove={(e) => pointed.moved(e)} onPointerLeave={() => pointed.over(null)}>
       {tiles.map((t, i) => (
         <button key={i} type="button" className="grid-tile" data-item={t.item.key} title={`${t.item.name} — double-click to watch it alone`}
-          onPointerEnter={() => { hover.current = i; }} onDoubleClick={() => props.onOpen(t.item)}>
+          onPointerEnter={() => pointed.over(i)} onDoubleClick={() => props.onOpen(t.item)}>
           <div key={t.gen} className="grid-media">
             <GridMedia item={t.item} onError={bad(t.item)} play={playing.has(i)} stopped={stopped} big={n <= 12} />
           </div>

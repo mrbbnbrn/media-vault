@@ -6,7 +6,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { PlayItem } from '../media';
 import { emptyWhenGone } from '../videopool';
-import { useBad, useHidden, WallGif } from './gridmedia';
+import { useBad, useHidden, usePointed, WallGif } from './gridmedia';
 import { ContextMenu, type MenuItem } from './Dialogs';
 import { LockIcon } from './Icons';
 import { bestMatch, columnOrder, quantile, sortSlots } from '../colour';
@@ -147,8 +147,8 @@ export function Wall(props: { items: PlayItem[]; count: number; speed: 'calm' | 
   const [locked, setLocked] = useState<Set<string>>(() => new Set());
   const lockedRef = useRef(locked);
   lockedRef.current = locked;
-  /** The tile under the mouse isn't swapped (you may be about to mark or open it). */
-  const hover = useRef<number | null>(null);
+  /** The tile you point at isn't swapped. */
+  const pointed = usePointed();
   const [menu, setMenu] = useState<{ x: number; y: number; item: PlayItem } | null>(null);
   const toggleLock = (key: string) => setLocked((l) => {
     const next = new Set(l);
@@ -210,8 +210,9 @@ export function Wall(props: { items: PlayItem[]; count: number; speed: 'calm' | 
     const delay = ((perTile * 1000) / Math.max(1, tiles.length)) * (0.5 + Math.random());
     const t = setTimeout(() => {
       setTiles((cur) => {
-        // Never a locked tile.
-        const free = cur.map((x, j) => (lockedRef.current.has(x.item.key) || j === hover.current ? -1 : j)).filter((j) => j >= 0);
+        // Never a locked tile, nor the one you point at.
+        const at = pointed.now();
+        const free = cur.map((x, j) => (lockedRef.current.has(x.item.key) || j === at ? -1 : j)).filter((j) => j >= 0);
         if (!free.length) return cur;
         const i = free[Math.floor(Math.random() * free.length)];
         const shown = new Set(cur.map((x) => x.item.key));
@@ -247,9 +248,9 @@ export function Wall(props: { items: PlayItem[]; count: number; speed: 'calm' | 
 
   const big = props.count <= 12;
   return (
-    <div ref={ref} className="wall" onPointerLeave={() => { hover.current = null; }} style={{ gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))`, gridTemplateRows: `repeat(${rows}, minmax(0, 1fr))` }}>
+    <div ref={ref} className="wall" onPointerMove={(e) => pointed.moved(e)} onPointerLeave={() => pointed.over(null)} style={{ gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))`, gridTemplateRows: `repeat(${rows}, minmax(0, 1fr))` }}>
       {tiles.map((t, i) => (
-        <button key={i} type="button" data-item={t.item.key} onPointerEnter={() => { hover.current = i; }} className={`wall-tile${locked.has(t.item.key) ? ' locked' : ''}`} onDoubleClick={() => props.onOpen(t.item)}
+        <button key={i} type="button" data-item={t.item.key} onPointerEnter={() => pointed.over(i)} className={`wall-tile${locked.has(t.item.key) ? ' locked' : ''}`} onDoubleClick={() => props.onOpen(t.item)}
           title={`${t.item.name}${locked.has(t.item.key) ? ' (locked)' : ''} — double-click to watch it alone, right-click to ${locked.has(t.item.key) ? 'unlock' : 'lock'}`}
           onContextMenu={(e) => {
             e.preventDefault();
