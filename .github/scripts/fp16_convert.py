@@ -226,6 +226,20 @@ def main():
         last = {o.name for o in m.graph.output}
         outside = {n.name for n in m.graph.node if not n.name.startswith(ARGS.only) and not last & set(n.output)}
         print(f"{len(outside)} operators outside {ARGS.only} stay float32")
+        # Numbers they share with the network: copies of their own (as for the positions above).
+        stored = {t.name: t for t in m.graph.initializer if t.data_type == onnx.TensorProto.FLOAT}
+        made = {}
+        for n in m.graph.node:
+            if n.name not in outside:
+                continue
+            for k, i in enumerate(n.input):
+                if i in stored:
+                    if i not in made:
+                        made[i] = onnx.helper.make_node("Constant", [], [f"{i}_out32"], name=f"Constant_out32_{len(made)}", value=stored[i])
+                    n.input[k] = f"{i}_out32"
+        for c in made.values():
+            outside.add(c.name)
+            m.graph.node.insert(0, c)
         positions |= outside
     half = float16.convert_float_to_float16(m, keep_io_types=True, op_block_list=block, node_block_list=sorted(positions))
     del m
