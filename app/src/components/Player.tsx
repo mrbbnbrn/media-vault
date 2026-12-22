@@ -1419,15 +1419,17 @@ export function Player(props: PlayerProps) {
   // How many pictures to prepare ahead: more when a slideshow's stays are short (layers.ts aheadCount).
   const stay = slideshow ? (beatDriving && beat.bpm ? (60 / beat.bpm) * beat.every : s.imageSeconds) : null;
   const ahead = aheadCount(stay);
+  const hereFirst = item?.kind === 'image' ? [item.src] : [];
   useEffect(() => {
     // The neighbours' depth is worked out ahead (the next pictures and the previous one),
     // so slideshows don't wait and browsing by hand feels instant. Each new item replaces the
     // list, so flicking quickly never piles up work.
-    if (depthRunning && depthPackOk) depthAhead(pickAhead(listRef.current?.peek(ahead * 2) ?? [], listRef.current?.peekBack(2) ?? [], ahead), ahead + 1);
+    // (The picture here first: while it still loads, nothing has asked for its own yet.)
+    if (depthRunning && depthPackOk) depthAhead([...hereFirst, ...pickAhead(listRef.current?.peek(ahead * 2) ?? [], listRef.current?.peekBack(2) ?? [], ahead)], ahead + 1 + hereFirst.length);
   }, [item?.key, depthRunning, depthPackOk, depthModelKey, ahead]);
   useEffect(() => {
     // The same for the subject outlines while something using them is on (pictures only).
-    if (outlineWanted && subjectPackOk && !mini) subjectAhead(pickAhead(listRef.current?.peek(ahead * 2) ?? [], listRef.current?.peekBack(2) ?? [], ahead), ahead + 1);
+    if (outlineWanted && subjectPackOk && !mini) subjectAhead([...hereFirst, ...pickAhead(listRef.current?.peek(ahead * 2) ?? [], listRef.current?.peekBack(2) ?? [], ahead)], ahead + 1 + hereFirst.length);
   }, [item?.key, outlineWanted, subjectPackOk, subjectModelKey, mini, ahead]);
   useEffect(() => {
     // And the slow part for the next two pictures: their layers and border, once the picture here has its own.

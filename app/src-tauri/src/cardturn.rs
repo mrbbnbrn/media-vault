@@ -11,6 +11,9 @@
 //!   for one tiny run only.
 //! - **The upscaler** lends the card between two tiles (`Turn::lend`), so one
 //!   large picture doesn't hold up the scan either.
+//! - **Who goes first** when several wait: the depth of the picture on screen
+//!   (it moves with that alone), then what else is for it, then what was asked
+//!   for ahead or in the background (`Rank`).
 //! - A model that runs on the **processor** keeps its turn (two of those would
 //!   fight for the processor) but leaves the card to the faces (`Turn::off_card`).
 
@@ -32,6 +35,17 @@ const HELD_UP: Duration = Duration::from_millis(300);
 /// …for this long after the last time.
 const SAID_FOR: Duration = Duration::from_secs(10);
 
+/// What a turn is for: the smaller goes first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rank {
+    /// The depth of the picture on screen: it can move as soon as that is there.
+    Moves = 0,
+    /// Anything else somebody waits for.
+    Screen = 1,
+    /// Pictures worked out ahead, and preparing in the background.
+    Behind = 2,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Card {
     /// Nobody has a turn.
@@ -50,8 +64,10 @@ struct State {
     card: Card,
     /// Since when it is `Taken`.
     since: Option<Instant>,
-    /// How many wait in `turn`.
+    /// How many wait in `turn`…
     waiting: usize,
+    /// …and how many of each rank.
+    ranks: [usize; 3],
     /// A face run is on the card.
     face_on: bool,
     /// A face run waits, since then.
@@ -67,7 +83,7 @@ struct State {
 
 impl State {
     const fn new() -> Self {
-        State { card: Card::Free, since: None, waiting: 0, face_on: false, face_waits: None, owed: Duration::ZERO, share: None, last_face: None, held_up: None }
+        State { card: Card::Free, since: None, waiting: 0, ranks: [0; 3], face_on: false, face_waits: None, owed: Duration::ZERO, share: None, last_face: None, held_up: None }
     }
 
     /// The faces are in the middle of their share (and have something to do).
@@ -82,6 +98,11 @@ impl State {
 
     fn may_take(&self, now: Instant) -> bool {
         self.card == Card::Free && !self.face_on && !self.share_on(now) && !self.overdue(now)
+    }
+
+    /// Nobody who goes before this rank waits.
+    fn is_next(&self, rank: Rank) -> bool {
+        self.ranks[..rank as usize].iter().all(|n| *n == 0)
     }
 
     fn may_face(&self, now: Instant) -> bool {
@@ -170,13 +191,15 @@ impl Desk {
     }
 
     /// Wait for a turn (a 3D model, the upscaler) and keep it until this is dropped.
-    pub fn turn(&self) -> Turn<'_> {
+    pub fn turn(&self, rank: Rank) -> Turn<'_> {
         let mut s = self.lock();
         s.waiting += 1;
-        while !s.may_take(Instant::now()) {
+        s.ranks[rank as usize] += 1;
+        while !(s.may_take(Instant::now()) && s.is_next(rank)) {
             s = self.wait(s);
         }
         s.waiting -= 1;
+        s.ranks[rank as usize] -= 1;
         s.take(Instant::now());
         Turn { desk: self }
     }
@@ -385,7 +408,7 @@ mod tests {
     #[test]
     fn a_turn_on_the_processor_leaves_the_card_to_the_faces() {
         let desk = Arc::new(Desk::new());
-        let turn = desk.turn();
+        let turn = desk.turn(Rank::Screen);
         let (done, h) = scan(&desk, 20);
         std::thread::sleep(Duration::from_millis(60));
         assert_eq!(*done.lock().unwrap(), 0, "the card is taken");
@@ -394,7 +417,7 @@ mod tests {
         assert_eq!(*done.lock().unwrap(), 20);
         // Others still wait for this turn.
         let d = desk.clone();
-        let other = std::thread::spawn(move || drop(d.turn()));
+        let other = std::thread::spawn(move || drop(d.turn(Rank::Screen)));
         std::thread::sleep(Duration::from_millis(60));
         assert!(!other.is_finished());
         drop(turn);
@@ -404,7 +427,7 @@ mod tests {
     #[test]
     fn a_long_turn_lends_the_card_between_its_parts() {
         let desk = Arc::new(Desk::new());
-        let turn = desk.turn();
+        let turn = desk.turn(Rank::Screen);
         turn.lend(); // nobody waits: nothing happens
         let (done, h) = scan(&desk, 20);
         std::thread::sleep(Duration::from_millis(60));
@@ -425,7 +448,7 @@ mod tests {
     fn background_work_lets_the_picture_on_screen_go_first() {
         let desk = Arc::new(Desk::new());
         let order = Arc::new(Mutex::new(Vec::new()));
-        let held = desk.turn();
+        let held = desk.turn(Rank::Screen);
         let spawn = |name: &'static str, faces: bool| {
             let (order, desk) = (order.clone(), desk.clone());
             std::thread::spawn(move || {
@@ -433,7 +456,7 @@ mod tests {
                     let _t = desk.face_run();
                     order.lock().unwrap().push(name);
                 } else {
-                    let _t = desk.turn();
+                    let _t = desk.turn(Rank::Screen);
                     order.lock().unwrap().push(name);
                 }
             })
@@ -449,13 +472,40 @@ mod tests {
     }
 
     #[test]
+    fn the_picture_on_screen_goes_before_what_is_worked_out_ahead() {
+        let desk = Arc::new(Desk::new());
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let held = desk.turn(Rank::Behind);
+        // Asked for in the worst order: the neighbours first, the depth on screen last.
+        let all: Vec<_> = [("next", Rank::Behind), ("previous", Rank::Behind), ("outline", Rank::Screen), ("depth", Rank::Moves)]
+            .into_iter()
+            .map(|(name, rank)| {
+                let (d, o) = (desk.clone(), order.clone());
+                let t = std::thread::spawn(move || {
+                    let _t = d.turn(rank);
+                    o.lock().unwrap().push(name);
+                    std::thread::sleep(Duration::from_millis(5));
+                });
+                std::thread::sleep(Duration::from_millis(30));
+                t
+            })
+            .collect();
+        drop(held);
+        all.into_iter().for_each(|t| t.join().unwrap());
+        let order = order.lock().unwrap();
+        assert_eq!(order[..2], ["depth", "outline"], "{order:?}");
+        let s = desk.lock();
+        assert_eq!((order.len(), s.waiting, s.ranks), (4, 0, [0; 3]));
+    }
+
+    #[test]
     fn one_at_a_time() {
         let desk = Arc::new(Desk::new());
-        let a = desk.turn();
+        let a = desk.turn(Rank::Screen);
         let started = Instant::now();
         let d = desk.clone();
         let t = std::thread::spawn(move || {
-            let _b = d.turn();
+            let _b = d.turn(Rank::Screen);
             started.elapsed()
         });
         std::thread::sleep(Duration::from_millis(80));

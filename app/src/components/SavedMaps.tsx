@@ -7,7 +7,7 @@ import { errText } from '../text';
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import { api, type DerivedStats, type ViewerSettings } from '../api';
 import { onSavedChange } from '../derived';
-import { onRebuild, prepareVault, rebuildState, stopRebuild, type PrepareRequest } from '../prepare';
+import { forgetMade, onRebuild, prepareVault, rebuildState, stopRebuild, type PrepareRequest } from '../prepare';
 import { Delete3DData } from './Delete3DData';
 import { ConfirmDialog } from './Dialogs';
 import { PrepareAllDialog } from './PrepareAll';
@@ -55,6 +55,7 @@ export function SavedMapsSection(props: { viewer: ViewerSettings; setViewer: (pa
   const clear = async () => {
     try {
       const n = await api.derivedClear('pictures');
+      forgetMade();
       setNote(n ? `Cleared ${n.toLocaleString()} saved ${n === 1 ? 'map' : 'maps'}.` : 'Nothing to clear.');
     } catch (e) {
       setNote(`Couldn't clear them: ${errText(e)}`);
@@ -98,7 +99,7 @@ export function SavedMapsSection(props: { viewer: ViewerSettings; setViewer: (pa
       )}
       {note && !job.running && <div className="faint" style={{ marginTop: 6 }}>{note}</div>}
       <div style={{ marginTop: 12 }}>
-        <Toggle title="Prepare while idle" desc="With a 3D or subject effect on: after 20 seconds without mouse or keyboard, the pictures in the open folder are worked out ahead (the next ones with their layers and border too). It waits while something plays and while background work is paused."
+        <Toggle title="Prepare while idle" desc="With a 3D or subject effect on: after 20 seconds without mouse or keyboard, the pictures in the open folder are worked out ahead (the next ones with their layers and border too). It waits while something plays, while background work is paused, and while you use another program or one needs the graphics card."
           on={props.viewer.depthIdlePrepare !== false} set={(v) => props.setViewer({ depthIdlePrepare: v })} />
       </div>
       {all && (

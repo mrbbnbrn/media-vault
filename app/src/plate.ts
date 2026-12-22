@@ -13,8 +13,8 @@
 // - the subject cut out at full size as a PNG with a transparent background
 //   ("Save subject as PNG").
 
-import { api, type DepthMap, type SubjectMask } from './api';
-import { savedChanged } from './derived';
+import { api, vaultSession, type DepthMap, type SubjectMask } from './api';
+import { noteSaveFailed, savedChanged } from './derived';
 import { forgetEpoch, onForget3d } from './forget3d';
 import { layerSize, picturePixels } from './layerpixels';
 import { packedSize, packLayer, unpackLayer } from './layerpack';
@@ -108,7 +108,7 @@ export function plateFor(layers: string, r: PlateRequest): Promise<Plate | null>
     keep(plates, key, known, PLATES_KEEP);
     return known;
   }
-  const p = savedOrMade('plate', r, () => makePlate(r), (x) => x.model === r.model).catch(() => null);
+  const p: Promise<Plate | null> = savedOrMade('plate', r, () => makePlate(r), (x) => x.model === r.model, () => plates.get(key) === p && plates.delete(key)).catch(() => null);
   keep(plates, key, p, PLATES_KEEP);
   void p.then((x) => {
     // (One whose fill model failed shows now with Simple, but the model gets another chance next time.)
@@ -230,8 +230,9 @@ async function runLayerJob(j: LayerJob): Promise<Uint8Array> {
 
 // ---- saved layers (pictures in the vault) -------------------------------------------------------
 
-/** The saved layer (read back onto the picture at its saved size), else made now and saved (when `fits`). */
-async function savedOrMade(kind: 'plate' | 'fore', r: { src: string; model?: string; save?: { id: number; tag: string; wait?: boolean } }, make: () => Promise<Plate | null>, fits: (made: Plate) => boolean): Promise<Plate | null> {
+/** The saved layer (read back onto the picture at its saved size), else made now and saved (when `fits`; `unsaved`: that failed, so it doesn't stay in memory as if it were done). */
+async function savedOrMade(kind: 'plate' | 'fore', r: { src: string; model?: string; save?: { id: number; tag: string; wait?: boolean } }, make: () => Promise<Plate | null>, fits: (made: Plate) => boolean, unsaved: () => void): Promise<Plate | null> {
+  const session = vaultSession();
   if (r.save) {
     const got = await loadLayer(kind, r.src, r.save, r.model ?? '');
     if (got) return got;
@@ -240,7 +241,7 @@ async function savedOrMade(kind: 'plate' | 'fore', r: { src: string; model?: str
   const made = await make();
   // (Not when the picture's file was replaced meanwhile: this was made from the old one.)
   if (made && r.save && fits(made) && epoch === forgetEpoch()) {
-    const saving = saveLayer(kind, r.src, r.save, made);
+    const saving = saveLayer(kind, r.src, r.save, made, session).then((ok) => ok || unsaved());
     if (r.save.wait) await saving;
   }
   return made;
@@ -260,16 +261,19 @@ async function loadLayer(kind: 'plate' | 'fore', src: string, save: { id: number
   }
 }
 
-/** Saves a layer just made (in the background; a failure only means it's made again next time). */
-export async function saveLayer(kind: 'plate' | 'fore', src: string, save: { id: number; tag: string }, made: Plate): Promise<void> {
+/** Saves a layer just made (in the background; a failure only means it's made again next time). False: it couldn't be saved. */
+async function saveLayer(kind: 'plate' | 'fore', src: string, save: { id: number; tag: string }, made: Plate, session: number): Promise<boolean> {
   try {
     const pic = await picturePixels(src, made.w, made.h);
-    if (!pic || pic.w !== made.w || pic.h !== made.h) return;
+    if (!pic || pic.w !== made.w || pic.h !== made.h) return true;
     const bytes = await runLayerJob({ op: 'pack', orig: pic.data, layer: made.data, w: made.w, h: made.h });
-    await api.derivedPut(save.id, kind, save.tag, bytes);
+    await api.derivedPut(save.id, kind, save.tag, bytes, session);
     savedChanged();
+    return true;
   } catch (e) {
+    noteSaveFailed(e);
     console.warn(`Couldn't save the 3D layer (${kind}):`, e);
+    return false;
   }
 }
 
@@ -321,7 +325,7 @@ export function foreFor(key: string, r: Omit<PlateRequest, 'model'>): Promise<Pl
     keep(fores, key, known, PLATES_KEEP);
     return known;
   }
-  const p = savedOrMade('fore', r, () => makeFore(r), () => true).catch(() => null);
+  const p: Promise<Plate | null> = savedOrMade('fore', r, () => makeFore(r), () => true, () => fores.get(key) === p && fores.delete(key)).catch(() => null);
   keep(fores, key, p, PLATES_KEEP);
   void p.then((x) => {
     if (!x && fores.get(key) === p) fores.delete(key);

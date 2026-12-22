@@ -9,8 +9,9 @@
 // Which pictures can be saved: those the viewer was given as vault items
 // (their address is mediaUrl(id)); depth.ts and subject.ts ask here.
 
-import { api, mapBytes, mediaUrl, onLocked, parseDepth, type DepthMap, type DerivedKind } from './api';
+import { api, mapBytes, mediaUrl, onLocked, parseDepth, vaultSession, type DepthMap, type DerivedKind } from './api';
 import { forgetEpoch } from './forget3d';
+import { errText } from './text';
 import { parseTrackTag } from './trackformat';
 
 const ids = new Map<string, number>();
@@ -108,15 +109,50 @@ export function isMoreLayersTag(kind: string, tag: string): boolean {
 export async function loadSaved(kind: DerivedKind, model: string, id: number): Promise<DepthMap | null> {
   try {
     const b = await api.derivedGet(id, kind, model);
-    return b ? parseDepth(b) : null;
+    const m = b ? parseDepth(b) : null;
+    if (m) kept.set(m, { key: `${kind}|${model}|${id}`, done: Promise.resolve() });
+    return m;
   } catch {
     return null;
   }
 }
 
-/** Saves a map just worked out (in the background; a failure only means it's worked out again next time). */
-export function putSaved(kind: DerivedKind, model: string, id: number, m: DepthMap) {
-  void api.derivedPut(id, kind, model, mapBytes(m)).then(() => subs.forEach((f) => f())).catch((e) => console.warn(`Couldn't save the ${kind} map:`, e));
+/** The maps in memory that are in the vault too, or on their way there. */
+let kept = new WeakMap<DepthMap, { key: string; done: Promise<void> }>();
+/** The saved ones were deleted: a copy still in memory counts as not saved. */
+export function savedGone() {
+  kept = new WeakMap();
+}
+
+/** How many saves of 3D data failed so far (maps, layers, borders), and why the last one did. */
+let failures = { n: 0, why: '' };
+export const saveFailures = (): Readonly<typeof failures> => failures;
+export function noteSaveFailed(e: unknown) {
+  failures = { n: failures.n + 1, why: errText(e) };
+}
+/** That was a full drive (as diskspace.rs tells it): nothing more can be saved until there is room. */
+export const driveFull = (why: string) => /os error (112|39|28)\b|not enough space on the disk|no space left|storage full|disk full/i.test(why);
+
+/**
+ * Saves a map just worked out (in the background; a failure only means it's worked out again next time).
+ * `session`: vaultSession() when working it out began, so it can't end up in another vault.
+ */
+export function putSaved(kind: DerivedKind, model: string, id: number, m: DepthMap, session: number): Promise<void> {
+  const done = api.derivedPut(id, kind, model, mapBytes(m), session).then(() => subs.forEach((f) => f()));
+  const mine = kept;
+  mine.set(m, { key: `${kind}|${model}|${id}`, done });
+  done.catch((e) => {
+    mine.delete(m);
+    noteSaveFailed(e);
+    console.warn(`Couldn't save the ${kind} map:`, e);
+  });
+  return done;
+}
+
+/** Returns once this map is really in the vault (saved now when it only is in memory, for example because saving failed before); throws when it can't be. */
+export async function ensureSaved(kind: DerivedKind, model: string, id: number, m: DepthMap, session: number): Promise<void> {
+  const k = kept.get(m);
+  await (k?.key === `${kind}|${model}|${id}` ? k.done : putSaved(kind, model, id, m, session));
 }
 
 /**
@@ -126,11 +162,12 @@ export function putSaved(kind: DerivedKind, model: string, id: number, m: DepthM
 export async function savedOr(kind: DerivedKind, model: string, src: string, compute: () => Promise<DepthMap | null>): Promise<DepthMap | null> {
   const id = savedId(src);
   if (id == null) return compute();
+  const session = vaultSession();
   const got = await loadSaved(kind, model, id);
   if (got) return got;
   const epoch = forgetEpoch();
   const m = await compute();
   // Not when the picture's file was replaced meanwhile (a saved rotation): this map is the old picture's.
-  if (m && epoch === forgetEpoch()) putSaved(kind, model, id, m);
+  if (m && epoch === forgetEpoch()) void putSaved(kind, model, id, m, session).catch(() => {});
   return m;
 }

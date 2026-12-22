@@ -32,6 +32,8 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use crate::cardturn::Rank;
+use crate::gpuroom;
 use crate::modelslot::ModelSlot;
 use crate::onnxmodel;
 use crate::{depth, faceid, upscale};
@@ -283,20 +285,21 @@ pub fn packs() -> Vec<Pack> {
     scan(base.as_deref(), any, single.as_deref(), &others)
 }
 
-/// The pack to use: the chosen one if it's ready, else the same model in full
-/// (when a half-precision one was chosen and can't run here), else the best one there is.
+/// The pack to use: the chosen one if it's ready (its half-precision twin when that's there and can run: the
+/// same outlines, in half the memory), else the same model in full (when a half-precision one was chosen and
+/// can't run here), else the best one there is.
 pub fn choose<'a>(packs: &'a [Pack], wanted: &str) -> Option<&'a Pack> {
     let ready = |id: &str| packs.iter().find(|p| p.manifest.id == id && p.usable());
+    let in_half = |id: &str| packs.iter().find(|p| p.usable() && p.manifest.gpu_only && p.manifest.saved_as.as_deref() == Some(id));
     if !wanted.is_empty()
         && let Some(p) = ready(wanted)
     {
-        return Some(p);
+        return in_half(wanted).or(Some(p));
     }
     let found = packs.iter().find(|p| p.manifest.id == wanted);
     if let Some(p) = found.and_then(|p| p.manifest.saved_as.as_deref()).or(wanted.strip_suffix("-fp16")).and_then(ready) {
         return Some(p);
     }
-    let in_half = |id: &str| packs.iter().find(|p| p.usable() && p.manifest.gpu_only && p.manifest.saved_as.as_deref() == Some(id));
     PREFERENCE.iter().find_map(|id| in_half(id).or_else(|| ready(id))).or_else(|| packs.iter().find(|p| p.usable()))
 }
 
@@ -771,6 +774,9 @@ pub struct SubjectRequest {
     /// `subject_estimate_many`: how many frames follow.
     #[serde(default)]
     pub count: Option<usize>,
+    /// It is for the picture on screen (else it was asked for ahead, and lets those go first).
+    #[serde(default)]
+    pub urgent: bool,
 }
 
 /// Body: 4 bytes (little-endian) of JSON length, the request as JSON, then RGBA.
@@ -803,7 +809,7 @@ pub async fn subject_estimate(request: tauri::ipc::Request<'_>) -> Result<tauri:
     };
     let (req, rgba) = split_body(body)?;
     let rgba = Zeroizing::new(rgba.to_vec());
-    let mask = tauri::async_runtime::spawn_blocking(move || estimate(&rgba, req.width, req.height, &req.model)).await.map_err(|e| e.to_string())??;
+    let mask = tauri::async_runtime::spawn_blocking(move || gpuroom::ranked(if req.urgent { Rank::Screen } else { Rank::Behind }, || estimate(&rgba, req.width, req.height, &req.model))).await.map_err(|e| e.to_string())??;
     Ok(tauri::ipc::Response::new(mask.to_bytes()))
 }
 
@@ -817,7 +823,7 @@ pub async fn subject_estimate_many(request: tauri::ipc::Request<'_>) -> Result<t
     let (req, rgba) = split_body(body)?;
     let rgba = Zeroizing::new(rgba.to_vec());
     let count = req.count.unwrap_or(1);
-    let masks = tauri::async_runtime::spawn_blocking(move || estimate_many(&rgba, count, req.width, req.height, &req.model)).await.map_err(|e| e.to_string())??;
+    let masks = tauri::async_runtime::spawn_blocking(move || gpuroom::ranked(Rank::Behind, || estimate_many(&rgba, count, req.width, req.height, &req.model))).await.map_err(|e| e.to_string())??;
     let mut out = (masks.len() as u32).to_le_bytes().to_vec();
     for m in &masks {
         out.extend(m.to_bytes());
@@ -1080,11 +1086,13 @@ mod tests {
         assert!(why_not(packs.iter().find(|p| p.manifest.id == BEST16).unwrap(), &BTreeMap::new()).unwrap().contains("graphics card"));
         packs.iter_mut().for_each(|p| p.gpu = true);
         assert_eq!(pick(&packs, "").as_deref(), Some(BEST16));
-        assert_eq!(pick(&packs, BEST).as_deref(), Some(BEST), "chosen by hand: that one");
+        assert_eq!(pick(&packs, BEST).as_deref(), Some(BEST16), "Best chosen by hand: its half-size twin does the work");
+        assert_eq!(pick(&packs, FAST).as_deref(), Some(FAST16));
         assert_eq!(pick(&packs, FAST16).as_deref(), Some(FAST16));
         assert!(why_not(packs.iter().find(|p| p.manifest.id == BEST16).unwrap(), &BTreeMap::new()).is_none());
         // It wouldn't run after all (left out for a while): the full one.
         packs.retain(|p| p.manifest.id != BEST16);
+        assert_eq!(pick(&packs, BEST).as_deref(), Some(BEST));
         assert_eq!(pick(&packs, BEST16).as_deref(), Some(BEST));
         assert_eq!(pick(&packs, "").as_deref(), Some(BEST));
     }

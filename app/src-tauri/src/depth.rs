@@ -39,6 +39,8 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use crate::cardturn::Rank;
+use crate::gpuroom;
 use crate::modelslot::ModelSlot;
 use crate::onnxmodel;
 use crate::{faceid, upscale, upscale_img};
@@ -345,16 +347,18 @@ pub fn packs() -> Vec<Pack> {
     scan(base.as_deref(), any, single.as_deref(), &others)
 }
 
-/// The pack to use: the chosen one if it's ready, else the best one that is
+/// The pack to use: the chosen one if it's ready (its half-precision twin when
+/// that's there and can run: the same maps, in half the memory), else the best one that is
 /// (Fast first when the choice was a graphics-card-only model that can't run
 /// here, or the model it is the same as). A graphics-card-only model is never
 /// picked unless chosen, or unless it is the same as the one picked.
 pub fn choose<'a>(packs: &'a [Pack], wanted: &str) -> Option<&'a Pack> {
     let ready = |id: &str| packs.iter().find(|p| p.manifest.id == id && p.usable());
+    let same_in_half = |id: &str| packs.iter().find(|p| p.usable() && p.manifest.gpu_only && p.manifest.saved_as.as_deref() == Some(id));
     if !wanted.is_empty()
         && let Some(p) = ready(wanted)
     {
-        return Some(p);
+        return same_in_half(wanted).or(Some(p));
     }
     let found = packs.iter().find(|p| p.manifest.id == wanted);
     // Chosen in half precision and it can't run: the same model in full.
@@ -364,7 +368,6 @@ pub fn choose<'a>(packs: &'a [Pack], wanted: &str) -> Option<&'a Pack> {
     }
     let gpu_choice = found.is_some_and(|p| p.manifest.gpu_only) || wanted == FAST16;
     let order: &[&str] = if gpu_choice { &GPU_FALLBACK } else { &PREFERENCE };
-    let same_in_half = |id: &str| packs.iter().find(|p| p.usable() && p.manifest.gpu_only && p.manifest.saved_as.as_deref() == Some(id));
     // (A video model is only ever used when chosen.)
     order.iter().find_map(|id| same_in_half(id).or_else(|| ready(id))).or_else(|| packs.iter().find(|p| p.usable() && !p.manifest.gpu_only && p.manifest.frames.is_none()))
 }
@@ -1087,6 +1090,9 @@ pub struct DepthRequest {
     /// `depth_estimate_many`: how many frames follow.
     #[serde(default)]
     pub count: Option<usize>,
+    /// It is for the picture on screen (else it was asked for ahead, and lets those go first).
+    #[serde(default)]
+    pub urgent: bool,
 }
 
 /// Body: 4 bytes (little-endian) of JSON length, the request as JSON, then RGBA.
@@ -1121,7 +1127,7 @@ pub async fn depth_estimate(request: tauri::ipc::Request<'_>) -> Result<tauri::i
     let (req, rgba) = split_body(body)?;
     let rgba = Zeroizing::new(rgba.to_vec());
     let detail = Detail::from_name(req.detail.as_deref());
-    let map = tauri::async_runtime::spawn_blocking(move || estimate(&rgba, req.width, req.height, &req.model, detail, req.soft.unwrap_or(1.0))).await.map_err(|e| e.to_string())??;
+    let map = tauri::async_runtime::spawn_blocking(move || gpuroom::ranked(if req.urgent { Rank::Moves } else { Rank::Behind }, || estimate(&rgba, req.width, req.height, &req.model, detail, req.soft.unwrap_or(1.0)))).await.map_err(|e| e.to_string())??;
     Ok(tauri::ipc::Response::new(map.to_bytes()))
 }
 
@@ -1136,7 +1142,7 @@ pub async fn depth_estimate_many(request: tauri::ipc::Request<'_>) -> Result<tau
     let rgba = Zeroizing::new(rgba.to_vec());
     let detail = Detail::from_name(req.detail.as_deref());
     let count = req.count.unwrap_or(1);
-    let maps = tauri::async_runtime::spawn_blocking(move || estimate_many(&rgba, count, req.width, req.height, &req.model, detail, req.soft.unwrap_or(1.0)))
+    let maps = tauri::async_runtime::spawn_blocking(move || gpuroom::ranked(Rank::Behind, || estimate_many(&rgba, count, req.width, req.height, &req.model, detail, req.soft.unwrap_or(1.0))))
         .await
         .map_err(|e| e.to_string())??;
     Ok(tauri::ipc::Response::new(maps_bytes(&maps)))
@@ -1553,17 +1559,18 @@ mod tests {
         packs.iter_mut().for_each(|p| p.gpu = false);
         assert_eq!(pick(&packs, "").as_deref(), Some(BEST));
         assert_eq!(pick(&packs, BEST16).as_deref(), Some(BEST));
-        // With one: Automatic uses it; a full one chosen by hand stays.
+        // With one: Automatic uses it, and Best chosen by hand too (the same maps).
         packs.iter_mut().for_each(|p| p.gpu = true);
         assert_eq!(pick(&packs, "").as_deref(), Some(BEST16));
         assert_eq!(pick(&packs, BEST16).as_deref(), Some(BEST16));
-        assert_eq!(pick(&packs, BEST).as_deref(), Some(BEST));
+        assert_eq!(pick(&packs, BEST).as_deref(), Some(BEST16));
         assert_eq!(pick(&packs, FAST).as_deref(), Some(FAST));
         // The half one alone is enough for Automatic; not installed at all: the full one.
         let only: Vec<Pack> = packs.iter().filter(|p| p.manifest.id == BEST16).cloned().collect();
         assert_eq!(pick(&only, "").as_deref(), Some(BEST16));
         let without: Vec<Pack> = packs.iter().filter(|p| p.manifest.id != BEST16).cloned().collect();
         assert_eq!(pick(&without, BEST16).as_deref(), Some(BEST));
+        assert_eq!(pick(&without, BEST).as_deref(), Some(BEST));
         assert!(no_gpu(&packs.iter().find(|p| p.manifest.id == BEST16).unwrap().manifest).contains("full-precision"));
     }
 

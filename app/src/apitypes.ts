@@ -310,6 +310,8 @@ export interface LastCheck {
 }
 
 export interface SessionInfo {
+  /** This opening of the vault (counted since the app started): what is saved for it names it (api.ts vaultSession). */
+  serial?: number;
   path: string;
   name: string;
   items: number;

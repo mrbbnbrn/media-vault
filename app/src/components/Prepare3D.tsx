@@ -4,13 +4,13 @@
 // being prepared, the space it takes, "Delete all 3D data for videos and GIFs").
 
 import { useEffect, useState, type ReactNode } from 'react';
-import { api, type DepthModel, type DerivedStats, type InpaintModel, type SubjectModel } from '../api';
+import { api, vaultSession, type DepthModel, type DerivedStats, type InpaintModel, type SubjectModel } from '../api';
 import { onSavedChange, savedChanged } from '../derived';
 import { saveViewerPrefs, viewerPrefs } from '../prefs';
 import { formatBytes } from '../theme';
 import { plural } from '../undo';
 import { needsOutline, type Video3dChoices } from '../track3d';
-import { aboutTime, cleanChoices, estimate3d, existing3d, lastChoices, prepare3d, rememberChoices, setupFor, stopPrepare3d, trackChanged, usePrep3d, VIDEO3D_SIZES, type Setup, type Want3d } from '../video3d';
+import { aboutTime, cleanChoices, estimate3d, existing3d, lastChoices, prepare3d, rememberChoices, setupFor, endPrepare3d, stopPrepare3d, trackChanged, usePrep3d, VIDEO3D_SIZES, type Setup, type Want3d } from '../video3d';
 import { WORDS_3D as W, withNote } from '../threedwords';
 import { ConfirmDialog, Modal } from './Dialogs';
 
@@ -236,8 +236,9 @@ export function DeleteVideo3D({ count, bytes, onClose, onDone }: { count: number
   return (
     <ConfirmDialog title="Delete all 3D data for videos and GIFs?" confirm="Delete" danger onClose={onClose}
       onConfirm={async () => {
-        stopPrepare3d();
-        const n = await api.derivedClear('track');
+        const session = vaultSession();
+        await endPrepare3d();
+        const n = await api.derivedClear('track', session);
         trackChanged();
         savedChanged();
         onDone(`Deleted the prepared 3D (${plural(n, 'saved piece')}, ${formatBytes(bytes)}).`);

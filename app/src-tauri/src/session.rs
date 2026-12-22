@@ -38,6 +38,9 @@ const BACKUP_EVERY: Duration = Duration::from_secs(600);
 /// worker and the media stream; dropping the last reference wipes the master
 /// key from memory.
 pub struct Session {
+    /// Counts the vaults opened since the app started (1, 2…): what the window worked out for one
+    /// of them is never put into another (`is_still`).
+    serial: u64,
     vault: RwLock<Vault>,
     db: Library,
     /// Opened with the recovery key: the user must set a new password.
@@ -146,6 +149,8 @@ pub fn log_error(e: &Error) -> String {
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionInfo {
+    /// This opening of the vault: the window names it with what it saves later (`Session::is_still`).
+    pub serial: u64,
     pub path: String,
     pub name: String,
     pub items: i64,
@@ -365,7 +370,9 @@ fn open_session(mut vault: Vault, needs_new_password: bool) -> Result<Session, S
     };
     // An upgraded library is saved at once, so it is only upgraded once.
     let save_it = lib.upgraded_from.is_some() && lib.backup.is_none() && lib.kept == BackupMade::Made;
+    static OPENED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let s = Session {
+        serial: OPENED.fetch_add(1, Ordering::SeqCst) + 1,
         vault: RwLock::new(vault),
         db: Library::new(conn),
         needs_new_password: AtomicBool::new(needs_new_password),
@@ -445,6 +452,12 @@ impl Session {
 
     pub fn set_needs_new_password(&self, v: bool) {
         self.needs_new_password.store(v, Ordering::SeqCst)
+    }
+
+    /// Work begun for the opening `serial` (SessionInfo) is for this one: not when that vault was
+    /// closed and another one opened meanwhile, where the same item number is something else.
+    pub fn is_still(&self, serial: u64) -> Result<(), String> {
+        if self.serial == serial && !self.is_closed() { Ok(()) } else { Err("The vault was closed meanwhile.".into()) }
     }
 
     pub fn is_closed(&self) -> bool {
@@ -864,6 +877,7 @@ impl Session {
         let count = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0);
         let root = self.vault().root().to_path_buf();
         SessionInfo {
+            serial: self.serial,
             path: root.display().to_string(),
             name: folder_name(&root),
             items: count("SELECT COUNT(*) FROM media WHERE deleted_at IS NULL"),

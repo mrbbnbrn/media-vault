@@ -28,7 +28,7 @@ function MessageCard({ m, paused }: { m: Message; paused: boolean }) {
     <div className={`undo-toast msg msg-${m.kind}`} role={m.kind === 'problem' ? 'alert' : 'status'}>
       <span className="msg-text">{m.text}</span>
       {m.actions?.map((a) => <button key={a.label} type="button" className="btn btn-sm" onClick={() => act(m, a)}>{a.label}</button>)}
-      <button type="button" className="link" aria-label="Dismiss" onClick={() => dismiss(m.id)}><CloseIcon size={12} /></button>
+      <button type="button" className="link" aria-label="Dismiss" onClick={() => { dismiss(m.id); m.closed?.(); }}><CloseIcon size={12} /></button>
     </div>
   );
 }
