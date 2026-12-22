@@ -133,6 +133,7 @@ beforeEach(() => {
     vault.set(`${id}|${name}`, b instanceof Uint8Array ? b : new Uint8Array(b));
   });
   vi.spyOn(api, 'derivedPieces').mockImplementation(async (id, tag) => [...vault.keys()].filter((k) => k.startsWith(`${id}|${tag}.s`)).map((k) => Number(k.split('.s').pop())));
+  vi.spyOn(api, 'derivedDropPieces').mockImplementation(async (id, tag, ns) => ns.filter((n) => vault.delete(`${id}|${tag}.s${n}`)).length);
   vi.spyOn(api, 'derivedSummary').mockImplementation(async (ids) => [...new Set([...vault.keys()].filter((k) => ids?.includes(Number(k.split('|')[0]))).map((k) => k.split('|')[1].replace(/\.(i|s\d+)$/, '')))]
     .map((model) => ({ kind: 'track', model, count: 1, bytes: 1 }) as never));
   vi.spyOn(api, 'derivedRemove').mockImplementation(async (ids, tags) => {
@@ -231,6 +232,23 @@ describe('preparing 3D for a video', { timeout: 60_000 }, () => {
     expect(again.segs.reduce((n, g) => n + g.frames, 0)).toBe(45);
     for (const g of again.segs) expect(vault.has(`1|${again.tag}.s${g.n}`), `piece ${g.n}`).toBe(true);
     expect(events).not.toContain('save s0');
+  });
+
+  it('made again with fewer pieces, the old ones left over go', async () => {
+    source(45);
+    prepare3d([video(1)], choices);
+    await until(() => !prep3dState().running && !!indexOf(1));
+    const tag = indexOf(1)!.tag;
+    // Its list is lost and there are more pieces than the new one gets; another video's stay.
+    vault.delete(`1|${tag}.i`);
+    for (const k of [`1|${tag}.s7`, `1|${tag}.s12`, `2|${tag}.s7`]) vault.set(k, new Uint8Array([1]));
+    prepare3d([video(1)], choices);
+    await until(() => !prep3dState().running);
+    const now = indexOf(1)!;
+    expect(now.complete).toBe(true);
+    const there = (id: number) => [...vault.keys()].filter((k) => k.startsWith(`${id}|${tag}.s`)).map((k) => Number(k.split('.s').pop())).sort((a, b) => a - b);
+    expect(there(1)).toEqual(now.segs.map((g) => g.n));
+    expect(there(2)).toEqual([7]);
   });
 
   it('nothing worked out for one vault is saved in the next', async () => {

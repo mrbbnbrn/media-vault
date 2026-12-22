@@ -288,6 +288,8 @@ export const mock = {
         const own = `${a.item}|track|${a.tag}.s`;
         return [...mockDerived.keys()].filter((k) => k.startsWith(own)).map((k) => Number(k.slice(own.length))).sort((x, y) => x - y);
       }
+      case 'derived_drop_pieces':
+        return (a.pieces as number[]).filter((n) => mockDerived.delete(`${a.item}|track|${a.tag}.s${n}`)).length;
       case 'derived_put': {
         if ((a.session ?? 0) !== mockSerial) throw new Error('The vault was closed meanwhile.');
         const b = a.data as Uint8Array;

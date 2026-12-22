@@ -695,6 +695,7 @@ async function prepareOne(it: Want3d, s: Setup, c: Video3dChoices, session: numb
     await put('i', packIndex(index));
     trackChanged(it.id);
     if (allPrepared(index)) {
+      await dropLeftOver(it.id, index, session);
       progress(1, 0);
       return true;
     }
@@ -888,6 +889,7 @@ async function prepareOne(it: Want3d, s: Setup, c: Video3dChoices, session: numb
       if (!allPrepared(idx)) idx.short = true;
       await put('i', packIndex(idx));
       trackChanged(it.id);
+      await dropLeftOver(it.id, idx, session);
       progress(1, 0);
       return true;
     }
@@ -897,6 +899,19 @@ async function prepareOne(it: Want3d, s: Setup, c: Video3dChoices, session: numb
     worker.close();
     squares.close();
     src.close();
+  }
+}
+
+/** Pieces a finished track doesn't name go: made again from the start, it can have fewer than before. (Not worth failing for.) */
+async function dropLeftOver(id: number, i: TrackIndex, session: number) {
+  try {
+    const named = new Set(i.segs.map((g) => g.n));
+    const extra = (await api.derivedPieces(id, i.tag)).filter((n) => !named.has(n));
+    if (!extra.length) return;
+    await api.derivedDropPieces(id, i.tag, extra, session);
+    savedChanged();
+  } catch (e) {
+    console.warn("Left-over 3D pieces couldn't be deleted:", e);
   }
 }
 
