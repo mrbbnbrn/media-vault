@@ -541,10 +541,11 @@ pub fn run() {
     headercopy::init(&config_dir);
     gpuroom::load_store(&config_dir);
     poorfaces::set_rule(&cfg.poor_faces);
+    let profiles = engine::profiles(&config_dir);
+    engine::prepare_private(&config_dir, cfg.engine_private, !matches!(_only, onecopy::Start::Silent), &profiles);
     let engine = engine::prepare(&config_dir, cfg.builtin_engine);
     diaglog::note(&format!("web engine: {} · built-in {}", engine.mode, engine.version.as_deref().unwrap_or("none")));
     // Before the window (and with it the web engine) starts: what the engine had kept of typed text and crashes.
-    let profiles = engine::profiles(&config_dir);
     engine::forget_typed_text(&config_dir, &profiles);
     engine::delete_crash_dumps(&profiles);
     engine::delete_blob_files(&profiles);
@@ -681,6 +682,7 @@ pub fn run() {
             cmd_vault::get_state,
             cmd_vault::vault_sizes,
             cmd_vault::save_config,
+            cmd_vault::switches_set,
             cmd_vault::add_vault,
             cmd_vault::forget_vault,
             cmd_vault::create_vault,
@@ -829,6 +831,7 @@ pub fn run() {
             cmd_media::share_7z_start,
             outside::show_made,
             cmd_misc::engine_info,
+            cmd_misc::engine_private,
             cmd_misc::engine_started,
             cmd_misc::engine_retry,
             update::update_status,

@@ -3,6 +3,7 @@
 // one. Sending happens from the item and folder menus ("Send to phone");
 // what the phone sends lands in "Received from phone".
 
+import { getSwitch, setSwitch } from '../switches';
 import { useEffect, useState } from 'react';
 import { api, type TransferPairing, type TransferPeer } from '../api';
 import { ConfirmDialog } from './Dialogs';
@@ -17,7 +18,7 @@ import '../phonetransfer.css';
 const NOTE_KEY = 'mv.phoneTransferNoteSeen';
 const noteSeen = () => {
   try {
-    return localStorage.getItem(NOTE_KEY) === '1';
+    return getSwitch(NOTE_KEY) === '1';
   } catch {
     return false;
   }
@@ -38,7 +39,7 @@ export function PhoneTransferSection() {
   const hideNote = () => {
     setShowNote(false);
     try {
-      localStorage.setItem(NOTE_KEY, '1');
+      setSwitch(NOTE_KEY, '1');
     } catch {
       // Not remembered: shows again next time.
     }

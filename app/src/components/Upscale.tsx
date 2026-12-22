@@ -11,6 +11,7 @@
 // faces are found by the faces pack (faceid.rs, offline) and the upscaling
 // itself runs in Rust (upscale.rs) on the graphics card or the processor.
 
+import { fetchBlob, wholePicture } from '../wholepicture';
 import { errText } from '../text';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import {
@@ -163,13 +164,7 @@ export function useUpscale(o: {
     setPhase({ kind: 'busy', model: m, stage: 'reading', fraction: 0 });
     try {
       // The picture as the viewer shows it (turned the right way up).
-      const blob = await (await fetch(it.src)).blob();
-      let bmp: ImageBitmap;
-      try {
-        bmp = await createImageBitmap(blob, { imageOrientation: 'from-image' });
-      } catch {
-        bmp = await createImageBitmap(blob);
-      }
+      const bmp = await wholePicture(await fetchBlob(it.src));
       try {
         const f = upscaleFactor(bmp.width, bmp.height);
         if ('error' in f) throw new Error(f.error);

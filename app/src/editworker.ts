@@ -7,6 +7,7 @@
 // In:  { bytes: ArrayBuffer, name, out: { w, h }, matrix, adjust, sharpScale }
 // Out: { data: ArrayBuffer, mime, ext } or { error }
 
+import { bytesOfBlob, wholePicture } from './wholepicture';
 import { errText } from './text';
 import { adjustPixels, anySeeThrough, hasAdjust, savedFormat, type Adjust, type Matrix } from './imageedit';
 
@@ -25,12 +26,7 @@ const post = (msg: unknown, transfer: Transferable[] = []) => (self as unknown a
 self.onmessage = async (e: MessageEvent<Job>) => {
   const j = e.data;
   try {
-    let bmp: ImageBitmap;
-    try {
-      bmp = await createImageBitmap(new Blob([j.bytes]), { imageOrientation: 'from-image' });
-    } catch {
-      bmp = await createImageBitmap(new Blob([j.bytes]));
-    }
+    const bmp = await wholePicture(new Blob([j.bytes]));
     const c = new OffscreenCanvas(j.out.w, j.out.h);
     const ctx = c.getContext('2d', { willReadFrequently: true });
     if (!ctx) throw new Error("the picture couldn't be drawn");
@@ -51,7 +47,7 @@ self.onmessage = async (e: MessageEvent<Job>) => {
     }
     const fmt = savedFormat(j.name, seeThrough);
     const blob = await c.convertToBlob({ type: fmt.mime, quality: fmt.quality });
-    const data = await blob.arrayBuffer();
+    const data = await bytesOfBlob(blob);
     post({ data, mime: fmt.mime, ext: fmt.ext }, [data]);
   } catch (err) {
     post({ error: errText(err) });

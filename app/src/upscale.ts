@@ -1,6 +1,7 @@
 // The upscaler's small rules, kept apart so they can be tested (the viewer
 // side is components/Upscale.tsx; the work happens in Rust, upscale.rs).
 
+import { getSwitch, setSwitch } from './switches';
 import type { UpscaleModel } from './api';
 
 export const MODELS: { id: UpscaleModel; label: string; hint: string }[] = [
@@ -40,7 +41,7 @@ const KEY = 'mv-upscale-model';
 /** The model picked last time (remembered on this computer). */
 export function savedModel(): UpscaleModel {
   try {
-    const v = localStorage.getItem(KEY);
+    const v = getSwitch(KEY);
     return v === 'gfpgan' || v === 'realesrgan' ? v : 'realesrgan';
   } catch {
     return 'realesrgan';
@@ -49,7 +50,7 @@ export function savedModel(): UpscaleModel {
 
 export function saveModel(m: UpscaleModel) {
   try {
-    localStorage.setItem(KEY, m);
+    setSwitch(KEY, m);
   } catch {
     /* only a convenience */
   }

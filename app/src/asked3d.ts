@@ -5,6 +5,7 @@
 // (what is missing is looked up again each time). A job takes its entry out when
 // it is done or failed; Stop takes all of them out; a lock leaves them there.
 
+import { dropSwitch, getSwitch, setSwitch } from './switches';
 import { api, onLocked } from './api';
 import type { PrepareRequest } from './prepare';
 import { cleanChoices, type Video3dChoices } from './trackformat';
@@ -155,7 +156,7 @@ const STARTS = 'mv-3d-starts';
 let counted = false;
 export function startsSoFar(): number {
   try {
-    const [of, n] = (localStorage.getItem(STARTS) ?? '').split(' ');
+    const [of, n] = (getSwitch(STARTS) ?? '').split(' ');
     return run && of === run ? Number(n) || 0 : 0;
   } catch {
     return 0;
@@ -163,8 +164,8 @@ export function startsSoFar(): number {
 }
 function setStarts(n: number) {
   try {
-    if (n) localStorage.setItem(STARTS, `${runName()} ${n}`);
-    else if (startsSoFar()) localStorage.removeItem(STARTS); // (not another vault's)
+    if (n) setSwitch(STARTS, `${runName()} ${n}`, true);
+    else if (startsSoFar()) dropSwitch(STARTS); // (not another vault's)
   } catch { /* not counted then */ }
 }
 /** Something got done: preparing isn't what makes the app stop each time. */

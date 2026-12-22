@@ -3,6 +3,7 @@
 // out the missing ones or all of them again in the background (prepare.ts),
 // with progress and Stop.
 
+import { getSwitch, setSwitch } from '../switches';
 import { errText } from '../text';
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import { api, type DerivedStats, type ViewerSettings } from '../api';
@@ -30,8 +31,8 @@ export function SavedMapsSection(props: { viewer: ViewerSettings; setViewer: (pa
     else if (prepareVault(false, onlyFaces, true) === 'already') setNote('Already working on that.');
   };
   // Only the models in use (remembered on this computer); untick for every installed model.
-  const [inUse, setInUseRaw] = useState(() => { try { return localStorage.getItem('mv-prep-inuse') !== '0'; } catch { return true; } });
-  const setInUse = (v: boolean) => { setInUseRaw(v); try { localStorage.setItem('mv-prep-inuse', v ? '1' : '0'); } catch { /* fine */ } };
+  const [inUse, setInUseRaw] = useState(() => { try { return getSwitch('mv-prep-inuse') !== '0'; } catch { return true; } });
+  const setInUse = (v: boolean) => { setInUseRaw(v); try { setSwitch('mv-prep-inuse', v ? '1' : '0'); } catch { /* fine */ } };
   const [outlines, setOutlinesRaw] = useState(outlinesToo);
   const setOutlines = (v: boolean) => { setOutlinesRaw(v); setOutlinesToo(v); };
   const [note, setNote] = useState<string | null>(null);

@@ -13,6 +13,7 @@
 // - the subject cut out at full size as a PNG with a transparent background
 //   ("Save subject as PNG").
 
+import { fetchBlob, wholePicture } from './wholepicture';
 import { api, vaultSession, type DepthMap, type SubjectMask } from './api';
 import { noteSaveFailed, savedChanged } from './derived';
 import { forgetEpoch, onForget3d } from './forget3d';
@@ -356,9 +357,7 @@ async function makeFore(r: Omit<PlateRequest, 'model'>): Promise<Plate | null> {
  * soft edge kept.
  */
 export async function subjectPng(src: string, mask: SubjectMask): Promise<Blob> {
-  const res = await fetch(src);
-  if (!res.ok) throw new Error("The picture couldn't be read.");
-  const bmp = await createImageBitmap(await res.blob(), { imageOrientation: 'from-image' } as ImageBitmapOptions);
+  const bmp = await wholePicture(await fetchBlob(src));
   const { c, ctx } = canvas2d(bmp.width, bmp.height);
   try {
     ctx.drawImage(bmp, 0, 0);

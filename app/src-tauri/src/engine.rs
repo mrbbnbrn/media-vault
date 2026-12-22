@@ -14,6 +14,7 @@
 //! it had kept of those is deleted before the window opens.
 
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use serde::Serialize;
 
@@ -79,11 +80,99 @@ pub fn started(config_dir: &Path, info: &EngineInfo) {
     if info.mode == "builtin" {
         let _ = std::fs::remove_file(config_dir.join(MARKER));
     }
+    let _ = std::fs::remove_file(config_dir.join(PRIVATE_MARKER));
 }
 
 /// Try the shipped engine again on the next start.
 pub fn retry(config_dir: &Path) {
     let _ = std::fs::remove_file(config_dir.join(MARKER));
+}
+
+// ---- keeping nothing on the disk (Settings → Security) -------------------------------------------
+//
+// The window is then an InPrivate one: the engine has its caches, and what
+// it moves aside when memory is short, in memory only. The app's own store
+// for the window's small switches is config.json (switches.ts), so nothing is
+// lost by it. As with the shipped engine, a marker tells the next start when
+// the window never came up this way; then it is opened as usual.
+
+/// Written before such a window is opened, removed when it is up.
+const PRIVATE_MARKER: &str = "engine-private-starting";
+/// What the ordinary window had left on the disk was deleted.
+const PRIVATE_CLEARED: &str = "engine-private-cleared";
+
+static PRIVATE: Mutex<Option<bool>> = Mutex::new(None);
+
+fn set_private(v: Option<bool>) {
+    *PRIVATE.lock().unwrap_or_else(|e| e.into_inner()) = v;
+}
+
+pub fn private_now() -> Option<bool> {
+    *PRIVATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The switch was just turned on: tried again, also after it didn't work.
+pub fn private_again(config_dir: &Path) {
+    let _ = std::fs::remove_file(config_dir.join(PRIVATE_MARKER));
+}
+
+/// Before [`prepare`], and before any engine runs: whether the window is to be
+/// opened that way. `alone`: no other copy of the app has the profile open.
+pub fn prepare_private(config_dir: &Path, wanted: bool, alone: bool, profiles: &[PathBuf]) {
+    let (marker, cleared) = (config_dir.join(PRIVATE_MARKER), config_dir.join(PRIVATE_CLEARED));
+    if !wanted {
+        // (An ordinary window leaves things behind again.)
+        let _ = std::fs::remove_file(&cleared);
+        return set_private(None);
+    }
+    if marker.exists() {
+        // It is this that didn't work, not the shipped engine.
+        retry(config_dir);
+        return set_private(Some(false));
+    }
+    let _ = std::fs::write(&marker, b"1");
+    if alone && !cleared.exists() && clear_leftovers(profiles) {
+        let _ = std::fs::write(&cleared, b"1");
+    }
+    set_private(Some(true));
+}
+
+/// Where an ordinary window keeps copies of what it showed or worked out:
+/// caches only, all of which it can do without. The settings of the profile
+/// and its small store (an older build may need it) stay.
+const CACHES: [&str; 9] = [
+    "Default/blob_storage",
+    "Default/Cache",
+    "Default/Code Cache",
+    "Default/GPUCache",
+    "Default/DawnGraphiteCache",
+    "Default/DawnWebGPUCache",
+    "GrShaderCache",
+    "GraphiteDawnCache",
+    "ShaderCache",
+];
+
+/// Delete them. Each folder gets another name first, which Windows refuses
+/// while anything in it is open: an engine that is still closing (or runs)
+/// keeps its files whole. False: some are left for the next start.
+fn clear_leftovers(profiles: &[PathBuf]) -> bool {
+    let mut all = true;
+    for p in profiles {
+        for c in CACHES {
+            let dir = p.join("EBWebView").join(c);
+            let going = dir.with_file_name(format!("{}.going", dir.file_name().unwrap_or_default().to_string_lossy()));
+            if going.exists() && std::fs::remove_dir_all(&going).is_err() {
+                all = false;
+                continue;
+            }
+            if !dir.is_dir() {
+                continue;
+            }
+            all &= std::fs::rename(&dir, &going).is_ok() && std::fs::remove_dir_all(&going).is_ok();
+        }
+    }
+    crate::diaglog::note(if all { "web engine: what it had kept on the disk is deleted" } else { "web engine: some of what it had kept on the disk is still in use (tried again next time)" });
+    all
 }
 
 // ---- what the engine kept on disk --------------------------------------------------------------
@@ -172,6 +261,19 @@ pub fn delete_blob_files(profiles: &[PathBuf]) {
 /// because crash reports can only be switched off while the engine is started).
 /// Should that fail, the window is opened the ordinary way, with the same arguments.
 pub fn open_window(app: &tauri::AppHandle) -> tauri::Result<()> {
+    if private_now() == Some(true) {
+        match open_windows(app, true) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                crate::diaglog::note(&format!("web engine: it can't be opened so that it keeps nothing on the disk ({e}); opened as usual"));
+                set_private(Some(false));
+            }
+        }
+    }
+    open_windows(app, false)
+}
+
+fn open_windows(app: &tauri::AppHandle, private: bool) -> tauri::Result<()> {
     let windows = app.config().app.windows.clone();
     for w in windows.iter().filter(|w| !w.create) {
         let b = tauri::WebviewWindowBuilder::from_config(app, w)?;
@@ -186,7 +288,7 @@ pub fn open_window(app: &tauri::AppHandle) -> tauri::Result<()> {
                 b
             }
         };
-        b.build()?;
+        b.incognito(private).build()?;
     }
     Ok(())
 }
@@ -246,6 +348,14 @@ pub fn keep_nothing(win: &tauri::WebviewWindow) {
             });
             if let Err(e) = off {
                 crate::diaglog::note(&format!("web engine: remembering typed text couldn't be switched off ({e})"));
+            }
+            // Not taken on trust: an older engine opens an ordinary window without a word.
+            if private_now() == Some(true) {
+                let mut really = windows::core::BOOL::default();
+                let asked = core.cast::<ICoreWebView2_13>().and_then(|c| c.Profile()).and_then(|p| p.IsInPrivateModeEnabled(&mut really));
+                let on = asked.is_ok() && really.as_bool();
+                crate::diaglog::note(if on { "web engine: keeps nothing on the disk" } else { "web engine: asked to keep nothing on the disk, but it does" });
+                set_private(Some(on));
             }
             let mut v = PWSTR::null();
             if wv.environment().BrowserVersionString(&mut v).is_ok() {
@@ -325,6 +435,45 @@ mod tests {
         delete_blob_files(&[t.path().to_path_buf(), t.path().join("none")]);
         assert!(!of("blob_storage").exists());
         assert!(of("Local Storage/leveldb/000003.log").exists() && of("Preferences").exists());
+    }
+
+    #[test]
+    fn keeping_nothing_clears_the_caches_once_and_gives_up_when_the_window_never_came() {
+        let t = tempfile::tempdir().unwrap();
+        let (conf, prof) = (t.path().join("conf"), t.path().join("prof"));
+        std::fs::create_dir_all(&conf).unwrap();
+        let of = |f: &str| prof.join("EBWebView").join(f);
+        let fill = || {
+            for f in ["Default/Cache/Cache_Data/f_1", "Default/blob_storage/1/2", "ShaderCache/data", "Default/Local Storage/leveldb/3.log", "Default/Preferences"] {
+                put(&of(f));
+            }
+        };
+        let profiles = [prof.clone(), t.path().join("none")];
+        fill();
+        // Off (the usual): nothing is touched.
+        prepare_private(&conf, false, true, &profiles);
+        assert_eq!((private_now(), of("Default/Cache").exists()), (None, true));
+        // Another copy may be using them: left alone, and done at the next start.
+        prepare_private(&conf, true, false, &profiles);
+        assert_eq!((private_now(), of("Default/Cache").exists()), (Some(true), true));
+        let up = EngineInfo::new("system", false, None);
+        started(&conf, &up);
+        prepare_private(&conf, true, true, &profiles);
+        assert!(!of("Default/Cache").exists() && !of("Default/blob_storage").exists() && !of("ShaderCache").exists());
+        assert!(of("Default/Local Storage/leveldb/3.log").exists() && of("Default/Preferences").exists());
+        started(&conf, &up);
+        // Once.
+        fill();
+        prepare_private(&conf, true, true, &profiles);
+        assert!(of("Default/Cache").exists());
+        // The window never came up: as usual from now on, and the shipped engine isn't to blame.
+        put(&conf.join(MARKER));
+        prepare_private(&conf, true, true, &profiles);
+        assert_eq!((private_now(), conf.join(MARKER).exists()), (Some(false), false));
+        private_again(&conf);
+        prepare_private(&conf, true, true, &profiles);
+        assert_eq!(private_now(), Some(true));
+        set_private(None);
     }
 
     #[test]

@@ -92,6 +92,10 @@ pub(crate) async fn save_config(app: AppHandle, state: State<'_, Shared>, config
         let mut next = config.sanitized();
         next.vaults = cfg.vaults.clone(); // vault list is only changed through its own commands
         next.last_vault = cfg.last_vault.clone();
+        next.remembered = cfg.remembered.clone(); // (the same: `switches_set`)
+        if next.engine_private && !cfg.engine_private {
+            crate::engine::private_again(&inner.config_dir);
+        }
         config::save(&inner.config_dir, &next).map_err(|e| format!("Couldn't save settings: {e}"))?;
         let new_key = next.lock.panic_key != cfg.lock.panic_key;
         *cfg = next.clone();
@@ -105,6 +109,23 @@ pub(crate) async fn save_config(app: AppHandle, state: State<'_, Shared>, config
         crate::panickey::set(&app, &next.lock.panic_key);
     }
     Ok(next)
+}
+
+/// Small things the window remembers (switches.ts), a few at a time.
+#[tauri::command]
+pub(crate) async fn switches_set(state: State<'_, Shared>, values: std::collections::BTreeMap<String, String>) -> Result<(), String> {
+    let inner = state.inner().clone();
+    blocking(move || {
+        let mut cfg = inner.config.lock().unwrap_or_else(|e| e.into_inner());
+        let mut next = cfg.clone();
+        next.remembered.extend(values.into_iter().filter(|(k, v)| config::may_remember(k, v)));
+        if next.remembered != cfg.remembered {
+            config::save(&inner.config_dir, &next).map_err(|e| format!("Couldn't save settings: {e}"))?;
+            *cfg = next;
+        }
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]

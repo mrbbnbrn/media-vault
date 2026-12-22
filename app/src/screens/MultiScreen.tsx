@@ -6,6 +6,7 @@
 // Also the "Open player" screen, which plays files and folders dropped from
 // Windows without any vault.
 
+import { getSwitch, setSwitch } from '../switches';
 import { errText } from '../text';
 import { ErrorBoundary } from '../components/ErrorBoundary';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
@@ -150,14 +151,14 @@ const PART_KEYS: Record<Exclude<ApplyPart, 'source'>, (keyof PlaybackSettings)[]
 const APPLY_KEY = 'multiscreen.applyToAll';
 function lastApplyParts(): ApplyPart[] {
   try {
-    const v = JSON.parse(localStorage.getItem(APPLY_KEY) ?? 'null');
+    const v = JSON.parse(getSwitch(APPLY_KEY) ?? 'null');
     if (Array.isArray(v)) return v.filter((x): x is ApplyPart => APPLY_PARTS.some((p) => p.id === x));
   } catch { /* not available */ }
   return ['playback', 'sound', 'fit'];
 }
 function rememberApplyParts(parts: ApplyPart[]) {
   try {
-    localStorage.setItem(APPLY_KEY, JSON.stringify(parts));
+    setSwitch(APPLY_KEY, JSON.stringify(parts));
   } catch { /* not available */ }
 }
 /** The chosen parts of `from`'s settings, to lay over another panel's. */

@@ -5,6 +5,7 @@
 // the rotation can instead be saved to the original as before (Player.tsx,
 // rotatesave.ts). The sums are in imageedit.ts.
 
+import { bytesOfBlob, fetchBlob, wholePicture } from '../wholepicture';
 import { errText } from '../text';
 import { bitmapOffThread } from '../picturecache';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
@@ -105,16 +106,9 @@ export function ImageEditor(props: {
     let alive = true;
     let got: { full: { width: number; height: number }; small: ImageBitmap } | null = null;
     (async () => {
-      const r = await fetch(item.src);
-      if (!r.ok) throw new Error(`couldn't read it (${r.status})`);
-      const blob = await r.blob();
-      bytesRef.current = await blob.arrayBuffer();
-      let dims: ImageBitmap;
-      try {
-        dims = await createImageBitmap(blob, { imageOrientation: 'from-image' });
-      } catch {
-        dims = await createImageBitmap(blob);
-      }
+      const blob = await fetchBlob(item.src);
+      bytesRef.current = await bytesOfBlob(blob);
+      const dims = await wholePicture(blob);
       const full = { width: dims.width, height: dims.height };
       dims.close();
       const k = Math.min(1, PREVIEW_SIDE / Math.max(full.width, full.height));

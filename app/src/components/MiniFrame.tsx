@@ -3,6 +3,7 @@
 // by the handle on its inner corner, double-click to go back to full view.
 // The viewer inside stays the same component, so playback carries on.
 
+import { getSwitch, setSwitch } from '../switches';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 
 type Corner = 'tl' | 'tr' | 'bl' | 'br';
@@ -12,7 +13,7 @@ const KEY = 'mv.mini';
 
 function load(): { corner: Corner; width: number } {
   try {
-    const v = JSON.parse(localStorage.getItem(KEY) ?? 'null');
+    const v = JSON.parse(getSwitch(KEY) ?? 'null');
     if (v && ['tl', 'tr', 'bl', 'br'].includes(v.corner) && typeof v.width === 'number') return { corner: v.corner, width: Math.max(MIN_W, v.width) };
   } catch {
     /* defaults */
@@ -21,7 +22,7 @@ function load(): { corner: Corner; width: number } {
 }
 function save(v: { corner: Corner; width: number }) {
   try {
-    localStorage.setItem(KEY, JSON.stringify(v));
+    setSwitch(KEY, JSON.stringify(v));
   } catch {
     /* only a convenience */
   }

@@ -2,6 +2,7 @@
 // on screen — name, size, shape, length, dates, folder, tags, its note,
 // favourite and how often it comes up. The last four can be changed right here.
 
+import { getSwitch, setSwitch } from '../switches';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { api, type Item, type TagsOn } from '../api';
 import { HOW_OFTEN, howOften } from '../howoften';
@@ -23,14 +24,14 @@ const when = (seconds: number | null | undefined) =>
 const OPEN_KEY = 'viewerInfoOpen';
 export function infoPanelWasOpen(): boolean {
   try {
-    return localStorage.getItem(OPEN_KEY) === '1';
+    return getSwitch(OPEN_KEY) === '1';
   } catch {
     return false;
   }
 }
 export function rememberInfoPanel(open: boolean) {
   try {
-    localStorage.setItem(OPEN_KEY, open ? '1' : '0');
+    setSwitch(OPEN_KEY, open ? '1' : '0');
   } catch {
     /* not remembered: fine */
   }

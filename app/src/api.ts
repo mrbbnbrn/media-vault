@@ -387,6 +387,9 @@ export const api = {
   /** Show what the last export or shared archive wrote, in Explorer. */
   showMade: (what: 'export' | 'share') => call<void>('show_made', { what }),
   engineInfo: () => call<EngineInfo>('engine_info'),
+  /** "Keep nothing of the web engine on the disk" since this start: null = not asked for, false = the engine wouldn't. */
+  enginePrivate: () => call<boolean | null>('engine_private'),
+  switchesSet: (values: Record<string, string>) => call<void>('switches_set', { values }),
   /** The page is up; returns a message to show first, if there is one (the window had failed). */
   engineStarted: () => call<string | null>('engine_started'),
   engineRetry: () => call<void>('engine_retry'),

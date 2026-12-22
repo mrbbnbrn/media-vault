@@ -195,6 +195,10 @@ export interface AppConfig {
   viewer: ViewerSettings;
   /** Use the web engine shipped next to the app (full package). */
   builtinEngine: boolean;
+  /** The web engine keeps nothing on the disk, from the next start on. */
+  enginePrivate?: boolean;
+  /** Small things the window remembers (switches.ts; changed only there). */
+  remembered?: Record<string, string>;
   /** Make small preview clips of videos in the background. */
   makePreviews: boolean;
   /** Hide the app's windows from screenshots, screen recording and screen sharing. */

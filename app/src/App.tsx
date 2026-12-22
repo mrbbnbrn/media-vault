@@ -10,6 +10,7 @@ import { api, DEFAULT_LOOK, inTauri, onLocked, type AppState, type LockReason } 
 const inTauriNow = () => inTauri;
 import { applyAccent } from './theme';
 import { startPanicKey, tellPanicKey } from './panickey';
+import { startSwitches } from './switches';
 import { requestLock, setLockAsker, startKeepOpen } from './keepopen';
 import { SaveGuard } from './components/SaveGuard';
 import { CloseWhileRunning, LockWhileRunning } from './components/RunningWork';
@@ -217,6 +218,7 @@ export function App() {
   const refresh = useCallback(async () => {
     const mark = configMark();
     const s = await api.getState();
+    if (inTauri) startSwitches(s.config.remembered, api.switchesSet);
     // Something was changed here meanwhile: what was asked for before is older than that.
     if (!configIsNewest(mark)) s.config = currentConfig() ?? s.config;
     setApp(s);
