@@ -3,6 +3,7 @@
 // window. Windows gives a combination to one program only: when another one
 // has it, it still works here, and that is said once.
 
+import { dropSwitch, getSwitch, setSwitch } from './switches';
 import { api, onEvent, type PanicKeyState } from './api';
 import { say } from './messages';
 import { currentConfig, useAppConfig } from './prefs';
@@ -83,10 +84,10 @@ const TOLD = 'mv-panic-key-told';
 /** After a vault was opened: say once for each combination that another program has it. */
 export async function tellPanicKey() {
   const s = await api.panicKey().catch(() => null);
-  if (!s || typeof localStorage === 'undefined') return;
-  if (s.everywhere) return void localStorage.removeItem(TOLD);
-  if (localStorage.getItem(TOLD) === s.key) return;
-  localStorage.setItem(TOLD, s.key);
+  if (!s) return;
+  if (s.everywhere) return void dropSwitch(TOLD);
+  if (getSwitch(TOLD) === s.key) return;
+  setSwitch(TOLD, s.key);
   say(`Another program on this PC uses ${keyText(s.key)}, so the panic key only works while Media Vault is in front.`, 'note',
     { label: 'Choose other keys', run: () => openSettings('security') });
 }

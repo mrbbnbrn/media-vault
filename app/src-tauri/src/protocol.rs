@@ -33,7 +33,7 @@ use crate::thumbpages::{self, Size};
 const MAX_CHUNK: u64 = 8 * 1024 * 1024;
 
 /// Every answer from the vault says `Cache-Control: no-store`, thumbnails
-/// too. WebView2 runs with a normal (not InPrivate) profile, whose HTTP cache
+/// too. WebView2 usually runs with a normal (not InPrivate) profile, whose HTTP cache
 /// lives on disk in the app's data folder; anything it was allowed to cache
 /// ("max-age", "immutable") could be written there, decrypted. So nothing is
 /// cacheable, and the window keeps its own copies instead: thumbnails it

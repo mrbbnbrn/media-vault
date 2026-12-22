@@ -14,6 +14,8 @@
 //
 // Everything stays in memory; nothing is written to disk.
 
+import { errText } from '../text';
+import { NO_MEMORY } from '../wholepicture';
 import { useEffect, useImperativeHandle, useRef, useState, type Ref } from 'react';
 import { animationMs } from '../media';
 import { bigEnough, cachedPicture, fullPicture, holdPicture, loadPicture, resizedPicture, resizeOffThread, type Picture, type ShownBox } from '../picturecache';
@@ -66,7 +68,7 @@ interface Props {
   onFrame?: (index: number, count: number) => void;
   /** GIFs: each shown frame itself, at once (3D for moving pictures draws it too). Only valid during the call. */
   onFrameImage?: (image: VideoFrameLike, index: number) => void;
-  onError?: () => void;
+  onError?: (why?: string) => void;
   ref?: Ref<ImageStageHandle>;
 }
 
@@ -328,6 +330,7 @@ export function ImageStage(props: Props) {
           setFallback(url);
           const img = new Image();
           img.onload = () => props.onInfo?.({ width: img.naturalWidth, height: img.naturalHeight, frames: 0, loopMs });
+          img.onerror = () => !cancelled && props.onError?.();
           img.src = url;
           return;
         }
@@ -355,7 +358,7 @@ export function ImageStage(props: Props) {
         use(got);
         if (!have) info(got);
       }
-    })().catch(() => !cancelled && !picture.current && props.onError?.());
+    })().catch((e) => !cancelled && !picture.current && props.onError?.(errText(e) === NO_MEMORY ? NO_MEMORY : undefined));
     return () => {
       cancelled = true;
       st.gen += 1;

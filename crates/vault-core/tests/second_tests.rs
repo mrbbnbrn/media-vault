@@ -1134,6 +1134,144 @@ fn the_check_finds_damage_in_the_copy_and_puts_it_right() {
 }
 
 #[test]
+fn a_check_goes_on_where_it_stopped_as_long_as_the_copy_is_the_same() {
+    let mut w = World::new();
+    let mut order: Vec<ObjectId> = (0..30).map(|_| w.add(ObjectKind::Media, 5000)).collect();
+    w.save();
+    w.update_all();
+    let at = |id: &ObjectId| {
+        let copy = look(&w.copy(), PW);
+        copy.v.object_location(ObjectKind::Media, id).unwrap()
+    };
+    // In the order they are stored.
+    order.sort_by_key(at);
+    let (early, late) = (order[0], order[29]);
+    let spoil = |id: &ObjectId| {
+        let (path, offset, len) = at(id);
+        flip(&path, offset + len / 2);
+    };
+    let go = |place: &mut second::CheckPlace, most: u64| {
+        second::check_on(&w.v().second_source().unwrap(), &w.copy(), &w.copy_id, &How::until(&|| false), place, Some(most), &|_| {}).unwrap()
+    };
+    let mut place = second::CheckPlace::default();
+    let c = go(&mut place, 12_000); // three of them
+    assert!(c.more && c.objects == 3 && place.is_begun());
+    // It is kept as text between two parts.
+    let kept = serde_json::to_string(&place).unwrap();
+    let mut place: second::CheckPlace = serde_json::from_str(&kept).unwrap();
+    // One that was read already, and one that wasn't.
+    spoil(&early);
+    spoil(&late);
+    let mut parts = 0;
+    let c = loop {
+        let c = go(&mut place, 20_000);
+        parts += 1;
+        assert!(parts < 20);
+        if !c.more {
+            break c;
+        }
+    };
+    assert_eq!((c.mended, c.objects), (1, 30), "only the one after the place");
+    assert!(!place.is_begun(), "it got to the end");
+    // Another copy: from the start.
+    let mut other: second::CheckPlace = serde_json::from_str(&kept.replace(&w.copy_id, "another")).unwrap();
+    assert_eq!(go(&mut other, u64::MAX).mended, 1, "found there");
+    w.assert_same();
+
+    // Stopped part way; then the pack that was read has other objects: read again.
+    let mut place = second::CheckPlace::default();
+    go(&mut place, 12_000);
+    spoil(&early);
+    w.delete(&order[1]);
+    w.save();
+    w.update_all();
+    let c = second::check_on(&w.v().second_source().unwrap(), &w.copy(), &w.copy_id, &How::until(&|| false), &mut place, None, &|_| {}).unwrap();
+    assert!(!c.more && c.damaged.is_empty() && !c.needs_update);
+    assert!(look(&w.copy(), PW).bad.is_empty(), "whatever was read before, nothing damaged is left");
+}
+
+/// The copy's packs of originals, in order.
+fn copys_packs(w: &World) -> Vec<PathBuf> {
+    let mut all: Vec<PathBuf> = fs::read_dir(w.copy().join("packs")).unwrap().flatten().map(|e| e.path()).collect();
+    all.sort();
+    all
+}
+
+/// Small parts of a check until it got to the end (it does): the last one's answer.
+fn check_in_parts(w: &World) -> second::Checked {
+    let mut place = second::CheckPlace::default();
+    for _ in 0..60 {
+        let c = second::check_on(&w.v().second_source().unwrap(), &w.copy(), &w.copy_id, &How::until(&|| false), &mut place, Some(1), &|_| {}).unwrap();
+        if !c.more {
+            return c;
+        }
+    }
+    panic!("it never gets to the end");
+}
+
+#[test]
+fn a_check_in_parts_gets_past_what_is_missing_and_never_calls_it_good() {
+    let mut w = World::new();
+    for _ in 0..30 {
+        w.add(ObjectKind::Media, 5000);
+    }
+    w.save();
+    w.update_all();
+    let packs = copys_packs(&w);
+    assert!(packs.len() > 2);
+    // The first pack is gone, and something is damaged in the last one.
+    let first = fs::read(&packs[0]).unwrap();
+    fs::remove_file(&packs[0]).unwrap();
+    flip(packs.last().unwrap(), 3000);
+    let c = check_in_parts(&w);
+    assert!(c.needs_update && c.mended == 1 && c.objects < 30, "{c:?}");
+    // It is there, with something else in it, and the notes don't say what it was.
+    let state = w.copy().join(second::STATE_FILE);
+    let mut notes: serde_json::Value = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
+    notes["packs"] = serde_json::json!({});
+    fs::write(&state, serde_json::to_vec(&notes).unwrap()).unwrap();
+    fs::copy(&packs[1], &packs[0]).unwrap();
+    let c = check_in_parts(&w);
+    assert!(c.needs_update && c.objects < 30, "{c:?}");
+    fs::write(&packs[0], first).unwrap();
+    assert!(!check_in_parts(&w).needs_update);
+    w.assert_same();
+}
+
+/// Another drive gets the letter while a check runs: nothing is written there.
+#[test]
+fn a_check_does_not_write_into_another_copy() {
+    let mut w = World::new();
+    for _ in 0..6 {
+        w.add(ObjectKind::Media, 5000);
+    }
+    w.save();
+    w.update_all();
+    let pack = copys_packs(&w).remove(0);
+    flip(&pack, 3000);
+    let damaged = fs::read(&pack).unwrap();
+    let names = ["vault.json", "vault.json.bak", second::STATE_FILE].map(|n| w.copy().join(n));
+    let rename = |from: &str, to: &str| {
+        for p in &names {
+            fs::write(p, fs::read_to_string(p).unwrap().replace(from, to)).unwrap();
+        }
+    };
+    let swapped = Cell::new(false);
+    let stop = || {
+        if !swapped.replace(true) {
+            rename(&w.copy_id, "another copy");
+        }
+        false
+    };
+    let r = second::check(&w.v().second_source().unwrap(), &w.copy(), &w.copy_id, &How::until(&stop));
+    assert!(matches!(r, Err(Error::Io(_))), "{r:?}");
+    assert!(fs::read(&pack).unwrap() == damaged);
+    rename("another copy", &w.copy_id);
+    assert_eq!(second::check(&w.v().second_source().unwrap(), &w.copy(), &w.copy_id, &How::until(&|| false)).unwrap().mended, 1);
+    w.assert_same();
+}
+
+#[test]
 fn a_damaged_object_is_put_right_where_it_is() {
     let mut w = World::new();
     let id = w.add(ObjectKind::Media, 3_000_000); // three chunks

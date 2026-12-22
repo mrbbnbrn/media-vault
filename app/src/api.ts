@@ -289,8 +289,9 @@ export const api = {
   inspectDrop: (paths: string[]) => call<DropSummary>('inspect_drop', { paths }),
   checkArchivePassword: (path: string, password: string) => call<void>('check_archive_password', { path, password }),
   /** `keepArchives`: .7z archives are stored as they are (one file each) instead of unpacked. */
-  startImport: (paths: string[], target: number | null, password: string | null, archiveFolder = true, keepArchives = false, rest: number | null = null) =>
-    call<number>('start_import', { paths, target, password, archiveFolder, keepArchives, rest }),
+  /** `passwords`: of locked archives, by their path (never saved). A .zip without its own is added as it is. */
+  startImport: (paths: string[], target: number | null, passwords: Record<string, string> | null, archiveFolder = true, keepArchives = false, rest: number | null = null) =>
+    call<number>('start_import', { paths, target, passwords, archiveFolder, keepArchives, rest }),
   cancelImport: (job: number) => call<void>('cancel_import', { job }),
   /** Ctrl+Z after an import: its items to the trash, and the folders it made that hold nothing else. Returns which. */
   importUndo: (ids: number[], folders: number[]) => call<{ items: number[]; folders: number[] }>('import_undo', { ids, folders }),
@@ -325,8 +326,8 @@ export const api = {
   secondBring: () => call<void>('second_bring'),
   /** Items whose file is missing in the vault: those the copy has. */
   secondMissing: () => call<SecondMissing>('second_missing'),
-  /** Read the copy back and check it. */
-  secondCheck: () => call<void>('second_check'),
+  /** Read the copy back and check it: from where the last check stopped, or `fromStart`. */
+  secondCheck: (fromStart = false) => call<void>('second_check', { fromStart }),
   /** Put damaged originals of the vault right from the copy: these items, or (null) those the updates found. */
   secondRepair: (ids: number[] | null) => call<void>('second_repair', { ids }),
   secondSettings: (when: SecondWhen, remindDays: number) => call<void>('second_settings', { when, remindDays }),
@@ -387,6 +388,9 @@ export const api = {
   /** Show what the last export or shared archive wrote, in Explorer. */
   showMade: (what: 'export' | 'share') => call<void>('show_made', { what }),
   engineInfo: () => call<EngineInfo>('engine_info'),
+  /** "Keep nothing of the web engine on the disk" since this start: null = not asked for, false = the engine wouldn't. */
+  enginePrivate: () => call<boolean | null>('engine_private'),
+  switchesSet: (values: Record<string, string>) => call<void>('switches_set', { values }),
   /** The page is up; returns a message to show first, if there is one (the window had failed). */
   engineStarted: () => call<string | null>('engine_started'),
   engineRetry: () => call<void>('engine_retry'),

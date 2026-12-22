@@ -49,6 +49,7 @@ use zeroize::Zeroizing;
 
 use crate::crypto::{self, Key};
 use crate::db::{self, Connection};
+use crate::drive::DriveFile;
 use crate::error::{Error, Result};
 use crate::keylock::LockedKey;
 use crate::pack::{
@@ -143,7 +144,7 @@ enum Look {
     Stopped,
 }
 
-fn look_at(slice: Slice, master: &Key, kind: ObjectKind, id: ObjectId, stop: &dyn Fn() -> bool) -> Look {
+fn look_at(slice: impl Read + Seek, master: &Key, kind: ObjectKind, id: ObjectId, stop: &dyn Fn() -> bool) -> Look {
     match ObjectReader::open(slice, master, id, Some(kind)).and_then(|mut r| r.verify_until(stop)) {
         Ok(true) => Look::Good,
         Ok(false) => Look::Stopped,
@@ -742,6 +743,8 @@ struct Job<'a> {
     /// The library in the copy can't be read: everything there may be needed.
     old_unknown: bool,
     old_store: OnceCell<PackStore>,
+    /// The copy's pack a check reads, as its drive has it.
+    reading: Option<(PathBuf, DriveFile)>,
     /// Its notes were lost (the library there may be any).
     notes_lost: bool,
     /// Packs that are complete, or will be, as "….pack.new".
@@ -774,6 +777,7 @@ fn enter<'a>(src: &'a Source, dir: &'a Path, copy_id: &str, how: &'a How<'a>) ->
         old: None,
         old_unknown: false,
         old_store: OnceCell::new(),
+        reading: None,
         notes_lost,
         replace: Vec::new(),
         silent: Cell::new(0),
@@ -802,8 +806,19 @@ impl Job<'_> {
         if (self.how.stop)() { Err(End::Stopped) } else { Ok(()) }
     }
 
-    fn save_state(&self) -> Run<()> {
+    /// Asked right before the copy's folder is written to: a drive may have
+    /// been pulled out since, and another one (with another copy, or anything
+    /// else) may have its letter now.
+    fn step_there(&self) -> Run<()> {
         self.step()?;
+        if marks(self.dir).is_some_and(|m| m.copy_id == self.state.copy_id) {
+            return Ok(());
+        }
+        Err(Error::Io(io::Error::new(io::ErrorKind::NotFound, "the second copy's folder isn't there any more")).into())
+    }
+
+    fn save_state(&self) -> Run<()> {
+        self.step_there()?;
         write_whole(&self.dir.join(STATE_FILE), &serde_json::to_vec_pretty(&self.state).map_err(Error::from)?)?;
         Ok(())
     }
@@ -1020,7 +1035,7 @@ impl Job<'_> {
 
     /// The new library goes next to the copy's, and is read back.
     fn put_next(&self, bytes: &[u8], saved_at: Option<SystemTime>) -> Run<()> {
-        self.step()?;
+        self.step_there()?;
         let to = self.dir.join(NEXT_DB);
         let mut dst = patiently(|| File::create(&to))?;
         for part in bytes.chunks(PIECE as usize) {
@@ -1088,7 +1103,7 @@ impl Job<'_> {
         let backups = list_backups(self.dir)?;
         let own = [HEADER_FILE, HEADER_BACKUP_FILE, DB_FILE, NEXT_DB].iter().map(|n| self.dir.join(n));
         for p in own.chain(backups).chain(all_packs()?) {
-            self.step()?;
+            self.step_there()?;
             match patiently(|| fs::remove_file(&p)) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
                 _ => {}
@@ -1239,7 +1254,7 @@ impl Job<'_> {
             };
             self.save_state()?;
         }
-        self.step()?;
+        self.step_there()?;
         if f.from == 0 {
             // With its header at once: one that isn't a pack would stop everyone who looks through the packs.
             write_whole(&path, &pack_header(f.kind))?;
@@ -1431,7 +1446,7 @@ impl Job<'_> {
         }
         let Some(from) = self.src.packs.open(loc.kind, id).ok().flatten().filter(|s| s.size() == loc.len) else { return Ok(false) };
         let Ok(mut r) = ObjectReader::open(from, &self.src.master, *id, Some(loc.kind)) else { return Ok(false) };
-        self.step()?;
+        self.step_there()?;
         let mut f = OpenOptions::new().write(true).open(&path)?;
         f.seek(SeekFrom::Start(loc.offset - ENTRY_HEADER_LEN))?;
         f.write_all(&entry_header(id, loc.len))?;
@@ -1466,10 +1481,10 @@ impl Job<'_> {
         self.state.next = id.clone();
         self.take_places()?;
         if main.is_file() {
-            self.step()?;
+            self.step_there()?;
             self.back_up(&main)?;
         }
-        self.step()?;
+        self.step_there()?;
         put_in_place(&next, &main)?;
         // (Its new name too is on the disk before anything is removed.)
         if let Ok(f) = OpenOptions::new().write(true).open(&main) {
@@ -1498,9 +1513,9 @@ impl Job<'_> {
         }
         self.save_state()?;
         for (name, aside) in self.state.moved.clone() {
-            self.step()?;
+            self.step_there()?;
             put_in_place(&packs.join(&name), &packs.join(aside))?;
-            self.step()?;
+            self.step_there()?;
             put_in_place(&packs.join(format!("{name}{NEW}")), &packs.join(name))?;
         }
         Ok(())
@@ -1533,7 +1548,7 @@ impl Job<'_> {
 
     /// The header follows the library, and then the note that all is done.
     fn finish(&mut self, id: Option<String>) -> Run<()> {
-        self.step()?;
+        self.step_there()?;
         let json = self.header()?;
         for (name, bytes) in [(HEADER_FILE, &json[..]), (HEADER_BACKUP_FILE, &json[..]), (FORMAT_DOC_FILE, FORMAT_DOC.as_bytes())] {
             let path = self.dir.join(name);
@@ -1580,7 +1595,7 @@ impl Job<'_> {
             {
                 continue;
             }
-            self.step()?;
+            self.step_there()?;
             // (One that can't be removed now goes next time.)
             if patiently(|| fs::remove_file(e.path())).is_ok() {
                 self.out.packs_removed += 1;
@@ -1598,7 +1613,7 @@ impl Job<'_> {
                 })
             };
             if i < spare || other_key() {
-                self.step()?;
+                self.step_there()?;
                 let _ = fs::remove_file(b);
             }
         }
@@ -1626,15 +1641,86 @@ pub struct Checked {
     /// The copy's drive stopped answering: the check ended there (why).
     pub drive: Option<String>,
     pub stopped: bool,
+    /// As much was read as was asked for: the rest is left for the next part.
+    pub more: bool,
+}
+
+/// How far a check has come, to go on from there ([`check_on`]). It holds for
+/// this copy only, and for each pack only as long as it is the same file with
+/// the same objects up to that place: what an update adds is read, a pack
+/// that was made anew or changed is read from its start.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CheckPlace {
+    pub copy_id: String,
+    packs: BTreeMap<String, Seen>,
+    /// What was found on the way here.
+    mended: usize,
+    damaged: Vec<String>,
+    made_damaged: usize,
+    /// For whoever keeps this: that something is missing was told already.
+    pub told_missing: bool,
+}
+
+impl CheckPlace {
+    /// There is something to go on from.
+    pub fn is_begun(&self) -> bool {
+        !self.packs.is_empty()
+    }
+}
+
+/// The part of a pack a check has read.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct Seen {
+    end: u64,
+    /// See [`names_of`].
+    names: String,
+    /// When the file was made (another drive, another file: another time).
+    made: Option<u64>,
+    /// When it was read (milliseconds since 1970).
+    at: u64,
+}
+
+/// What was read longer ago than this is read again.
+const SEEN_FOR: u64 = 60 * 86_400_000;
+/// The place is kept this often on the way (and at the end).
+const KEEP_EVERY: u64 = 512 << 20;
+
+/// What became of one object of a check.
+enum One {
+    Done,
+    /// Its pack is gone or cut short.
+    Gone,
+    /// Its pack is something else altogether.
+    Other,
+    /// The drive doesn't answer.
+    Silent,
+}
+
+fn made_at(path: &Path) -> Option<u64> {
+    let t = fs::metadata(path).ok()?.created().ok()?;
+    Some(t.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_millis() as u64)
 }
 
 /// Read the whole copy back and check every object against its seal. What is
 /// damaged there and good in the vault is written again.
 pub fn check(src: &Source, dir: &Path, copy_id: &str, how: &How) -> Result<Checked> {
+    check_on(src, dir, copy_id, how, &mut CheckPlace::default(), None, &|_| {})
+}
+
+/// Like [`check`], going on from `place`, and (`most`) after about that many
+/// bytes leaving the rest for another time. What comes back tells about the
+/// whole check so far; when it got to the end, `place` is empty again.
+/// `keep` gets the place on the way, in case this is cut short.
+pub fn check_on(src: &Source, dir: &Path, copy_id: &str, how: &How, place: &mut CheckPlace, most: Option<u64>, keep: &dyn Fn(&CheckPlace)) -> Result<Checked> {
     let mut job = enter(src, dir, copy_id, how)?;
     let _pin = src.packs.pin();
+    if place.copy_id != copy_id {
+        *place = CheckPlace { copy_id: copy_id.into(), ..CheckPlace::default() };
+    }
     let mut out = Checked::default();
-    match job.check(&mut out) {
+    match job.check(&mut out, place, most, keep) {
         Ok(()) => {}
         Err(End::Stopped) => out.stopped = true,
         Err(End::Failed(e)) => return Err(e),
@@ -1643,7 +1729,7 @@ pub fn check(src: &Source, dir: &Path, copy_id: &str, how: &How) -> Result<Check
 }
 
 impl Job<'_> {
-    fn check(&mut self, out: &mut Checked) -> Run<()> {
+    fn check(&mut self, out: &mut Checked, place: &mut CheckPlace, most: Option<u64>, keep: &dyn Fn(&CheckPlace)) -> Run<()> {
         if self.state.library.is_none() && !self.dir.join(DB_FILE).is_file() {
             return Err(Error::Invalid("the first copy isn't finished yet".into()).into());
         }
@@ -1666,61 +1752,211 @@ impl Job<'_> {
         let index = if here == self.state.next { library.index } else { self.where_they_are(&library.index) };
         self.count.total.set(index.iter().map(|(_, l)| l.len).sum());
         (self.how.progress)(0, self.count.total.get());
-        let mut in_a_row = 0;
-        for (id, loc) in &index {
-            self.step()?;
-            // (Deleted in the vault since: it goes with the next update.)
-            let wanted = self.src.packs.contains(id);
-            let bad = match self.look_in_copy(id, loc) {
-                Some(Look::Good) => {
-                    in_a_row = 0;
-                    false
-                }
-                Some(Look::Stopped) => return Err(End::Stopped),
-                // Read once more: a loose cable gives wrong bytes too.
-                Some(Look::Bad) => !self.good_in_copy(id, loc)?,
-                None if self.dir.join(STATE_FILE).is_file() => {
-                    out.needs_update |= wanted;
-                    self.forget(loc);
-                    self.count.add(loc.len);
+        let parts: Vec<&[Place]> = index.chunk_by(|(_, a), (_, b)| (a.kind, a.pack) == (b.kind, b.pack)).collect();
+        // What was read before counts where it is still the same.
+        let now = now_millis() as u64;
+        let mut before = std::mem::take(&mut place.packs);
+        for part in &parts {
+            let loc = &part[0].1;
+            let name = pack_file_name(loc.kind, loc.pack);
+            if let Some(seen) = before.remove(&name)
+                && now.checked_sub(seen.at).is_some_and(|age| age < SEEN_FOR)
+                && seen.made == made_at(&self.file_of(loc))
+                && seen.names == names_of(part, seen.end)
+            {
+                place.packs.insert(name, seen);
+            }
+        }
+        // These are looked at again: they may be good now, there or in the vault.
+        let again: HashSet<ObjectId> = place.damaged.iter().filter_map(|h| ObjectId::from_hex(h).ok()).collect();
+        if !again.is_empty() {
+            let there: HashSet<String> = index.iter().filter(|(id, _)| again.contains(id)).map(|(id, _)| id.to_hex()).collect();
+            place.damaged.retain(|h| there.contains(h));
+        }
+        let (mut fresh, mut since, mut in_a_row) = (0u64, 0u64, 0u32);
+        'all: for part in &parts {
+            let loc = &part[0].1;
+            let name = pack_file_name(loc.kind, loc.pack);
+            let made = made_at(&self.file_of(loc));
+            // (It is as old as its first part.)
+            let (mut end, at) = place.packs.get(&name).map_or((0, now), |s| (s.end, s.at));
+            // (Nothing after a gap counts as read.)
+            let mut whole = true;
+            let mut result = Ok(One::Done);
+            let seen = |end: u64| Seen { end, names: names_of(part, end), made, at };
+            for (i, (id, loc)) in part.iter().enumerate() {
+                let known = end_of(loc) <= end;
+                if known && !again.contains(id) {
+                    out.objects += 1;
+                    out.bytes += loc.len;
+                    self.count.done.set(self.count.done.get() + loc.len);
                     continue;
                 }
-                unreadable => {
-                    in_a_row += 1;
-                    if in_a_row >= IN_A_ROW || !self.dir.join(STATE_FILE).is_file() {
-                        out.drive = Some(match unreadable {
-                            Some(Look::Unreadable(e)) => e.to_string(),
-                            _ => "the second copy's folder isn't there any more".into(),
-                        });
-                        return Ok(());
-                    }
-                    std::thread::sleep(Duration::from_millis(500));
-                    !self.good_in_copy(id, loc)?
+                if !known && most.is_some_and(|m| fresh >= m) {
+                    out.more = true;
+                    break;
                 }
-            };
-            if bad && wanted {
-                let that_pack = (noted && self.state.packs.contains_key(&pack_file_name(loc.kind, loc.pack))) || self.is_that_pack(&index, loc);
-                if !that_pack {
-                    // Something else altogether is in its place: all of it is copied again.
-                    out.needs_update = true;
-                    self.forget(loc);
-                } else if self.mend_in_place(id, loc)? {
-                    out.mended += 1;
-                } else if loc.kind == ObjectKind::Media {
-                    out.damaged.push(*id);
-                } else {
-                    out.made_damaged += 1;
+                result = self.check_one(out, place, &index, noted, id, loc, &mut in_a_row);
+                match result {
+                    Ok(One::Done) => {}
+                    // What isn't there doesn't count as read: the next part gets past it.
+                    // (Read before, and gone or another one now: that doesn't count either.)
+                    Ok(One::Gone | One::Other) => {
+                        whole = false;
+                        if known {
+                            end = 0;
+                            place.packs.remove(&name);
+                        }
+                        if matches!(result, Ok(One::Other)) {
+                            let rest: u64 = part[i..].iter().map(|(_, l)| l.len).sum();
+                            self.count.done.set(self.count.done.get() + rest);
+                            break;
+                        }
+                        continue;
+                    }
+                    Ok(One::Silent) | Err(_) => break,
+                }
+                if known {
+                    continue;
+                }
+                fresh += loc.len;
+                since += loc.len;
+                if whole {
+                    end = end_of(loc);
+                }
+                if since >= KEEP_EVERY && end > 0 {
+                    since = 0;
+                    place.packs.insert(name.clone(), seen(end));
+                    keep(place);
                 }
             }
-            out.objects += 1;
-            out.bytes += loc.len;
-            self.count.add(loc.len);
+            if end > place.packs.get(&name).map_or(0, |s| s.end) {
+                place.packs.insert(name, seen(end));
+            }
+            if matches!(result?, One::Silent) || out.more {
+                break 'all;
+            }
         }
-        (self.how.progress)(self.count.total.get(), self.count.total.get());
+        out.mended = place.mended;
+        out.made_damaged = place.made_damaged;
+        out.damaged = place.damaged.iter().filter_map(|h| ObjectId::from_hex(h).ok()).collect();
+        if out.drive.is_some() {
+            return Ok(());
+        }
         if out.needs_update {
             self.save_state()?;
         }
+        if !out.more {
+            *place = CheckPlace::default();
+            (self.how.progress)(self.count.total.get(), self.count.total.get());
+        }
         Ok(())
+    }
+
+    /// One object of the copy: read, and written again when it is damaged.
+    #[allow(clippy::too_many_arguments)]
+    fn check_one(&mut self, out: &mut Checked, place: &mut CheckPlace, index: &[Place], noted: bool, id: &ObjectId, loc: &Location, in_a_row: &mut u32) -> Run<One> {
+        self.step()?;
+        // (Deleted in the vault since: it goes with the next update.)
+        let wanted = self.src.packs.contains(id);
+        let bad = match self.look_on_drive(id, loc) {
+            Some(Look::Good) => {
+                *in_a_row = 0;
+                false
+            }
+            Some(Look::Stopped) => return Err(End::Stopped),
+            // Read once more: a loose cable gives wrong bytes too.
+            Some(Look::Bad) => !self.good_on_drive(id, loc)?,
+            None if self.dir.join(STATE_FILE).is_file() => {
+                out.needs_update |= wanted;
+                self.forget(loc);
+                self.count.add(loc.len);
+                return Ok(One::Gone);
+            }
+            unreadable => {
+                *in_a_row += 1;
+                if *in_a_row >= IN_A_ROW || !self.dir.join(STATE_FILE).is_file() {
+                    out.drive = Some(match unreadable {
+                        Some(Look::Unreadable(e)) => e.to_string(),
+                        _ => "the second copy's folder isn't there any more".into(),
+                    });
+                    return Ok(One::Silent);
+                }
+                std::thread::sleep(Duration::from_millis(500));
+                !self.good_on_drive(id, loc)?
+            }
+        };
+        let mut still_damaged = false;
+        if bad && wanted {
+            let that_pack = (noted && self.state.packs.contains_key(&pack_file_name(loc.kind, loc.pack))) || self.is_that_pack(index, loc);
+            if !that_pack {
+                // Something else altogether is in its place: all of it is copied again.
+                out.needs_update = true;
+                self.forget(loc);
+                return Ok(One::Other);
+            } else if self.mended_for_sure(id, loc)? {
+                place.mended += 1;
+            } else if loc.kind == ObjectKind::Media {
+                still_damaged = true;
+            } else {
+                place.made_damaged += 1;
+            }
+        }
+        let hex = id.to_hex();
+        place.damaged.retain(|h| *h != hex);
+        if still_damaged {
+            place.damaged.push(hex);
+        }
+        out.objects += 1;
+        out.bytes += loc.len;
+        self.count.add(loc.len);
+        Ok(One::Done)
+    }
+
+    /// Like `look_in_copy`, past what Windows still has in memory: what the
+    /// drive really kept. One pack stays open from object to object.
+    fn look_on_drive(&mut self, id: &ObjectId, loc: &Location) -> Option<Look> {
+        let path = self.file_of(loc);
+        match fs::metadata(&path) {
+            Ok(m) if m.len() < end_of(loc) => return None,
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+            Err(e) => return Some(Look::Unreadable(e)),
+        }
+        if self.reading.as_ref().is_none_or(|(p, _)| *p != path) {
+            self.reading = match DriveFile::open(&path) {
+                Ok(f) => Some((path, f)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+                Err(e) => return Some(Look::Unreadable(e)),
+            };
+        }
+        let (_, f) = self.reading.as_mut()?;
+        let mut head = [0u8; ENTRY_HEADER_LEN as usize];
+        f.part(loc.offset.saturating_sub(ENTRY_HEADER_LEN), ENTRY_HEADER_LEN);
+        match f.read_exact(&mut head) {
+            Ok(()) if head == entry_header(id, loc.len) => {}
+            Ok(()) => return Some(Look::Bad),
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return None,
+            Err(e) => return Some(Look::Unreadable(e)),
+        }
+        f.part(loc.offset, loc.len);
+        Some(look_at(&mut *f, &self.src.master, loc.kind, *id, self.how.stop))
+    }
+
+    /// Written again from the vault, and the drive kept it.
+    fn mended_for_sure(&mut self, id: &ObjectId, loc: &Location) -> Run<bool> {
+        self.reading = None; // (what it holds is about to change)
+        Ok(self.mend_in_place(id, loc)? && self.good_on_drive(id, loc)?)
+    }
+
+    /// The same, read anew.
+    fn good_on_drive(&mut self, id: &ObjectId, loc: &Location) -> Run<bool> {
+        self.reading = None;
+        match self.look_on_drive(id, loc) {
+            Some(Look::Good) => Ok(true),
+            Some(Look::Stopped) => Err(End::Stopped),
+            _ => Ok(false),
+        }
     }
 
     /// What is noted of a pack isn't so: the next update looks how far it is there.
@@ -1742,7 +1978,11 @@ impl Job<'_> {
     /// the other (both: from the vault's, whose key opens this library).
     fn check_headers(&self) -> Run<()> {
         let read = |name: &str| fs::read(self.dir.join(name)).ok().filter(|b| serde_json::from_slice::<VaultHeader>(b).is_ok());
-        match (read(HEADER_FILE), read(HEADER_BACKUP_FILE)) {
+        let there = (read(HEADER_FILE), read(HEADER_BACKUP_FILE));
+        if !matches!(there, (Some(_), Some(_))) {
+            self.step_there()?;
+        }
+        match there {
             (Some(_), Some(_)) => {}
             (Some(b), None) => write_whole(&self.dir.join(HEADER_BACKUP_FILE), &b)?,
             (None, Some(b)) => write_whole(&self.dir.join(HEADER_FILE), &b)?,

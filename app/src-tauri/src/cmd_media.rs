@@ -563,6 +563,7 @@ pub(crate) async fn inspect_drop(paths: Vec<String>) -> Result<import::DropSumma
 
 #[tauri::command]
 pub(crate) async fn check_archive_password(path: String, password: String) -> Result<(), String> {
+    let password = zeroize::Zeroizing::new(password);
     blocking(move || import::check_password(&path, &password)).await
 }
 
@@ -573,7 +574,8 @@ pub(crate) fn start_import(
     state: State<'_, Shared>,
     paths: Vec<String>,
     target: Option<i64>,
-    password: Option<String>,
+    // Of locked archives: path → password.
+    passwords: Option<std::collections::HashMap<String, String>>,
     archive_folder: Option<bool>,
     keep_archives: Option<bool>,
     // Goes on with one that was cut short (unfinished.rs).
@@ -589,7 +591,7 @@ pub(crate) fn start_import(
             id,
             paths,
             target,
-            password,
+            password: passwords.and_then(import::Passwords::new),
             archive_folder: archive_folder.unwrap_or(true),
             keep_archives: keep_archives.unwrap_or(false),
         };

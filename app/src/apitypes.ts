@@ -195,6 +195,10 @@ export interface AppConfig {
   viewer: ViewerSettings;
   /** Use the web engine shipped next to the app (full package). */
   builtinEngine: boolean;
+  /** The web engine keeps nothing on the disk, from the next start on. */
+  enginePrivate?: boolean;
+  /** Small things the window remembers (switches.ts; changed only there). */
+  remembered?: Record<string, string>;
   /** Make small preview clips of videos in the background. */
   makePreviews: boolean;
   /** Hide the app's windows from screenshots, screen recording and screen sharing. */
@@ -1036,6 +1040,8 @@ export interface ArchiveInfo {
   name: string;
   parts: number;
   needsPassword: boolean;
+  /** A .zip: without its password it is added as it is. */
+  zip?: boolean;
   media: number;
   error: string | null;
 }
@@ -1229,6 +1235,8 @@ export interface SecondCopy {
   /** What the last check said, and whether all was well. */
   check: string;
   checkOk: boolean;
+  /** A check stopped part way: the next one goes on from there. */
+  checkBegun?: boolean;
   /** The password or the recovery words changed since the last update: the old ones open the copy. */
   oldPassword: boolean;
   /** Originals damaged in the vault that are good in the copy. */

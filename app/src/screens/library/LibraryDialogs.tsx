@@ -17,13 +17,42 @@ import { NO_FOLDER } from '../../words';
 
 const COVER_PAGE = 600;
 
-export function ArchivePasswordDialog(props: { summary: DropSummary; onClose: () => void; onImport: (pw: string) => Promise<void> }) {
+/** Asks for the passwords of locked archives. One password is tried on all of them; those it doesn't open are asked for again. */
+export function ArchivePasswordDialog(props: {
+  summary: DropSummary;
+  onClose: () => void;
+  /** Import with these (by the archive's path); an archive left out has none. */
+  onImport: (passwords: Record<string, string>) => Promise<void>;
+}) {
   const [pw, setPw] = useState('');
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const locked = props.summary.archives.filter((a) => a.needsPassword);
+  const [known, setKnown] = useState<Record<string, string>>({});
+  const locked = props.summary.archives.filter((a) => a.needsPassword && !(a.path in known));
+  // A .zip can be added as it is; a .7z is only imported with its password.
+  const zips = locked.filter((a) => a.zip);
+  const run = async (what: () => Promise<void>) => {
+    setBusy(true);
+    setErr(null);
+    try {
+      await what();
+    } catch (x) {
+      setErr(errText(x));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const go = async (with_: Record<string, string>) => {
+    await props.onImport(with_);
+    props.onClose();
+  };
+  const leave = () => {
+    if (busy) return;
+    if (zips.length) void run(() => go(known));
+    else props.onClose();
+  };
   return (
-    <Modal title="Archive password" onClose={props.onClose}>
+    <Modal title="Archive password" onClose={leave}>
       <p className="muted" style={{ margin: 0, fontSize: 14, lineHeight: 1.6 }}>
         {locked.length === 1 ? `“${locked[0].name}” is` : `${locked.length} archives are`} password-protected.
         Files are decrypted in memory and go straight into the vault — nothing is extracted to disk.
@@ -31,22 +60,22 @@ export function ArchivePasswordDialog(props: { summary: DropSummary; onClose: ()
       </p>
       <ul className="faint" style={{ margin: 0, paddingLeft: 18, fontSize: 13 }}>
         {props.summary.archives.map((a) => (
-          <li key={a.path}>{a.name}{a.parts > 1 ? ` (${a.parts} parts)` : ''}{a.error ? ` — ${a.error}` : ''}</li>
+          <li key={a.path}>{a.name}{a.parts > 1 ? ` (${a.parts} parts)` : ''}{a.path in known ? ' — opened' : ''}{a.error ? ` — ${a.error}` : ''}</li>
         ))}
       </ul>
-      <form className="stack" onSubmit={async (e) => {
+      <form className="stack" onSubmit={(e) => {
         e.preventDefault();
-        setBusy(true);
-        setErr(null);
-        try {
-          for (const a of locked) await api.checkArchivePassword(a.path, pw);
-          await props.onImport(pw);
-          props.onClose();
-        } catch (x) {
-          setErr(errText(x));
-        } finally {
-          setBusy(false);
-        }
+        void run(async () => {
+          const now = { ...known };
+          let why: unknown = null;
+          for (const a of locked) await api.checkArchivePassword(a.path, pw).then(() => { now[a.path] = pw; }, (x) => { why = x; });
+          const left = locked.filter((a) => !(a.path in now));
+          if (!left.length) return go(now);
+          setKnown(now);
+          if (left.length === locked.length) throw why;
+          setPw('');
+          setErr(`That one doesn’t open ${left.length === 1 ? `“${left[0].name}”` : `${left.length} of them`}. Type the other password.`);
+        });
       }}>
         <div className="field">
           <label htmlFor="arch-pw">Password{locked.length > 1 ? ' (tried on all of them)' : ''}</label>
@@ -54,7 +83,9 @@ export function ArchivePasswordDialog(props: { summary: DropSummary; onClose: ()
         </div>
         {err && <div className="error" role="alert">{err}</div>}
         <div className="row" style={{ justifyContent: 'flex-end' }}>
-          <button type="button" className="btn" onClick={props.onClose}>Cancel</button>
+          <button type="button" className="btn" disabled={busy} title={zips.length ? 'Without the password it goes into the vault as one closed .zip file' : undefined} onClick={leave}>
+            {!zips.length ? 'Cancel' : zips.length === 1 ? 'Add the .zip as it is' : 'Add the .zip files as they are'}
+          </button>
           <button type="submit" className="btn btn-primary" disabled={!pw || busy}>{busy ? 'Checking…' : 'Import'}</button>
         </div>
       </form>
