@@ -1225,7 +1225,8 @@ mod tests {
     #[test]
     fn too_big_on_its_own() {
         let gb = 1u64 << 30;
-        budget().note(7 * gb, Instant::now());
+        // (Set, not noted: another test may have asked this computer's own, bigger card.)
+        *budget() = Budget { now: 7 * gb, usual: 7 * gb, top: 0, low_since: None };
         note_size("t-huge", 10 * gb + gb / 2, 4 * gb);
         note_size("t-small", gb, gb / 2);
         assert!(too_big("t-huge"));
