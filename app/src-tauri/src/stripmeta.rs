@@ -46,6 +46,24 @@ pub fn changes_length(name: &str) -> bool {
     class_of(name) == Class::Picture
 }
 
+/// Formats that can hold camera info, a location or a date and go out as they
+/// are: photos and videos nothing here can clean. (The window has the same list: infokept.ts.)
+const KEEPS_INFO: &[&str] = &[
+    "heic", "heif", "hif", "avif", "tif", "tiff", "dng", "cr2", "cr3", "nef", "arw", "orf", "rw2", "raf", "pef", "srw", "mkv", "webm", "avi", "3gp", "3g2",
+    "mts", "m2ts", "wmv",
+];
+
+/// Files that went out with their camera info although it was to be removed: how many of each kind ("HEIC").
+pub type InfoKept = std::collections::BTreeMap<String, usize>;
+
+/// A file called `name` went out; `on`: the setting.
+pub fn note_kept(kept: &mut InfoKept, name: &str, on: bool) {
+    let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    if on && KEEPS_INFO.contains(&ext.as_str()) {
+        *kept.entry(ext.to_ascii_uppercase()).or_default() += 1;
+    }
+}
+
 /// Bigger pictures are refused rather than handed out with their metadata.
 const MAX_PICTURE: u64 = 1 << 30;
 

@@ -6,7 +6,7 @@
 import { event, makePage, page } from './fakepage';
 import { fits } from '../mocknarrow';
 import type { LibView } from '../screens/Library';
-import type { Copied, DropSummary, FoldersProtected, Item, Kind } from '../api';
+import type { Copied, DropSummary, FoldersProtected, Item, Kind, TrashView } from '../api';
 
 makePage();
 // (As in the app: keys only go to what is on top.)
@@ -40,6 +40,8 @@ export const world = {
   /** What `copy_into` and `inspect_drop` answer. */
   copied: { items: [], folders: [], error: null, cancelled: false } as Copied,
   dropped: { files: 1, folders: 0, archives: [], unsupported: 0 } as DropSummary,
+  /** Deleted folders (what is inside: the items in the trash that are in them). */
+  trashFolders: [] as TrashView['folders'],
   tags: {} as Record<string, { color: string | null; items: number[]; folders: number[] }>,
 };
 /** Tags nothing has any more are forgotten, with their colour (like in the vault). */
@@ -142,6 +144,9 @@ mock.call = async (cmd: string, a: any) => {
         return { items, folders: a.folders };
       }
       case 'inspect_drop': return world.dropped;
+      case 'trash_view': return { folders: world.trashFolders, items: [], totalItems: world.trashFolders.length, totalBytes: 5 };
+      case 'trash_folder_items': return world.trashFolders.some((f) => f.id === a.id) ? world.items.filter((i) => i.folderId === a.id && !alive(i)).map((i) => ({ ...i, deletedAt: 9 })) : [];
+      case 'store_items_once': return { items: a.groups.length, bytes: 4_000_000, left: 0, stopped: false };
       case 'start_import': return 77;
       case 'convert_undo': case 'convert_redo':
         for (const s of a.swaps) {
@@ -265,7 +270,7 @@ export function closeLibrary() {
   undo.clearUndo();
   forgetVault();
   for (let id = 0; id < 500; id++) dismiss(id);
-  Object.assign(world, { folders: [], items: [], log: [], wait: {}, fails: {}, protected: { favourites: 0, copies: 0, originals: 0, total: 0 }, tags: {}, ui: {},
+  Object.assign(world, { folders: [], items: [], log: [], wait: {}, fails: {}, protected: { favourites: 0, copies: 0, originals: 0, total: 0 }, tags: {}, ui: {}, trashFolders: [],
     copied: { items: [], folders: [], error: null, cancelled: false }, dropped: { files: 1, folders: 0, archives: [], unsupported: 0 } });
   for (const s of [world.trash, world.leftOut]) s.clear();
 }

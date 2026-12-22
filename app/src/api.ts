@@ -9,6 +9,7 @@ export * from './apitypes';
 import type { CoverPos } from './coverframe';
 import type { Copied, FacesAccepted, FacesBefore, FoldersProtected, KeptTrash, PanicKeyState, Restored, StoredOnce, Suggestion, TagsOn, UnfinishedImport, ViewableAsked, Viewed } from './apitypes';
 import type { RiverFace } from './riverplay';
+import { itemsOf, type ItemRows } from './itemrows';
 import { lockListeners, mockListeners, mockUpscaleListeners } from './mockbus';
 // The browser preview's stand-in for the backend: loaded only outside the app.
 let mockLoad: Promise<typeof import('./apimock')> | null = null;
@@ -139,10 +140,12 @@ export const api = {
   folders: () => call<FolderCard[]>('library_folders'),
   /** Folders, tags and (with a filter) items in one call; `focusHere` also
    *  points background work at these items first. */
-  libraryPage: (filter: ItemFilter | null, focusHere = false) =>
-    call<{ folders: FolderCard[]; tags: TagCount[]; items: Item[] | null }>('library_page', { filter, focusHere }),
+  libraryPage: async (filter: ItemFilter | null, focusHere = false) => {
+    const p = await call<{ folders: FolderCard[]; tags: TagCount[]; items: ItemRows | Item[] | null }>('library_page', { filter, focusHere });
+    return { ...p, items: p.items && itemsOf(p.items) };
+  },
   folderView: (folder: number | null) => call<FolderView>('folder_view', { folder }),
-  queryItems: (filter: ItemFilter) => call<Item[]>('query_items', { filter }),
+  queryItems: async (filter: ItemFilter) => itemsOf(await call<ItemRows | Item[]>('query_items', { filter })),
   countItems: (filter: ItemFilter) => call<number>('count_items', { filter }),
   getItem: (id: number) => call<Item>('get_item', { id }),
   /** Several items by number, in that order (gone ones and those in the trash are left out). */
@@ -179,6 +182,8 @@ export const api = {
   extractFolder: (id: number) => call<Extracted>('extract_folder', { id }),
   unextractFolder: (id: number, extracted: Extracted) => call<void>('unextract_folder', { id, extracted }),
   trashView: () => call<TrashView>('trash_view'),
+  /** What is inside a folder in the trash. */
+  trashFolderItems: (id: number) => call<Item[]>('trash_folder_items', { id }),
   deleteForever: (ids: number[]) => call<number>('delete_forever', { ids }),
   deleteFolderForever: (id: number) => call<number>('delete_folder_forever', { id }),
   emptyTrash: () => call<number>('empty_trash'),

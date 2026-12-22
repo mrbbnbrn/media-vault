@@ -15,7 +15,7 @@
 //! and vaults are never touched.
 
 mod swap;
-mod zip;
+pub(crate) mod zip;
 
 use std::collections::HashSet;
 use std::fs::{self, File};

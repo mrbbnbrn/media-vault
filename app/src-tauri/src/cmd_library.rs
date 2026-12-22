@@ -30,14 +30,14 @@ pub(crate) async fn library_folders(state: State<'_, Shared>) -> Result<Vec<libr
 pub(crate) struct LibraryPage {
     folders: Vec<library::FolderCard>,
     tags: Vec<library::TagCount>,
-    items: Option<Vec<library::Item>>,
+    items: Option<library::Rows>,
 }
 
 #[tauri::command]
 pub(crate) async fn library_page(state: State<'_, Shared>, filter: Option<library::ItemFilter>, focus_here: Option<bool>) -> Result<LibraryPage, String> {
     let page = read_db(state.inner(), move |c| {
         let items = match &filter {
-            Some(f) => Some(library::query_items(c, f)?),
+            Some(f) => Some(library::Rows(library::query_items(c, f)?)),
             None => None,
         };
         let folder = filter.as_ref().and_then(|f| f.folder.flatten());
@@ -48,7 +48,7 @@ pub(crate) async fn library_page(state: State<'_, Shared>, filter: Option<librar
     if focus_here.unwrap_or(false)
         && let Some(items) = &page.items
     {
-        crate::focus::set(Some(crate::focus::Focus { folder, in_folder: true, ids: items.iter().take(300).map(|i| i.id).collect() }));
+        crate::focus::set(Some(crate::focus::Focus { folder, in_folder: true, ids: items.0.iter().take(300).map(|i| i.id).collect() }));
         analyse::kick();
     }
     Ok(page)
@@ -102,8 +102,8 @@ pub(crate) async fn folder_view(
 pub(crate) async fn query_items(
     state: State<'_, Shared>,
     filter: library::ItemFilter,
-) -> Result<Vec<library::Item>, String> {
-    read_db(state.inner(), move |c| library::query_items(c, &filter)).await
+) -> Result<library::Rows, String> {
+    read_db(state.inner(), move |c| library::query_items(c, &filter).map(library::Rows)).await
 }
 
 /// How many items that would be (the page without its filter: "12 of 340").
@@ -248,6 +248,12 @@ pub(crate) async fn trash_view(state: State<'_, Shared>) -> Result<library::Tras
 #[tauri::command]
 pub(crate) async fn delete_forever(state: State<'_, Shared>, ids: Vec<i64>) -> Result<usize, String> {
     delete_and_clean(state.inner(), move |c| library::delete_forever(c, &ids)).await
+}
+
+/// What is inside a folder in the trash.
+#[tauri::command]
+pub(crate) async fn trash_folder_items(state: State<'_, Shared>, id: i64) -> Result<Vec<library::Item>, String> {
+    read_db(state.inner(), move |c| library::trash_folder_items(c, id)).await
 }
 
 #[tauri::command]

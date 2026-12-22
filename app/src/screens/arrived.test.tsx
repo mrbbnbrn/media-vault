@@ -114,6 +114,64 @@ describe('after an import', () => {
   });
 });
 
+describe('files that were in other folders before', () => {
+  const twice = { elsewhere: [[12, 21]], elsewhereBytes: 4_100_000 };
+  it('can be kept as copies that take no space: the one that was there first stays the original', async () => {
+    await openLibrary({ kind: 'folder', id: 1 });
+    imported(twice);
+    await until(card);
+    expect(card().textContent).toContain('1 of these is already in other folders');
+    await click(button('Keep them as copies'));
+    await until(() => card().textContent.includes('freed'));
+    expect(calls('store_items_once')[0][1]).toEqual({ groups: [[21, 12]] });
+    expect(button('Remove the new ones')).toBeUndefined();
+  });
+
+  it('or the new ones go to the trash, with Ctrl+Z', async () => {
+    await openLibrary({ kind: 'folder', id: 1 });
+    imported(twice);
+    await until(card);
+    await click(button('Remove the new ones'));
+    await until(() => card().textContent.includes('in the trash'));
+    expect([...world.trash]).toEqual([12]);
+    await key('z', { ctrlKey: true });
+    await until(() => !world.trash.size);
+  });
+
+  it('a zip that stayed packed says why; nothing elsewhere, nothing asked', async () => {
+    await openLibrary({ kind: 'folder', id: 1 });
+    imported({ notes: [['a.zip', 'added as it is, not unpacked: it has a password']] });
+    await until(card);
+    expect(card().textContent).toContain('“a.zip” was added as it is, not unpacked: it has a password.');
+    expect(button('Remove the new ones')).toBeUndefined();
+  });
+});
+
+describe('a deleted folder', () => {
+  it('opens: one picture can come back; when nothing is left it is the trash again', async () => {
+    world.trashFolders = [{ id: 2, name: 'Beta', location: 'Top level', deletedAt: 9, items: 2, bytes: 5, cover: null }];
+    world.items = [item(11, 1), item(21, 2), item(22, 2)];
+    world.trash.add(21).add(22);
+    await openLibrary({ kind: 'trash' });
+    await until(() => $('.fcard.trashed .fcover'));
+    expect(tiles()).toEqual([]);
+    await click($('.fcard.trashed .fcover'));
+    await until(() => tiles().length === 2);
+    expect(heading()).toBe('“Beta” in the trash');
+    expect(button('Empty trash')).toBeUndefined();
+    // (The folder's own button says "Restore the folder".)
+    const restore = () => $$('button').find((b) => b.textContent.trim() === 'Restore');
+    await click(tile(21));
+    await click(restore());
+    await until(() => tiles().length === 1);
+    expect(calls('restore_items')[0][1]).toEqual({ ids: [21] });
+    await click(tile(22));
+    await click(restore());
+    await until(() => heading() === 'Trash');
+    expect(viewNow()).toEqual({ kind: 'trash' });
+  });
+});
+
 describe('taking an import back', () => {
   const twelve = [12, 21];
   it('Ctrl+Z after an import undoes the import, Ctrl+Y brings it back', async () => {

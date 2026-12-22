@@ -99,7 +99,7 @@ import { pickEffect, transitionMs, type Effect } from '../transitions';
 import { edgeZoneAt, followPx, isSideways, onPicture, swipeEnd, DRAG_START, type Side } from '../swipe';
 import { libraryItemMenu, trashFromViewer } from '../itemmenu';
 import { aboutTime, prep3dOf, stopPrepare3dOf, usePrep3d } from '../video3d';
-import { allPrepared, findTrack, onTrackChange, trackLook, type TrackIndex, type Video3dChoices } from '../track3d';
+import { allPrepared, findTrack, onTrackChange, trackChanged, trackLook, type TrackIndex, type Video3dChoices } from '../track3d';
 import { Prepare3DDialog } from './Prepare3D';
 import { VIEWED_MS } from '../viewed';
 import { notePdfPage } from '../pdfpages';
@@ -1811,7 +1811,8 @@ export function Player(props: PlayerProps) {
     setRot(next);
     setZoom(NO_ZOOM);
     setRect(null);
-    setFlash(next ? `${turnLabel(next)}${inVault ? ' · Save rotation keeps it' : ''}` : 'Back the right way round');
+    const in3d = isVideo && track?.key === item.key && !!track.index;
+    setFlash(next ? `${turnLabel(next)}${inVault ? ` · Save rotation keeps it${in3d ? ' (its prepared 3D has to be made again then)' : ''}` : ''}` : 'Back the right way round');
   };
   /** A new address for the same item, so the window reads its new file. */
   const freshSrc = (src: string) => `${src.split('?')[0]}?r=${Date.now()}`;
@@ -1827,6 +1828,7 @@ export function Player(props: PlayerProps) {
       const showAgain = (width: number | null, height: number | null) =>
         setOverrides((o) => ({ ...o, [it.key]: { ...o[it.key], src: freshSrc(it.src), width, height } }));
       showAgain(t.width, t.height);
+      trackChanged(it.itemId!);
       noteItemsChanged(true);
       if (listRef.current?.current()?.key === it.key) setRot(0);
       kickThumbnails();
@@ -1835,6 +1837,7 @@ export function Player(props: PlayerProps) {
       pushUndo(`Saved the rotation of “${it.name}”`, async () => {
         await api.rotateUndo(t);
         showAgain(t.oldWidth, t.oldHeight);
+        trackChanged(it.itemId!);
         noteItemsChanged(true);
         kickThumbnails();
         kickFaceScanner();

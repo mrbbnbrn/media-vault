@@ -23,7 +23,7 @@ export function keepArrived(ids: number[]): number {
 export const arrivedIds = (lot: number): number[] => lots.get(lot) ?? [];
 
 /** The library: opens its tag window, quick sort or "Move to…" for these, or goes on with imports that were cut short. */
-interface Host { tag: (ids: number[]) => void; sort: (ids: number[]) => void; move: (ids: number[]) => void; goOn: (left: UnfinishedImport[]) => void }
+interface Host { tag: (ids: number[]) => void; sort: (ids: number[]) => void; move: (ids: number[]) => void; trash: (ids: number[]) => Promise<unknown>; goOn: (left: UnfinishedImport[]) => void }
 let host: Host | null = null;
 export function setArrivedHost(h: Host | null) {
   host = h;
@@ -49,6 +49,8 @@ export function tagArrived(ids: number[]) {
 export function moveArrived(ids: number[]) {
   host?.move(ids);
 }
+/** To the trash, with Ctrl+Z. */
+export const trashArrived = async (ids: number[]) => void (await host?.trash(ids));
 /** (Shown in the library: its password window, its messages.) */
 export function goOnImport(left: UnfinishedImport[]) {
   openLibraryView(null);

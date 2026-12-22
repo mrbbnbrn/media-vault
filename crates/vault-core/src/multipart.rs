@@ -35,6 +35,21 @@ pub fn find_parts(path: &Path) -> io::Result<Option<Vec<PathBuf>>> {
             format!("first part {base}.{:0width$} is missing", 1),
         ));
     }
+    // One with a higher number is there: a part in the middle is missing. (A missing last one can't be seen here.)
+    let start = format!("{}.", base.to_lowercase());
+    let higher = std::fs::read_dir(dir)?.flatten().any(|e| {
+        let n = e.file_name().to_string_lossy().to_lowercase();
+        n.strip_prefix(&start)
+            .filter(|x| x.len() == width && x.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|x| x.parse::<usize>().ok())
+            .is_some_and(|k| k > parts.len())
+    });
+    if higher {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("part {base}.{:0width$} is missing", parts.len() + 1),
+        ));
+    }
     Ok(Some(parts))
 }
 

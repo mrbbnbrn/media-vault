@@ -537,6 +537,7 @@ export const mock = {
         return { copying: (a.ids as number[]).length, shown: 0, already: 0, noTool: false };
       case 'copy_into':
         return { items: a.ids, folders: a.folders, error: null, cancelled: false };
+      case 'trash_folder_items':
       case 'imports_unfinished':
         return [];
       case 'import_undo':

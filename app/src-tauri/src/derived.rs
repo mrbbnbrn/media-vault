@@ -496,6 +496,22 @@ pub fn have(conn: &Connection, kind: &str, model: &str) -> Result<Vec<i64>, Stri
     Ok(ids)
 }
 
+/// Saved data of a file its item doesn't have any more (it was rotated): never
+/// used again once that can't be undone. Takes the rows out; returns their stored files.
+pub fn drop_stale(conn: &Connection) -> Result<Vec<String>, String> {
+    let ids = conn
+        .prepare("SELECT d.object_id FROM derived d JOIN media m ON m.id = d.media_id WHERE d.source <> m.object_id")
+        .map_err(e)?
+        .query_map([], |r| r.get(0))
+        .map_err(e)?
+        .collect::<rusqlite::Result<Vec<String>>>()
+        .map_err(e)?;
+    if !ids.is_empty() {
+        conn.execute("DELETE FROM derived WHERE source <> (SELECT m.object_id FROM media m WHERE m.id = derived.media_id)", []).map_err(e)?;
+    }
+    Ok(ids)
+}
+
 /// The pieces of an item's prepared 3D that are really there under this tag, as the index
 /// numbers them (a list that names deleted ones must not count as finished).
 pub fn pieces(conn: &Connection, item: i64, tag: &str) -> Result<Vec<u32>, String> {
