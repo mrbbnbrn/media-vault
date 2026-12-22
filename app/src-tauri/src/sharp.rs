@@ -214,7 +214,7 @@ pub async fn sharp_info() -> Result<SharpInfo, String> {
 pub async fn sharp_estimate(request: tauri::ipc::Request<'_>) -> Result<tauri::ipc::Response, String> {
     let (_, rgba): (SharpRequest, &[u8]) = crate::binbody::request(&request)?;
     let rgba = Zeroizing::new(rgba.to_vec());
-    let made = tauri::async_runtime::spawn_blocking(move || gpuroom::ranked(Rank::Moves, || estimate(&rgba))).await.map_err(|e| e.to_string())??;
+    let made = tauri::async_runtime::spawn_blocking(move || gpuroom::ranked(Rank::Screen, || estimate(&rgba))).await.map_err(|e| e.to_string())??;
     Ok(tauri::ipc::Response::new(made))
 }
 

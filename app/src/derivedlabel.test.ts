@@ -12,6 +12,12 @@ describe('saved map labels', () => {
     expect(mapLabel('outline', 'birefnet@512', names)).toEqual({ name: 'birefnet', detail: '512 px' });
     expect(mapLabel('depth', 'odd', names)).toEqual({ name: 'odd', detail: '' });
   });
+  it('names crisp edges, sharper fills and SHARP scenes', () => {
+    expect(mapLabel('depth', 'da3-mono-large@518~0', names).detail).toBe('standard detail \u00b7 crisp edges');
+    expect(mapLabel('plate', 'da3-mono-large@518~0_h5_lama-s', names)).toEqual({ name: 'Best', detail: 'behind crisp edges \u00b7 LaMa fill, sharper' });
+    expect(mapLabel('plate', 'da3-mono-large@518~0_birefnet-lite@1024_e0.00_lama-s', names)).toEqual({ name: 'Best', detail: 'outline Fast \u00b7 LaMa fill, sharper' });
+    expect(mapLabel('plate', 'sharp@1536', names)).toEqual({ name: 'SHARP', detail: 'real 3D scene' });
+  });
   it('names 3D layers (background fill, subject layer) with what they were made from', () => {
     const all = new Map([...names, ['newfill', 'Big model']]);
     expect(mapLabel('plate', 'da3-mono-large@518~1_birefnet-lite@1024_e0.70_lama', all)).toEqual({ name: 'Best', detail: 'outline Fast · sharper edges · LaMa fill' });

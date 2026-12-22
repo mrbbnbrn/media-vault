@@ -1486,7 +1486,7 @@ export function Player(props: PlayerProps) {
       if (!alive) return;
       if (!i?.available) return setFlash(`${W.sharp.name}: ${i?.problem ?? 'not there'}`);
       try {
-        const scene = await sceneFor(src, () => alive, () => alive && setFlash(`${W.sharp.name}: working this picture out (10 to 20 seconds, once)`));
+        const scene = await sceneFor(src, () => alive, () => alive && setFlash(`${W.sharp.name}: working this picture out (10 to 20 seconds, once)`), !slideshow);
         if (alive && scene) setSplat({ key, scene });
       } catch (e) {
         if (alive) setFlash(errText(e));
@@ -1496,7 +1496,7 @@ export function Player(props: PlayerProps) {
       alive = false;
       clearTimeout(wait);
     };
-  }, [sharpHere, item?.key]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [sharpHere, item?.key, slideshow]); // eslint-disable-line react-hooks/exhaustive-deps
   const splatHere = sharpHere && splat && splat.key === item?.key ? splat.scene : null;
   // A video or GIF with 3D on that isn't prepared yet: said once.
   const unprepared = movingVault && depthMoving && (depthAuto || depthByMouse) && track?.key === item?.key && !track?.index && !mini && !props.compact;

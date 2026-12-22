@@ -41,9 +41,10 @@ function keep(src: string, s: Uint8Array) {
 
 /**
  * The scene of this picture: from memory, saved, or worked out now. `wanted`: still on screen (asked before
- * the slow part starts); `starting`: called when it does. Null: not wanted any more.
+ * the slow part starts); `starting`: called when it does. `make` false: only one that is there already (in a
+ * slideshow each would keep the card from the next pictures). Null: not wanted any more, or not there.
  */
-export async function sceneFor(src: string, wanted: () => boolean, starting: () => void): Promise<Uint8Array | null> {
+export async function sceneFor(src: string, wanted: () => boolean, starting: () => void, make = true): Promise<Uint8Array | null> {
   const known = scenes.get(src);
   if (known) {
     keep(src, known);
@@ -57,6 +58,7 @@ export async function sceneFor(src: string, wanted: () => boolean, starting: () 
       return b;
     }
   }
+  if (!make) return null;
   const before = running;
   let done = () => {};
   running = new Promise<void>((r) => (done = r));
