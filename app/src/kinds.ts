@@ -3,6 +3,7 @@
 // and every other file (`file`) are only kept: music plays in its own little
 // player, other files are never opened (an info panel and Export instead).
 
+import { getSwitch, setSwitch } from './switches';
 import type { Kind } from './apitypes';
 
 /** Kept, not shown: music and other files. Slideshows, walls, 3D, faces and the like leave these out. */
@@ -89,15 +90,15 @@ export const PHONE_HINT = 'Unlock the hidden vault in Baro Alarm on your phone, 
 const VOLUME_KEY = 'mv-audio-volume';
 export function savedVolume(): number {
   try {
-    const v = Number(localStorage.getItem(VOLUME_KEY));
-    return localStorage.getItem(VOLUME_KEY) != null && Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : 0.8;
+    const v = Number(getSwitch(VOLUME_KEY));
+    return getSwitch(VOLUME_KEY) != null && Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : 0.8;
   } catch {
     return 0.8;
   }
 }
 export function saveVolume(v: number) {
   try {
-    localStorage.setItem(VOLUME_KEY, String(Math.min(1, Math.max(0, v))));
+    setSwitch(VOLUME_KEY, String(Math.min(1, Math.max(0, v))));
   } catch {
     /* not remembered: fine */
   }

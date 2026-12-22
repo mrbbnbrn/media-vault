@@ -445,6 +445,10 @@ export const mock = {
       case 'faces_of':
       case 'river_faces':
         return [];
+      case 'engine_private':
+        return null;
+      case 'switches_set':
+        return;
       case 'engine_info':
         return { mode: 'system', available: false, version: null, build: 'demo' };
       case 'update_status':

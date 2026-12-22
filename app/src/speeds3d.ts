@@ -3,6 +3,8 @@
 // (the first one after a pause also loads the model). Kept between sessions;
 // only model names, sizes and milliseconds, nothing about any picture.
 
+import { getSwitch, setSwitch } from './switches';
+
 const STORE = 'mv-3d-speeds';
 const LAST = 9;
 /** How many runs before it counts (one may have loaded the model). */
@@ -22,7 +24,7 @@ function load(): Record<string, number> {
   if (saved) return saved;
   saved = {};
   try {
-    const o = JSON.parse(localStorage.getItem(STORE) ?? '{}') as unknown;
+    const o = JSON.parse(getSwitch(STORE) ?? '{}') as unknown;
     if (o && typeof o === 'object') for (const [k, v] of Object.entries(o)) if (typeof v === 'number' && v > 0 && Number.isFinite(v)) saved[k] = v;
   } catch {
     /* nothing learnt yet */
@@ -35,7 +37,7 @@ function saveSoon() {
     timer = null;
     try {
       // The most recently used ones are enough (they are written last).
-      localStorage.setItem(STORE, JSON.stringify(Object.fromEntries(Object.entries(load()).slice(-80))));
+      setSwitch(STORE, JSON.stringify(Object.fromEntries(Object.entries(load()).slice(-80))));
     } catch {
       /* not remembered, fine */
     }

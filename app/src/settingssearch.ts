@@ -2,6 +2,7 @@
 // in the 3D settings window. The list (settingsindex.ts) is taken from the real
 // pages by screens/Settings.test.tsx, so it can't go out of date unnoticed.
 
+import { getSwitch, setSwitch } from './switches';
 import type { SettingsPage } from './settingslink';
 import { SETTINGS_INDEX } from './settingsindex';
 import { fold } from './text';
@@ -110,7 +111,7 @@ const LAST = 'mv-settings-page';
 /** The page Settings was last on (remembered on this computer; null: none yet, or one that is gone). */
 export function lastPage(pages: readonly SettingsPage[]): SettingsPage | null {
   try {
-    const p = localStorage.getItem(LAST) as SettingsPage | null;
+    const p = getSwitch(LAST) as SettingsPage | null;
     return p && pages.includes(p) ? p : null;
   } catch {
     return null;
@@ -118,7 +119,7 @@ export function lastPage(pages: readonly SettingsPage[]): SettingsPage | null {
 }
 export function rememberPage(p: SettingsPage) {
   try {
-    localStorage.setItem(LAST, p);
+    setSwitch(LAST, p);
   } catch { /* opens on the first page next time */ }
 }
 

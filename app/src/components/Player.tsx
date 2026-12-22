@@ -13,6 +13,8 @@
 // beside the picture (or in the wide strips at the far left and right) goes to
 // the previous / next item; a click in those strips too (swipe.ts).
 
+import { bytesOfBlob } from '../wholepicture';
+import { getSwitch, setSwitch } from '../switches';
 import { GifBar } from './GifBar';
 import { errText } from '../text';
 import { repeatName } from '../words';
@@ -190,8 +192,8 @@ const SHOW_WAIT_MS = 10_000;
 /** The very first press of F in this window's memory (F was full screen before). */
 function firstFavouriteKey(): boolean {
   try {
-    if (localStorage.getItem('mv-f-is-favourite')) return false;
-    localStorage.setItem('mv-f-is-favourite', '1');
+    if (getSwitch('mv-f-is-favourite')) return false;
+    setSwitch('mv-f-is-favourite', '1');
     return true;
   } catch {
     return false;
@@ -238,6 +240,8 @@ export function Player(props: PlayerProps) {
   const [audioAgain, setAudioAgain] = useState(0);
   const [overrides, setOverrides] = useState<Record<string, Partial<PlayItem>>>({});
   const [failedHere, setFailed] = useState(false);
+  /** Why a picture can't be shown, when that is known. */
+  const failedWhy = useRef<string | null>(null);
   const [imgInfo, setImgInfo] = useState<ImageInfo | null>(null);
   // A GIF's frame changes many times a second: kept outside React state (only the frame bar
   // draws again, not the whole viewer); the frame count is state (it changes once per GIF).
@@ -1576,7 +1580,7 @@ export function Player(props: PlayerProps) {
       if (!mask) throw new Error('No clear subject found in this picture.');
       const blob = await subjectPng(it.src, mask);
       const name = derivedName(it.name, null, 'png', 'subject');
-      saved(await api.addCopyBytes(it.itemId!, name, new Uint8Array(await blob.arrayBuffer())), name, 'next to the original');
+      saved(await api.addCopyBytes(it.itemId!, name, new Uint8Array(await bytesOfBlob(blob))), name, 'next to the original');
     } catch (e) {
       setFlash(`Couldn't save the subject: ${errText(e)}`);
     } finally {
@@ -1796,7 +1800,7 @@ export function Player(props: PlayerProps) {
         name = derivedName(item.name, null, 'png', `frame ${gifFrame.index + 1}`);
       }
       if (!blob) throw new Error('Nothing to save yet.');
-      saved(await api.addCopyBytes(item.itemId, name, new Uint8Array(await blob.arrayBuffer())), name, 'in this folder');
+      saved(await api.addCopyBytes(item.itemId, name, new Uint8Array(await bytesOfBlob(blob))), name, 'in this folder');
     } catch (e) {
       setFlash(`Couldn't save the frame: ${errText(e)}`);
     }
@@ -2217,7 +2221,7 @@ export function Player(props: PlayerProps) {
       return (
         <div className="media-failed">
           <BrokenIcon size={32} />
-          <span>{item.name} can't be shown{item.kind === 'video' ? ' (unsupported video format, e.g. HEVC)' : ''}.</span>
+          <span>{item.name} can't be shown{item.kind === 'video' ? ' (unsupported video format, e.g. HEVC)' : ''}.{item.kind === 'image' || item.kind === 'gif' ? failedWhy.current && ` ${failedWhy.current}` : ''}</span>
         </div>
       );
     if (item.kind === 'video')
@@ -2437,7 +2441,7 @@ export function Player(props: PlayerProps) {
                 size={item.width && item.height ? { w: item.width, h: item.height } : null}
                 prefs={prefs} paused={halted} className={anim}
                 onInfo={(i) => { shownStep(); setImgInfo(i); setShownKey(item.key); }} onFrame={(i, n) => setGifFrame({ index: i, count: n })}
-                onFrameImage={depth3d && animated ? (img, i) => gifFeed.emit(img as unknown as TexImageSource, i) : undefined} onError={() => setFailed(true)} />
+                onFrameImage={depth3d && animated ? (img, i) => gifFeed.emit(img as unknown as TexImageSource, i) : undefined} onError={(why) => { failedWhy.current = why ?? null; setFailed(true); }} />
             ) : (
               <div className="zoom-layer" style={{ transform: `translate(${zoom.x}px, ${zoom.y}px) scale(${zoom.s})` }}>{media}</div>
             )}

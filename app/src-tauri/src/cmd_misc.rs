@@ -33,6 +33,13 @@ pub(crate) fn engine_info(state: State<'_, Shared>) -> engine::EngineInfo {
     state.engine.clone()
 }
 
+/// "Keep nothing of the web engine on the disk", as it is since this start.
+/// None: not asked for. False: the engine wouldn't, so it runs as usual.
+#[tauri::command]
+pub(crate) fn engine_private() -> Option<bool> {
+    engine::private_now()
+}
+
 /// The page is up. Returns what it should say first, if anything (crashguard.rs).
 #[tauri::command]
 pub(crate) fn engine_started(state: State<'_, Shared>) -> Option<String> {

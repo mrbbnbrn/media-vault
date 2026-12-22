@@ -17,6 +17,7 @@
 // Nothing is ever written to disk: bytes live in ordinary memory and are
 // only wrapped in a Blob for the moment of decoding.
 
+import { NO_MEMORY, noRoom } from './wholepicture';
 import { onLocked } from './api';
 import { fitScale, type Fit } from './flip';
 import { onItemsChanged } from './media';
@@ -381,7 +382,11 @@ async function bitmapHere(bytes: Uint8Array<ArrayBuffer>, resizeWidth?: number, 
     return await createImageBitmap(blob, opts);
   } catch {
     // Older engines: without the extra options.
-    return await createImageBitmap(blob, resizeWidth ? { resizeWidth } : undefined);
+    try {
+      return await createImageBitmap(blob, resizeWidth ? { resizeWidth } : undefined);
+    } catch (e) {
+      throw (await noRoom(blob, e)) ? new Error(NO_MEMORY) : e;
+    }
   }
 }
 

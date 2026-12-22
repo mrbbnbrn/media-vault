@@ -828,6 +828,12 @@ function StorageSection() {
 }
 
 function PrivacySection({ cfg, update }: { cfg: AppConfig; update: (c: AppConfig) => Promise<void> }) {
+  // As it is since this start (null: not asked for then; false: the engine wouldn't).
+  const [now, setNow] = useState<boolean | null>(null);
+  useEffect(() => {
+    api.enginePrivate().then(setNow).catch(() => {});
+  }, []);
+  const wanted = !!cfg.enginePrivate;
   return (
       <section className="section">
         <h2>Privacy</h2>
@@ -837,6 +843,14 @@ function PrivacySection({ cfg, update }: { cfg: AppConfig; update: (c: AppConfig
         <Toggle title="Remove camera info, location and dates from files I export or share"
           desc="For exports, encrypted .7z files and dragging or copying to Explorer. Cleans JPEG, PNG, WebP and GIF pictures and MP4/MOV videos (turned pictures stay the right way up); other files go out as they are. Your files in the vault are never changed."
           on={!!cfg.stripMetadata} set={(v) => update({ ...cfg, stripMetadata: v })} />
+        <Toggle title="Keep nothing of the web engine on the disk"
+          desc="When memory is short, the web engine that draws this window may write a picture it is showing to the disk, unencrypted. With this on it never can, and what it had kept is deleted. The app may then start a little slower, and so may the first 3D view after each start; a very big picture could fail to open when memory is short. Takes effect the next time the app starts."
+          on={wanted} set={(v) => update({ ...cfg, enginePrivate: v })} />
+        {wanted && now === false && (
+          <div className="notice" role="note">
+            The web engine couldn’t start this way, so it runs as usual. To try once more, turn this off and on again, then restart the app.
+          </div>
+        )}
       </section>
   );
 }

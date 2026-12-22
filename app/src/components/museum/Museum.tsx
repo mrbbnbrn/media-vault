@@ -7,6 +7,7 @@
 // viewer over the museum, Esc steps back). Esc frees the mouse; Esc again (or
 // "Leave museum") leaves. F11: full screen.
 
+import { getSwitch, setSwitch } from '../../switches';
 import { errText } from '../../text';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { WebGLRenderer } from 'three';
@@ -37,7 +38,7 @@ export interface MuseumProps {
 const QKEY = 'mv-museum-quality';
 function savedQuality(): Quality {
   try {
-    return localStorage.getItem(QKEY) === 'fast' ? 'fast' : 'high';
+    return getSwitch(QKEY) === 'fast' ? 'fast' : 'high';
   } catch {
     return 'high';
   }
@@ -426,7 +427,7 @@ export default function Museum(props: MuseumProps) {
 
   const setQ = (q: Quality) => {
     try {
-      localStorage.setItem(QKEY, q);
+      setSwitch(QKEY, q);
     } catch {
       /* not remembered, fine */
     }

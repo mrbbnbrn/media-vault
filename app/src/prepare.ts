@@ -23,6 +23,7 @@
 // subject.ts), behind whatever the viewer needs right now. Layers and borders
 // are made only as the viewer draws them with the settings in use now.
 
+import { getSwitch, setSwitch } from './switches';
 import { errText } from './text';
 import { api, mediaUrl, onLocked, vaultSession, type DepthMap, type DerivedKind, type Item, type ItemFilter, type ViewerSettings } from './api';
 import { viewerPrefs } from './prefs';
@@ -430,14 +431,14 @@ const borderSpeed = (fill: string) => `still:border:${fill || 'simple'}`;
 const OUTLINES_TOO = 'mv-prep-outlines';
 export function outlinesToo(): boolean {
   try {
-    return localStorage.getItem(OUTLINES_TOO) === '1';
+    return getSwitch(OUTLINES_TOO) === '1';
   } catch {
     return false;
   }
 }
 export function setOutlinesToo(on: boolean) {
   try {
-    localStorage.setItem(OUTLINES_TOO, on ? '1' : '0');
+    setSwitch(OUTLINES_TOO, on ? '1' : '0');
   } catch { /* off then */ }
 }
 

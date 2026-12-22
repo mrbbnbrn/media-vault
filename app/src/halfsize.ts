@@ -4,6 +4,7 @@
 // twin installed there is nothing to say: it stands in for the full one by itself
 // (depth.rs / subject.rs `choose`).
 
+import { getSwitch, setSwitch } from './switches';
 import { api } from './api';
 import { say } from './messages';
 import { suggestInstead } from './modelfit';
@@ -11,7 +12,7 @@ import { suggestInstead } from './modelfit';
 const CLOSED = 'mv-half-size-seen';
 const closed = (): string[] => {
   try {
-    return (localStorage.getItem(CLOSED) ?? '').split(' ').filter(Boolean);
+    return (getSwitch(CLOSED) ?? '').split(' ').filter(Boolean);
   } catch {
     return [];
   }
@@ -30,7 +31,7 @@ export async function hintHalfSize(kind: 'depth' | 'outline', model: string): Pr
     told.add(model);
     const never = () => {
       try {
-        localStorage.setItem(CLOSED, [...new Set([...closed(), model])].join(' '));
+        setSwitch(CLOSED, [...new Set([...closed(), model])].join(' '));
       } catch { /* said again after the next start */ }
     };
     const name = models.find((m) => m.id === model)?.name ?? model;

@@ -4,6 +4,7 @@
 // the new file is handed over; the old one stays until the undo is gone, or
 // in the trash when encoding it again lost something (`lossless` false).
 
+import { bytesOfBlob, wholePicture } from './wholepicture';
 import { api, type Turned } from './api';
 import type { PlayItem } from './media';
 import { gifFrame, gifLoops, halfSeeThrough, isAnimatedPng, isLosslessWebp, keepsEverything, saveWay, turnedSize, turnMatrix, turnPixels, type Quarter } from './rotation';
@@ -21,14 +22,8 @@ async function bytesOf(src: string): Promise<Uint8Array> {
 /** A still picture drawn turned and encoded again (PNG: losslessly). */
 export async function turnStill(bytes: Uint8Array, mime: 'image/png' | 'image/webp', r: Quarter): Promise<{ file: Uint8Array; lossless: boolean }> {
   if (mime === 'image/png' && isAnimatedPng(bytes)) throw new RotateNote("Moving PNG pictures can't be saved rotated yet. The rotation stays while you look at it.");
-  const blob = new Blob([bytes as BlobPart]);
-  let bmp: ImageBitmap;
-  try {
-    // As the viewer shows it: its own orientation applied, colours as on screen.
-    bmp = await createImageBitmap(blob, { imageOrientation: 'from-image' });
-  } catch {
-    bmp = await createImageBitmap(blob);
-  }
+  // As the viewer shows it: its own orientation applied, colours as on screen.
+  const bmp = await wholePicture(new Blob([bytes as BlobPart]));
   try {
     const t = turnedSize({ w: bmp.width, h: bmp.height }, r);
     const c = document.createElement('canvas');
@@ -42,7 +37,7 @@ export async function turnStill(bytes: Uint8Array, mime: 'image/png' | 'image/we
     const out = await new Promise<Blob | null>((res) => c.toBlob(res, mime, exact ? 1 : 0.95));
     c.width = c.height = 0;
     if (!out || out.type !== mime) throw new Error(`this window can't make ${mime === 'image/png' ? 'PNG' : 'WebP'} pictures`);
-    return { file: new Uint8Array(await out.arrayBuffer()), lossless };
+    return { file: new Uint8Array(await bytesOfBlob(out)), lossless };
   } finally {
     bmp.close();
   }

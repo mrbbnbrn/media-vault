@@ -1,20 +1,21 @@
 // Today's pick: one weighted-random item shown after unlocking, once a day.
 // The same item all day (it comes from the date), so nothing needs saving
-// except "already shown today" in this browser profile.
+// except "already shown today", in the vault's own library.
 
 import { useEffect, useState } from 'react';
 import { api, thumbUrl, type Item } from '../api';
 import { HeartIcon, PlayIcon } from './Icons';
 import { useAppConfig } from '../prefs';
+import { oldSwitch } from '../switches';
 
 /** Local day number (changes at local midnight). */
 export function localDay(d = new Date()): number {
   return Math.floor((d.getTime() - d.getTimezoneOffset() * 60_000) / 86_400_000);
 }
 
-function shownKey(vault: string) {
-  return `mv.todaysPick.${vault}`;
-}
+const SHOWN = 'todays-pick-shown';
+/** Where builds up to 120 kept it: in the web engine's store. */
+const oldKey = (vault: string) => `mv.todaysPick.${vault}`;
 
 export function useTodaysPick(vault: string): [Item | null, () => void] {
   const [item, setItem] = useState<Item | null>(null);
@@ -26,24 +27,20 @@ export function useTodaysPick(vault: string): [Item | null, () => void] {
       return;
     }
     const day = localDay();
-    let shown = '';
-    try {
-      shown = localStorage.getItem(shownKey(vault)) ?? '';
-    } catch {
-      /* storage unavailable: show it */
-    }
-    if (shown === String(day)) return;
-    const t = setTimeout(() => {
-      api.todaysPick(day).then((it) => it && setItem(it)).catch(() => {});
+    let live = true;
+    const t = setTimeout(async () => {
+      const shown = (await api.uiGet(SHOWN).catch(() => null)) ?? oldSwitch(oldKey(vault));
+      if (!live || shown === String(day)) return;
+      const it = await api.todaysPick(day).catch(() => null);
+      if (live && it) setItem(it);
     }, 600);
-    return () => clearTimeout(t);
+    return () => {
+      live = false;
+      clearTimeout(t);
+    };
   }, [vault, on]);
   const dismiss = () => {
-    try {
-      localStorage.setItem(shownKey(vault), String(localDay()));
-    } catch {
-      /* fine */
-    }
+    api.uiSet(SHOWN, String(localDay())).catch(() => {});
     setItem(null);
   };
   return [item, dismiss];

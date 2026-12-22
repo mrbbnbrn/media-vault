@@ -4,6 +4,7 @@
 //! writable (portable mode), otherwise in the user's app-data folder.
 //! Holds nothing secret: vault folder paths, accent colour, lock options.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -324,6 +325,10 @@ pub struct AppConfig {
     pub viewer: ViewerSettings,
     /// Use the web engine shipped next to the app (when there is one).
     pub builtin_engine: bool,
+    /// The web engine keeps nothing on the disk (an InPrivate window, engine.rs). From the next start on.
+    pub engine_private: bool,
+    /// Small things the window remembers (switches.ts): only those in REMEMBERED.
+    pub remembered: BTreeMap<String, String>,
     /// Make small preview clips of videos in the background (smooth grids).
     pub make_previews: bool,
     /// Hide the app's windows from screenshots, screen recording and screen
@@ -452,6 +457,8 @@ impl Default for AppConfig {
             grid_shape: false,
             viewer: ViewerSettings::default(),
             builtin_engine: true,
+            engine_private: false,
+            remembered: BTreeMap::new(),
             make_previews: true,
             block_capture: true,
             look: LookSettings::default(),
@@ -576,6 +583,7 @@ impl AppConfig {
         v.river_face_min = v.river_face_min.min(5000);
         self.lock.idle_minutes = self.lock.idle_minutes.min(24 * 60);
         self.lock.safety_net_minutes = self.lock.safety_net_minutes.min(24 * 60);
+        self.remembered.retain(|k, v| may_remember(k, v));
         if !crate::panickey::valid(&self.lock.panic_key) {
             self.lock.panic_key = crate::panickey::USUAL.into();
         }
@@ -611,6 +619,30 @@ impl AppConfig {
 
 pub fn is_hex_color(s: &str) -> bool {
     s.len() == 7 && s.starts_with('#') && s[1..].chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// What the window may remember in the settings file, which isn't encrypted:
+/// how it was left, never anything about a vault (switches.ts has the same list).
+const REMEMBERED: &[&str] = &[
+    "mv-3d-starts",
+    "viewerInfoOpen",
+    "mv.mini",
+    "mv-museum-quality",
+    "mv.phoneTransferNoteSeen",
+    "mv-f-is-favourite",
+    "mv-prep-inuse",
+    "mv-prep-outlines",
+    "mv-half-size-seen",
+    "mv-audio-volume",
+    "mv-panic-key-told",
+    "multiscreen.applyToAll",
+    "mv-upscale-model",
+    "mv-3d-speeds",
+    "mv-settings-page",
+];
+
+pub fn may_remember(key: &str, value: &str) -> bool {
+    REMEMBERED.contains(&key) && value.len() <= 16 * 1024
 }
 
 /// Where config.json lives.
@@ -712,6 +744,15 @@ mod tests {
         ] {
             assert_eq!(serde_json::from_str::<AppConfig>(json).unwrap().sanitized().lock.panic_key, want);
         }
+    }
+
+    #[test]
+    fn the_window_remembers_only_what_is_on_the_list() {
+        let c: AppConfig = serde_json::from_str::<AppConfig>(r#"{"remembered":{"mv.mini":"x","mv.todaysPick.D:/Vault":"1"}}"#).unwrap().sanitized();
+        assert_eq!(c.remembered.into_iter().collect::<Vec<_>>(), [("mv.mini".to_string(), "x".to_string())]);
+        assert!(!may_remember("mv.mini", &"x".repeat(20_000)));
+        let old = AppConfig::default();
+        assert!(!old.engine_private && old.remembered.is_empty());
     }
 
     #[test]

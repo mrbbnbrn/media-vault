@@ -5,6 +5,7 @@
 // straight into the vault, encrypted (add_copy_bytes), never to disk.
 // The rules are in bestframes.ts.
 
+import { bytesOfBlob } from '../wholepicture';
 import { errText } from '../text';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { api, type FaceBox } from '../api';
@@ -173,7 +174,7 @@ export function BestFramesDialog(props: {
       for (let i = 0; i < chosen.length; i++) {
         if (!(await seek(v, chosen[i].t, 10000))) throw new Error('The video could not be read at that moment.');
         const blob = await captureVideoFrame(v, rot);
-        const r = await api.addCopyBytes(item.itemId, names[i], new Uint8Array(await blob.arrayBuffer()));
+        const r = await api.addCopyBytes(item.itemId, names[i], new Uint8Array(await bytesOfBlob(blob)));
         if (r.reused) already += 1;
         else ids.push(r.id);
         if (alive.current) setPhase({ kind: 'saving', done: i + 1, total: chosen.length });
