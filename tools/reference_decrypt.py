@@ -149,7 +149,24 @@ def safe_name(name):
     s = s.rstrip(". ").lstrip() or "_"
     if s.split(".")[0].upper() in RESERVED:
         s = "_" + s
-    return s[:200]
+    return shorten(s)
+
+
+def shorten(name, most=200):
+    """At most 200 UTF-16 units (what Windows counts), keeping the ending: without ".jpg" a picture doesn't open."""
+    def units(s):
+        return len(s.encode("utf-16-le")) // 2
+    if units(name) <= most:
+        return name
+    i = name.rfind(".")
+    stem, ext = (name[:i], name[i:]) if i > 0 and units(name[i:]) <= 20 else (name, "")
+    room, cut = most - units(ext), ""
+    for c in stem:
+        room -= units(c)
+        if room < 0:
+            break
+        cut += c
+    return cut.rstrip(" .") + ext
 
 
 def free_path(d, name, taken):
@@ -258,13 +275,20 @@ def main():
     ordinary = {o: [x for x in (p, prev) if x] for o, p, prev in rows(db, "SELECT object_id, path, prev FROM plain_files")}
     folders = {i: (p, n) for i, p, n in db.execute("SELECT id, parent_id, name FROM folders")}
 
-    def folder_path(fid):
+    # What is in the trash is written too, in a folder of its own (the same rule as vault-export).
+    top = {safe_name(n).lower() for p, n in folders.values() if p is None}
+    trash, k = "Trash", 1
+    while trash.lower() in top:
+        k += 1
+        trash = f"Trash ({k})"
+
+    def folder_path(fid, deleted):
         parts = []
         while fid is not None:
             parent, name = folders[fid]
             parts.append(safe_name(name))
             fid = parent
-        return os.path.join(dest, *reversed(parts))
+        return os.path.join(dest, *([trash] if deleted else []), *reversed(parts))
 
     def write_item(obj, out):
         for p in [*ordinary.get(obj, []), f".new/{obj}"]:  # a vault without encryption
@@ -283,11 +307,13 @@ def main():
 
     count, failed, taken = 0, [], set()
     # Same order as vault-export, so two items with one name get the same "(2)".
-    for obj, name, fid in db.execute(
-            "SELECT object_id, original_name, folder_id FROM media ORDER BY folder_id, original_name").fetchall():
+    has_trash = any(c[1] == "deleted_at" for c in db.execute("PRAGMA table_info(media)"))  # (vaults from the first versions: no)
+    for obj, name, fid, deleted in db.execute(
+            f"SELECT object_id, original_name, folder_id, {'deleted_at IS NOT NULL' if has_trash else '0'} "
+            "FROM media ORDER BY folder_id, original_name").fetchall():
         path = None
         try:
-            d = folder_path(fid)
+            d = folder_path(fid, deleted)
             os.makedirs(d, exist_ok=True)
             path = free_path(d, safe_name(name), taken)
             with open(path, "xb") as out:

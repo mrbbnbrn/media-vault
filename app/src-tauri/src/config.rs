@@ -352,6 +352,8 @@ pub struct AppConfig {
     /// reclaim rewrites every pack holding anything deleted (off: only packs at
     /// least a quarter unused, `storage::AUTO_MIN_WASTE`). Works on its own, also with `auto_reclaim` off.
     pub reclaim_all: bool,
+    /// While nobody is at the PC the vault is read through for damage, a few GB at a time (away.rs).
+    pub self_check: bool,
     /// Today's pick: one picture shown after unlocking, once a day.
     pub todays_pick: bool,
     /// The face scan is paused (remembered across restarts).
@@ -461,6 +463,7 @@ impl Default for AppConfig {
             poor_faces: PoorFaceSettings::default(),
             auto_reclaim: true,
             reclaim_all: false,
+            self_check: true,
             todays_pick: true,
             faces_paused: false,
             faces_away: false,

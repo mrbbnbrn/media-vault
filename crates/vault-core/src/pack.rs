@@ -1859,6 +1859,19 @@ impl PackStore {
     /// come back as it was written, that pack stays and nothing more is done
     /// (`bad_copies`).
     pub fn compact_paced(&self, min_waste: f64, room: u64, stop: &dyn Fn() -> bool, between: &dyn Fn()) -> Result<CompactPlan> {
+        self.compact_settled(min_waste, Duration::ZERO, room, stop, between)
+    }
+
+    /// Nothing was written to this pack for that long. (A date in the future
+    /// says nothing: not settled.)
+    pub fn is_settled(&self, kind: ObjectKind, n: u32, since: Duration) -> bool {
+        since.is_zero() || fs::metadata(self.path(kind, n)).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|e| e >= since))
+    }
+
+    /// Like [`PackStore::compact_paced`], leaving packs alone that were
+    /// written to within `settled`: what was just copied out of one pack
+    /// isn't copied again when a little of it is deleted the next day.
+    pub fn compact_settled(&self, min_waste: f64, settled: Duration, room: u64, stop: &dyn Fn() -> bool, between: &dyn Fn()) -> Result<CompactPlan> {
         if self.needs_mending() {
             return Err(Error::Invalid("the pack files haven't been compared with the library yet".into()));
         }
@@ -1884,6 +1897,7 @@ impl PackStore {
                     && let Some(u) = usage.iter().find(|u| u.kind == kind && u.pack == n)
                     && u.size > 0
                     && (u.size.saturating_sub(u.live_bytes)) as f64 / u.size as f64 >= min_waste
+                    && self.is_settled(kind, n, settled)
                     && self.writable.load(Ordering::SeqCst)
                 {
                     *guard = Some(self.open_writer(kind, n + 1, true)?);
@@ -1906,6 +1920,7 @@ impl PackStore {
                         && Some(u.pack) != current
                         && u.size.saturating_sub(u.live_bytes) > 0
                         && ratio_of(u) >= min_waste
+                        && self.is_settled(kind, u.pack, settled)
                 })
                 .partition(|u| !self.is_doubtful(kind, u.pack));
             plan.unreadable += doubtful.len();

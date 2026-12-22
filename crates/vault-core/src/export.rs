@@ -1,7 +1,7 @@
 //! Decrypt a vault back into ordinary files with their original names and
 //! folder structure. Used by vault-export.exe and the app's "Export decrypted".
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -34,6 +34,8 @@ pub struct ExportItem {
     pub size: u64,
     /// Its own date (seconds, [`DATE_SQL`]): the written file gets it.
     pub date: i64,
+    /// In the app's trash: written too, in a folder of its own.
+    pub trashed: bool,
 }
 
 /// SQL: the date a file gets when it leaves the vault. The one it had when it
@@ -104,7 +106,7 @@ impl Flusher {
 /// All media rows, optionally limited to some ids.
 pub fn list_items(conn: &Connection, only: Option<&[i64]>) -> Result<Vec<ExportItem>> {
     let mut stmt =
-        conn.prepare(&format!("SELECT id, object_id, original_name, folder_id, size, {DATE_SQL} FROM media ORDER BY folder_id, original_name"))?;
+        conn.prepare(&format!("SELECT id, object_id, original_name, folder_id, size, {DATE_SQL}, deleted_at IS NOT NULL FROM media ORDER BY folder_id, original_name"))?;
     let rows = stmt.query_map([], |r| {
         Ok(ExportItem {
             media_id: r.get(0)?,
@@ -113,6 +115,7 @@ pub fn list_items(conn: &Connection, only: Option<&[i64]>) -> Result<Vec<ExportI
             folder_id: r.get(3)?,
             size: r.get::<_, i64>(4)? as u64,
             date: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
+            trashed: r.get(6)?,
         })
     })?;
     let mut out = Vec::new();
@@ -203,6 +206,19 @@ fn unique_path(dir: &Path, name: &str, taken: &mut HashSet<PathBuf>) -> PathBuf 
     }
 }
 
+/// The folder what is in the trash goes in: "Trash", unless there is a folder
+/// of that name at the top level already ("Trash (2)" then, and so on).
+fn trash_folder(folders: &HashMap<i64, Vec<String>>) -> String {
+    let used: HashSet<String> = folders.values().filter(|p| p.len() == 1).map(|p| safe_name(&p[0]).to_lowercase()).collect();
+    let mut name = "Trash".to_string();
+    let mut n = 1;
+    while used.contains(&name.to_lowercase()) {
+        n += 1;
+        name = format!("Trash ({n})");
+    }
+    name
+}
+
 /// Export `items` into `out_dir`, recreating the folder tree.
 /// `progress` is called after each file with (done, total).
 pub fn export_items(
@@ -214,6 +230,7 @@ pub fn export_items(
 ) -> Result<ExportReport> {
     fs::create_dir_all(out_dir)?;
     let folders = db::folder_paths(conn)?;
+    let trash = trash_folder(&folders);
     let mut taken = HashSet::new();
     let mut report = ExportReport::default();
     let flusher = Flusher::new();
@@ -221,6 +238,9 @@ pub fn export_items(
     for (i, item) in items.iter().enumerate() {
         let result = (|| -> Result<u64> {
             let mut dir = out_dir.to_path_buf();
+            if item.trashed {
+                dir.push(&trash);
+            }
             if let Some(fid) = item.folder_id {
                 let parts = folders
                     .get(&fid)

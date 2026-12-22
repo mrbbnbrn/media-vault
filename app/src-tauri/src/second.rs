@@ -1022,6 +1022,28 @@ fn by_hand(inner: &Shared, s: &Arc<Session>, what: What, job: impl FnOnce(&Job) 
     Ok(())
 }
 
+/// A check nobody asked for found these items damaged (away.rs): those the
+/// copy has good are put right from it, when its drive is there and nothing
+/// else is being done with it. (Every part is authenticated before it is
+/// taken, and what was stored is read back.) Returns the items that are good now.
+pub(crate) fn repair_by_itself(inner: &Shared, s: &Arc<Session>, items: &[i64]) -> Vec<i64> {
+    let there = load(s).is_some_and(|st| st.updated_at.is_some() && find(&st).is_some());
+    if !there || running().is_some() || not_possible(s).is_some() {
+        return Vec::new();
+    }
+    let Ok(cancel) = begin_task(inner, TASK) else { return Vec::new() };
+    // It writes into the vault's packs: not while files are added.
+    let _turn = inner.import_gate.lock().unwrap_or_else(|e| e.into_inner());
+    let ended = run(inner, s, &cancel, What::Repair, false, |j| j.repair(Some(items)));
+    let repaired = match ended {
+        Ok(End::Done(x)) => x.repaired,
+        _ => Vec::new(),
+    };
+    // (Without a word: away.rs says it.)
+    closing::tell("second-done", if s.is_closed() { Said::default() } else { Said { repaired: repaired.clone(), ..Said::default() } });
+    repaired
+}
+
 /// Before the vault's files are all written anew (its encryption is taken
 /// off): a running job ends, and lets go of the pack files.
 pub fn stop_and_wait(inner: &crate::Inner, s: &Session) {

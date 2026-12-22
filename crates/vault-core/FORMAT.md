@@ -257,6 +257,7 @@ Decrypting `meta.db.enc` gives a normal SQLite 3 database file. Save it as
   was, usually with a JPEG or MP4 copy as another item next to it (`settings` key `playable:<id>` = the copy's id).
   A non-NULL `deleted_at` (milliseconds) means the item or folder is in the app's
   trash; it is still fully stored and can be recovered like anything else.
+  (`vault-export` and `reference_decrypt.py` write such items into a folder `Trash`.)
 - `bookmarks(id, media_id, position_ms, note)` — bookmarks inside videos
 - `faces(id, media_id, frame_ms, x, y, w, h, score, descriptor, person_id, model, auto, named_at, hidden)` —
   faces found by face recognition; position as fractions of the picture. `model` 0 = the

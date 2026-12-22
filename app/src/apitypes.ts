@@ -214,6 +214,8 @@ export interface AppConfig {
   autoReclaim?: boolean;
   /** The automatic reclaim rewrites every pack holding anything deleted (off: only packs at least a quarter unused). */
   reclaimAll?: boolean;
+  /** The vault is read through for damage while nobody is at the PC. On when missing. */
+  selfCheck?: boolean;
   /** Today's pick after unlocking (off: it never pops up). */
   todaysPick?: boolean;
   /** The face scan is paused (remembered across restarts). */
@@ -360,6 +362,10 @@ export interface DamageReport {
   backupsBad: string[];
   cancelled: boolean;
   seconds: number;
+  /** Found by the vault itself while nobody was at the PC (then only `damaged` and `repaired` count). */
+  byItself?: boolean;
+  /** Damaged items that are good again, from the second copy. */
+  repaired?: number;
 }
 
 /** How far a check for damage got that didn't get to the end. */

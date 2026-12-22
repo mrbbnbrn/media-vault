@@ -16,6 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use tauri::State;
 use vault_core::{Error, ObjectId, ObjectKind};
@@ -54,6 +55,30 @@ pub struct Report {
     pub drive: Option<String>,
     pub cancelled: bool,
     pub seconds: f64,
+    /// Found while nobody was at the PC (away.rs): only what is to be said is filled in…
+    pub by_itself: bool,
+    /// …and how many damaged items are good again, from the second copy.
+    pub repaired: usize,
+}
+
+/// One check at a time: yours, or a part of the one the vault does by itself
+/// (away.rs), which ends as soon as someone is at the PC. `wait`: for one that runs.
+pub fn turn(wait: bool) -> Option<std::sync::MutexGuard<'static, ()>> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    match ONE.try_lock() {
+        Ok(g) => Some(g),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) if wait => Some(ONE.lock().unwrap_or_else(|e| e.into_inner())),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
+/// How far one part of a check goes.
+pub struct Limits<'a> {
+    /// After about this many bytes the rest is left for another time…
+    pub most: u64,
+    /// …and as soon as this doesn't hold any more.
+    pub go: &'a dyn Fn() -> bool,
 }
 
 /// The last check that ran to its end or was stopped by the drive (kept in
@@ -271,7 +296,65 @@ pub fn run(s: &Session, go_on: bool, cancel: &AtomicBool, progress: &mut dyn FnM
     run_with(s, go_on, cancel, &WAITS, progress)
 }
 
+/// A part of a check, going on from where the last one (also yours) stopped.
+/// It counts as stopped (`cancelled`) unless it got to the end.
+pub fn run_part(s: &Session, cancel: &AtomicBool, limits: &Limits) -> Result<Report, String> {
+    run_limited(s, true, cancel, &WAITS, Some(limits), &mut |_, _| {})
+}
+
+/// Ask `due` with the last check, and whether there is one to go on with.
+pub fn check_is_due(s: &Session, due: impl FnOnce(Option<&LastCheck>, bool) -> bool) -> bool {
+    let db = s.db();
+    let last = load_last(&db);
+    due(last.as_ref(), Place::load(&db).is_some_and(|p| p.done > 0))
+}
+
+fn load_last(c: &rusqlite::Connection) -> Option<LastCheck> {
+    let v: Option<String> = c.query_row("SELECT value FROM settings WHERE key = ?", [LAST_KEY], |r| r.get(0)).ok();
+    serde_json::from_str(&v?).ok()
+}
+
+fn store_last(s: &Session, last: &LastCheck) {
+    if let Ok(json) = serde_json::to_string(last) {
+        let _ = s.db().execute(
+            "INSERT INTO settings(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [LAST_KEY, &json],
+        );
+        s.mark_dirty();
+    }
+}
+
+/// So many of the damaged items the last check counted are good again.
+pub fn repaired(s: &Session, n: usize) {
+    let last = load_last(&s.db());
+    if let Some(l) = last.filter(|l| l.damaged > 0) {
+        store_last(s, &LastCheck { damaged: l.damaged.saturating_sub(n), ..l });
+    }
+}
+
+/// These items (number, what is wrong), with their names; those that are gone are left out.
+pub fn items_with(s: &Session, items: &[(i64, String)]) -> Result<Vec<Damaged>, String> {
+    let e = |x: rusqlite::Error| x.to_string();
+    let db = s.db();
+    let paths = vault_core::db::folder_paths(&db).map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for (id, problem) in items {
+        let row: Option<(String, Option<i64>, bool)> = db
+            .query_row("SELECT original_name, folder_id, deleted_at IS NOT NULL FROM media WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()
+            .map_err(e)?;
+        if let Some((name, folder, in_trash)) = row {
+            out.push(Damaged { id: *id, name, location: location(&paths, folder), in_trash, problem: problem.clone() });
+        }
+    }
+    Ok(out)
+}
+
 fn run_with(s: &Session, go_on: bool, cancel: &AtomicBool, waits: &[Duration], progress: &mut dyn FnMut(usize, usize)) -> Result<Report, String> {
+    run_limited(s, go_on, cancel, waits, None, progress)
+}
+
+fn run_limited(s: &Session, go_on: bool, cancel: &AtomicBool, waits: &[Duration], limits: Option<&Limits>, progress: &mut dyn FnMut(usize, usize)) -> Result<Report, String> {
     let e = |x: rusqlite::Error| x.to_string();
     let started = std::time::Instant::now();
     let rows: Vec<Row> = {
@@ -298,7 +381,11 @@ fn run_with(s: &Session, go_on: bool, cancel: &AtomicBool, waits: &[Duration], p
     };
     let paths = vault_core::db::folder_paths(&s.db()).map_err(|e| e.to_string())?;
     let before = if go_on { Place::load(&s.db()).unwrap_or_default() } else { Place::default() };
-    let over = || cancel.load(Ordering::SeqCst) || s.is_closed();
+    // Read for the first time in this part: the limit. (Not what was damaged before,
+    // or a part could be used up by that every time and never get further.)
+    let fresh = Cell::new(0u64);
+    let enough = || limits.is_some_and(|l| fresh.get() >= l.most);
+    let over = || cancel.load(Ordering::SeqCst) || s.is_closed() || limits.is_some_and(|l| !(l.go)());
     // Asked every few megabytes: also the moment to step aside.
     let rested = Cell::new(Instant::now());
     let stop = || {
@@ -332,6 +419,9 @@ fn run_with(s: &Session, go_on: bool, cancel: &AtomicBool, waits: &[Duration], p
             if looked_at(id) {
                 continue;
             }
+            if enough() {
+                break 'all;
+            }
             let problem = match originals.get(&obj) {
                 Some(p) => *p,
                 None => {
@@ -351,6 +441,9 @@ fn run_with(s: &Session, go_on: bool, cancel: &AtomicBool, waits: &[Duration], p
                         }
                         found => problem_with(found),
                     };
+                    if !before.bad.contains(&id) {
+                        fresh.set(fresh.get() + size.max(0) as u64);
+                    }
                     originals.insert(obj, p);
                     p
                 }
@@ -390,6 +483,12 @@ fn run_with(s: &Session, go_on: bool, cancel: &AtomicBool, waits: &[Duration], p
                 done += 1;
                 continue;
             }
+            if enough() {
+                break 'all;
+            }
+            if let Some((_, _, len)) = ObjectId::from_hex(&o).ok().and_then(|id| s.vault().object_location(ObjectKind::Thumbnail, &id)) {
+                fresh.set(fresh.get() + len);
+            }
             match check.look(ObjectKind::Thumbnail, &o) {
                 Found::Good => {}
                 Found::Stopped => break 'all,
@@ -411,7 +510,7 @@ fn run_with(s: &Session, go_on: bool, cancel: &AtomicBool, waits: &[Duration], p
             }
         }
     }
-    report.cancelled = report.drive.is_none() && over();
+    report.cancelled = report.drive.is_none() && (over() || done < total && enough());
     note_place(s, &mut place, &mut redo, &mut report)?;
     if report.drive.is_none() && !report.cancelled {
         check_vault_files(s, &mut report)?;
@@ -420,13 +519,7 @@ fn run_with(s: &Session, go_on: bool, cancel: &AtomicBool, waits: &[Duration], p
     report.seconds = started.elapsed().as_secs_f64();
     if !report.cancelled {
         let last = LastCheck { at: util::now_ms(), items: report.items_checked, damaged: report.damaged.len(), whole: report.drive.is_none() };
-        if let Ok(json) = serde_json::to_string(&last) {
-            let _ = s.db().execute(
-                "INSERT INTO settings(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                [LAST_KEY, &json],
-            );
-            s.mark_dirty();
-        }
+        store_last(s, &last);
     }
     crate::diaglog::note(&format!(
         "check for damage: {} of {total} files in {:.0} s, {} damaged, {} made again{}{}",
@@ -515,11 +608,7 @@ fn check_vault_files(s: &Session, report: &mut Report) -> Result<(), String> {
 /// When the vault was last checked, and how that ended.
 #[tauri::command]
 pub async fn last_check(state: State<'_, Shared>) -> Result<Option<LastCheck>, String> {
-    read_db(state.inner(), |c| {
-        let v: Option<String> = c.query_row("SELECT value FROM settings WHERE key = ?", [LAST_KEY], |r| r.get(0)).ok();
-        Ok(v.and_then(|v| serde_json::from_str(&v).ok()))
-    })
-    .await
+    read_db(state.inner(), |c| Ok(load_last(c))).await
 }
 
 /// A check that didn't get to the end, and can go on from there.

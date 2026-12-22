@@ -231,6 +231,9 @@ export const mock = {
         return;
       case 'strays_info':
         return { count: 0, bytes: 0, missing: 0, tell: false } satisfies Strays;
+      case 'old_models':
+      case 'old_models_delete':
+        return 0;
       case 'last_check':
       case 'check_left':
         return null;

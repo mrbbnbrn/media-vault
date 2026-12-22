@@ -25,6 +25,8 @@ use crate::{Shared, blocking, diaglog, import, library, rotate, sess, storage};
 const FOLDER: &str = "Recovered";
 /// How many there were when "Leave them" was pressed (told again when there are more).
 const LEFT_KEY: &str = "strays:left";
+/// How many items without their file were told about.
+const TOLD_KEY: &str = "strays:missing_told";
 /// Until when the trash isn't emptied by itself (seconds since 1970).
 const HOLD_KEY: &str = "trash:hold_until";
 /// The time the trash goes by (seconds since 1970), see [`note_clock`].
@@ -259,6 +261,10 @@ pub fn tell(s: &Session) {
                     found.missing
                 ));
             }
+            if found.missing > 0 {
+                set_number(&s.db(), TOLD_KEY, found.missing as i64); // (see `tell_missing`)
+                s.mark_dirty_soft();
+            }
             if found.tell {
                 crate::closing::tell("strays-found", found);
             }
@@ -311,11 +317,26 @@ fn sniff(head: &[u8]) -> &'static str {
     }
 }
 
+/// Giving space back by itself stops as long as items miss their file: said
+/// once in the window (with the button that helps), again only when there are more.
+pub fn tell_missing(s: &Session) {
+    let Ok(missing) = storage::missing_originals(s, &|| s.is_closed()) else { return };
+    let missing = missing.len() as i64;
+    let told = setting(&s.db(), TOLD_KEY).unwrap_or(0);
+    if missing != told {
+        set_number(&s.db(), TOLD_KEY, missing);
+        s.mark_dirty_soft();
+    }
+    if missing > told {
+        tell(s);
+    }
+}
+
 /// Enough of a file to tell its type and the date in a picture.
 const HEAD: usize = 256 * 1024;
 
 /// Put every original no item points to in the folder "Recovered", with its
-/// old name where one is known. Every byte is read once (so a damaged one
+/// old name where one is known, and there in a folder named like its old one. Every byte is read once (so a damaged one
 /// isn't offered as fine). Returns how many came back, and how many are damaged.
 pub fn recover(s: &Session, cancel: &AtomicBool, progress: &mut dyn FnMut(usize, usize)) -> Result<(usize, usize), String> {
     put_in_folder(s, unused(s)?, cancel, progress)
@@ -378,14 +399,15 @@ fn put_in_folder(s: &Session, ids: Vec<ObjectId>, cancel: &AtomicBool, progress:
 /// Size, SHA-256 and the first bytes. None: stopped.
 pub(crate) fn read_whole(s: &Session, id: &ObjectId, stop: &dyn Fn() -> bool) -> vault_core::Result<Option<(u64, String, Vec<u8>)>> {
     let mut r = s.vault().open_object(ObjectKind::Media, id)?;
-    r.verify_until(stop)?;
+    r.check_length()?;
     let (mut sha, mut head, mut size) = (Sha256::new(), Vec::new(), 0u64);
     let mut buf = vec![0u8; 1 << 20];
     loop {
         if stop() {
             return Ok(None);
         }
-        let n = r.read(&mut buf)?;
+        // (Its seals are checked as it is read.)
+        let n = r.read(&mut buf).map_err(vault_core::stream::damaged_or_unreadable)?;
         if n == 0 {
             return Ok(Some((size, hex::encode(sha.finalize()), head)));
         }
@@ -396,23 +418,25 @@ pub(crate) fn read_whole(s: &Session, id: &ObjectId, stop: &dyn Fn() -> bool) ->
 }
 
 fn add_row(s: &Session, folder: i64, id: &ObjectId, size: u64, sha: &str, head: &[u8], n: usize) -> Result<(), String> {
-    type Known = (String, String, Option<i64>, Option<i64>);
+    type Known = (String, String, Option<i64>, Option<i64>, Option<String>);
     let db = s.db();
     let object = id.to_hex();
     let known: Option<Known> = db
-        .query_row("SELECT name, kind, taken_at, file_mtime FROM stray_files WHERE object_id = ?", [&object], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .query_row("SELECT name, kind, taken_at, file_mtime, folder FROM stray_files WHERE object_id = ?", [&object], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
         .optional()
         .map_err(e)?;
-    let (name, kind, taken, mtime) = known.map(|(name, kind, taken, mtime)| {
+    let (name, kind, taken, mtime, was_in) = known.map(|(name, kind, taken, mtime, was_in)| {
         // (An older library may have noted the camera's clock for it; without a file date it came from the phone.)
         let taken = taken.map(|t| if mtime.is_some() { crate::meta::noted_date(&import::ext_of(&name), head, t) } else { t });
-        (name, kind, taken, mtime)
+        (name, kind, taken, mtime, was_in)
     }).unwrap_or_else(|| {
         let name = format!("Recovered {n:04}.{}", sniff(head));
         let kind = if sniff(head) == "webp" && import::is_animated_webp(head) { "gif" } else { import::stored_kind(&name) };
         let taken = crate::meta::media_date::<std::io::Cursor<&[u8]>>(&import::ext_of(&name), head, None);
-        (name, kind.to_string(), taken, None)
+        (name, kind.to_string(), taken, None, None)
     });
+    // (A name no folder can have any more: then not in one.)
+    let folder = was_in.and_then(|f| library::get_or_create_folder(&db, Some(folder), &f).ok()).unwrap_or(folder);
     db.execute(
         "INSERT INTO media(object_id, folder_id, kind, original_name, ext, size, sha256, imported_at, taken_at, file_mtime, thumb_object_id) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
@@ -511,6 +535,59 @@ mod tests {
         drop(s);
         let s = session::unlock(root.to_str().unwrap(), "long enough pw").unwrap();
         assert!(!s.index.needs_mending, "{:?}", s.index);
+    }
+
+    #[test]
+    fn recovered_files_are_in_folders_named_like_their_old_ones_and_damaged_ones_are_told_apart() {
+        let t = tempfile::tempdir().unwrap();
+        let (s, _) = session::create(t.path().to_str().unwrap(), "V", "long enough pw", KdfParams::TEST_ONLY).unwrap();
+        s.save().unwrap();
+        let before = vault_core::db::deserialize(&vault_core::db::serialize(&s.db()).unwrap()).unwrap();
+        let trip = library::create_folder(&s.db(), None, "Trip").unwrap();
+        for (i, folder) in [Some(trip), Some(trip), None, Some(trip)].into_iter().enumerate() {
+            import::add_bytes(&s, folder, &format!("{i}.jpg"), &vec![i as u8 + 1; 9000]).unwrap();
+        }
+        keep_names(&s.db(), &before).unwrap();
+        let ids = s.vault().list_objects(ObjectKind::Media).unwrap();
+        let bad: String = s.db().query_row("SELECT object_id FROM media WHERE original_name = '3.jpg'", [], |r| r.get(0)).unwrap();
+        let (path, at, len) = s.vault().object_location(ObjectKind::Media, &ObjectId::from_hex(&bad).unwrap()).unwrap();
+        let mut raw = std::fs::read(&path).unwrap();
+        raw[(at + len / 2) as usize] ^= 1;
+        std::fs::write(&path, raw).unwrap();
+        // The library from before is used again: it knows the files' names, not the files.
+        keep_names(&before, &s.db()).unwrap();
+        s.db().execute_batch("DELETE FROM media; DELETE FROM folders;").unwrap();
+        assert_eq!(put_in_folder(&s, ids, &AtomicBool::new(false), &mut |_, _| {}).unwrap(), (3, 1), "the damaged one is damage, not a drive that is gone");
+        assert_eq!(names(&s, "Trip"), ["0.jpg", "1.jpg"]);
+        assert_eq!(names(&s, FOLDER), ["2.jpg"]);
+        let top: i64 = s.db().query_row("SELECT COUNT(*) FROM folders WHERE parent_id IS NULL", [], |r| r.get(0)).unwrap();
+        assert_eq!(top, 1, "Trip is inside Recovered");
+    }
+
+    #[test]
+    fn missing_files_are_told_once_and_again_when_there_are_more() {
+        let t = tempfile::tempdir().unwrap();
+        let (s, _) = session::create(t.path().to_str().unwrap(), "V", "long enough pw", KdfParams::TEST_ONLY).unwrap();
+        for i in 0..3u8 {
+            import::add_bytes(&s, None, &format!("{i}.jpg"), &[i + 1; 9000]).unwrap();
+        }
+        let told = || s.tell_strays.swap(false, Ordering::SeqCst);
+        tell_missing(&s);
+        assert!(!told());
+        let lose = |name: &str| s.db().execute("UPDATE media SET object_id = lower(hex(randomblob(16))) WHERE original_name = ?", [name]).unwrap();
+        lose("0.jpg");
+        tell_missing(&s);
+        assert!(told());
+        tell_missing(&s);
+        assert!(!told(), "once");
+        lose("1.jpg");
+        tell_missing(&s);
+        assert!(told());
+        missing_to_trash(&s).unwrap();
+        tell_missing(&s);
+        lose("2.jpg");
+        tell_missing(&s);
+        assert!(told(), "after it was settled, a new one is news");
     }
 
     fn open(root: &std::path::Path) -> Arc<Session> {

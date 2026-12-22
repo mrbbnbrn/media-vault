@@ -13,6 +13,7 @@ import { openLibraryView } from '../folderlink';
 import { beginJob, endJob, jobList, storageLabel, useJobs } from '../jobs';
 import { say } from '../messages';
 import { count, errText } from '../text';
+import { openSettings } from '../settingslink';
 import { formatBytes } from '../theme';
 import { clearUndo, plural } from '../undo';
 import { ErrorBox } from './Chrome';
@@ -28,9 +29,10 @@ export interface SpaceSizes {
   data?: DataInfo;
   maps?: DerivedStats;
   strays?: Strays;
+  oldModels?: number;
 }
 
-type RowId = 'files' | 'trash' | 'unused' | 'previews' | 'thumbs' | 'maps' | 'tracks' | 'backups' | 'faces' | 'smart' | 'strays';
+type RowId = 'files' | 'trash' | 'unused' | 'previews' | 'thumbs' | 'maps' | 'tracks' | 'backups' | 'faces' | 'smart' | 'models' | 'strays';
 
 export interface SpaceRow {
   id: RowId;
@@ -47,13 +49,13 @@ export function spaceRows(s: SpaceSizes, makesPreviews: boolean): SpaceRow[] {
   const add = (id: RowId, bytes: number | undefined, title: string, desc: string, button: string) => {
     if (bytes && bytes > 0) rows.push({ id, title, bytes, desc, button });
   };
-  const { stats, storage, cache, data, maps, strays } = s;
+  const { stats, storage, cache, data, maps, strays, oldModels } = s;
   add('files', stats?.bytes, `Your pictures, videos and files · ${count(stats?.items ?? 0)}`,
     'The originals. Only you can say what may go: Statistics shows the biggest folders and files, Look-alikes finds doubles. What you delete waits in the trash for 30 days.', 'Show what is big');
   add('trash', stats?.trashBytes, `Trash · ${plural(stats?.trashItems ?? 0, 'item')}`,
     'What you deleted in the last 30 days. Once the trash is empty, it can’t be brought back.', 'Empty trash…');
   add('unused', storage?.reclaimableBytes, 'Unused space inside the vault’s files',
-    'Nothing is lost: this is room left by what was deleted or replaced. What is still used is copied into fresh files, a few GB at a time, then the old ones go. Needs a little free space on the drive. The app also does it by itself, bit by bit.', 'Give it back');
+    'Nothing is lost: this is room left by what was deleted or replaced. What is still used is copied into fresh files, a few GB at a time, then the old ones go. Needs a little free space on the drive. The app also does it by itself: a lot of it at once, the rest while nobody is at the PC.', 'Give it back');
   add('tracks', maps?.trackBytes, `3D of videos and GIFs · ${count(maps?.trackCount ?? 0)}`,
     'They play without 3D until you prepare them again, which takes as long as the first time.', 'Delete…');
   add('maps', maps && maps.depthBytes + maps.outlineBytes + (maps.layerBytes ?? 0), `3D of pictures · ${plural(Math.max(maps?.depthCount ?? 0, maps?.outlineCount ?? 0), 'picture')}`,
@@ -70,6 +72,8 @@ export function spaceRows(s: SpaceSizes, makesPreviews: boolean): SpaceRow[] {
     'Every face found, and every answer about who it is. Person folders and the pictures in them stay. Scanning again finds the faces again, not your answers.', 'Delete…');
   add('smart', data?.clipItems ? data.clipBytes : 0, `Left over from smart search · ${plural(data?.clipItems ?? 0, 'item')}`,
     'Nothing is lost: smart search is no longer part of the app, and nothing uses this.', 'Delete…');
+  add('models', oldModels, 'Smart search’s files in the app’s folder',
+    'Nothing is lost: smart search is no longer part of the app, and nothing uses these. They are next to MediaVault.exe (folder “models”), not in this vault.', 'Delete…');
   // (Shown without a size too: items whose file is gone stand in the way of giving space back.)
   if (strays && strays.count > 0) {
     rows.push({ id: 'strays', bytes: strays.bytes, title: `Files without a place in the library · ${count(strays.count)}`, button: 'Choose…',
@@ -87,7 +91,7 @@ export async function loadSizes(): Promise<{ sizes: SpaceSizes; failed: string |
   let failed: string | null = null;
   const get = <K extends keyof SpaceSizes>(k: K, p: Promise<SpaceSizes[K]>) => p.then((v) => void (sizes[k] = v), (e) => void (failed ??= errText(e)));
   await Promise.all([
-    get('stats', api.stats()), get('storage', api.storageInfo()), get('cache', api.cacheInfo()), get('data', api.dataInfo()), get('maps', api.derivedStats()), get('strays', api.straysInfo()),
+    get('stats', api.stats()), get('storage', api.storageInfo()), get('cache', api.cacheInfo()), get('data', api.dataInfo()), get('maps', api.derivedStats()), get('strays', api.straysInfo()), get('oldModels', api.oldModels()),
   ]);
   return { sizes, failed };
 }
@@ -189,6 +193,7 @@ export function FreeSpaceSection({ cfg }: { cfg: AppConfig }) {
           <span className="space-act">
             <button type="button" className="btn" disabled={!!busy && r.id !== 'files'} onClick={() => press(r.id)}>{r.button}</button>
             {r.id === 'files' && <button type="button" className="link" onClick={() => openLibraryView({ kind: 'lookalikes', folder: null })}>Look-alikes</button>}
+            {r.id === 'unused' && <button type="button" className="link" title="Settings → Background work" onClick={() => openSettings('background')}>By itself…</button>}
           </span>
         </div>
       ))}
@@ -222,6 +227,8 @@ export function FreeSpaceSection({ cfg }: { cfg: AppConfig }) {
         const mb = (await api.smartDataDelete()) / 1e6;
         say(`Deleted smart search data (${mb >= 0.1 ? mb.toFixed(1) : 'less than 0.1'} MB freed).`, 'done');
       }, <>The saved analysis of every picture is removed from the library. Your pictures are not touched. Library backups made before keep their copy until they are replaced or deleted.</>)}
+      {ask === 'models' && question('Delete smart search’s files?', 'Delete', async () => say(`${formatBytes(await api.oldModelsDelete())} deleted.`, 'done'),
+        <>The files smart search left in the app’s folder ({bytesOf('models')}) are deleted. Anything else in that folder stays.</>)}
       {ask === 'tracks' && <DeleteVideo3D count={s.maps?.trackCount ?? 0} bytes={s.maps?.trackBytes ?? 0} onClose={close} onDone={(text) => { say(text, 'done'); void load(); }} />}
       {ask === 'maps' && (
         <Delete3DData what="the whole vault" folders={[]} ids={[]} filters={[{ kinds: ['image'] }]} onClose={close} onDone={(text) => { say(text, 'done'); void load(); }} />

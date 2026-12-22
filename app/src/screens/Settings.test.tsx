@@ -39,6 +39,7 @@ const SIZES: Record<string, unknown> = {
   data_info: { faces: 300, faceBytes: 2e6, clipItems: 5, clipBytes: 1e6, backups: 5, backupBytes: 8e8, libraryBytes: 1e8 },
   derived_stats: { depthCount: 50, depthBytes: 6e9, outlineCount: 40, outlineBytes: 1e9, layerCount: 0, layerBytes: 0, trackCount: 3, trackBytes: 20e9 },
   strays_info: { count: 2, bytes: 1e5, missing: 0, tell: false },
+  old_models: 0,
   engine_info: { mode: 'builtin', available: true, version: '1' },
   second_status: { notPossible: null, running: null, copy: { path: 'E:\\copy', here: true, when: 'day', remindDays: 14, updatedAt: 1.7e12, items: 9, bytes: 9e9, checkedAt: null, check: '', checkOk: true,
     oldPassword: false, repairable: 0, lost: 0, ask: null, full: false, trouble: null } },
@@ -386,6 +387,8 @@ describe('Free up space', () => {
     expect($$('[data-space]').map((r) => r.dataset.space)).toEqual(['files', 'tracks', 'maps', 'unused', 'trash', 'previews', 'thumbs', 'backups', 'faces', 'smart', 'strays']);
     expect(spaceRows({ stats: { trashBytes: 5, trashItems: 1, bytes: 0, items: 0 } as any, data: { faces: 0, faceBytes: 0, clipItems: 0, clipBytes: 9, backups: 0, backupBytes: 0, libraryBytes: 0 } }, true).map((r) => r.id)).toEqual(['trash']);
     // Items whose file is gone take no room, but this is the place to deal with them.
+    expect(spaceRows({ oldModels: 3e8 }, true).map((r) => [r.id, r.bytes])).toEqual([['models', 3e8]]);
+    expect(spaceRows({ oldModels: 0 }, true)).toEqual([]);
     expect(spaceRows({ strays: { count: 0, bytes: 0, missing: 4, tell: false } }, true).map((r) => r.title)).toEqual(['Items without their file · 4']);
   });
 
