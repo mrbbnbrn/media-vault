@@ -11,7 +11,7 @@ import { pickWeighted } from './Wall';
 import { approach } from '../breathing';
 import { chooseVideos, frontSpeed, LAYERS, placeOf, seed, step, type Drifter, type Screen, type Source } from '../parallax';
 import type { ParallaxSettings } from '../parallax';
-import { aspectOf, GRID_MAX_VIDEOS, GridMedia, useHidden, usePauseVideos } from './gridmedia';
+import { aspectOf, GRID_MAX_VIDEOS, GridMedia, useBad, useHidden, usePauseVideos } from './gridmedia';
 
 type Piece = Drifter<PlayItem>;
 
@@ -40,9 +40,16 @@ export function ParallaxLayers(props: { items: PlayItem[]; settings: ParallaxSet
     return () => ro.disconnect();
   }, []);
 
+  const { usable, bad } = useBad(props.items, (key) => {
+    // The piece drifts on with another picture in it (a new number: a new element).
+    const it = pickWeighted(usable(), new Set(listRef.current.map((p) => p.item.key)));
+    if (!it) return;
+    listRef.current = listRef.current.map((p) => (p.item.key === key ? { ...p, uid: uid.current++, item: it } : p));
+    setList(listRef.current);
+  });
   const src = useMemo<Source<PlayItem>>(() => ({
     // New pieces are not already on screen (when there is anything else).
-    pick: () => pickWeighted(props.items, new Set(listRef.current.map((p) => p.item.key))),
+    pick: () => pickWeighted(usable(), new Set(listRef.current.map((p) => p.item.key))),
     aspect: aspectOf,
     uid: () => uid.current++,
     rnd: Math.random,
@@ -112,7 +119,7 @@ export function ParallaxLayers(props: { items: PlayItem[]; settings: ParallaxSet
                 title={`${p.item.name} — double-click to watch it alone`}
                 onPointerEnter={() => setHover(p.uid)} onPointerLeave={() => setHover((h) => (h === p.uid ? null : h))}
                 onDoubleClick={() => props.onOpen(p.item)}>
-                <GridMedia item={p.item} play={playing.has(p.uid)} stopped={stopped} big={def.id !== 'far'} />
+                <GridMedia item={p.item} onError={bad(p.item)} play={playing.has(p.uid)} stopped={stopped} big={def.id !== 'far'} />
               </button>
             );
           })}

@@ -20,6 +20,7 @@ import { CloseIcon } from '../Icons';
 import { RoundCover } from '../RoundCover';
 import { grainTile, RiverEngine, type RiverItem, type Sources } from './engine';
 import './river.css';
+import { useWatching } from '../../showing';
 import { useLayer } from '../../keylayers';
 
 /** The bar shows while the mouse is in the bottom part of the river and has moved lately. */
@@ -64,6 +65,9 @@ export default function River(props: {
   const [layers, setLayersValue] = useState(saved.riverLayers ?? DEFAULT_LAYERS);
   const [dir, setDir] = useState<RiverDir>(normalizeDir(saved.riverDir));
   const [bar, setBar] = useState(false);
+  // It drifts by itself: that counts as playing (not while paused, or under the viewer).
+  const [still, setStill] = useState(false);
+  useWatching('river', !props.covered && !still);
   // Pictures or faces, whose faces, and the smallest face (remembered too).
   const [mode, setMode] = useState<RiverMode>(saved.riverMode === 'faces' ? 'faces' : 'pictures');
   const [kinds, setKinds] = useState<RiverKinds>(riverKinds(saved.riverKinds));
@@ -159,6 +163,7 @@ export default function River(props: {
         else if (it) p.current.onOpen(it.id);
       },
       onFlow: (text, f) => {
+        setStill(text === 'Paused');
         setNote({ text, at: Date.now() });
         if (text !== 'Paused') {
           setFlowValue(f);
@@ -170,6 +175,7 @@ export default function River(props: {
     engine.current = e;
     if (p.current.gone?.size) e.setGone(p.current.gone);
     e.start();
+    setStill(false);
     return () => {
       e.destroy();
       engine.current = null;
@@ -424,6 +430,7 @@ export default function River(props: {
               const f = sliderToFlow(Number(e.target.value));
               setFlowValue(f);
               engine.current?.setFlow(f);
+              setStill(false); // (moving it starts a paused river again)
               rememberSoon({ riverFlow: f });
             }} />
           <span className="rv-ends"><i>Slow</i><i>Very fast</i></span>

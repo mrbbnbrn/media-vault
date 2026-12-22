@@ -5,13 +5,14 @@
 import { errText } from '../text';
 import { useEffect, useRef, useState } from 'react';
 import { api, onEvent, type Bookmark, type CutDone, type SavedCopy, type ViewerSettings, type VideoToolProgress } from '../api';
-import { derivedName, GIF_MAX_FRAMES, GIF_MAX_SECONDS, makeGif } from '../clips';
+import { derivedName, GIF_MAX_SECONDS, gifPlan, makeGif } from '../clips';
 import { formatTime } from '../media';
 import { saveViewerPrefs } from '../prefs';
 import { Dropdown, Modal, type MenuItem } from './Dialogs';
 import { CloseIcon } from './Icons';
 import { COLS, framePosition, ROWS } from '../previews';
 import { nearestFrame } from '../viewerlogic';
+import type { Quarter } from '../rotation';
 
 
 /** Seconds with tenths: 83.46 → "1:23.4" */
@@ -140,7 +141,9 @@ export function GifMakerDialog(props: {
   at: number;
   dur: number;
   loop: { a: number | null; b: number | null };
+  /** As shown (turned in the viewer). */
   videoWidth: number;
+  rot?: Quarter;
   onClose: () => void;
   /** (The viewer does the rest: vieweractions.ts.) */
   onSaved: (saved: SavedCopy, name: string) => void;
@@ -154,7 +157,8 @@ export function GifMakerDialog(props: {
   const [err, setErr] = useState<string | null>(null);
   const abort = useRef<AbortController | null>(null);
   const len = Math.max(0, end - start);
-  const frames = Math.min(GIF_MAX_FRAMES, Math.round(Math.min(len, GIF_MAX_SECONDS) * fps));
+  const plan = gifPlan(len, fps);
+  const frames = plan.frames;
   const widths = [240, 320, 480, 640, 800].filter((w) => w <= (props.videoWidth || 800));
   useEffect(() => () => abort.current?.abort(), []);
 
@@ -164,7 +168,7 @@ export function GifMakerDialog(props: {
     abort.current = new AbortController();
     setBusy({ done: 0, total: frames });
     try {
-      const bytes = await makeGif(props.src, { start, end: Math.min(end, start + GIF_MAX_SECONDS), fps, width }, (done, total) => setBusy({ done, total }), abort.current.signal);
+      const bytes = await makeGif(props.src, { start, end: Math.min(end, start + GIF_MAX_SECONDS), fps, width, rot: props.rot }, (done, total) => setBusy({ done, total }), abort.current.signal);
       const name = derivedName(props.name, start, 'gif', 'clip');
       props.onSaved(await api.addCopyBytes(props.itemId, name, bytes), name);
       props.onClose();
@@ -196,7 +200,7 @@ export function GifMakerDialog(props: {
           {widths.map((w) => <button key={w} type="button" className={width === w ? 'on' : ''} onClick={() => setWidth(w)}>{w}px</button>)}
         </div>
       </div>
-      <span className="faint" style={{ fontSize: 12 }}>{frames} frames. Bigger and smoother GIFs take longer and are larger files.</span>
+      <span className="faint" style={{ fontSize: 12 }}>{frames} frames{plan.fps < fps ? ` (${Number(plan.fps.toFixed(1))} a second, so the whole part fits)` : ''}. Bigger and smoother GIFs take longer and are larger files.</span>
       {busy && (
         <div className="stack" style={{ gap: 6 }}>
           <div className="bar"><div style={{ width: `${(busy.done / Math.max(1, busy.total)) * 100}%` }} /></div>
@@ -223,6 +227,8 @@ export function Mp4CutDialog(props: {
   at: number;
   dur: number;
   loop: { a: number | null; b: number | null };
+  /** Turned in the viewer, not saved: the MP4 doesn't follow that. */
+  turned?: boolean;
   onClose: () => void;
   /** `reused`: the very same MP4 was already in the folder. (The viewer does the rest: vieweractions.ts.) */
   onSaved: (saved: SavedCopy, name: string) => void;
@@ -291,6 +297,7 @@ export function Mp4CutDialog(props: {
         From “{props.name}”, with its sound. The MP4 is saved in the same folder, encrypted like everything else; the video itself doesn't change.
         {fromLoop ? ' Starts with your A–B loop.' : ' Tip: set a loop with A and B first.'}
       </p>
+      {props.turned && <div className="notice">You turned this video only in the viewer: the MP4 comes out the way the video was. To have it turned, press “Save rotation” first.</div>}
       <div className="form-grid">
         <label htmlFor="mp4-start">Start (seconds)</label>
         <span className="row"><input id="mp4-start" className="input small" type="number" step="0.1" min={0} value={Number(start.toFixed(2))}

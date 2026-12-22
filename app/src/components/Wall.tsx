@@ -6,7 +6,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { PlayItem } from '../media';
 import { emptyWhenGone } from '../videopool';
-import { useHidden } from './gridmedia';
+import { useBad, useHidden } from './gridmedia';
 import { ContextMenu } from './Dialogs';
 import { LockIcon } from './Icons';
 import { bestMatch, columnOrder, quantile, sortSlots } from '../colour';
@@ -39,6 +39,13 @@ export function pickWeighted(items: PlayItem[], exclude: Set<string>, rnd = Math
     x -= w(i);
   }
   return list[list.length - 1];
+}
+
+/** The tile that shows `key` gets something else from `items` (nothing else there: it stays). */
+export function swapKey<T extends { item: PlayItem; gen: number }>(tiles: T[], key: string, items: PlayItem[], gen: () => number): T[] {
+  const i = tiles.findIndex((t) => t.item.key === key);
+  const it = i < 0 ? null : pickWeighted(items, new Set(tiles.map((t) => t.item.key)));
+  return it ? tiles.map((t, j) => (j === i ? { ...t, item: it, gen: gen() } : t)) : tiles;
 }
 
 /** Colour flow: a few weighted picks to choose the best-matching colour from. */
@@ -84,6 +91,7 @@ export function Wall(props: { items: PlayItem[]; count: number; speed: 'calm' | 
   const n = cols * rows;
   const [tiles, setTiles] = useState<Tile[]>([]);
   const gen = useRef(0);
+  const { usable, bad } = useBad(props.items, (key) => setTiles((cur) => swapKey(cur, key, usable(), () => gen.current++)));
   const ref = useRef<HTMLDivElement>(null);
   const colour = !!props.colour;
   const colourRef = useRef(colour);
@@ -115,7 +123,7 @@ export function Wall(props: { items: PlayItem[]; count: number; speed: 'calm' | 
           t.push(k);
           continue;
         }
-        const it = pickWeighted(props.items, shown);
+        const it = pickWeighted(usable(), shown);
         if (!it) break;
         shown.add(it.key);
         t.push({ item: it, gen: gen.current++ });
@@ -160,8 +168,8 @@ export function Wall(props: { items: PlayItem[]; count: number; speed: 'calm' | 
         const shown = new Set(cur.map((x) => x.item.key));
         // Colour flow: of a few weighted picks, the one whose colour suits this spot.
         const it = colourRef.current
-          ? bestMatch(pickSome(props.items, shown, COLOUR_CANDIDATES), wallColourTarget(cur.map((x) => x.item.key), i, cols, rows, rainbowOf), (x) => rainbowOf(x.key)) ?? pickWeighted(props.items, shown)
-          : pickWeighted(props.items, shown);
+          ? bestMatch(pickSome(usable(), shown, COLOUR_CANDIDATES), wallColourTarget(cur.map((x) => x.item.key), i, cols, rows, rainbowOf), (x) => rainbowOf(x.key)) ?? pickWeighted(usable(), shown)
+          : pickWeighted(usable(), shown);
         if (!it) return cur;
         const next = [...cur];
         next[i] = { item: it, gen: gen.current++ };
@@ -202,15 +210,15 @@ export function Wall(props: { items: PlayItem[]; count: number; speed: 'calm' | 
           {locked.has(t.item.key) && <span className="wall-lock" aria-label="Locked"><LockIcon size={13} /></span>}
           <div key={t.gen} className="wall-media">
             {t.item.kind === 'video' && playing.has(i) ? (
-              <video ref={emptyWhenGone} src={t.item.src} muted loop autoPlay={!paused} playsInline preload="auto"
+              <video ref={emptyWhenGone} onError={bad(t.item)} src={t.item.src} muted loop autoPlay={!paused} playsInline preload="auto"
                 onLoadedMetadata={(e) => {
                   const v = e.currentTarget;
                   if (Number.isFinite(v.duration) && v.duration > 6) v.currentTime = Math.random() * (v.duration - 5);
                 }} />
             ) : t.item.kind === 'video' || t.item.kind === 'text' || t.item.kind === 'pdf' ? (
-              t.item.thumb ? <img src={t.item.thumb} alt="" draggable={false} /> : <span className="wall-name">{t.item.name}</span>
+              t.item.thumb ? <img src={t.item.thumb} alt="" draggable={false} onError={bad(t.item)} /> : <span className="wall-name">{t.item.name}</span>
             ) : (
-              <img src={t.item.kind === 'gif' || big || !t.item.thumb ? t.item.src : t.item.thumb} alt="" draggable={false} />
+              <img src={t.item.kind === 'gif' || big || !t.item.thumb ? t.item.src : t.item.thumb} alt="" draggable={false} onError={bad(t.item)} />
             )}
           </div>
         </button>

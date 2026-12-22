@@ -18,6 +18,8 @@ import { savedNextTo } from '../vieweractions';
 import { saveWay, type Quarter } from '../rotation';
 import { CloseIcon, FlipIcon, RotateIcon } from './Icons';
 import { useLayer } from '../keylayers';
+import { isRedoKey } from '../undo';
+import { onVaultClosed } from '../vaultclosed';
 
 /** Biggest picture the window can draw in one piece. */
 const MAX_SIDE = 16384;
@@ -34,6 +36,14 @@ const SLIDERS: { key: keyof Adjust; label: string; min: number }[] = [
 ];
 const HANDLES: Handle[] = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'];
 
+/** Edits left without saving (Esc, Cancel, back), by picture: offered when its editor opens again. Only the sums, never the picture. */
+const unsaved = new Map<string, { edit: Edit; W: number; H: number }>();
+const MOST_UNSAVED = 20;
+onVaultClosed(() => unsaved.clear());
+
+/** Changes of the same kind this close together (a slider being dragged) are one step of Ctrl+Z (ms). */
+const ONE_STEP_MS = 800;
+
 export function ImageEditor(props: {
   item: PlayItem;
   /** Opened with R / Shift+R: starts turned this way. */
@@ -47,7 +57,36 @@ export function ImageEditor(props: {
   onSaveRotation: (quarter: Quarter) => void;
 }) {
   const { item } = props;
-  const [edit, setEdit] = useState<Edit>(NO_EDIT);
+  const [edit, setEditNow] = useState<Edit>(NO_EDIT);
+  // ---- Ctrl+Z / Ctrl+Y in the editor, and what is kept when it closes unsaved ----
+  const now = useRef<Edit>(NO_EDIT);
+  /** What it opened with (turned already when opened with R). */
+  const opened = useRef<Edit>(NO_EDIT);
+  const steps = useRef<{ back: Edit[]; on: Edit[]; kind: string; at: number }>({ back: [], on: [], kind: '', at: 0 });
+  const put = (e: Edit) => {
+    now.current = e;
+    setEditNow(e);
+  };
+  /** Every change goes through here; `kind`: a drag's many small ones are one step. */
+  const setEdit = (f: (e: Edit) => Edit, kind = '') => {
+    const s = steps.current;
+    const next = f(now.current);
+    if (JSON.stringify(next) === JSON.stringify(now.current)) return;
+    const t = performance.now();
+    if (!kind || kind !== s.kind || t - s.at > ONE_STEP_MS) s.back = [...s.back.slice(-99), now.current];
+    Object.assign(s, { on: [], kind, at: t });
+    put(next);
+  };
+  const step = (from: 'back' | 'on') => {
+    const s = steps.current;
+    const e = s[from].pop();
+    if (!e) return;
+    s[from === 'back' ? 'on' : 'back'].push(now.current);
+    s.kind = '';
+    put(e);
+  };
+  const [kept] = useState(() => unsaved.get(item.key) ?? null);
+  const [offer, setOffer] = useState(!!kept);
   const [pic, setPic] = useState<{ full: { width: number; height: number }; small: ImageBitmap } | null>(null);
   const [loadErr, setLoadErr] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -84,7 +123,9 @@ export function ImageEditor(props: {
       got = { full, small };
       if (!alive) return;
       setPic(got);
-      if (props.startQuarter) setEdit((e) => turnEdit(e, props.startQuarter!, full.width, full.height));
+      if (props.startQuarter) put((opened.current = turnEdit(now.current, props.startQuarter, full.width, full.height)));
+      // (Its shape is another one now: the crop kept from before doesn't fit it.)
+      if (kept && (kept.W !== full.width || kept.H !== full.height)) setOffer(false);
     })().catch((e) => alive && setLoadErr(`The picture couldn't be opened for editing: ${errText(e)}`));
     return () => {
       alive = false;
@@ -140,15 +181,25 @@ export function ImageEditor(props: {
   // ---- changes ----
   const turn = (by: number) => setEdit((e) => turnEdit(e, by, W, H));
   const setAspect = (a: Aspect) => setEdit((e) => ({ ...e, aspect: a, crop: fitAspect(aspectRatio(a, frameSize(W, H, e)), frameSize(W, H, e)) }));
-  const setAngle = (a: number) => setEdit((e) => ({ ...e, angle: clampAngle(a) }));
-  const setAdjust = (key: keyof Adjust, v: number) => setEdit((e) => ({ ...e, adjust: { ...e.adjust, [key]: v } }));
-  const reset = () => setEdit(NO_EDIT);
+  const setAngle = (a: number) => setEdit((e) => ({ ...e, angle: clampAngle(a) }), 'angle');
+  const setAdjust = (key: keyof Adjust, v: number) => setEdit((e) => ({ ...e, adjust: { ...e.adjust, [key]: v } }), key);
+  const reset = () => setEdit(() => NO_EDIT);
+  /** Closing without saving: what you did is kept for the next time (no question). */
+  const cancel = () => {
+    const e = now.current;
+    if (pic && JSON.stringify(e) !== JSON.stringify(opened.current) && !isUnchanged(e)) {
+      unsaved.delete(item.key);
+      unsaved.set(item.key, { edit: e, W, H });
+      if (unsaved.size > MOST_UNSAVED) unsaved.delete(unsaved.keys().next().value!);
+    } else if (!offer) unsaved.delete(item.key); // (brought back, and undone on purpose)
+    props.onClose();
+  };
 
   // R / Shift+R turn, Esc cancels (the viewer's own keys wait meanwhile).
-  const keys = useRef({ turn, cancel: props.onClose, busy: false });
-  keys.current = { turn, cancel: props.onClose, busy: !!busy };
+  const keys = useRef({ turn, cancel, step, busy: false });
+  keys.current = { turn, cancel, step, busy: !!busy };
   // A layer over the viewer (keylayers.ts): back cancels the edit.
-  const layer = useLayer(true, { name: 'picture editor', onBack: () => keys.current.cancel() });
+  const layer = useLayer(true, { name: 'picture editor', onBack: () => !keys.current.busy && keys.current.cancel() });
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (keys.current.busy || !layer.mine()) return;
@@ -157,6 +208,10 @@ export function ImageEditor(props: {
         e.preventDefault();
         e.stopPropagation();
         keys.current.cancel();
+      } else if (isRedoKey(e) || ((e.ctrlKey || e.metaKey) && !e.shiftKey && k === 'z')) {
+        e.preventDefault();
+        e.stopPropagation();
+        keys.current.step(isRedoKey(e) ? 'on' : 'back');
       } else if (k === 'r' && !e.ctrlKey && !e.altKey && !e.metaKey && !(e.target instanceof HTMLInputElement && e.target.type !== 'range')) {
         e.preventDefault();
         e.stopPropagation();
@@ -177,11 +232,12 @@ export function ImageEditor(props: {
     const x0 = e.clientX;
     const y0 = e.clientY;
     const from = edit.crop;
+    const drag = `crop ${performance.now()}`;
     const f = frame;
     const r = ratio;
     const move = (ev: PointerEvent) => {
       const crop = dragCrop(from, handle, (ev.clientX - x0) / k, (ev.clientY - y0) / k, r, f, 24 / k);
-      setEdit((x) => ({ ...x, crop }));
+      setEdit((x) => ({ ...x, crop }), drag);
     };
     const up = () => {
       el.removeEventListener('pointermove', move);
@@ -235,6 +291,7 @@ export function ImageEditor(props: {
       await api.diagNote(`editor save: saved (${saved.reused ? 'already there' : 'new item'})`);
       savedNextTo(saved.reused ? [] : [saved.id], `“${name}”`);
       if (!saved.reused) props.onSaved?.();
+      unsaved.delete(item.key);
       props.onMessage(saved.reused ? `“${name}” was already in this folder` : `Saved “${name}” next to the original · Ctrl+Z undoes it`, [saved.id]);
       props.onClose();
       void api.diagNote('editor save: editor closed');
@@ -267,10 +324,16 @@ export function ImageEditor(props: {
       <aside className="ie-panel">
         <div className="row-between">
           <h2 className="ie-title">Edit picture</h2>
-          <button type="button" className="btn btn-icon btn-sm ghost" aria-label="Cancel (Esc)" title="Cancel (Esc)" disabled={!!busy} onClick={props.onClose}><CloseIcon size={12} /></button>
+          <button type="button" className="btn btn-icon btn-sm ghost" aria-label="Cancel (Esc)" title="Cancel (Esc)" disabled={!!busy} onClick={cancel}><CloseIcon size={12} /></button>
         </div>
         <p className="faint ie-note">Saved as a new picture next to the original, at full size. The original doesn't change.</p>
 
+        {offer && kept && pic && (
+          <div className="notice ie-kept">
+            <span>Last time you closed this without saving.</span>
+            <button type="button" className="btn btn-sm" onClick={() => { setEdit(() => kept.edit); setOffer(false); }} title="Your last changes to this picture (Ctrl+Z takes them away again)">Bring my changes back</button>
+          </div>
+        )}
         <section>
           <h3>Crop</h3>
           <div role="group" aria-label="Crop shape" className="seg ie-seg">
@@ -317,14 +380,15 @@ export function ImageEditor(props: {
           {canSaveRotation && (
             <button type="button" className="btn btn-sm ie-wide" disabled={!!busy}
               title={losslessWay ? 'Keep the original turned this way, without changing its pixels (Ctrl+Z undoes it)' : 'Keep the original turned this way (Ctrl+Z undoes it)'}
-              onClick={() => { props.onSaveRotation(edit.quarter); props.onClose(); }}>
+              onClick={() => { unsaved.delete(item.key); props.onSaveRotation(edit.quarter); props.onClose(); }}>
               {losslessWay ? 'Save rotation to the original (lossless)' : 'Save rotation to the original'}
             </button>
           )}
           <div className="row" style={{ gap: 8 }}>
             <button type="button" className="btn btn-sm" disabled={!changed || !!busy} onClick={reset}>Reset</button>
+            <button type="button" className="btn btn-sm" disabled={!steps.current.back.length || !!busy} onClick={() => step('back')} title="Undo the last change (Ctrl+Z; Ctrl+Y does it again)">Undo</button>
             <span style={{ flex: 1 }} />
-            <button type="button" className="btn btn-sm" disabled={!!busy} onClick={props.onClose}>Cancel</button>
+            <button type="button" className="btn btn-sm" disabled={!!busy} onClick={cancel}>Cancel</button>
             <button type="button" className="btn btn-sm btn-primary" disabled={!changed || !pic || !!busy || item.itemId == null} onClick={saveCopy}
               title={changed ? 'Save the edited picture as a new picture next to the original' : 'Change something first'}>
               {busy ? 'Saving…' : 'Save as copy'}

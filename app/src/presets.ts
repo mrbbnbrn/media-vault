@@ -127,6 +127,13 @@ export function normalize(p: Partial<PlaybackSettings> | null | undefined): Play
   };
 }
 
+/** How long an item stays in a slideshow (ms); null: as long as it plays (videos to their end, music). */
+export function stayMs(s: PlaybackSettings, it: { kind: string; durationMs?: number | null }): number | null {
+  if (it.kind === 'video') return s.videoMaxSeconds > 0 ? s.videoMaxSeconds * 1000 : null;
+  if (it.kind === 'audio') return null;
+  return it.kind === 'gif' ? gifShowMs(s, it.durationMs ?? 0) : s.imageSeconds * 1000;
+}
+
 /** How long a GIF should stay, given one loop's length in ms (0 = unknown). */
 export function gifShowMs(s: PlaybackSettings, loopMs: number): number {
   const cap = s.gifMaxSeconds > 0 ? s.gifMaxSeconds * 1000 : Infinity;
