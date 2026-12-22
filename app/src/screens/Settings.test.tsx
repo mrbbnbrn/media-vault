@@ -142,6 +142,7 @@ describe('every setting', () => {
   it('has a short explanation next to it, on every page and in the 3D settings window', async () => {
     for (const [p] of SETTINGS_PAGES) {
       await open(p);
+      if (p === 'appearance') await until(() => $('#left-out'), 'the folders left out are looked up');
       // On a busy PC a row that is looked up first (the folders left out) comes later than that.
       for (let was = '', k = 0; k < 50 && was !== $('.settings main').textContent; k++) {
         was = $('.settings main').textContent;
