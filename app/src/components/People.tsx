@@ -299,7 +299,11 @@ export function PeopleView(props: {
                   {u.samples[0] && <FaceCrop s={u.samples[0]} size={72} />}
                 </button>
                 <div className="pcol" style={{ gap: 4, minWidth: 0, flex: 1 }}>
-                  <b>{groupLabel(i)} <span className="faint" style={{ fontWeight: 400 }}>· {photos(u.photos)}</span></b>
+                  <span className="row" style={{ gap: 8 }}>
+                    <b>{groupLabel(i)} <span className="faint" style={{ fontWeight: 400 }}>· {photos(u.photos)}</span></b>
+                    <button type="button" className="link" title="Every face of this group, the least alike first: untick the wrong ones"
+                      onClick={() => setSeeing({ u, label: groupLabel(i), off: new Set() })}>See all</button>
+                  </span>
                   <div className="found-strip">{u.samples.slice(1, 5).map((s) => (
                     <button key={s.faceId} type="button" className="found-face" title="Open this photo" aria-label="Open this photo" onClick={() => props.onOpenItem(s.item)}>
                       <FaceCrop s={s} size={34} />
@@ -318,8 +322,6 @@ export function PeopleView(props: {
                         else whoButtons.current.delete(u.faceIds[0]);
                       }}
                       onClick={(e) => askWho(u, e.currentTarget)}>Who is this? ▾</button>
-                    <button type="button" className="btn btn-sm" title="Every face of this group, the least alike first: untick the wrong ones"
-                      onClick={() => setSeeing({ u, label: groupLabel(i), off: new Set() })}>See all</button>
                     <button type="button" className="btn btn-sm ghost" title="Never suggested again; listed under Hidden people"
                       onClick={() => about(u.faceIds, () => api.facesHide(u.faceIds, true), `${groupLabel(i)} is hidden. Find them under Hidden people.`)}>Not important</button>
                   </div>
