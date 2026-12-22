@@ -1,15 +1,21 @@
 //! When was a photo or video taken? Read from the file itself: EXIF
 //! DateTimeOriginal (JPEG, WebP, PNG) or the MP4 movie header. Used for the
-//! timeline. Times without a time zone are treated as UTC, which is exact
-//! enough to group by month.
+//! timeline.
+//!
+//! A video says when it was taken in UTC. A photo says what the camera's clock
+//! showed: with the time zone beside it when the camera wrote one, else it is
+//! taken to be this PC's zone, by the rules of that day. Up to build 118 the
+//! clock was taken for UTC; those dates are put right once ([`put_right`]).
 
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::Arc;
 use std::time::Duration;
 
+use rusqlite::{Connection, OptionalExtension, params};
 use vault_core::{ObjectId, ObjectKind};
 
 use crate::session::Session;
+use crate::util::{Step, conn_token, sql_err as e};
 
 /// Earliest plausible date (1990-01-01); anything before is a camera with an unset clock.
 const MIN_DATE: i64 = 631_152_000;
@@ -30,7 +36,89 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-/// "2023:07:14 18:22:05" → seconds.
+/// The civil date of a day counted from 1970-01-01 (the way back).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + i64::from(m <= 2), m, doy - (153 * mp + 2) / 5 + 1)
+}
+
+/// What a photo says about when it was taken.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CameraTime {
+    /// What the camera's clock showed, in seconds as if that were UTC.
+    clock: i64,
+    /// How many seconds that clock was ahead of UTC, when the photo says so.
+    ahead: Option<i64>,
+}
+
+impl CameraTime {
+    /// `zone` turns a clock time into UTC when the photo doesn't say its zone.
+    fn utc(self, zone: &dyn Fn(i64) -> i64) -> i64 {
+        self.ahead.map_or_else(|| zone(self.clock), |a| self.clock - a)
+    }
+}
+
+/// A clock time in this PC's time zone → UTC, by the rules that held on that
+/// day (Windows knows them year by year: summer times, and zones that changed).
+#[cfg(windows)]
+fn local_to_utc(clock: i64) -> i64 {
+    zone_to_utc(None, clock).unwrap_or(clock)
+}
+
+/// (The app itself only runs on Windows.)
+#[cfg(not(windows))]
+fn local_to_utc(clock: i64) -> i64 {
+    clock
+}
+
+/// The same for any zone; None: this PC's.
+#[cfg(windows)]
+fn zone_to_utc(zone: Option<&windows_sys::Win32::System::Time::DYNAMIC_TIME_ZONE_INFORMATION>, clock: i64) -> Option<i64> {
+    use windows_sys::Win32::Foundation::SYSTEMTIME;
+    use windows_sys::Win32::System::Time::TzSpecificLocalTimeToSystemTimeEx;
+    let (y, m, d) = civil_from_days(clock.div_euclid(86_400));
+    let t = clock.rem_euclid(86_400);
+    let time = |y: i64, m: i64, d: i64, t: i64| SYSTEMTIME {
+        wYear: y as u16,
+        wMonth: m as u16,
+        wDayOfWeek: 0,
+        wDay: d as u16,
+        wHour: (t / 3600) as u16,
+        wMinute: (t / 60 % 60) as u16,
+        wSecond: (t % 60) as u16,
+        wMilliseconds: 0,
+    };
+    let local = time(y, m, d, t);
+    let mut utc = time(1970, 1, 1, 0);
+    // SAFETY: all three point to values that live through the call (null: the zone now in use).
+    if unsafe { TzSpecificLocalTimeToSystemTimeEx(zone.map_or(std::ptr::null(), std::ptr::from_ref), &local, &mut utc) } == 0 {
+        return None;
+    }
+    let day = days_from_civil(utc.wYear.into(), utc.wMonth.into(), utc.wDay.into());
+    Some(day * 86_400 + i64::from(utc.wHour) * 3600 + i64::from(utc.wMinute) * 60 + i64::from(utc.wSecond))
+}
+
+/// "+03:00" → seconds ahead of UTC.
+fn parse_exif_offset(s: &[u8]) -> Option<i64> {
+    let s = std::str::from_utf8(s.get(..6)?).ok()?;
+    let sign = match s.get(..1)? {
+        "+" => 1,
+        "-" => -1,
+        _ => return None,
+    };
+    let n = |a: usize| s.get(a..a + 2).filter(|x| x.bytes().all(|b| b.is_ascii_digit()))?.parse::<i64>().ok();
+    let (h, m) = (n(1)?, n(4)?);
+    (s.get(3..4)? == ":" && h <= 14 && m <= 59).then_some(sign * (h * 3600 + m * 60))
+}
+
+/// "2023:07:14 18:22:05" → seconds, as if it were UTC.
 fn parse_exif_time(s: &[u8]) -> Option<i64> {
     let s = std::str::from_utf8(s).ok()?.trim_end_matches('\0').trim();
     if s.len() < 19 {
@@ -51,8 +139,17 @@ fn parse_exif_time(s: &[u8]) -> Option<i64> {
     plausible(days_from_civil(y, mo, d) * 86_400 + h * 3600 + mi * 60 + se)
 }
 
-/// Date from a TIFF/EXIF block: DateTimeOriginal, else DateTimeDigitized, else DateTime.
-pub fn tiff_date(t: &[u8]) -> Option<i64> {
+/// One entry of a TIFF/EXIF block that matters here.
+enum Entry {
+    Date(Option<i64>),
+    Ahead(Option<i64>),
+    /// Where another list starts.
+    List(usize),
+}
+
+/// The date in a TIFF/EXIF block: DateTimeOriginal, else DateTimeDigitized, else
+/// DateTime, each with the time zone written for it (OffsetTime…), if any.
+fn tiff_time(t: &[u8]) -> Option<CameraTime> {
     if t.len() < 8 {
         return None;
     }
@@ -78,8 +175,8 @@ pub fn tiff_date(t: &[u8]) -> Option<i64> {
             u32::from_be_bytes(a)
         })
     };
-    // Look through one IFD for the given tags; returns (tag, value) pairs we care about.
-    let read_ifd = |off: usize| -> Vec<(u16, Option<i64>, Option<usize>)> {
+    // Look through one IFD for the tags we care about.
+    let read_ifd = |off: usize| -> Vec<(u16, Entry)> {
         let mut out = Vec::new();
         let Some(count) = u16_at(off) else { return out };
         for i in 0..count.min(512) as usize {
@@ -89,43 +186,37 @@ pub fn tiff_date(t: &[u8]) -> Option<i64> {
             else {
                 break;
             };
+            let p = val as usize;
             match tag {
                 0x9003 | 0x9004 | 0x0132 if typ == 2 && cnt >= 19 => {
-                    let p = val as usize;
-                    out.push((tag, t.get(p..p + 19).and_then(parse_exif_time), None));
+                    out.push((tag, Entry::Date(t.get(p..p.saturating_add(19)).and_then(parse_exif_time))));
                 }
-                0x8769 => out.push((tag, None, Some(val as usize))),
+                0x9010..=0x9012 if typ == 2 && cnt >= 6 => {
+                    out.push((tag, Entry::Ahead(t.get(p..p.saturating_add(6)).and_then(parse_exif_offset))));
+                }
+                0x8769 => out.push((tag, Entry::List(p))),
                 _ => {}
             }
         }
         out
     };
-    let ifd0 = read_ifd(u32_at(4)? as usize);
-    let mut original = None;
-    let mut digitized = None;
-    let mut plain = None;
-    for (tag, v, ptr) in &ifd0 {
-        match tag {
-            0x0132 => plain = *v,
-            0x8769 => {
-                if let Some(p) = ptr {
-                    for (t2, v2, _) in read_ifd(*p) {
-                        match t2 {
-                            0x9003 => original = v2,
-                            0x9004 => digitized = v2,
-                            _ => {}
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
+    let mut found = read_ifd(u32_at(4)? as usize);
+    // (DateTimeOriginal and the others are only looked for in the EXIF list.)
+    found.retain(|(tag, x)| *tag == 0x0132 || matches!(x, Entry::List(_)));
+    let lists: Vec<usize> = found.iter().filter_map(|(_, x)| if let Entry::List(p) = x { Some(*p) } else { None }).collect();
+    for p in lists {
+        found.extend(read_ifd(p).into_iter().filter(|(tag, _)| *tag != 0x0132));
     }
-    original.or(digitized).or(plain)
+    let time = |date: u16, offset: u16| -> Option<CameraTime> {
+        let clock = found.iter().rev().find_map(|(tag, x)| if let (true, Entry::Date(d)) = (*tag == date, x) { Some(*d) } else { None })??;
+        let ahead = found.iter().find_map(|(tag, x)| if let (true, Entry::Ahead(a)) = (*tag == offset, x) { *a } else { None });
+        Some(CameraTime { clock, ahead })
+    };
+    time(0x9003, 0x9011).or_else(|| time(0x9004, 0x9012)).or_else(|| time(0x0132, 0x9010))
 }
 
-/// EXIF date from the start of a JPEG, WebP or PNG file.
-pub fn image_date(head: &[u8]) -> Option<i64> {
+/// The EXIF date from the start of a JPEG, WebP or PNG file.
+fn image_time(head: &[u8]) -> Option<CameraTime> {
     if head.starts_with(&[0xFF, 0xD8]) {
         let mut p = 2;
         while p + 4 <= head.len() {
@@ -143,7 +234,7 @@ pub fn image_date(head: &[u8]) -> Option<i64> {
             let len = u16::from_be_bytes([head[p + 2], head[p + 3]]) as usize;
             let body = head.get(p + 4..p + 2 + len)?;
             if marker == 0xE1 && body.starts_with(b"Exif\0\0") {
-                return tiff_date(&body[6..]);
+                return tiff_time(&body[6..]);
             }
             p += 2 + len;
         }
@@ -158,7 +249,7 @@ pub fn image_date(head: &[u8]) -> Option<i64> {
             if id == b"EXIF" {
                 let body = head.get(p + 8..p + 8 + size)?;
                 let body = body.strip_prefix(b"Exif\0\0").unwrap_or(body);
-                return tiff_date(body);
+                return tiff_time(body);
             }
             p += 8 + size + (size & 1);
         }
@@ -171,7 +262,7 @@ pub fn image_date(head: &[u8]) -> Option<i64> {
                 u32::from_be_bytes([head[p], head[p + 1], head[p + 2], head[p + 3]]) as usize;
             let id = &head[p + 4..p + 8];
             if id == b"eXIf" {
-                return tiff_date(head.get(p + 8..p + 8 + size)?);
+                return tiff_time(head.get(p + 8..p + 8 + size)?);
             }
             if id == b"IDAT" || id == b"IEND" {
                 return None;
@@ -185,14 +276,14 @@ pub fn image_date(head: &[u8]) -> Option<i64> {
 /// EXIF date of a HEIC / HEIF / AVIF picture: its EXIF block is one of the
 /// file's items, "Exif\0\0" and then the TIFF data, near the start in what
 /// phones and cameras write (found by looking for it, not through the item list).
-fn heif_date(head: &[u8]) -> Option<i64> {
+fn heif_time(head: &[u8]) -> Option<CameraTime> {
     if head.get(4..8)? != b"ftyp" {
         return None;
     }
     let mut from = 0;
     while let Some(at) = head.get(from..)?.windows(6).position(|w| w == b"Exif\0\0") {
         let tiff = from + at + 6;
-        if let Some(d) = tiff_date(head.get(tiff..)?) {
+        if let Some(d) = tiff_time(head.get(tiff..)?) {
             return Some(d);
         }
         from = tiff;
@@ -265,10 +356,151 @@ pub fn media_date<R: Read + Seek>(ext: &str, head: &[u8], full: Option<&mut R>) 
             let mut c = std::io::Cursor::new(head);
             mp4_date(&mut c).or_else(|| full.and_then(|r| mp4_date(r)))
         }
-        "webm" => None,
-        "heic" | "heif" | "hif" | "avif" => heif_date(head),
-        _ => image_date(head),
+        _ => camera_time(ext, head).map(|t| t.utc(&local_to_utc)),
     }
+}
+
+/// When a picture was taken, as its file says it. (None for videos.)
+fn camera_time(ext: &str, head: &[u8]) -> Option<CameraTime> {
+    match ext {
+        "mp4" | "m4v" | "mov" | "webm" => None,
+        "heic" | "heif" | "hif" | "avif" => heif_time(head),
+        _ => image_time(head),
+    }
+}
+
+/// A date taken that an older library had noted: put right when it is the
+/// photo's own clock taken for UTC (see [`put_right`]).
+pub fn noted_date(ext: &str, head: &[u8], taken: i64) -> i64 {
+    camera_time(ext, head).filter(|t| t.clock == taken).map_or(taken, |t| t.utc(&local_to_utc))
+}
+
+/// The start of a stored file (enough for its date), and a way to read the rest.
+fn start_of(s: &Session, object: &str) -> Option<(Vec<u8>, impl Read + Seek)> {
+    let id = ObjectId::from_hex(object).ok()?;
+    let mut r = s.vault().open_object(ObjectKind::Media, &id).ok()?;
+    let mut head = vec![0u8; 256 * 1024];
+    let mut n = 0;
+    while n < head.len() {
+        match r.read(&mut head[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(_) => return None,
+        }
+    }
+    head.truncate(n);
+    Some((head, r))
+}
+
+// ---- photo dates of older builds, put right once -----------------------------------------------
+
+/// Settings key: how far that is ("last item looked at/last item to look at"),
+/// or "done". It is inside the library, saved together with the dates it
+/// speaks of: cut short, it goes on from there, and an older library put back
+/// (which has none) gets its turn too.
+const RIGHT: &str = "taken:zone";
+/// Items looked at in one go.
+const RIGHT_STEP: usize = 100;
+
+/// (after this item, up to this one); None: nothing is left to do.
+fn right_left(conn: &Connection) -> Result<Option<(i64, i64)>, String> {
+    let v: Option<String> = conn.query_row("SELECT value FROM settings WHERE key = ?", [RIGHT], |r| r.get(0)).optional().map_err(e)?;
+    match v {
+        None => Ok(Some((0, conn.query_row("SELECT IFNULL(MAX(id), 0) FROM media", [], |r| r.get(0)).map_err(e)?))),
+        Some(v) => Ok(v.split_once('/').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)))),
+    }
+}
+
+/// Photos added by build 118 and older have their camera's clock as if it had
+/// been UTC. Puts the next `many` of them right; `Some(changed)`: call it
+/// again, `None`: all are done (or the vault was closed).
+///
+/// Only a date that is exactly what the photo's own clock says is touched, so
+/// a date put right already never moves again. Videos say UTC themselves. What
+/// came from the phone has the phone's own (right) date and no file date, and
+/// is left out by that.
+fn put_right(s: &Session, zone: &dyn Fn(i64) -> i64, many: usize) -> Result<Option<usize>, String> {
+    struct Photo {
+        id: i64,
+        object: String,
+        ext: String,
+        taken: i64,
+        mtime: i64,
+    }
+    let (photos, upto, token) = {
+        let db = s.db();
+        let Some((after, upto)) = right_left(&db)? else { return Ok(None) };
+        let photos: Vec<Photo> = db
+            .prepare_cached(
+                "SELECT id, object_id, ext, taken_at, file_mtime FROM media WHERE id > ?1 AND id <= ?2 \
+                 AND kind IN ('image', 'gif') AND taken_at > 0 AND file_mtime > 0 ORDER BY id LIMIT ?3",
+            )
+            .map_err(e)?
+            .query_map(params![after, upto, many as i64], |r| {
+                Ok(Photo { id: r.get(0)?, object: r.get(1)?, ext: r.get(2)?, taken: r.get(3)?, mtime: r.get(4)? })
+            })
+            .map_err(e)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(e)?;
+        (photos, upto, conn_token(&db))
+    };
+    let mut wrong: Vec<(&Photo, i64)> = Vec::new();
+    for p in &photos {
+        // While you use the window, wait between items (userbusy.rs).
+        crate::userbusy::give_way(&|| s.is_closed());
+        let said = start_of(s, &p.object).and_then(|(head, _)| camera_time(&p.ext, &head));
+        if s.is_closed() {
+            return Ok(None); // (perhaps that is why it couldn't be read)
+        }
+        if let Some(t) = said.filter(|t| t.clock == p.taken) {
+            let right = t.utc(zone);
+            if right != p.taken {
+                wrong.push((p, right));
+            }
+        }
+    }
+    let db = s.db();
+    if conn_token(&db) != token {
+        return Ok(Some(0)); // another library was put back meanwhile: from its own start
+    }
+    let tx = Step::begin(&db).map_err(e)?;
+    let mut changed = 0;
+    if !wrong.is_empty() {
+        // What was made from a photo has its date without having it in the file: a viewable copy, and an
+        // edited or converted one (which has its file date too). Free copies share its file.
+        let dates: Vec<i64> = wrong.iter().map(|(p, _)| p.taken).collect();
+        let same: Vec<(i64, String, i64, Option<i64>)> = tx
+            .prepare(&format!(
+                "SELECT id, object_id, taken_at, file_mtime FROM media WHERE kind IN ('image', 'gif') AND taken_at IN ({})",
+                crate::util::id_list(&dates)
+            ))
+            .map_err(e)?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .map_err(e)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(e)?;
+        for (p, right) in wrong {
+            let copy = crate::transfer::playable::linked_copy(&tx, p.id).map_err(e)?;
+            for (id, object, _, mtime) in same.iter().filter(|x| x.2 == p.taken) {
+                if *object == p.object || *mtime == Some(p.mtime) || Some(*id) == copy {
+                    changed += tx.execute("UPDATE media SET taken_at = ?1 WHERE id = ?2 AND taken_at = ?3", params![right, id, p.taken]).map_err(e)?;
+                }
+            }
+        }
+    }
+    let state = match photos.last() {
+        Some(p) if photos.len() == many => format!("{}/{upto}", p.id),
+        _ => "done".to_string(),
+    };
+    tx.execute(
+        "INSERT INTO settings(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![RIGHT, state],
+    )
+    .map_err(e)?;
+    tx.commit().map_err(e)?;
+    drop(db);
+    s.mark_dirty_bg();
+    Ok(Some(changed))
 }
 
 /// Items whose date taken hasn't been looked for yet (reads only those: db.rs "speed indexes").
@@ -280,6 +512,7 @@ pub(crate) const BACKFILL_SQL: &str = "SELECT id, object_id, ext, file_mtime FRO
 pub fn backfill(s: Arc<Session>) {
     std::thread::spawn(move || {
         crate::analyse::polite_thread();
+        let (mut righted, mut trouble) = (0, false);
         while !s.is_closed() {
             let todo: Vec<(i64, String, String, Option<i64>)> = {
                 let db = s.db();
@@ -291,6 +524,23 @@ pub fn backfill(s: Arc<Session>) {
                     .unwrap_or_default()
             };
             if todo.is_empty() {
+                // Then the dates older builds got wrong (also when an older library was put back meanwhile).
+                let step = if trouble { Ok(None) } else { put_right(&s, &local_to_utc, RIGHT_STEP) };
+                match step {
+                    Ok(Some(n)) => {
+                        righted += n;
+                        continue;
+                    }
+                    Ok(None) if righted > 0 => {
+                        crate::diaglog::note(&format!("photo dates: {righted} moved from the camera's clock to its time zone"));
+                        righted = 0;
+                    }
+                    Ok(None) => {}
+                    Err(x) => {
+                        trouble = true;
+                        crate::diaglog::note(&format!("photo dates couldn't be put right: {x}"));
+                    }
+                }
                 for _ in 0..10 {
                     if s.is_closed() {
                         return;
@@ -305,22 +555,7 @@ pub fn backfill(s: Arc<Session>) {
                 if s.is_closed() {
                     return;
                 }
-                let date = ObjectId::from_hex(&obj)
-                    .ok()
-                    .and_then(|oid| s.vault().open_object(ObjectKind::Media, &oid).ok())
-                    .and_then(|mut r| {
-                        let mut head = vec![0u8; 256 * 1024];
-                        let mut n = 0;
-                        while n < head.len() {
-                            match r.read(&mut head[n..]) {
-                                Ok(0) => break,
-                                Ok(k) => n += k,
-                                Err(_) => return None,
-                            }
-                        }
-                        head.truncate(n);
-                        media_date(&ext, &head, Some(&mut r))
-                    });
+                let date = start_of(&s, &obj).and_then(|(head, mut r)| media_date(&ext, &head, Some(&mut r)));
                 let _ = s.db().prepare_cached("UPDATE media SET taken_at = ? WHERE id = ? AND taken_at IS NULL").and_then(|mut st| {
                     st.execute(rusqlite::params![date.unwrap_or(0), id])
                 });
@@ -371,21 +606,16 @@ mod tests {
         jpg.extend_from_slice(&tiff);
         jpg.extend_from_slice(&[0xFF, 0xDA, 0, 2]);
         // 2023-07-14T18:22:05Z
-        assert_eq!(image_date(&jpg), Some(1_689_358_925));
-        assert_eq!(
-            tiff_date(&tiff_with_date(false, 0x9004, "2001:02:03 04:05:06")),
-            Some(981_173_106)
-        );
-        assert_eq!(
-            image_date(&tiff_with_date(true, 0x9003, "0000:00:00 00:00:00")),
-            None
-        );
+        let clock = |t: Option<CameraTime>| t.map(|t| t.clock);
+        assert_eq!(clock(image_time(&jpg)), Some(1_689_358_925));
+        assert_eq!(clock(tiff_time(&tiff_with_date(false, 0x9004, "2001:02:03 04:05:06"))), Some(981_173_106));
+        assert_eq!(tiff_time(&tiff_with_date(true, 0x9003, "0000:00:00 00:00:00")), None);
 
         let mut webp = b"RIFF\0\0\0\0WEBPEXIF".to_vec();
         webp.extend_from_slice(&(tiff.len() as u32).to_le_bytes());
         webp.extend_from_slice(&tiff);
-        assert_eq!(image_date(&webp), Some(1_689_358_925));
-        assert_eq!(image_date(b"GIF89a"), None);
+        assert_eq!(clock(image_time(&webp)), Some(1_689_358_925));
+        assert_eq!(image_time(b"GIF89a"), None);
 
         // HEIC: the same block somewhere after the header (the first "Exif" here is only the item's type).
         let mut heic = b"\0\0\0\x18ftypheic\0\0\0\0mif1heicinfeExif\0\0junk".to_vec();
@@ -393,8 +623,169 @@ mod tests {
         assert_eq!(media_date::<std::io::Cursor<&[u8]>>("heic", &heic, None), None);
         heic.extend_from_slice(b"\0\0\0\x06Exif\0\0");
         heic.extend_from_slice(&tiff);
-        assert_eq!(media_date::<std::io::Cursor<&[u8]>>("heic", &heic, None), Some(1_689_358_925));
+        assert_eq!(clock(camera_time("heic", &heic)), Some(1_689_358_925));
+        assert_eq!(media_date::<std::io::Cursor<&[u8]>>("heic", &heic, None), Some(local_to_utc(1_689_358_925)));
         assert_eq!(media_date::<std::io::Cursor<&[u8]>>("heic", b"", None), None);
+    }
+
+    /// A photo taken at `date` on the camera's clock, in the zone `offset` if it says one; `tail` makes it different.
+    fn photo(date: &str, offset: Option<&str>, tail: &str) -> Vec<u8> {
+        let mut t = b"II".to_vec();
+        let entry = |t: &mut Vec<u8>, tag: u16, typ: u16, count: u32, val: u32| {
+            t.extend_from_slice(&tag.to_le_bytes());
+            t.extend_from_slice(&typ.to_le_bytes());
+            t.extend_from_slice(&count.to_le_bytes());
+            t.extend_from_slice(&val.to_le_bytes());
+        };
+        t.extend_from_slice(&42u16.to_le_bytes());
+        t.extend_from_slice(&8u32.to_le_bytes());
+        t.extend_from_slice(&1u16.to_le_bytes());
+        entry(&mut t, 0x8769, 4, 1, 26);
+        t.extend_from_slice(&0u32.to_le_bytes());
+        // The EXIF list at 26: two entries, then the date at 56 and the zone at 76.
+        t.extend_from_slice(&2u16.to_le_bytes());
+        entry(&mut t, 0x9003, 2, 20, 56);
+        entry(&mut t, 0x9011, 2, 7, 76);
+        t.extend_from_slice(&0u32.to_le_bytes());
+        t.extend_from_slice(date.as_bytes());
+        t.push(0);
+        t.extend_from_slice(offset.unwrap_or("   :  ").as_bytes());
+        t.push(0);
+        let mut jpg = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        jpg.extend_from_slice(&((2 + 6 + t.len()) as u16).to_be_bytes());
+        jpg.extend_from_slice(b"Exif\0\0");
+        jpg.extend_from_slice(&t);
+        jpg.extend_from_slice(&[0xFF, 0xDA, 0, 2]);
+        jpg.extend_from_slice(tail.as_bytes());
+        jpg
+    }
+
+    /// 2023-07-14 18:22:05 on the clock.
+    const CLOCK: i64 = 1_689_358_925;
+    const SHOT: &str = "2023:07:14 18:22:05";
+    /// A PC three hours ahead of UTC.
+    fn three_ahead(clock: i64) -> i64 {
+        clock - 3 * 3600
+    }
+
+    #[test]
+    fn a_photo_is_in_its_own_time_zone_or_the_pcs() {
+        assert_eq!(parse_exif_offset(b"+03:00"), Some(10_800));
+        assert_eq!(parse_exif_offset(b"-09:30"), Some(-34_200));
+        for bad in ["   :  ", "+3:00", "Z", "+99:00", "+03-00", "++1:00"] {
+            assert_eq!(parse_exif_offset(bad.as_bytes()), None, "{bad}");
+        }
+        let utc = |offset| image_time(&photo(SHOT, offset, "")).unwrap().utc(&three_ahead);
+        assert_eq!(utc(None), CLOCK - 10_800);
+        assert_eq!(utc(Some("-05:00")), CLOCK + 18_000);
+        assert_eq!(utc(Some("+00:00")), CLOCK);
+        // Days there and back.
+        for day in [-1, 0, 58, 59, 60, 11_016, 11_017, 19_552, 20_514] {
+            let (y, m, d) = civil_from_days(day);
+            assert_eq!(days_from_civil(y, m, d), day);
+        }
+        assert_eq!(civil_from_days(CLOCK / 86_400), (2023, 7, 14));
+    }
+
+    /// Windows' own rules for the day of the photo: Turkey had summer time until 2016 and is always at +3 since.
+    #[cfg(windows)]
+    #[test]
+    fn windows_knows_the_rules_of_that_day() {
+        use windows_sys::Win32::System::Time::{DYNAMIC_TIME_ZONE_INFORMATION, EnumDynamicTimeZoneInformation};
+        let mut z: DYNAMIC_TIME_ZONE_INFORMATION = unsafe { std::mem::zeroed() };
+        let name: Vec<u16> = "Turkey Standard Time".encode_utf16().collect();
+        let mut k = 0;
+        loop {
+            assert_eq!(unsafe { EnumDynamicTimeZoneInformation(k, &mut z) }, 0, "Windows has no such zone");
+            if z.TimeZoneKeyName.starts_with(&name) {
+                break;
+            }
+            k += 1;
+        }
+        let ahead = |date: &str| {
+            let clock = parse_exif_time(date.as_bytes()).unwrap();
+            (clock - zone_to_utc(Some(&z), clock).unwrap()) / 3600
+        };
+        assert_eq!(ahead("2012:01:15 12:00:00"), 2);
+        assert_eq!(ahead("2012:07:15 12:00:00"), 3);
+        assert_eq!(ahead("2018:01:15 12:00:00"), 3);
+        assert_eq!(ahead("2023:07:14 23:30:00"), 3);
+    }
+
+    #[test]
+    fn dates_of_older_builds_are_put_right_once() {
+        use crate::{import, library, organize, session};
+        let t = tempfile::tempdir().unwrap();
+        let (s, _) = session::create(t.path().to_str().unwrap(), "V", "long enough pw", vault_core::KdfParams::TEST_ONLY).unwrap();
+        // As build 118 left them: (name, the file, taken_at, file date).
+        let add = |s: &Session, name: &str, bytes: &[u8], taken: i64, mtime: Option<i64>| {
+            let id = import::add_bytes(s, None, name, bytes).unwrap();
+            s.db().execute("UPDATE media SET taken_at = ?1, file_mtime = ?2 WHERE id = ?3", params![taken, mtime, id]).unwrap();
+            id
+        };
+        let a = add(&s, "a.jpg", &photo(SHOT, None, "a"), CLOCK, Some(500));
+        let free = organize::free_copy(&s.db(), &[a], None).unwrap()[0];
+        let edited = add(&s, "a (edited).png", b"\x89PNG\r\n\x1a\n no date", CLOCK, Some(500));
+        let zoned = add(&s, "b.jpg", &photo(SHOT, Some("+01:00"), "b"), CLOCK, Some(501));
+        let gone = add(&s, "c.jpg", &photo(SHOT, None, "c"), CLOCK, Some(502));
+        library::trash_items(&s.db(), &[gone]).unwrap();
+        let moved = [a, free, edited, gone];
+        // Not these: from the phone (no file date), a video, one whose date isn't the photo's own, an unknown one.
+        let phone = add(&s, "p.jpg", &photo(SHOT, None, "p"), CLOCK, None);
+        let video = add(&s, "v.mp4", b"video", CLOCK, Some(500));
+        let other = add(&s, "o.jpg", &photo(SHOT, None, "o"), CLOCK + 7, Some(503));
+        let none = add(&s, "n.jpg", b"\xff\xd8\xff\xda", 0, Some(504));
+        // Another photo of the very same second, from another day's file.
+        let twin = add(&s, "t.jpg", b"\xff\xd8\xff\xda twin", CLOCK, Some(777));
+        let all = |s: &Session| -> Vec<(i64, i64)> {
+            let db = s.db();
+            let mut st = db.prepare("SELECT id, taken_at FROM media ORDER BY id").unwrap();
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+        };
+        let before = all(&s);
+        let want: Vec<(i64, i64)> = before
+            .iter()
+            .map(|&(id, d)| (id, if moved.contains(&id) { CLOCK - 10_800 } else if id == zoned { CLOCK - 3600 } else { d }))
+            .collect();
+        assert!([phone, video, other, none, twin].iter().all(|id| want.contains(before.iter().find(|x| x.0 == *id).unwrap())));
+
+        // Two at a time, and cut short after the first two: saved, closed, opened again.
+        assert_eq!(put_right(&s, &three_ahead, 2).unwrap(), Some(3));
+        s.save().unwrap();
+        let path = s.info().path;
+        drop(s);
+        let s = session::unlock(&path, "long enough pw").unwrap();
+        // One added meanwhile isn't looked at: it has its right date already.
+        let new = add(&s, "new.jpg", &photo(SHOT, None, "new"), CLOCK, Some(900));
+        let finish = |s: &Session| {
+            let mut n = 0;
+            while let Some(k) = put_right(s, &three_ahead, 2).unwrap() {
+                n += k;
+            }
+            n
+        };
+        assert_eq!(finish(&s), 2);
+        let now = |s: &Session| -> Vec<(i64, i64)> { all(s).into_iter().filter(|x| x.0 != new).collect() };
+        assert_eq!(now(&s), want);
+        assert_eq!(all(&s).last(), Some(&(new, CLOCK)));
+        // Never again, not even when it is looked at from the start.
+        assert_eq!(finish(&s), 0);
+        s.db().execute("DELETE FROM media WHERE id = ?", [new]).unwrap();
+        s.db().execute("DELETE FROM settings WHERE key = ?", [RIGHT]).unwrap();
+        assert_eq!(finish(&s), 0);
+        assert_eq!(all(&s), want);
+        // An older library put back (its old dates, and nothing noted): it gets its turn.
+        s.db().execute("DELETE FROM settings WHERE key = ?", [RIGHT]).unwrap();
+        for (id, d) in &before {
+            s.db().execute("UPDATE media SET taken_at = ?1 WHERE id = ?2", params![d, id]).unwrap();
+        }
+        assert_eq!(finish(&s), 5);
+        assert_eq!(all(&s), want);
+        // Closed: nothing is noted as done.
+        s.db().execute("DELETE FROM settings WHERE key = ?", [RIGHT]).unwrap();
+        s.close();
+        assert_eq!(put_right(&s, &three_ahead, 2).unwrap(), None);
+        assert!(right_left(&s.db()).unwrap().is_some());
     }
 
     #[test]

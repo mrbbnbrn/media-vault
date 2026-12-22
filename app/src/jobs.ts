@@ -8,7 +8,7 @@
 import { useSyncExternalStore } from 'react';
 import {
   api, inTauri, onEvent,
-  type AnimationDone, type ConvertDone, type DamageReport, type ExportDone, type ExportProgress, type ImportProgress,
+  type AnimationDone, type ConvertDone, type CopyProgress, type DamageReport, type ExportDone, type ExportProgress, type ImportProgress,
   type ImportReport, type SecondDone, type SecondRunning, type ShareDone, type StorageDone, type StorageProgress, type VideoToolProgress, type ViewableDone, type ViewableProgress,
 } from './api';
 
@@ -326,7 +326,7 @@ export function listenForJobs() {
   });
   onEvent<SecondDone>('second-done', (d) => ['second', 'second-auto'].forEach((id) => endJob(id, { failed: d.error, summary: d.text ?? undefined })));
 
-  const byBytes = (p: ExportProgress) => ({ done: p.done, total: p.total, fraction: p.totalBytes ? p.bytes / p.totalBytes : undefined });
+  const byBytes = (p: CopyProgress) => ({ done: p.done, total: p.total, fraction: p.totalBytes ? p.bytes / p.totalBytes : undefined });
   onEvent<ExportProgress>('export-progress', (p) =>
     updateJob('export', byBytes(p), { label: 'Exporting', unit: 'files', long: true, cancel: () => api.cancelTask('export').catch(() => {}), cancelLabel: 'Stop' }),
   );
@@ -387,14 +387,11 @@ export function listenForJobs() {
       label: 'Comparing exact copies', unit: 'MB', long: true, cancel: () => api.cancelTask('once').catch(() => {}), cancelLabel: 'Stop',
     }));
 
-  // Real copies (Ctrl+C / Ctrl+V) report [done, total] and end when they're equal.
-  let copyIdle: ReturnType<typeof setTimeout> | null = null;
-  onEvent<[number, number]>('copy-progress', ([done, total]) => {
-    updateJob('copy', { done, total }, { label: 'Copying', long: true });
-    if (copyIdle) clearTimeout(copyIdle);
-    if (done >= total) endJob('copy', { summary: `Copy finished: ${many(total, 'item')}` });
-    else copyIdle = setTimeout(() => endJob('copy'), 120_000); // never stuck if the last tick was missed
-  });
+  // Real copies (Ctrl+C / Ctrl+V).
+  onEvent<CopyProgress>('copy-progress', (p) =>
+    updateJob('copy', byBytes(p), { label: 'Copying', long: true, cancel: () => api.cancelTask('copy').catch(() => {}), cancelLabel: 'Stop' }),
+  );
+  onEvent<{ failed: boolean; cancelled: boolean }>('copy-done', (d) => endJob('copy', { failed: d.failed, summary: d.failed || d.cancelled ? 'Copying stopped' : 'Copy finished' }));
 }
 
 // ---- background loops (thumbnails, clips, faces, fingerprints) ----------------

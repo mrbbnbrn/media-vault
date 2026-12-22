@@ -6,7 +6,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { api, mediaUrl, thumbUrl, type DropSummary, type FolderCard, type ImportReport, type Item, type Kind } from '../../api';
 import { Modal } from '../../components/Dialogs';
-import { showArrived, sortArrived, tagArrived } from '../../arrived';
+import { moveArrived, showArrived, sortArrived, tagArrived } from '../../arrived';
 import { nameWords } from '../../searches';
 import { formatBytes } from '../../theme';
 import { emptyWhenGone } from '../../videopool';
@@ -93,9 +93,10 @@ export function ImportSummary({ r, where, onClose }: {
         </div>
       )}
       {ids.length > 0 && (
-        <div className="row" style={{ gap: 8, marginTop: 8 }}>
+        <div className="row" style={{ gap: 8, marginTop: 8, flexWrap: 'wrap' }}>
           <button type="button" className="btn btn-sm btn-primary" onClick={() => { onClose(); showArrived(ids); }}>Show {ids.length === 1 ? 'it' : 'them'}</button>
           <button type="button" className="btn btn-sm" onClick={() => tagArrived(ids)}>Tag {ids.length === 1 ? 'it' : 'them'}…</button>
+          <button type="button" className="btn btn-sm" title="All of them into another folder" onClick={() => moveArrived(ids)}>Move {ids.length === 1 ? 'it' : 'them'} to…</button>
           <button type="button" className="btn btn-sm" title="Go through them one by one and send each to a folder" onClick={() => sortArrived(ids)}>Quick sort…</button>
         </div>
       )}

@@ -349,7 +349,11 @@ fn add_row(s: &Session, folder: i64, id: &ObjectId, size: u64, sha: &str, head: 
         .query_row("SELECT name, kind, taken_at, file_mtime FROM stray_files WHERE object_id = ?", [&object], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
         .optional()
         .map_err(e)?;
-    let (name, kind, taken, mtime) = known.unwrap_or_else(|| {
+    let (name, kind, taken, mtime) = known.map(|(name, kind, taken, mtime)| {
+        // (An older library may have noted the camera's clock for it; without a file date it came from the phone.)
+        let taken = taken.map(|t| if mtime.is_some() { crate::meta::noted_date(&import::ext_of(&name), head, t) } else { t });
+        (name, kind, taken, mtime)
+    }).unwrap_or_else(|| {
         let name = format!("Recovered {n:04}.{}", sniff(head));
         let kind = if sniff(head) == "webp" && import::is_animated_webp(head) { "gif" } else { import::stored_kind(&name) };
         let taken = crate::meta::media_date::<std::io::Cursor<&[u8]>>(&import::ext_of(&name), head, None);

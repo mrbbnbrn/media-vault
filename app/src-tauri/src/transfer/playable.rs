@@ -118,6 +118,30 @@ fn link_key(original: i64) -> String {
     format!("playable:{original}")
 }
 
+/// The copy recorded for `original`, whether it is still there or not.
+pub fn linked_copy(conn: &Connection, original: i64) -> rusqlite::Result<Option<i64>> {
+    let v: Option<String> = conn.query_row("SELECT value FROM settings WHERE key = ?", [link_key(original)], |r| r.get(0)).optional()?;
+    Ok(v.and_then(|v| v.parse().ok()))
+}
+
+/// The originals `copy` was recorded for.
+pub fn linked_originals(conn: &Connection, copy: i64) -> rusqlite::Result<Vec<i64>> {
+    let keys: Vec<String> = conn
+        .prepare("SELECT key FROM settings WHERE key LIKE 'playable:%' AND value = ?")?
+        .query_map([copy.to_string()], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(keys.iter().filter_map(|k| k.strip_prefix("playable:")?.parse().ok()).collect())
+}
+
+/// Record which copy belongs to `original`.
+pub fn link_copy(conn: &Connection, original: i64, copy: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO settings(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![link_key(original), copy.to_string()],
+    )?;
+    Ok(())
+}
+
 /// The playable copy of `original` still in the library (not in the trash):
 /// the one recorded when it was made, or one with the same name and the new
 /// extension in the same folder.
@@ -134,9 +158,7 @@ pub fn copy_for(conn: &Connection, original: i64) -> rusqlite::Result<Option<i64
     let alive = |id: i64| -> rusqlite::Result<bool> {
         conn.query_row("SELECT 1 FROM media WHERE id = ? AND deleted_at IS NULL", [id], |_| Ok(())).optional().map(|x| x.is_some())
     };
-    let linked: Option<String> =
-        conn.query_row("SELECT value FROM settings WHERE key = ?", [link_key(original)], |r| r.get(0)).optional()?;
-    if let Some(id) = linked.and_then(|v| v.parse::<i64>().ok())
+    if let Some(id) = linked_copy(conn, original)?
         && id != original
         && alive(id)?
     {
@@ -152,10 +174,16 @@ pub fn copy_for(conn: &Connection, original: i64) -> rusqlite::Result<Option<i64
     .optional()
 }
 
-/// The copy gets what the original has (the date taken and tags come with
-/// the video tool's copy already): favourite, weight, note, bookmarks. And
-/// the link between them is recorded.
+/// The copy gets what the original has ([`carry_marks`]), and the link
+/// between them is recorded.
 fn carry_over(conn: &Connection, original: i64, copy: i64) -> rusqlite::Result<()> {
+    carry_marks(conn, original, copy)?;
+    link_copy(conn, original, copy)
+}
+
+/// What you said about `original` goes for `copy` too: favourite, weight,
+/// note, bookmarks (the date taken and tags come with the video tool's copy already).
+pub fn carry_marks(conn: &Connection, original: i64, copy: i64) -> rusqlite::Result<()> {
     conn.execute(
         "UPDATE media SET favourite = MAX(favourite, (SELECT favourite FROM media WHERE id = ?1)), \
          weight = CASE WHEN weight = 1 THEN (SELECT weight FROM media WHERE id = ?1) ELSE weight END, \
@@ -166,10 +194,6 @@ fn carry_over(conn: &Connection, original: i64, copy: i64) -> rusqlite::Result<(
         "INSERT INTO bookmarks(media_id, position_ms, note, created_at) SELECT ?2, position_ms, note, created_at \
          FROM bookmarks WHERE media_id = ?1 AND NOT EXISTS (SELECT 1 FROM bookmarks WHERE media_id = ?2)",
         params![original, copy],
-    )?;
-    conn.execute(
-        "INSERT INTO settings(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        params![link_key(original), copy.to_string()],
     )?;
     Ok(())
 }

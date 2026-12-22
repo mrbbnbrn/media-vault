@@ -103,6 +103,8 @@ mod upscale;
 mod upscale_img;
 mod winshell;
 mod transfer; // Wi-Fi transfer with the phone (MVTP/1)
+mod takeplace; // "Convert and replace the original": the new item takes its place, with undo
+mod unfinished; // imports cut short by a lock: offered again after the next unlock
 mod viewable; // viewable copies of MOV, HEIC… files added on the PC
 mod windowstate;
 // "Why is this here?" for search results, and the slot machine's data.
@@ -757,6 +759,9 @@ pub fn run() {
             cmd_media::check_archive_password,
             cmd_media::start_import,
             cmd_media::cancel_import,
+            cmd_media::import_undo,
+            unfinished::imports_unfinished,
+            unfinished::imports_forget,
             cmd_media::scan_local,
             cmd_misc::selftest_info,
             cmd_vault::storage_info,
@@ -860,6 +865,8 @@ pub fn run() {
             // video tool
             cmd_media::video_tool_info,
             cmd_media::convert_start,
+            cmd_media::convert_undo,
+            cmd_media::convert_redo,
             cmd_media::animation_start,
             cmd_media::cut_start,
             cmd_media::add_copy_bytes,

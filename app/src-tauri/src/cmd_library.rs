@@ -519,7 +519,11 @@ pub(crate) async fn restore_links(state: State<'_, Shared>, links: organize::Lin
     edit_db(state.inner(), move |c| organize::restore_links(c, &links)).await
 }
 
-/// Real copies (Ctrl+C / Ctrl+V). "copy-progress" {done, total} while it works.
+/// Copies are made one after the other (a second Ctrl+V waits for the first).
+static COPY_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Real copies (Ctrl+C / Ctrl+V): the task "copy", which can be stopped.
+/// "copy-progress" (organize.rs) while it works, then "copy-done" {failed, cancelled}.
 #[tauri::command]
 pub(crate) async fn copy_into(
     app: AppHandle,
@@ -529,13 +533,20 @@ pub(crate) async fn copy_into(
     target: Option<i64>,
 ) -> Result<organize::Copied, String> {
     let s = sess(state.inner())?;
+    let inner = state.inner().clone();
     blocking(move || {
+        let _turn = COPY_TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let cancel = crate::begin_task(&inner, "copy")?;
         let mut t = throttle::Throttle::new();
-        let out = organize::copy_into(&s, &ids, &folders, target, &mut |done, total| {
-            if t.ready(done == total) {
-                let _ = app.emit("copy-progress", (done, total));
+        let out = organize::copy_into(&s, &ids, &folders, target, &cancel, &mut |p| {
+            if t.ready(p.done == p.total) {
+                let _ = app.emit("copy-progress", p);
             }
-        })?;
+        });
+        inner.tasks.lock().unwrap_or_else(|e| e.into_inner()).remove("copy");
+        let (failed, cancelled) = out.as_ref().map_or((true, false), |c| (c.error.is_some(), c.cancelled));
+        let _ = app.emit("copy-done", serde_json::json!({ "failed": failed, "cancelled": cancelled }));
+        let out = out?;
         s.save_soon();
         Ok(out)
     })
