@@ -39,6 +39,7 @@ const SIZES: Record<string, unknown> = {
   data_info: { faces: 300, faceBytes: 2e6, clipItems: 5, clipBytes: 1e6, backups: 5, backupBytes: 8e8, libraryBytes: 1e8 },
   derived_stats: { depthCount: 50, depthBytes: 6e9, outlineCount: 40, outlineBytes: 1e9, layerCount: 0, layerBytes: 0, trackCount: 3, trackBytes: 20e9 },
   strays_info: { count: 2, bytes: 1e5, missing: 0, tell: false },
+  old_models: 0,
   engine_info: { mode: 'builtin', available: true, version: '1' },
 };
 const calls: string[] = [];

@@ -34,7 +34,7 @@ fn main() {
     }
     // In the trash, two of them with the same name (one from a folder), and a name that is too long for Windows.
     conn.execute_batch("INSERT INTO folders(name, created_at) VALUES ('trash', 0)").unwrap();
-    let long = format!("{}.jpeg", "\u{1F600}long ".repeat(60));
+    let long = format!("{}.jpeg", "\u{1F600}".to_string() + &"long ".repeat(60));
     for (name, folder, body, deleted) in [
         ("top.jpg", None, &b"deleted"[..], Some(5)),
         ("hello.txt", Some(2), b"deleted too", Some(5)),
