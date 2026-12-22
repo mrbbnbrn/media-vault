@@ -692,11 +692,14 @@ pub fn after(r: &Ran) -> (String, Option<(u64, u64)>) {
         let freed = free_big_ones(keep);
         return (format!("slow for a while beside a model too big for the graphics card: freed {freed}"), card_memory().or(card));
     }
+    // (Only when it was: a big model or a full card alone doesn't say why this one took so long.)
+    let than = lost.and(usual).map(|u| format!("slower than usual here (usually {:.1} s)", u / 1000.0));
     if !(full || slow) {
-        return (String::new(), card);
+        return (than.unwrap_or_default(), card);
     }
     if too_big(model) {
-        return ("too big for the graphics card on its own: runs slower".into(), card);
+        let big = "too big for the graphics card on its own";
+        return (than.map_or_else(|| format!("{big}: runs slower"), |t| format!("{big}, and {t}")), card);
     }
     if too_big_now(model) {
         return ("less of the graphics card than usual (another program uses it): runs slower".into(), card);
@@ -706,7 +709,7 @@ pub fn after(r: &Ran) -> (String, Option<(u64, u64)>) {
     }
     let others = others_loaded(keep);
     if others.is_empty() {
-        return (if full { "the graphics card is full".into() } else { String::new() }, card);
+        return (if full { "the graphics card is full".into() } else { than.unwrap_or_default() }, card);
     }
     others.iter().for_each(|&k| unload(k));
     card = card_memory().or(card);
@@ -902,12 +905,25 @@ const SLOW_RUN_MS: f64 = 3000.0;
 const LINES_PER_TEN_MIN: u32 = 40;
 static LINES: Mutex<Option<(Instant, u32)>> = Mutex::new(None);
 
-/// The line about a run for diagnostics.log (None: an ordinary one, nothing to say).
-fn line_of(r: &Run, count: usize) -> Option<String> {
+/// What helps to tell why a run was slow (MB).
+#[derive(Debug, Default, Clone, Copy)]
+struct Around {
+    /// The most the model takes while it runs (what is in use afterwards is much less).
+    peak_mb: Option<u64>,
+    /// What all programs together have in use on the card.
+    whole_mb: Option<u64>,
+    /// Asked for ahead or in the background, not for the picture on screen.
+    behind: bool,
+}
+
+/// A run with something to say in diagnostics.log.
+fn worth_a_line(r: &Run, count: usize) -> bool {
+    r.load_ms > 0.0 || !r.note.is_empty() || r.run_ms / count.max(1) as f64 >= SLOW_RUN_MS
+}
+
+/// The line about a run for diagnostics.log.
+fn line_of(r: &Run, count: usize, around: Around) -> String {
     let per = r.run_ms / count.max(1) as f64;
-    if r.load_ms <= 0.0 && r.note.is_empty() && per < SLOW_RUN_MS {
-        return None;
-    }
     let mut s = format!("model: {} {} on the {}", r.kind, r.model, if r.device == "gpu" { "graphics card" } else { "processor" });
     if r.load_ms > 0.0 {
         s.push_str(&format!(" · loaded in {:.1} s", r.load_ms / 1000.0));
@@ -918,13 +934,62 @@ fn line_of(r: &Run, count: usize) -> Option<String> {
     if r.wait_ms > 1000.0 {
         s.push_str(&format!(" · waited {:.1} s", r.wait_ms / 1000.0));
     }
+    s.push_str(if around.behind { " · in the background" } else { " · for the screen" });
+    if let Some(p) = around.peak_mb {
+        s.push_str(&format!(" · needs {p} MB while it runs"));
+    }
     if let (Some(u), Some(b)) = (r.card_used_mb, r.card_budget_mb) {
-        s.push_str(&format!(" · card {u} of {b} MB"));
+        s.push_str(&format!(" · card after it {u} of {b} MB"));
+    }
+    if let Some(w) = around.whole_mb {
+        s.push_str(&format!(" · all programs {w} MB"));
     }
     if !r.note.is_empty() {
         s.push_str(&format!(" · {}", r.note));
     }
-    Some(s)
+    s
+}
+
+/// What all programs together have in use on the graphics card (MB; the card with the most in use), from
+/// Windows' own counters, as Task Manager shows it. None where that can't be asked.
+#[cfg(windows)]
+fn whole_card_mb() -> Option<u64> {
+    use windows_sys::Win32::System::Performance::{
+        PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_LARGE, PDH_MORE_DATA, PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW,
+        PdhOpenQueryW,
+    };
+    let path: Vec<u16> = "\\GPU Adapter Memory(*)\\Dedicated Usage\0".encode_utf16().collect();
+    // SAFETY: the query is closed before leaving; the answer goes into a buffer of the size Windows
+    // asked for (8-byte aligned, as its items need), and only the items it says it wrote are read.
+    unsafe {
+        let mut query = std::mem::zeroed();
+        if PdhOpenQueryW(std::ptr::null(), 0, &mut query) != 0 {
+            return None;
+        }
+        let most = (|| {
+            let mut counter = std::mem::zeroed();
+            if PdhAddEnglishCounterW(query, path.as_ptr(), 0, &mut counter) != 0 || PdhCollectQueryData(query) != 0 {
+                return None;
+            }
+            let (mut bytes, mut n) = (0u32, 0u32);
+            if PdhGetFormattedCounterArrayW(counter, PDH_FMT_LARGE, &mut bytes, &mut n, std::ptr::null_mut()) != PDH_MORE_DATA {
+                return None;
+            }
+            let mut buf = vec![0u64; (bytes as usize).div_ceil(8)];
+            let items = buf.as_mut_ptr().cast::<PDH_FMT_COUNTERVALUE_ITEM_W>();
+            if PdhGetFormattedCounterArrayW(counter, PDH_FMT_LARGE, &mut bytes, &mut n, items) != 0 {
+                return None;
+            }
+            (0..n as usize).map(|i| &(*items.add(i)).FmtValue).filter(|v| v.CStatus == 0 || v.CStatus == 1).map(|v| v.Anonymous.largeValue.max(0) as u64 >> 20).max()
+        })();
+        PdhCloseQuery(query);
+        most
+    }
+}
+
+#[cfg(not(windows))]
+fn whole_card_mb() -> Option<u64> {
+    None
 }
 
 /// One line about a model in diagnostics.log (model names, sizes, times and errors only), not too many.
@@ -967,8 +1032,10 @@ pub fn log(kind: Kind, model: &str, gpu: bool, wait: Duration, load_ms: f64, run
     if gpu && load_ms > 0.0 {
         LOAD_MS.lock().unwrap_or_else(|e| e.into_inner()).insert(model.to_string(), load_ms);
     }
-    if let Some(text) = line_of(&entry, count) {
-        say(&text);
+    if worth_a_line(&entry, count) {
+        let peak_mb = size_of(model).map(|s| s.peak_mb).filter(|p| gpu && *p > 0);
+        let around = Around { peak_mb, whole_mb: if gpu { whole_card_mb() } else { None }, behind: RANK.get() == Rank::Behind };
+        say(&line_of(&entry, count, around));
     }
     let mut l = LOG.lock().unwrap_or_else(|e| e.into_inner());
     l.push_back(entry);
@@ -1113,11 +1180,27 @@ mod tests {
         let r = |load_ms: f64, run_ms: f64, note: &str| Run {
             kind: "outline", model: "m".into(), device: "gpu", wait_ms: 0.0, load_ms, run_ms, note: note.into(), at: 0, card_used_mb: Some(5), card_budget_mb: Some(9),
         };
-        assert!(line_of(&r(0.0, 700.0, ""), 1).is_none(), "an ordinary run");
-        assert!(line_of(&r(0.0, 8000.0, ""), 8).is_none(), "eight pictures of a second each");
-        assert!(line_of(&r(0.0, 8000.0, ""), 1).unwrap().contains("8000 ms per picture"));
-        assert!(line_of(&r(4200.0, 700.0, ""), 1).unwrap().contains("loaded in 4.2 s"));
-        assert!(line_of(&r(0.0, 0.0, "didn't run: no"), 1).unwrap().contains("card 5 of 9 MB · didn't run: no"));
+        assert!(!worth_a_line(&r(0.0, 700.0, ""), 1), "an ordinary run");
+        assert!(!worth_a_line(&r(0.0, 8000.0, ""), 8), "eight pictures of a second each");
+        for (x, says) in [(r(0.0, 8000.0, ""), "8000 ms per picture"), (r(4200.0, 700.0, ""), "loaded in 4.2 s"), (r(0.0, 0.0, "didn't run: no"), "card after it 5 of 9 MB · didn't run: no")] {
+            assert!(worth_a_line(&x, 1));
+            let line = line_of(&x, 1, Around::default());
+            assert!(line.contains(says) && line.contains("for the screen"), "{line}");
+        }
+        let line = line_of(&r(0.0, 8000.0, ""), 1, Around { peak_mb: Some(8057), whole_mb: Some(7900), behind: true });
+        assert!(line.contains("in the background · needs 8057 MB while it runs · card after it 5 of 9 MB · all programs 7900 MB"), "{line}");
+    }
+
+    #[test]
+    fn a_slow_run_without_a_known_reason_says_what_is_usual() {
+        let run = |ms: u64| {
+            after(&Ran { kind: Kind::Fill, model: "t-why", size_key: None, fresh: false, before: None, peak: None, took: Duration::from_millis(ms), count: 1 }).0
+        };
+        assert_eq!(run(3000), "", "nothing known yet");
+        assert_eq!(run(3100), "");
+        assert!(run(19_000).starts_with("slower than usual here (usually 3.0 s)"));
+        // (Asking Windows about the whole card never fails loudly, whatever this computer has.)
+        let _ = whole_card_mb();
     }
 
     #[test]

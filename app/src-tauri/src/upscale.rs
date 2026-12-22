@@ -430,6 +430,8 @@ pub fn unload_if_idle() {
 struct Stored {
     token: u64,
     item: i64,
+    /// The picture it was made from (`print_of`): the item may be turned since.
+    from: [u8; 32],
     model: Model,
     width: usize,
     height: usize,
@@ -446,6 +448,32 @@ static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
 /// The picture behind `vault://localhost/upscaled/<token>` (PNG).
 pub fn shown(token: u64) -> Option<Arc<Zeroizing<Vec<u8>>>> {
     lock(&RESULTS).iter().find(|r| r.token == token).map(|r| r.png.clone())
+}
+
+/// Which picture the window sent: the same pixels in the same shape.
+fn print_of(rgba: &[u8], w: usize, h: usize) -> [u8; 32] {
+    use sha2::Digest;
+    let mut d = sha2::Sha256::new();
+    d.update((w as u64).to_le_bytes());
+    d.update((h as u64).to_le_bytes());
+    d.update(rgba);
+    d.finalize().into()
+}
+
+/// Put a result aside, unless the job was stopped meanwhile (false). Looked at while nobody else can
+/// touch the results: whoever locks the vault or closes the viewer stops the job first and then
+/// forgets them, so nothing is put here after that.
+fn put_aside(results: &Mutex<Vec<Stored>>, new: Stored, stop: &dyn Fn() -> bool) -> bool {
+    let mut keep = lock(results);
+    if stop() {
+        return false;
+    }
+    keep.retain(|r| !(r.item == new.item && r.model == new.model));
+    while keep.len() >= KEEP_RESULTS {
+        keep.remove(0);
+    }
+    keep.push(new);
+    true
 }
 
 /// Forget every result (the viewer closed, or the vault locked).
@@ -578,7 +606,8 @@ pub fn run(
 
         // 1. The whole picture (or the same picture from Real-ESRGAN, kept from before).
         progress(&Progress { job, fraction: 0.0, stage: "loading" });
-        let reuse = reuse_background(req.item_id, plan);
+        let from = print_of(rgba, w, h);
+        let reuse = reuse_background(&lock(&RESULTS), req.item_id, &from, plan);
         let mut out: Zeroizing<Vec<f32>> = match reuse {
             Some(px) => Zeroizing::new(px.chunks_exact(if px.len() == plan.out_w * plan.out_h * 4 { 4 } else { 3 })
                 .flat_map(|p| [p[0] as f32 / 255.0, p[1] as f32 / 255.0, p[2] as f32 / 255.0])
@@ -655,21 +684,20 @@ pub fn run(
         drop(out);
         let png = encode_png(&px, plan.out_w, plan.out_h, ch == 4, png::Compression::Fast)?;
         let token = NEXT_TOKEN.fetch_add(1, Ordering::SeqCst);
-        let mut keep = lock(&RESULTS);
-        keep.retain(|r| !(r.item == req.item_id && r.model == req.model));
-        while keep.len() >= KEEP_RESULTS {
-            keep.remove(0);
-        }
-        keep.push(Stored {
+        let new = Stored {
             token,
             item: req.item_id,
+            from,
             model: req.model,
             width: plan.out_w,
             height: plan.out_h,
             pixels: Arc::new(px),
             alpha: ch == 4,
             png: Arc::new(png),
-        });
+        };
+        if !put_aside(&RESULTS, new, &stop) {
+            return Err(STOPPED.into());
+        }
         done.token = Some(token);
         done.width = plan.out_w;
         done.height = plan.out_h;
@@ -690,12 +718,12 @@ fn info_ok(dir: &Path) -> bool {
     runtime_dir(dir).is_some() && dir.join(ESRGAN_FILE).is_file() && dir.join(GFPGAN_FILE).is_file()
 }
 
-/// A Real-ESRGAN result of the same item at the same size: GFPGAN only has
-/// to do the faces then.
-fn reuse_background(item: i64, plan: Plan) -> Option<Arc<Zeroizing<Vec<u8>>>> {
-    lock(&RESULTS)
+/// A Real-ESRGAN result of the same picture at the same size: GFPGAN only has
+/// to do the faces then. (Not of the item before it was turned: the size can be the same.)
+fn reuse_background(results: &[Stored], item: i64, from: &[u8; 32], plan: Plan) -> Option<Arc<Zeroizing<Vec<u8>>>> {
+    results
         .iter()
-        .find(|r| r.item == item && r.model == Model::Realesrgan && r.width == plan.out_w && r.height == plan.out_h)
+        .find(|r| r.item == item && r.from == *from && r.model == Model::Realesrgan && r.width == plan.out_w && r.height == plan.out_h)
         .map(|r| r.pixels.clone())
 }
 
@@ -954,6 +982,36 @@ mod tests {
         assert!(fb.load(Ordering::SeqCst));
         end_job(b);
         assert!(CURRENT.lock().unwrap().is_none());
+    }
+
+    fn stored(item: i64, from: [u8; 32], w: usize, h: usize) -> Stored {
+        let px = || Arc::new(Zeroizing::new(vec![0u8; 3]));
+        Stored { token: 1, item, from, model: Model::Realesrgan, width: w, height: h, pixels: px(), alpha: false, png: px() }
+    }
+
+    #[test]
+    fn a_result_of_the_picture_before_it_was_turned_is_not_used_again() {
+        // Two pictures in a row; turned by 180° the size is the same.
+        let (before, turned) = ([1u8, 2, 3, 255, 9, 9, 9, 255], [9u8, 9, 9, 255, 1, 2, 3, 255]);
+        assert_ne!(print_of(&before, 2, 1), print_of(&turned, 2, 1));
+        assert_ne!(print_of(&before, 2, 1), print_of(&before, 1, 2), "another shape");
+        let plan = img::plan(400, 300).unwrap();
+        let from = print_of(&before, 2, 1);
+        let kept = [stored(5, from, plan.out_w, plan.out_h)];
+        assert!(reuse_background(&kept, 5, &from, plan).is_some());
+        assert!(reuse_background(&kept, 5, &print_of(&turned, 2, 1), plan).is_none());
+        assert!(reuse_background(&kept, 6, &from, plan).is_none());
+    }
+
+    #[test]
+    fn nothing_is_put_aside_once_the_job_was_stopped() {
+        let results = Mutex::new(Vec::new());
+        assert!(put_aside(&results, stored(1, [0; 32], 1, 1), &|| false));
+        assert!(put_aside(&results, stored(1, [1; 32], 1, 1), &|| false));
+        assert_eq!(lock(&results).len(), 1, "a new one of the same item and model replaces it");
+        lock(&results).clear(); // the vault locked while the last picture was being packed
+        assert!(!put_aside(&results, stored(2, [0; 32], 1, 1), &|| true));
+        assert!(lock(&results).is_empty());
     }
 
     #[test]

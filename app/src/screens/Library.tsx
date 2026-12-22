@@ -52,7 +52,7 @@ import { askFaceScan, kickFaceScanner, noteFaceProgress, onFaceProgress } from '
 import { noteFolders } from '../folderbus';
 import { EmptyPage } from './library/EmptyPage';
 import { useTaskPart } from '../tasks';
-import { folderFilters, prepareFolder, prepareFolders, prepareItems, type PrepareRequest } from '../prepare';
+import { folderFilters, prepareFolder, prepareFolders, prepareItems, whenPlanned, type PrepareRequest } from '../prepare';
 import { Delete3DData, type Delete3DTarget } from '../components/Delete3DData';
 import { Prepare3DDialog } from '../components/Prepare3D';
 import { PrepareAllDialog } from '../components/PrepareAll';
@@ -1959,6 +1959,10 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
     const pics = faces ? `the pictures with faces in ${what}` : `the pictures in ${what}`;
     const models = inUse ? 'for the models in use' : 'for every installed model';
     setNote({ text: r === 'already' ? `Already preparing ${pics}.` : r === 'queued' ? `${pics[0].toUpperCase()}${pics.slice(1)} will be prepared for 3D (${models}) after the job running now.` : `Preparing ${pics} for 3D in the background, ${models}${faces ? '; pictures not scanned for faces yet are left out' : ''}. See the ring in the title bar.`, at: 0 });
+    // Once it is counted: how much there is and how long it takes (or that there is nothing to do).
+    if (r === 'started') void whenPlanned().then((plan) => {
+      if (plan) setNote({ text: /maps?,/.test(plan) ? `Preparing ${pics} for 3D in the background, ${models}: ${plan}. See the ring in the title bar.` : plan, at: 0 });
+    });
   };
   const folderMenuRef = useRef<(f: FolderCard) => MenuItem[]>(() => []);
   /** A submenu row (clicking it only opens the submenu). */

@@ -512,6 +512,38 @@ pub fn pieces(conn: &Connection, item: i64, tag: &str) -> Result<Vec<u32>, Strin
     Ok(out)
 }
 
+/// Remove these pieces of an item's prepared 3D (their numbers under this tag); how many went. For ones its
+/// index doesn't name: a video made again from the start can end up with fewer pieces than before.
+pub fn drop_pieces(s: &Session, item: i64, tag: &str, which: &[u32]) -> Result<u64, String> {
+    check_model(tag)?;
+    let mut gone: Vec<String> = Vec::new();
+    {
+        let db = s.db();
+        let tx = db.unchecked_transaction().map_err(e)?;
+        for n in which {
+            let model = format!("{tag}.s{n}");
+            let id: Option<String> =
+                tx.query_row("SELECT object_id FROM derived WHERE media_id = ?1 AND kind = 'track' AND model = ?2", params![item, model], |r| r.get(0)).optional().map_err(e)?;
+            if let Some(id) = id {
+                tx.execute("DELETE FROM derived WHERE media_id = ?1 AND kind = 'track' AND model = ?2", params![item, model]).map_err(e)?;
+                gone.push(id);
+            }
+        }
+        tx.commit().map_err(e)?;
+    }
+    if gone.is_empty() {
+        return Ok(0);
+    }
+    // Saved first, then the files go (a crash can't leave rows pointing at nothing).
+    s.mark_dirty();
+    s.save()?;
+    let v = s.vault();
+    for id in gone.iter().filter_map(|h| ObjectId::from_hex(h).ok()) {
+        let _ = v.delete_object(ObjectKind::Thumbnail, &id);
+    }
+    Ok(gone.len() as u64)
+}
+
 /// How many maps are saved and the space they take.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -638,6 +670,14 @@ pub async fn derived_pieces(state: State<'_, crate::Shared>, item: i64, tag: Str
     tauri::async_runtime::spawn_blocking(move || pieces(&s.db(), item, &tag)).await.map_err(|x| x.to_string())?
 }
 
+/// Remove pieces of an item's prepared 3D that its index doesn't name.
+#[tauri::command]
+pub async fn derived_drop_pieces(state: State<'_, crate::Shared>, session: u64, item: i64, tag: String, pieces: Vec<u32>) -> Result<u64, String> {
+    let s = crate::sess(&state)?;
+    s.is_still(session)?;
+    tauri::async_runtime::spawn_blocking(move || drop_pieces(&s, item, &tag, &pieces)).await.map_err(|x| x.to_string())?
+}
+
 /// Which items already have a saved map of this kind for this model (so background work can skip them).
 #[tauri::command]
 pub async fn derived_have(state: State<'_, crate::Shared>, kind: String, model: String) -> Result<Vec<i64>, String> {
@@ -758,6 +798,14 @@ mod tests {
         assert_eq!(pieces(&s.db(), gif, tag).unwrap(), vec![0]);
         assert!(pieces(&s.db(), pic, tag).unwrap().is_empty() && pieces(&s.db(), vid, "A B").is_err());
         assert_eq!(remove(&s, &[vid], &[("track".into(), format!("{tag}.s10"))]).unwrap(), 0, "a piece isn't a tag");
+        // One piece of one video goes, with its file; nothing else does.
+        put(&s, vid, "track", &format!("{tag}.s11"), &piece(6)).unwrap();
+        let files = thumbs(&s);
+        assert_eq!(drop_pieces(&s, vid, tag, &[11, 99]).unwrap(), 1);
+        assert_eq!((pieces(&s.db(), vid, tag).unwrap(), thumbs(&s)), (vec![0, 1, 10], files - 1));
+        assert_eq!(pieces(&s.db(), gif, tag).unwrap(), vec![0]);
+        assert!(get(&s, vid, "track", &format!("{tag}.i")).unwrap().is_some());
+        assert_eq!(drop_pieces(&s, vid, tag, &[]).unwrap(), 0);
         // Removing a tag takes all its pieces (not another tag that starts the same way).
         put(&s, vid, "track", &format!("{tag}x.s0"), &piece(4)).unwrap();
         assert_eq!(remove(&s, &[vid], &[("track".into(), tag.into())]).unwrap(), 4);

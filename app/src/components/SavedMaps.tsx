@@ -7,7 +7,7 @@ import { errText } from '../text';
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import { api, type DerivedStats, type ViewerSettings } from '../api';
 import { onSavedChange } from '../derived';
-import { forgetMade, onRebuild, prepareVault, rebuildState, stopRebuild, type PrepareRequest } from '../prepare';
+import { forgetMade, onRebuild, outlinesToo, prepareVault, rebuildState, setOutlinesToo, stopRebuild, type PrepareRequest } from '../prepare';
 import { Delete3DData } from './Delete3DData';
 import { ConfirmDialog } from './Dialogs';
 import { PrepareAllDialog } from './PrepareAll';
@@ -32,6 +32,8 @@ export function SavedMapsSection(props: { viewer: ViewerSettings; setViewer: (pa
   // Only the models in use (remembered on this computer); untick for every installed model.
   const [inUse, setInUseRaw] = useState(() => { try { return localStorage.getItem('mv-prep-inuse') !== '0'; } catch { return true; } });
   const setInUse = (v: boolean) => { setInUseRaw(v); try { localStorage.setItem('mv-prep-inuse', v ? '1' : '0'); } catch { /* fine */ } };
+  const [outlines, setOutlinesRaw] = useState(outlinesToo);
+  const setOutlines = (v: boolean) => { setOutlinesRaw(v); setOutlinesToo(v); };
   const [note, setNote] = useState<string | null>(null);
   const job = useSyncExternalStore(onRebuild, rebuildState);
   const load = () => void api.derivedStats().then(setStats).catch(() => setStats(null));
@@ -76,6 +78,10 @@ export function SavedMapsSection(props: { viewer: ViewerSettings; setViewer: (pa
       <div style={{ marginBottom: 10 }}>
         <Toggle title="Only the models in use" desc="Prepares with the depth and outline models chosen in the 3D settings. Off: every installed model gets its own data, which takes longer and more space."
           on={inUse} set={setInUse} />
+        {inUse && (
+          <Toggle title="Outlines even when nothing uses them" desc="Off: subject outlines, by far the slowest part, are only worked out while an effect that needs them is on (Lift-off, Layered 3D, sharper edges, 3D only on the subject, Focus on the subject). On: always, so those effects start at once when you switch them on later."
+            on={outlines} set={setOutlines} />
+        )}
       </div>
       <div className="row" style={{ gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
         <span>{stats ? `${pictures.toLocaleString()} ${pictures === 1 ? 'picture' : 'pictures'}, ${mb(bytes)}` : '…'}</span>

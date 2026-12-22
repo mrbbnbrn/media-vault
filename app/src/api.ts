@@ -581,6 +581,8 @@ export const api = {
   derivedRemove: (items: number[], which: [DerivedKind, string][], session = serial) => call<number>('derived_remove', { session, items, which }),
   /** Which pieces of an item's prepared 3D are really there under this tag (their numbers). */
   derivedPieces: (item: number, tag: string) => call<number[]>('derived_pieces', { item, tag }),
+  /** Remove pieces of an item's prepared 3D that its index doesn't name (their numbers). */
+  derivedDropPieces: (item: number, tag: string, pieces: number[], session: number) => call<number>('derived_drop_pieces', { session, item, tag, pieces }),
   // Prepared 3D for videos (video3d.rs): the frames decoded by ffmpeg, a few at a time
   /** Start decoding a video's frames at this size from `start` seconds on. */
   video3dOpen: (item: number, width: number, height: number, start: number) => call<{ id: number; width: number; height: number }>('video3d_open', { item, width, height, start }),

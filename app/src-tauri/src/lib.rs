@@ -964,6 +964,7 @@ pub fn run() {
             derived::derived_stats,
             derived::derived_have,
             derived::derived_pieces,
+            derived::derived_drop_pieces,
             derived::derived_summary,
             derived::derived_remove,
             video3d::video3d_open,
