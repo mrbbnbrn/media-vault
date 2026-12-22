@@ -7,8 +7,8 @@ Used by .github/workflows/subjectmodels.yml.
 
 (the PyTorch half and the ONNX half each run in a process of their own).
 
-<id> is "birefnet-lite" (ZhengPeng7/BiRefNet_lite) or "birefnet"
-(ZhengPeng7/BiRefNet); the weights are pinned to a commit below.
+<id> is "birefnet-lite" (ZhengPeng7/BiRefNet_lite), "birefnet"
+(ZhengPeng7/BiRefNet) or "birefnet-hr-matting" (ZhengPeng7/BiRefNet_HR-matting, 2048 px); the weights are pinned to a commit below.
 
 Writes <out dir>/model.onnx (fp32, one 1 × 3 × 1024 × 1024 ImageNet-normalised
 picture in, the finest 1 × 1 × 1024 × 1024 mask logits out), <out dir>/export.json
@@ -58,12 +58,14 @@ if MODE != "--check":
     OUT.mkdir(parents=True, exist_ok=True)
 
 # The square size the model takes (BiRefNet is trained at 1024; smaller needs far less memory).
-SIDE = int(os.environ.get("BIREFNET_SIDE", "1024"))
+# The high-resolution matting one is trained at 2048.
+SIDE = int(os.environ.get("BIREFNET_SIDE", "2048" if ID == "birefnet-hr-matting" else "1024"))
 MEAN = np.array([0.485, 0.456, 0.406], np.float32)
 STD = np.array([0.229, 0.224, 0.225], np.float32)
 MODELS = {
     "birefnet-lite": ("ZhengPeng7/BiRefNet_lite", "aa62cd87eafb9cc43056d08ef3615a14628b831d"),
     "birefnet": ("ZhengPeng7/BiRefNet", "e2bf8e4460fc8fa32bba5ea4d94b3233d367b0e4"),
+    "birefnet-hr-matting": ("ZhengPeng7/BiRefNet_HR-matting", "235c7cfcaf922db398d9ef61365f7709dea159f0"),
 }
 REPO, REV = MODELS[ID]
 MIN_CORR = 0.995

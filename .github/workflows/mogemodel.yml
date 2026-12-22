@@ -1,0 +1,76 @@
+name: MoGe-2 depth model
+
+# Builds the optional "Crisp" 3D-photo depth model (MoGe-2 ViT-L by Microsoft, sharp edges) as its own download,
+# MediaVault-depth-moge2-large-windows.zip, unzipping to MediaVault\tools\depth-moge2-large\.
+# Its weights are CC BY-NC-SA 4.0 (not for commercial use; credit; share alike): said in the pack and the release.
+# .github/scripts/moge_export.py converts it and checks it against PyTorch. Run by pushing a branch packs/moge/<any>.
+on:
+  push:
+    branches: ['packs/moge/**']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  MOGE_COMMIT: 7ff472ddecc2f05fa2efc5396337b3e0de5f7247
+  ID: moge2-large
+
+jobs:
+  pack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: MoGe source and tools
+        run: |
+          set -euo pipefail
+          git init -q MoGe && cd MoGe && git remote add origin https://github.com/microsoft/MoGe
+          git fetch -q --depth 1 origin "$MOGE_COMMIT" && git checkout -q FETCH_HEAD && cd ..
+          grep -q "MIT License" MoGe/LICENSE
+          pip install --index-url https://download.pytorch.org/whl/cpu torch==2.6.0 torchvision==0.21.0
+          pip install "numpy>=2" scipy pillow opencv-python-headless huggingface_hub onnx onnxruntime==1.24.4 scikit-image tqdm requests trimesh matplotlib click
+          pip install "utils3d_moge @ git+https://github.com/EasternJournalist/utils3d-moge.git@62f09d58509485564e24d5d9f6aac9ee9ebc0c37"
+      - name: Convert and check
+        run: |
+          set -euo pipefail
+          python .github/scripts/moge_export.py pack
+          grep -qiE "^license: *cc-by-nc-sa-4.0" pack/weights-README.md
+      - name: Manifest, licences, zip, publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json, pathlib
+          p = pathlib.Path("pack"); made = json.loads((p / "export.json").read_text())
+          (p / "depth.json").write_text(json.dumps({"id": "moge2-large", "name": "Crisp", "model": "MoGe-2 Large", "file": "model.onnx", "output": "depth",
+              "standardSide": made["side"], "mean": [0, 0, 0], "std": [1, 1, 1], "licence": "CC BY-NC-SA 4.0"}, indent=2))
+          PY
+          {
+            echo "MEDIA VAULT - 3D PHOTOS DEPTH MODEL \"Crisp\": LICENCES"
+            echo
+            echo "model.onnx   MoGe-2 ViT-L by Ruicheng Wang et al., Microsoft (https://github.com/microsoft/MoGe)."
+            echo "    Weights from https://huggingface.co/microsoft/moge-2-vitl-normal under CC BY-NC-SA 4.0:"
+            echo "    NOT FOR COMMERCIAL USE; give credit; share changed versions under the same licence."
+            echo "    https://creativecommons.org/licenses/by-nc-sa/4.0/legalcode"
+            echo "    Changed here: converted to ONNX, the surface direction output left out, the distance shift worked out"
+            echo "    inside the model (details in CONVERSION.json). This converted file is under the same licence."
+            echo; echo "==== MoGe source code LICENSE ===="; echo; cat MoGe/LICENSE
+          } > pack/LICENSES.txt
+          printf '%s\r\n' "Media Vault 3D photos depth model: Crisp (MoGe-2 Large), not for commercial use" "" \
+            "Unzip into the same place as the app: this adds MediaVault\\tools\\depth-$ID." \
+            "Then choose it in 3D settings > Models > Depth." \
+            "It also needs MediaVault-runtime-windows.zip, the part all models share (once)." > pack/README.txt
+          tag="depth-models-$(date -u +%Y-%m-%d)"
+          printf '%s\n' "$tag" "MoGe-2 Large (source $MOGE_COMMIT)" > pack/VERSION.txt
+          mv pack/export.json pack/CONVERSION.json; rm -f pack/weights-*
+          (cd pack && sha256sum model.onnx depth.json > SHA256SUMS.txt)
+          mkdir -p z/MediaVault/tools && mv pack "z/MediaVault/tools/depth-$ID"
+          (cd z && zip -qr -6 "../MediaVault-depth-$ID-windows.zip" MediaVault); ls -la *.zip
+          notes="MoGe-2 Large (Microsoft), a depth model with crisp edges, for 3D photos. Weights: CC BY-NC-SA 4.0, not for commercial use. Needs MediaVault-runtime-windows.zip once."
+          gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || gh release create "$tag" --prerelease --title "3D photo depth models $tag (download once)" --notes "$notes" -R "$GITHUB_REPOSITORY"
+          gh release upload "$tag" "MediaVault-depth-$ID-windows.zip" --clobber -R "$GITHUB_REPOSITORY"

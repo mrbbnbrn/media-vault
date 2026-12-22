@@ -29,7 +29,7 @@ on:
       model:
         description: Which model
         type: choice
-        options: [birefnet-lite, birefnet, birefnet-lite-fp16, birefnet-fp16]
+        options: [birefnet-lite, birefnet, birefnet-lite-fp16, birefnet-fp16, birefnet-hr-matting-fp16]
         required: true
       tag:
         description: Release tag (default subject-models-<today>)
@@ -67,6 +67,8 @@ jobs:
             birefnet)      echo "NAME=Best" >> "$GITHUB_ENV"; echo "TITLE=BiRefNet" >> "$GITHUB_ENV" ;;
             birefnet-lite-fp16) echo "NAME=Fast (half precision)" >> "$GITHUB_ENV"; echo "TITLE=BiRefNet lite (half precision)" >> "$GITHUB_ENV"; echo "HALF=1" >> "$GITHUB_ENV" ;;
             birefnet-fp16)      echo "NAME=Best (half precision)" >> "$GITHUB_ENV"; echo "TITLE=BiRefNet (half precision)" >> "$GITHUB_ENV"; echo "HALF=1" >> "$GITHUB_ENV" ;;
+            # (High resolution, for hair: only in half precision, the full one doesn't fit on home cards.)
+            birefnet-hr-matting-fp16) echo "NAME=Fine hair" >> "$GITHUB_ENV"; echo "TITLE=BiRefNet HR matting (half precision)" >> "$GITHUB_ENV"; echo "HALF=1" >> "$GITHUB_ENV" ;;
             *) echo "unknown model"; exit 1 ;;
           esac
           ID="$MODEL"
@@ -88,6 +90,10 @@ jobs:
       - name: Convert and check against PyTorch
         run: |
           set -euo pipefail
+          # At 2048 px the check needs more memory than the runner has.
+          if [ "$BASE" = birefnet-hr-matting ]; then
+            sudo swapoff -a; sudo fallocate -l 30G /mvswap && sudo chmod 600 /mvswap && sudo mkswap /mvswap && sudo swapon /mvswap; free -g; df -h /
+          fi
           python .github/scripts/birefnet_export.py "$BASE" pack
           ls -la pack
           # The weights' own licence (their model card) must be MIT.
@@ -112,7 +118,7 @@ jobs:
           python -m venv half || { pip install virtualenv; python -m virtualenv half; }
           half/bin/pip install --upgrade pip
           half/bin/pip install numpy pillow scikit-image "onnx==1.23.2" "onnxconverter-common==1.16.0" "onnxruntime==$ORT_DML_VERSION"
-          half/bin/python .github/scripts/fp16_convert.py w/model-fp32.onnx pack/model.onnx --side 1024 --mask
+          half/bin/python .github/scripts/fp16_convert.py w/model-fp32.onnx pack/model.onnx --side "$(python -c "import json;print(json.load(open('pack/export.json'))['side'])")" --mask
           rm w/model-fp32.onnx
           ls -la pack
 
@@ -172,7 +178,7 @@ jobs:
             echo
             echo "model.onnx   $TITLE by Peng Zheng et al. ($BIREFNET_REPO), MIT licence."
             echo "    Weights from https://huggingface.co/$HF (commit $HF_REV) under the MIT licence, converted to"
-            echo "    ONNX (fp32, 1024 x 1024 in, the finest mask out) and checked against the PyTorch model"
+            echo "    ONNX (the finest mask out; its size is in CONVERSION.json) and checked against the PyTorch model"
             echo "    (worst mask correlation $WORST_CORR, worst IoU $WORST_IOU; details in CONVERSION.json)."
             [ "${HALF:-}" != 1 ] || echo "    Then converted to float16 (input and output kept float32) and checked against the fp32 model."
             if [ -f pack/onnxruntime.dll ]; then
