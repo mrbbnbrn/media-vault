@@ -1283,7 +1283,7 @@ export function Depth3D(props: Props) {
           const outline = mk!.mask;
           const holeOf = mapKey(p.src, '', p.subjectModel ?? '');
           void Promise.all([
-            plateFor(layersId, { src: p.src, ...layerSize, mask: outline, depth: wantDepth, model: fillModel, save: tags && vaultId != null ? { id: vaultId, tag: tags.plate } : undefined }),
+            plateFor(layersId, { src: p.src, ...layerSize, mask: outline, depth: wantDepth, model: fillModel, urgent: true, save: tags && vaultId != null ? { id: vaultId, tag: tags.plate } : undefined }),
             holeFor(holeOf, outline),
           ]).then(([pl, hl]) => {
             if (!alive || !pl || plate?.key !== key || s.gl.isContextLost()) return;
@@ -1321,7 +1321,7 @@ export function Depth3D(props: Props) {
         if (bdw && bord?.key !== bKey) {
           const key = bKey;
           bord = { key, got: null };
-          void borderFor(layersId, { src: p.src, natural: layerSize, size: bdw.size, depth: wantDepth, model: bdw.model, save: lookId != null ? { id: lookId, tag: borderTag(depthTag(ds!), bdw.size, bdw.model) } : undefined }).then((g) => {
+          void borderFor(layersId, { src: p.src, natural: layerSize, size: bdw.size, depth: wantDepth, model: bdw.model, urgent: true, save: lookId != null ? { id: lookId, tag: borderTag(depthTag(ds!), bdw.size, bdw.model) } : undefined }).then((g) => {
             if (!alive || !g || bord?.key !== key || s.gl.isContextLost()) return;
             try {
               uploadRgba(s, s.bord, 6, g.W, g.H, g.data);
