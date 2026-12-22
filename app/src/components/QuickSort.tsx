@@ -40,6 +40,8 @@ export function QuickSort(props: {
   undo: () => Promise<boolean>;
   /** Do the last undone action again; false when that isn't possible. */
   redo: () => Promise<boolean>;
+  /** Filled in while this is open: Undo and "Do it again" on the library's message must go through here (this list follows then). */
+  steps?: { current: { undo: () => void; redo: () => void } | null };
   onClose: (changed: boolean) => void;
 }) {
   const { only } = props;
@@ -283,6 +285,18 @@ export function QuickSort(props: {
       setSorted((n) => n + 1);
     }
     setNote('Done again');
+  });
+  const { steps } = props;
+  useEffect(() => {
+    if (!steps) return;
+    // (Nothing done here yet: the message is about something from before.)
+    steps.current = {
+      undo: () => void (history.current.length ? undoLast() : props.undo()),
+      redo: () => void (undone.current.length ? redoLast() : props.redo()),
+    };
+    return () => {
+      steps.current = null;
+    };
   });
   const choose = (o: Opt | undefined) => {
     if (!o) return;

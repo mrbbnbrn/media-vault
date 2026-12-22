@@ -136,9 +136,14 @@ export class Lru<V> {
     }
   }
 
-  /** Let go of everything not drawn right now. */
-  dropUnheld() {
-    for (const k of [...this.map.keys()]) if (!this.held.has(k)) this.delete(k);
+  /** Let go of everything not drawn right now (and not among `spare`). */
+  dropUnheld(spare: readonly string[] = []) {
+    for (const k of [...this.map.keys()]) if (!this.held.has(k) && !spare.includes(k)) this.delete(k);
+  }
+
+  /** Let go of this one, unless it is drawn or about to be shown. */
+  dropIdle(k: string) {
+    if (!this.keep(k)) this.delete(k);
   }
 
   /**
@@ -515,6 +520,19 @@ export function preloadPictures(list: { src: string; kind: string; size?: Size |
   })();
 }
 
+/** The pictures made ready from the grid last: only these few stay. */
+const HOVERED = 4;
+let hovered: string[] = [];
+let hoveredAt = 0;
+/** Pointed at in the grid: made ready for opening. Let go like after a viewer when none is opened. */
+export function preloadHovered(x: { src: string; kind: string; size?: Size | null }) {
+  hovered = [x.src, ...hovered.filter((s) => s !== x.src)];
+  hoveredAt = Date.now();
+  preloadPictures([x]);
+  for (const s of hovered.splice(HOVERED)) cache.dropIdle(s);
+  if (!users && !letGo) letGoLater();
+}
+
 // ---- videos: the next ones start loading (details and first pictures) ----------------
 
 const warm = new Map<string, HTMLVideoElement>();
@@ -548,6 +566,7 @@ export function warmVideos(srcs: string[]) {
 export function forgetPictures() {
   generation += 1;
   preloadToken += 1;
+  hovered = [];
   cache.clear();
   warmVideos([]);
 }
@@ -556,6 +575,17 @@ let users = 0;
 /** After the last viewer closes, decoded pictures stay this long (reopening the same picture is instant). */
 const KEEP_AFTER_CLOSE_MS = 60_000;
 let letGo: ReturnType<typeof setTimeout> | null = null;
+function letGoLater() {
+  if (letGo) clearTimeout(letGo);
+  letGo = setTimeout(() => {
+    letGo = null;
+    if (users) return;
+    if (Date.now() - hoveredAt >= KEEP_AFTER_CLOSE_MS) return forgetPictures();
+    // Still browsing the grid: the last few pointed at stay a little longer.
+    cache.dropUnheld(hovered);
+    letGoLater();
+  }, KEEP_AFTER_CLOSE_MS);
+}
 /**
  * A viewer is open (call the returned function when it closes). A minute after the last one
  * closes, everything is let go (locking lets go at once).
@@ -574,11 +604,7 @@ export function viewerOpened(): () => void {
     if (users <= 0) {
       users = 0;
       warmVideos([]);
-      if (letGo) clearTimeout(letGo);
-      letGo = setTimeout(() => {
-        letGo = null;
-        if (users === 0) forgetPictures();
-      }, KEEP_AFTER_CLOSE_MS);
+      letGoLater();
     }
   };
 }

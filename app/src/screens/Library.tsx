@@ -1123,6 +1123,8 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [undo, redo]);
+  /** Quick sort while it is open: it keeps its own list of what was done. */
+  const sortSteps = useRef<{ undo: () => void; redo: () => void } | null>(null);
   const [noteHover, setNoteHover] = useState(false);
   // The library's cards show in the app's one message column (components/Messages.tsx).
   const [noteSlot, setNoteSlot] = useState<HTMLElement | null>(null);
@@ -1181,6 +1183,17 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
       // Anything shown ahead of time goes back to how it really is.
       void reload({ quiet: true });
     }
+  };
+  /** What is on this page doesn't depend on names, notes or tags (a search or a filter may). */
+  const pageStays = () => now.current.view.kind !== 'search' && !now.current.view.filter;
+  /** Tags changed: they don't show on the tiles, so the items are only asked for again where the page depends on them. */
+  const tagsChanged = (next = false) => void reload({ quiet: true, next, around: pageStays() });
+  /** These got another name or note: only they are looked at again (the page sorts itself), unless it depends on that. */
+  const wordsChanged = async (ids: number[]) => {
+    const now = ids.length && pageStays() ? await api.itemsByIds(ids).catch(() => null) : [];
+    const fresh = new Map(now?.map((i) => [i.id, i]));
+    patchItems([...fresh.keys()], (i) => ({ ...i, name: fresh.get(i.id)!.name, note: fresh.get(i.id)!.note }));
+    await reload({ quiet: true, around: !!now && pageStays() });
   };
   /** A folder got a new cover: then the cover editor opens, to choose what part shows. */
   const coverSet = (folderId: number, media: number) => act(async () => {
@@ -2259,7 +2272,7 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
     await api.renameMany(pick('folder', true), pick('item', true));
     did(changes.length === 1 ? `Renamed “${changes[0].entry.name}” to “${changes[0].name}”` : `Renamed ${plural(changes.length, 'thing')}`,
       () => api.renameMany(pick('folder', false), pick('item', false)), () => api.renameMany(pick('folder', true), pick('item', true)));
-    await reload({ quiet: true });
+    await wordsChanged(changes.filter((c) => c.entry.kind === 'item').map((c) => c.entry.id));
     nav.refresh().catch(() => {});
   };
 
@@ -2515,7 +2528,7 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
   const saveNote = async (isFolder: boolean, id: number, name: string, note: string | null) => {
     const old = await api.setNote(isFolder, id, note);
     did(note ? `Saved the note on “${name}”` : `Removed the note on “${name}”`, () => api.setNote(isFolder, id, old), () => api.setNote(isFolder, id, note));
-    await reload({ quiet: true });
+    await wordsChanged(isFolder ? [] : [id]);
   };
   const showCopies = async (it: Item) => {
     const list = await api.itemCopies(it.id);
@@ -3557,7 +3570,7 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
               <div className="row" style={{ gap: 6 }}>
                 {folder.tags.map((t) => (
                   <span key={t} className="chip">{t}
-                    <button type="button" aria-label={`Remove tag ${t}`} onClick={() => act(() => dropFolderTag(folder, t, undefined, did))}><CloseIcon size={11} /></button>
+                    <button type="button" aria-label={`Remove tag ${t}`} onClick={() => act(() => dropFolderTag(folder, t, undefined, did), { around: true })}><CloseIcon size={11} /></button>
                   </span>
                 ))}
                 <button type="button" className="chip dashed" onClick={() => setDialog({ t: 'folderTag', folder })}>+ tag folder</button>
@@ -3763,10 +3776,10 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
         <div className="undo-toast" role="status">
           <span className="ellipsis">{note.text}</span>
           {note.at !== 0 && undoTop && (undoTop.label === note.text || note.text === redoText({ label: undoTop.label, done: true })) && (
-            <button type="button" className="btn btn-sm" onClick={undo}><UndoIcon /> Undo <kbd>Ctrl+Z</kbd></button>
+            <button type="button" className="btn btn-sm" onClick={() => (sortSteps.current ? sortSteps.current.undo() : void undo())}><UndoIcon /> Undo <kbd>Ctrl+Z</kbd></button>
           )}
           {note.undone && redoTop && (
-            <button type="button" className="btn btn-sm" onClick={redo}>Do it again <kbd>Ctrl+Y</kbd></button>
+            <button type="button" className="btn btn-sm" onClick={() => (sortSteps.current ? sortSteps.current.redo() : void redo())}>Do it again <kbd>Ctrl+Y</kbd></button>
           )}
           <button type="button" className="link" aria-label="Dismiss" onClick={() => setNote(null)}><CloseIcon size={12} /></button>
         </div>
@@ -3815,14 +3828,14 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
       )}
       {dialog?.t === 'folderTag' && (
         <TagWindow folder={folders.find((f) => f.id === dialog.folder.id) ?? dialog.folder} did={did} onClose={() => setDialog(null)}
-          onChanged={() => void reload({ quiet: true })} onUndo={() => void undo()} onRedo={() => void redo()} />
+          onChanged={() => tagsChanged()} onUndo={() => void undo()} onRedo={() => void redo()} />
       )}
       {dialog?.t === 'look' && (
         <FolderLookDialog folder={dialog.folder} onClose={() => setDialog(null)} onSave={(c, e) => setLook(dialog.folder, c, e)} />
       )}
       {dialog?.t === 'tagItems' && (
         <TagWindow ids={dialog.ids} name={dialog.ids.length === 1 ? itemById(dialog.ids[0])?.name : undefined} did={did} onClose={() => setDialog(null)}
-          onChanged={() => void reload({ quiet: true, next: true })} onUndo={() => void undo()} onRedo={() => void redo()} />
+          onChanged={() => tagsChanged(true)} onUndo={() => void undo()} onRedo={() => void redo()} />
       )}
       {dialog?.t === 'weight' && (
         <PromptDialog title={`How often ${dialog.ids.length === 1 ? 'it comes' : `these ${plural(dialog.ids.length, 'item')} come`} up`} label="1 is as usual, 2 is twice as often, 0 is never" type="number"
@@ -4025,11 +4038,11 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
         </Modal>
       )}
       {dialog?.t === 'tags' && (
-        <TagManager onClose={() => setDialog(null)} did={did} onChanged={() => { void reload({ quiet: true }); }}
+        <TagManager onClose={() => setDialog(null)} did={did} onChanged={() => tagsChanged()}
           onSearch={(t) => { setDialog(null); setView({ kind: 'search', tags: [t], names: [], people: [] }); }} />
       )}
       {dialog?.t === 'quickSort' && (
-        <QuickSort source={dialog.folder} only={dialog.only} folders={folders} moveStats={moveStats.current} recent={moveRecent.current} onMoved={bumpMoveStat} did={did} undo={undo} redo={redo}
+        <QuickSort source={dialog.folder} only={dialog.only} folders={folders} moveStats={moveStats.current} recent={moveRecent.current} onMoved={bumpMoveStat} did={did} undo={undo} redo={redo} steps={sortSteps}
           onClose={(changed) => { setDialog(null); if (changed) { void reload({ quiet: true }); nav.refresh().catch(() => {}); } }} />
       )}
       {dialog?.t === 'duel' && <Duel items={dialog.items} onClose={() => { setDialog(null); void reload({ quiet: true }); }} />}

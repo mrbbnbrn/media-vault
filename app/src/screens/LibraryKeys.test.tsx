@@ -148,6 +148,59 @@ it('All folders: the size says how many stand in a row', async () => {
   expect($('.lib-head label').textContent).toBe(`Size · ${drawn} per row`);
 });
 
+describe('the page isn’t asked for again as a whole', () => {
+  /** How often all items of the page were asked for. */
+  const whole = () => calls('query_items').length + calls('library_page').filter(([, a]) => a.filter).length;
+  const rename = async (id: number, name: string) => {
+    await click(tile(id));
+    await key('F2');
+    await until(() => $('[role=dialog] input'));
+    $('[role=dialog] input').value = name;
+    $('[role=dialog] input').dispatchEvent(event('input'));
+    $('[role=dialog] form').dispatchEvent(event('submit'));
+    await until(() => !$('[role=dialog]'));
+    await sleep(30);
+  };
+  const tagIt = async (id: number, tag: string) => {
+    await click(tile(id));
+    await key('t');
+    await until(() => button(tag));
+    await click(button(tag));
+    await until(() => world.tags[tag].items.includes(id));
+    await sleep(50);
+  };
+
+  it('for a tag, but in a search for it the page follows', async () => {
+    world.tags = { sea: { color: null, items: [21], folders: [] } };
+    await openLibrary({ kind: 'all' });
+    const was = whole();
+    await tagIt(11, 'sea');
+    expect(whole()).toBe(was);
+    await click(button('Done'));
+    await goTo({ kind: 'search', tags: ['sea'], names: [], people: [] });
+    expect([...tiles()].sort()).toEqual([11, 21]);
+    await click(tile(11));
+    await key('t');
+    await until(() => button('Done') && $('.tagwin-has .chip'));
+    await click($('.tagwin-has .chip'));
+    await until(() => tiles().length === 1);
+  });
+
+  it('for a new name, which shows and is sorted in; in a search it can leave the page', async () => {
+    world.ui.views = JSON.stringify({ f1: { sort: 'nameAsc' } });
+    await openLibrary(A);
+    expect(tiles()).toEqual([11, 12, 13, 14]);
+    const was = whole();
+    await rename(11, 'zebra');
+    await until(() => tiles().at(-1) === 11);
+    expect([whole() - was, world.items[0].name.startsWith('zebra')]).toEqual([0, true]);
+    await goTo({ kind: 'search', tags: [], names: ['zebra'], people: [] });
+    expect(tiles()).toEqual([11]);
+    await rename(11, 'horse');
+    await until(() => !tiles().length);
+  });
+});
+
 describe('quick sort', () => {
   const box = () => $('.qsort-search input');
   const press = async (k: string, o = {}) => {
@@ -176,6 +229,20 @@ describe('quick sort', () => {
     await key('a', { ctrlKey: true });
     await openIt();
   };
+
+  it('Undo and “Do it again” on the message bring the picture back into the list, and take it out again', async () => {
+    await pickAll();
+    await send('beta');
+    expect(name()).toBe('item 12.jpg');
+    await until(() => $('.undo-toast'));
+    await click($('.undo-toast .btn'));
+    await until(() => name() === 'item 11.jpg');
+    expect([inFolder(11), $('.qsort-head').textContent.includes('1 of 4')]).toEqual([1, true]);
+    await until(() => button('Do it again'));
+    await click(button('Do it again'));
+    await until(() => name() === 'item 12.jpg');
+    expect([inFolder(11), $('.qsort-head').textContent.includes('1 of 3')]).toEqual([2, true]);
+  });
 
   it('for what is selected; at the end it goes on with what was skipped, until nothing is left', async () => {
     await pickAll();
