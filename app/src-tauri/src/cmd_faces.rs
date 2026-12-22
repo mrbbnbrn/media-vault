@@ -302,9 +302,10 @@ pub(crate) async fn faces_new_person(
     parent: Option<i64>,
     face_ids: Vec<i64>,
     group: Option<bool>,
+    seen: Option<Vec<i64>>,
 ) -> Result<NewPerson, String> {
     edit_db(state.inner(), move |c| {
-        let (folder, accepted) = faces::new_person(c, &name, parent, &face_ids, group.unwrap_or(false))?;
+        let (folder, accepted) = faces::new_person_seen(c, &name, parent, &face_ids, group.unwrap_or(false), &seen.unwrap_or_default())?;
         Ok(NewPerson { folder, accepted })
     })
     .await

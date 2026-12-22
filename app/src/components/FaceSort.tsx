@@ -4,6 +4,7 @@
 import { errText } from '../text';
 import { inFolderName, noSpaceCopies } from '../words';
 import { say } from '../messages';
+import { moveHome } from '../back';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, thumbUrl } from '../api';
 import { dismissOffer, openSortAll, openUnreadable, useSortAllOpen, useSortOffers, useSortScope, useUnreadable, watchImports, type Offer, type SortScope } from '../facesort';
@@ -108,11 +109,12 @@ export async function placeInFolder(asked: number[], folder: number, name: strin
       did(!made.length ? `Moved ${plural(moved, 'item')} to “${name}”`
         : !moved ? `Made ${noSpaceCopies(made.length)} ${inFolderName(name)}`
           : `Moved ${plural(moved, 'item')} to “${name}” and made ${noSpaceCopies(made.length)} there`, async () => {
-        if (moved) for (const [f, g] of before) await api.moveItems(g, f);
+        const said = moved ? await moveHome(before, made.length > 0) : undefined;
         if (made.length) {
           await api.deleteItems(made);
           await api.deleteForever(made);
         }
+        return said;
       }, made.length ? undefined : () => api.moveItems(ids, folder));
     }
   }

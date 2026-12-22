@@ -40,7 +40,7 @@ it('the least typical face comes first; what is unticked there isn’t named, an
   await until(() => $$('.who-row').length, 'the people');
   await click($$('.who-row')[0]);
   await until(() => calls('faces_reject').length, 'it is said');
-  expect(calls('faces_accept')[0][1]).toEqual({ faceIds: [1, 2, 3], person: 1, seen: [] });
+  expect(calls('faces_accept')[0][1]).toEqual({ faceIds: [1, 2, 3], person: 1, seen: [3, 2, 1] });
   expect(calls('faces_reject')[0][1]).toEqual({ faceIds: [4], person: 1 });
   await until(() => /1 face looks less like the others/.test($$('.msg-text').map((e) => e.textContent).join()), 'what was done');
   await undo.undoLast();

@@ -442,9 +442,9 @@ export const api = {
   /** "See all" of a found group, the least typical faces first (`sure`: clearly typical). */
   facesGroup: (faceIds: number[], skip: number, take: number) => call<Suggestion[]>('faces_group', { faceIds, skip, take }),
   facesReject: (faceIds: number[], person: number) => call<void>('faces_reject', { faceIds, person }),
-  /** `group`: a found group named in one go, as in `facesAccept`. */
-  facesNewPerson: (name: string, parent: number | null, faceIds: number[], group = false) =>
-    call<{ folder: number; accepted: FacesAccepted }>('faces_new_person', { name, parent, faceIds, group }),
+  /** `group`: a found group named in one go, as in `facesAccept` (`seen` too). */
+  facesNewPerson: (name: string, parent: number | null, faceIds: number[], group = false, seen: number[] = []) =>
+    call<{ folder: number; accepted: FacesAccepted }>('faces_new_person', { name, parent, faceIds, group, seen }),
   /** `hidden`: the "not important" faces too (marked with `hidden`). */
   facesOf: (media: number, hidden = false) => call<FaceBox[]>('faces_of', { media, hidden }),
   /** "Reset and re-scan": forget every face in these items and look again. The answer undoes it. */

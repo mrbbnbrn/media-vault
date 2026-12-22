@@ -1,7 +1,7 @@
 // Naming faces and sorting people into folders: what is sent to the library, in which order, and what undo does.
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const said = vi.hoisted(() => ({ log: [] as string[], taken: false, offers: [] as unknown[], failMove: false }));
+const said = vi.hoisted(() => ({ log: [] as string[], taken: false, offers: [] as unknown[], failMove: false, goneFolder: 0 }));
 vi.mock('../api', async (real) => {
   const note = (name: string, answer: unknown = null) => (...a: unknown[]) => {
     said.log.push(`${name} ${JSON.stringify(a)}`);
@@ -19,7 +19,8 @@ vi.mock('../api', async (real) => {
       deleteFolder: note('deleteFolder'),
       facesSortAll: note('offers', () => ({ waiting: 0, offers: said.offers })),
       freeCopy: note('copy', (ids: number[]) => ids.map((i) => i + 100)),
-      moveItems: note('move', () => (said.failMove ? Promise.reject(new Error('no')) : 1)),
+      folders: note('folders', () => []),
+      moveItems: note('move', (_: number[], to: number | null) => (said.failMove || (to != null && to === said.goneFolder) ? Promise.reject(new Error('no')) : 1)),
       deleteItems: note('delete'),
       deleteForever: note('forever'),
     },
@@ -31,7 +32,7 @@ import { folderCalled, newPerson, folderAsPerson } from './FaceBoxes';
 import { placeInFolder } from './FaceSort';
 
 beforeEach(() => {
-  Object.assign(said, { log: [], taken: false, offers: [], failMove: false });
+  Object.assign(said, { log: [], taken: false, offers: [], failMove: false, goneFolder: 0 });
   clearUndo();
 });
 
@@ -44,8 +45,8 @@ describe('a new person', () => {
   });
 
   it('from a group: the unticked faces are not them, and undo puts all of it back', async () => {
-    await newPerson('X', [4, 5], { faceIds: [4, 5], what: '2 faces', not: [6] });
-    expect(said.log).toEqual(['said [[4,5,6]]', 'new ["X",null,[4,5],true]', 'reject [[6],9]']);
+    await newPerson('X', [4, 5], { faceIds: [4, 5], what: '2 faces', not: [6], seen: [5] });
+    expect(said.log).toEqual(['said [[4,5,6]]', 'new ["X",null,[4,5],true,[5]]', 'reject [[6],9]']);
     await undoLast();
     expect(said.log.slice(3)).toEqual(['back [[{"id":4},{"id":5},{"id":6}]]', 'deleteFolder [9]']);
   });
@@ -73,6 +74,15 @@ describe('sorting into a person’s folder', () => {
     await undoLast();
     expect(said.log).toEqual(['move [[1],null]', 'delete [[102]]', 'forever [[102]]']);
     expect(await redoLast()).toMatchObject({ done: false });
+  });
+
+  it('undone when an old folder is gone: the rest goes back, and it is said', async () => {
+    said.offers = [{ folder: 7, name: 'Ali', items: [photo(1, 5), photo(3, 6), photo(2, 8)], elsewhere: [[2, 'Baran']] }];
+    await placeInFolder([1, 2, 3], 7, 'Ali', 'move', pushUndo);
+    said.log = [];
+    said.goneFolder = 5;
+    expect(await undoLast()).toContain('1 item stays where it is');
+    expect(said.log.filter((l) => !l.startsWith('folders'))).toEqual(['move [[1],5]', 'move [[3],6]', 'delete [[102]]', 'forever [[102]]']);
   });
 
   it('goes by how things are now, not by an old list', async () => {
