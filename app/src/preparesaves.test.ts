@@ -166,3 +166,49 @@ it('says how much there is and how long it takes, and leaves out outlines nothin
     vi.unstubAllGlobals();
   }
 });
+
+it('all of them worked out again: the outlines there were too, and nothing goes that is not made again', async () => {
+  const store = new Map<string, string>();
+  vi.stubGlobal('localStorage', { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v) });
+  let maps = new Map<string, Uint8Array>();
+  const key = (kind: string, model: string, id: number) => `${kind}|${model}|${id}`;
+  vi.mocked(api.derivedHave).mockImplementation(async (k, m) => [1, 2, 3, 4, 5].filter((id) => maps.has(key(k, m, id))));
+  vi.mocked(api.derivedGet).mockImplementation(async (id, k, m) => maps.get(key(k, m, id)) ?? null);
+  vi.mocked(api.derivedPut).mockImplementation(async (id, k, m, b) => void maps.set(key(k, m, id), b));
+  vi.spyOn(api, 'derivedRemove').mockImplementation(async (ids, which) => {
+    const gone = new Set(ids.flatMap((id) => which.map(([k, m]) => key(k, m, id))));
+    const before = maps.size;
+    maps = new Map([...maps].filter(([k]) => !gone.has(k)));
+    return before - maps.size;
+  });
+  let outlined = 0;
+  setSubjectCompute(async () => {
+    outlined++;
+    return { w: 1, h: 1, data: new Uint8Array([0]) };
+  });
+  applySubjectSetup({ model: 'birefnet', side: 1024 });
+  const again = async () => {
+    prepareInBackground({ what: 'the whole vault', filters: [{ kinds: ['image'] }], inUse: true, again: true });
+    await until(() => !rebuildState().running);
+  };
+  try {
+    setOutlinesToo(true);
+    await go();
+    expect([made, outlined, maps.size]).toEqual([5, 5, 10]);
+    maps.set(key('depth', 'another-model', 1), new Uint8Array([1]));
+    // Nothing uses the outlines now: they are made again all the same.
+    setOutlinesToo(false);
+    await again();
+    expect([made, outlined, maps.size]).toEqual([10, 10, 11]);
+    expect(maps.has(key('depth', 'another-model', 1))).toBe(true);
+    // No outline saved: they stay left out.
+    maps = new Map([...maps].filter(([k]) => !k.startsWith('outline|')));
+    await again();
+    expect([made, outlined]).toEqual([15, 10]);
+  } finally {
+    setSubjectCompute(null);
+    forgetSubjects();
+    applySubjectSetup(null);
+    vi.unstubAllGlobals();
+  }
+});

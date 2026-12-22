@@ -125,8 +125,9 @@ export function SavedMapsSection(props: { viewer: ViewerSettings; setViewer: (pa
       {ask === 'again' && (
         <ConfirmDialog title="Work them all out again?" confirm="Clear and work them out" onClose={() => setAsk(null)}
           onConfirm={() => { setAsk(null); setNote(null); prepareVault(true, false, inUse); }}>
-          The saved ones are cleared, then every picture in the vault gets its depth maps and outlines worked out again in
-          the background, {inUse ? 'for the models in use' : 'for every installed model'}. It can take a while; you can stop it at any time.
+          Every picture in the vault gets its saved 3D data cleared and worked out again in the background,{' '}
+          {inUse ? 'for the models in use (outlines too, when there are some already or an effect uses them); what other models made stays' : 'for every installed model'}.
+          It can take a while; you can stop it at any time.
         </ConfirmDialog>
       )}
     </div>

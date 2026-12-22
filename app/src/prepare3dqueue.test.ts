@@ -542,17 +542,21 @@ describe('3D preparing goes on after the vault was closed', { timeout: 60_000 },
   });
 
   it('pictures: the request goes on, and never clears again what was made since', async () => {
-    vi.spyOn(api, 'derivedClear').mockResolvedValue(0);
-    let found: (i: never[]) => void = () => {};
-    vi.spyOn(api, 'queryItems').mockImplementation(() => new Promise((ok) => (found = ok)));
+    vi.spyOn(api, 'depthInfo').mockResolvedValue({ available: true, model: 'v2-small', inputSide: 518 } as never);
+    vi.spyOn(api, 'subjectInfo').mockResolvedValue({ available: false } as never);
+    vi.spyOn(api, 'queryItems').mockResolvedValue([{ id: 1, kind: 'image', deletedAt: null }] as never);
+    const clear = vi.spyOn(api, 'derivedRemove').mockResolvedValue(1);
+    let have: (i: number[]) => void = () => {};
+    vi.spyOn(api, 'derivedHave').mockImplementation(() => new Promise((ok) => (have = ok)));
     prepareInBackground({ what: 'the whole vault', filters: [{ kinds: ['image'] }], again: true, inUse: true });
+    await until(() => clear.mock.calls.length > 0);
     await written();
     expect(list()!.pictures).toEqual([{ what: 'the whole vault', filters: [{ kinds: ['image'] }], again: false, inUse: true }]);
     lock();
-    found([]);
+    have([]);
     await until(() => !rebuildState().running);
-    const clear = vi.spyOn(api, 'derivedClear').mockClear();
-    vi.spyOn(api, 'queryItems').mockResolvedValue([]);
+    clear.mockClear();
+    vi.spyOn(api, 'derivedHave').mockResolvedValue([1]);
     await resumeLeft();
     expect(said()!.text).toContain('the pictures of the whole vault');
     await until(() => !rebuildState().running);
