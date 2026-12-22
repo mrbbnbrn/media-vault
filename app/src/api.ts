@@ -14,7 +14,7 @@ import { lockListeners, mockListeners, mockUpscaleListeners } from './mockbus';
 let mockLoad: Promise<typeof import('./apimock')> | null = null;
 const demo = () => (mockLoad ??= import('./apimock'));
 import type {
-  AppConfig, VaultEntry, SessionInfo, LoginInfo, ExportRequest, ShareRequest, EngineInfo, ScanRequest, ScanStatus, FaceIn, FaceBox, PersonFace, FaceMeasure, FaceEngineStatus, FaceEngineCheck, FaceReview, FaceWas, PeopleMerge, ReviewRequest, OwnerProposal, SortOffers, AnalyseStatus, AnalyseReport, AppState, Kind, Item, FolderCard, FolderBanner, FolderView, ItemFilter, Extracted, TrashView, Stats, Bookmark, TagCount, Named, DropSummary, LocalSet, StorageInfo, CacheInfo, DataInfo, LibraryBackup, StorageTask, LockReason, TransferStatus, TransferQueued, Strays, LastCheck, UpdateInfo, UpdateStatus, SecondMissing, SecondOffer, SecondStatus, SecondWhen,
+  AppConfig, VaultEntry, SessionInfo, LoginInfo, ExportRequest, ShareRequest, EngineInfo, ScanRequest, ScanStatus, FaceIn, FaceBox, PersonFace, FaceMeasure, FaceEngineStatus, FaceEngineCheck, FaceReview, FaceWas, PeopleMerge, ReviewRequest, OwnerProposal, SortOffers, AnalyseStatus, AnalyseReport, AppState, Kind, Item, FolderCard, FolderBanner, FolderView, ItemFilter, Extracted, TrashView, Stats, Bookmark, TagCount, Named, DropSummary, LocalSet, StorageInfo, CacheInfo, DataInfo, LibraryBackup, StorageTask, LockReason, TransferStatus, TransferQueued, Strays, CheckLeft, LastCheck, UpdateInfo, UpdateStatus, SecondMissing, SecondOffer, SecondStatus, SecondWhen,
 } from './apitypes';
 
 let serial = 0;
@@ -102,7 +102,10 @@ export const api = {
   /** Encrypt a vault without encryption, with this password or none. Returns the new recovery key. */
   encryptionOn: (password: string | null) => call<{ session: SessionInfo; words: string[] }>('encryption_on', { password }),
   /** Carry on with a paused or interrupted change (false: nothing to carry on with). */
-  encryptionContinue: () => call<boolean>('encryption_continue'),
+  /** `without`: originals that can't be read (EncryptionLeft.objects), deleted for good so it can be finished. */
+  encryptionContinue: (without: string[] = []) => call<boolean>('encryption_continue', { without }),
+  /** Give up removing the encryption: everything is encrypted again, the password stays. */
+  encryptionBack: () => call<SessionInfo>('encryption_back'),
   encryptionStop: () => call<void>('encryption_stop'),
   encryptionRunning: () => call<boolean>('encryption_running'),
   /** Open a vault-without-encryption's Files folder in Explorer. */
@@ -347,7 +350,10 @@ export const api = {
   scanLocal: (paths: string[]) => call<LocalSet>('scan_local', { paths }),
 
   // safety
-  checkDamage: () => call<void>('check_damage'),
+  /** `goOn`: from where the last check stopped. */
+  checkDamage: (goOn = false) => call<void>('check_damage', { goOn }),
+  /** A check that didn't get to the end (null: there is none). */
+  checkLeft: () => call<CheckLeft | null>('check_left'),
   lastCheck: () => call<LastCheck | null>('last_check'),
   cancelTask: (task: 'storage' | 'check' | 'second' | 'export' | 'share' | 'convert' | 'animation' | 'viewable' | 'update' | 'copy' | 'once') => call<void>('cancel_task', { task }),
   /** Wi-Fi transfer with the phone (transfer.ts keeps the shared state; events: transfer-status / -progress / -done). */

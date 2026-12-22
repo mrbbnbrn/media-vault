@@ -350,7 +350,7 @@ pub struct AppConfig {
     pub auto_reclaim: bool,
     /// Settings → "Remove deleted files' bytes right away": the automatic
     /// reclaim rewrites every pack holding anything deleted (off: only packs at
-    /// least a quarter unused, `storage::AUTO_MIN_WASTE`).
+    /// least a quarter unused, `storage::AUTO_MIN_WASTE`). Works on its own, also with `auto_reclaim` off.
     pub reclaim_all: bool,
     /// Today's pick: one picture shown after unlocking, once a day.
     pub todays_pick: bool,

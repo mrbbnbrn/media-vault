@@ -4,16 +4,16 @@ import { PhoneTransferSection } from '../components/PhoneTransfer';
 import { api, DEFAULT_LOOK, DEFAULT_VIEWER, onEvent, type AppConfig, type LookSettings, type ViewerSettings, type StorageDone, type StorageInfo } from '../api';
 import type { Nav } from '../App';
 import { Busy, ErrorBox, PasswordPair, TopBar, passwordsOk } from '../components/Chrome';
-import { BackIcon, ExportIcon, ShieldIcon, WarnIcon } from '../components/Icons';
+import { BackIcon, ExportIcon, WarnIcon } from '../components/Icons';
 import { autoLocks, NO_PASSWORD_WARNING } from '../vaultpick';
-import { DamageReportView, ExportDialog, LastCheckLine } from '../components/Safety';
+import { CheckButtons, DamageReportView, ExportDialog, LastCheckLine } from '../components/Safety';
 import { FreeSpaceSection, startStorage } from '../components/FreeSpace';
 import { SecondCopySection } from '../components/SecondCopy';
 import { UpscalerSection } from '../components/Upscale';
 import { DepthSection } from '../components/Depth3D';
 import { FaceSection } from '../components/FaceEngine';
 import { PoorFaceSettingsView } from '../components/PoorFaceSettings';
-import { startCheck, useTasks } from '../tasks';
+import { useTasks } from '../tasks';
 import { inTauri, type DataInfo, type EngineInfo, type LibraryBackup } from '../api';
 import { ConfirmDialog } from '../components/Dialogs';
 import { errText } from '../text';
@@ -843,15 +843,10 @@ function CheckAndExportSection() {
         <h2>Check for damage</h2>
         <p className="muted" style={{ margin: 0, lineHeight: 1.6 }}>
           Reads every item, thumbnail, preview clip and library backup in full and checks it against its encryption seal, so even
-          a single changed byte on the disk is found. Takes a while for big vaults; you can keep using the app.
+          a single changed byte on the disk is found. Takes a while for big vaults; you can keep using the app, and stop it at any time: the next check goes on from there.
         </p>
         <LastCheckLine />
-        <div>
-          <button type="button" className="btn btn-primary" disabled={!!t.check} onClick={() => startCheck()}>
-            <ShieldIcon /> {t.check ? `Checking… ${t.check.total ? `${t.check.done.toLocaleString()} / ${t.check.total.toLocaleString()}` : ''}` : 'Check now'}
-          </button>
-          {t.check && <button type="button" className="btn" style={{ marginLeft: 8 }} onClick={() => api.cancelTask('check')}>Stop</button>}
-        </div>
+        <CheckButtons />
         {t.checkResult && 'report' in t.checkResult && <DamageReportView report={t.checkResult.report} />}
         {t.checkResult && 'error' in t.checkResult && <div className="error">{t.checkResult.error}</div>}
       </section>

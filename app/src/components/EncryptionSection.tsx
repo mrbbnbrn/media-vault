@@ -6,9 +6,11 @@
 
 import { errText } from '../text';
 import { useState } from 'react';
-import { api } from '../api';
+import { api, type EncryptionLeft } from '../api';
 import type { Nav } from '../App';
 import { encryptionStarted, useEncryption } from '../encryptionjob';
+import { inPlace } from '../words';
+import { plural } from '../undo';
 import { Busy, ErrorBox, PasswordPair, passwordsOk } from './Chrome';
 import { ConfirmDialog, Modal } from './Dialogs';
 import { WarnIcon } from './Icons';
@@ -74,7 +76,7 @@ export function EncryptionSection({ nav }: { nav: Nav }) {
             <div className="row" style={{ gap: 12 }}>
               <button type="button" className="btn btn-primary" onClick={async () => {
                 if (await api.encryptionContinue().catch(() => false)) encryptionStarted(converting!);
-              }}>Continue</button>
+              }}>{job.result?.left?.objects.length ? 'Try again' : 'Continue'}</button>
             </div>
           )}
         </>
@@ -106,6 +108,7 @@ export function EncryptionSection({ nav }: { nav: Nav }) {
       {job.result && !running && (
         <div className={job.result.ok ? 'info' : 'error'} role="status">{job.result.message}</div>
       )}
+      {!running && converting && !!job.result?.left?.objects.length && <LeftOver to={converting} left={job.result.left} nav={nav} />}
 
       {ask === 'off' && (
         <ConfirmDialog title="Turn encryption off?" confirm="Turn encryption off" danger onClose={close}
@@ -154,5 +157,60 @@ export function EncryptionSection({ nav }: { nav: Nav }) {
         </Modal>
       )}
     </section>
+  );
+}
+
+/** Files that can't be read keep the change from being finished: which ones, and what can be done. */
+export function LeftOver({ to, left, nav }: { to: string; left: EncryptionLeft; nav: Nav }) {
+  const [ask, setAsk] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const n = left.objects.length;
+  const strays = n > 0 && left.items.length === 0;
+  const start = async (what: () => Promise<unknown>, then: 'plain' | 'encrypted') => {
+    setErr(null);
+    try {
+      await what();
+      encryptionStarted(then);
+      await nav.refresh();
+    } catch (e) {
+      setErr(errText(e));
+    }
+  };
+  return (
+    <div className="damage">
+      {left.items.length > 0 && (
+        <div className="damage-list">
+          {left.items.map((d) => (
+            <div key={d.id} className="row-between">
+              <span className="ellipsis"><b>{d.name}</b> <span className="faint">{inPlace(d.location)}{d.inTrash ? ' (in the trash)' : ''}</span></span>
+              <span className="faint" style={{ fontSize: 12 }}>{d.problem}</span>
+            </div>
+          ))}
+        </div>
+      )}
+      {strays && <p className="muted" style={{ margin: 0 }}>No item in the library points to {n === 1 ? 'it' : 'them'}.</p>}
+      <p className="muted" style={{ margin: 0, lineHeight: 1.6 }}>
+        {to === 'plain'
+          ? 'If you keep the vault encrypted, everything goes back as it was, with the same password. Then these can still be repaired from a second copy or a backup.'
+          : 'If the drive only had a bad moment, “Try again” is enough.'}
+      </p>
+      <div className="row" style={{ gap: 10 }}>
+        {to === 'plain' && <button type="button" className="btn" onClick={() => void start(api.encryptionBack, 'encrypted')}>Keep the vault encrypted</button>}
+        <button type="button" className="btn" onClick={() => setAsk(true)}>Finish without {n === 1 ? 'it' : 'them'}…</button>
+      </div>
+      <ErrorBox error={err} />
+      {ask && (
+        <ConfirmDialog title={`Delete ${plural(n, 'damaged file')} for good?`} confirm="Delete and finish" danger onClose={() => setAsk(false)}
+          onConfirm={async () => {
+            setAsk(false);
+            await start(() => api.encryptionContinue(left.objects), to === 'plain' ? 'plain' : 'encrypted');
+          }}>
+          <span>
+            {n === 1 ? 'It can’t be read, and it is' : 'They can’t be read, and they are'} deleted for good, also from the trash. After that nothing can
+            repair {n === 1 ? 'it' : 'them'} in this vault. Whatever turns out to be readable after all is kept.
+          </span>
+        </ConfirmDialog>
+      )}
+    </div>
   );
 }

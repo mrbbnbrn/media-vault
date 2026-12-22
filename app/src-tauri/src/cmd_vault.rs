@@ -486,6 +486,12 @@ pub(crate) fn storage_task(app: AppHandle, state: State<'_, Shared>, task: Strin
                 if r.unreadable > 0 {
                     m.push_str(&format!(" {} pack files were left as they are: a file in them can't be read. Run “Check for damage”.", r.unreadable));
                 }
+                if r.damaged > 0 {
+                    m.push_str(&format!(" {} stored files were damaged already and were kept as they are. Run “Check for damage”.", r.damaged));
+                }
+                if r.bad_copies > 0 {
+                    m.push_str(" Then it stopped: the drive gave back something else than was written to it. Nothing was lost (the old files stay), but have a look at that drive or its cable.");
+                }
                 if r.packs_left > 0 {
                     m.push_str(&format!(" {} unused pack files couldn't be deleted yet (another program has them open, e.g. OneDrive syncing); they go next time.", r.packs_left));
                 }
@@ -513,16 +519,16 @@ struct TaskProgress {
 }
 
 /// Read every item in full to find damage. Reports "check-progress" and
-/// finally "check-done" with the report.
+/// finally "check-done" with the report. `go_on`: from where the last one
+/// stopped. Imports don't wait for it: it only reads, one file at a time.
 #[tauri::command]
-pub(crate) fn check_damage(app: AppHandle, state: State<'_, Shared>) -> Result<(), String> {
+pub(crate) fn check_damage(app: AppHandle, state: State<'_, Shared>, go_on: Option<bool>) -> Result<(), String> {
     let s = sess(&state)?;
     let inner = state.inner().clone();
     let cancel = begin_task(&inner, "check")?;
     std::thread::spawn(move || {
-        let _turn = inner.import_gate.lock().unwrap_or_else(|e| e.into_inner());
         let mut t = throttle::Throttle::new();
-        let r = integrity::run(&s, &cancel, &mut |done, total| {
+        let r = integrity::run(&s, go_on == Some(true), &cancel, &mut |done, total| {
             if t.ready(done == total) {
                 let _ = app.emit("check-progress", TaskProgress { task: "check", done, total });
             }

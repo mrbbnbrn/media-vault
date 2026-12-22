@@ -362,6 +362,19 @@ export interface DamageReport {
   seconds: number;
 }
 
+/** How far a check for damage got that didn't get to the end. */
+export interface CheckLeft {
+  at: number;
+  done: number;
+  total: number;
+}
+
+/** Originals that can't be read, so removing (or adding) the encryption can't be finished with them. */
+export interface EncryptionLeft {
+  objects: string[];
+  items: DamageReport['damaged'];
+}
+
 export interface ExportRequest {
   ids?: number[];
   folder?: number | null;

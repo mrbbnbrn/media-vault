@@ -31,6 +31,9 @@ pub const BACKGROUND_SAVE_EVERY: Duration = Duration::from_secs(300);
 /// least this often: the whole library isn't written for it every minute.
 pub const SOFT_SAVE_EVERY: Duration = Duration::from_secs(5 * 60);
 
+/// Edits made within this time after one are saved with it: every save writes the whole library.
+const GATHER: Duration = Duration::from_secs(1);
+
 /// A backup copy of the library at most this often while the app saves.
 const BACKUP_EVERY: Duration = Duration::from_secs(600);
 
@@ -552,17 +555,25 @@ impl Session {
         stay
     }
 
-    /// Save right away in the background (changes made while it runs are
-    /// picked up by the next save). Several requests at once make one save.
+    /// Save in the background a second from now: what is asked for until then
+    /// goes with it, and when something else saved it all meanwhile, nothing
+    /// is written again. (Locking saves by itself, at once.)
     pub fn save_soon(self: &std::sync::Arc<Self>) {
         if self.save_pending.swap(true, Ordering::SeqCst) {
             return;
         }
         let s = self.clone();
         std::thread::spawn(move || {
+            let asked = Instant::now();
+            while asked.elapsed() < GATHER {
+                if s.is_closed() {
+                    return; // (nothing of the vault is kept for this)
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
             s.save_pending.store(false, Ordering::SeqCst);
-            if s.is_dirty() && !s.is_closed() {
-                let _ = s.save();
+            if !s.is_closed() {
+                let _ = s.save_unsaved();
             }
         });
     }
@@ -618,8 +629,20 @@ impl Session {
 
     /// Encrypt and save the library database now.
     pub fn save(&self) -> Result<(), String> {
+        let _one_at_a_time = self.hold_saves();
+        self.save_in_turn()
+    }
+
+    /// Like [`Session::save`], unless the save this waited for (or one before
+    /// it) left nothing unsaved.
+    fn save_unsaved(&self) -> Result<(), String> {
+        let _one_at_a_time = self.hold_saves();
+        if self.is_dirty() { self.save_in_turn() } else { Ok(()) }
+    }
+
+    /// The save itself, with `save_lock` held.
+    fn save_in_turn(&self) -> Result<(), String> {
         static FAILED_LINES: Few = Few::per_minute(6);
-        let _one_at_a_time = self.save_lock.lock().unwrap_or_else(|e| e.into_inner());
         if self.released.load(Ordering::SeqCst) {
             // Background work that still holds this session: not a failure to tell anyone about.
             return Err("The vault is locked.".into());
@@ -786,20 +809,30 @@ impl Session {
         // A full drive: say so plainly (the library stays in memory, nothing is lost yet).
         let root = self.vault().root().to_path_buf();
         let need = bytes.len() as u64;
+        // A backup copy now and then (saving happens after every change);
+        // none while space is short (the save itself comes first). Then old
+        // copies go before anything is refused: they are only thinned out with
+        // a new one otherwise, and deleting files gives nothing back without a save.
+        let enough = || crate::diskspace::has_room(&root, need * 2, 64 << 20);
+        let mut room = enough();
+        if !room {
+            let gone = self.vault().thin_backups();
+            if gone > 0 {
+                diaglog::note(&format!("save: the drive is nearly full, {gone} old library backups were deleted"));
+                room = enough();
+            }
+        }
         if !crate::diskspace::has_room(&root, need, 8 << 20) {
             restore_first();
             return Err(SaveError {
                 log: format!("the drive is full (the library is {})", mb(need)),
                 text: format!(
-                    "The vault's drive is full, so the library couldn't be saved. Free up at least {} there; your changes are kept while the app stays open.",
+                    "The vault's drive is full, so the library couldn't be saved. Free up at least {} there (Settings → Free up space shows what the vault can do without, such as library backups); your changes are kept while the app stays open.",
                     crate::diskspace::size_text(need + (8 << 20))
                 ),
                 ask: false,
             });
         }
-        // A backup copy now and then (saving happens after every change);
-        // none while space is short (the save itself comes first).
-        let room = crate::diskspace::has_room(&root, need * 2, 64 << 20);
         self.vault().set_backup_keep(backups_to_keep(crate::diskspace::free_bytes(&root)));
         // (On a line of its own: `restore_first` asks for the vault again, and that
         // would wait for ever behind someone who waits to change it.)
@@ -874,7 +907,7 @@ impl Session {
         let user_due = self.has_user_changes() && (age >= settle || waiting >= max_wait);
         let bg_due = self.dirty_bg.load(Ordering::SeqCst) && waiting_bg >= bg_wait;
         let soft_due = self.soft.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| t.elapsed() >= SOFT_SAVE_EVERY);
-        if user_due || bg_due || soft_due { self.save() } else { Ok(()) }
+        if user_due || bg_due || soft_due { self.save_unsaved() } else { Ok(()) }
     }
 
     pub fn info(&self) -> SessionInfo {
@@ -1113,6 +1146,73 @@ mod tests {
     }
 
     const KDF: KdfParams = KdfParams::TEST_ONLY;
+
+    #[test]
+    fn a_burst_of_edits_is_one_save_and_nothing_is_saved_twice() {
+        let t = tempfile::tempdir().unwrap();
+        let (s, _) = create(t.path().to_str().unwrap(), "V", "long enough pw", KDF).unwrap();
+        let s = std::sync::Arc::new(s);
+        let saves = || s.stats.lock().unwrap().saves;
+        let wait_until_saved = || {
+            let end = Instant::now() + Duration::from_secs(60);
+            while (s.is_dirty() || s.save_pending.load(Ordering::SeqCst)) && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            drop(s.hold_saves());
+        };
+        let before = saves();
+        for _ in 0..20 {
+            s.mark_dirty();
+            s.save_soon();
+        }
+        assert_eq!(saves(), before, "gathered first");
+        wait_until_saved();
+        assert_eq!((saves(), s.is_dirty()), (before + 1, false));
+        // One that has to be on the drive now doesn't wait, and the one asked for before has nothing left to do.
+        s.mark_dirty();
+        s.save_soon();
+        s.save().unwrap();
+        assert_eq!((saves(), s.is_dirty()), (before + 2, false));
+        wait_until_saved();
+        assert_eq!(saves(), before + 2);
+        // A save that waited its turn finds everything saved.
+        s.mark_dirty();
+        std::thread::scope(|x| {
+            let turn = s.hold_saves();
+            let jobs: Vec<_> = (0..4).map(|_| x.spawn(|| s.save_unsaved())).collect();
+            std::thread::sleep(Duration::from_millis(50));
+            drop(turn);
+            jobs.into_iter().for_each(|j| j.join().unwrap().unwrap());
+        });
+        assert_eq!((saves(), s.is_dirty()), (before + 3, false));
+        // Asked for by hand it is always written.
+        s.save().unwrap();
+        assert_eq!(saves(), before + 4);
+    }
+
+    #[test]
+    fn on_a_full_drive_old_library_backups_go_before_a_save_is_refused() {
+        let _turn = crate::diskspace::TEST_TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        let (s, _) = create(t.path().to_str().unwrap(), "V", "long enough pw", KDF).unwrap();
+        s.save().unwrap();
+        let root = s.vault().root().to_path_buf();
+        let now = crate::util::now_ms() as u64;
+        for day in [20u64, 9, 8, 6, 5, 4, 3] {
+            let what = if day == 20 { "-before-upgrade" } else { "" };
+            std::fs::copy(root.join("meta.db.enc"), root.join("meta-backups").join(format!("meta-{:015}{what}.db.enc", now - day * 86_400_000))).unwrap();
+        }
+        let before = s.vault().db_backups().unwrap().len();
+        s.mark_dirty();
+        crate::diskspace::set_test_free(t.path(), Some(1000));
+        let err = s.save().unwrap_err();
+        crate::diskspace::set_test_free(t.path(), None);
+        assert!(err.contains("Free up space") && err.contains("library backups"), "{err}");
+        let left = s.vault().db_backups().unwrap();
+        assert!(left.len() < before && left.len() >= 3, "{before} -> {}", left.len());
+        assert!(left.iter().any(|p| vault_core::vault::is_before_upgrade(p)));
+        s.save().unwrap();
+    }
 
     #[test]
     fn busy_background_work_does_not_stop_saving() {

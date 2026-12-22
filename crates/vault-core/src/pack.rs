@@ -24,6 +24,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
+use sha2::{Digest, Sha256};
+
+use crate::crypto::Key;
+use crate::drive::DriveFile;
 use crate::error::{Error, Result};
 use crate::known::KnownPacks;
 use crate::stream::{ObjectId, ObjectKind, ObjectReader};
@@ -39,6 +43,10 @@ pub const DEFAULT_PACK_LIMIT: u64 = 1 << 30;
 /// Objects are copied from pack to pack this many bytes at a time (and a copy
 /// can be stopped between two of these).
 const COPY_BYTES: u64 = 2 << 20;
+/// After this much was copied (or this many objects), the copies are read
+/// back from the drive; only then do they count.
+const CHECK_BYTES: u64 = 64 << 20;
+const CHECK_OBJECTS: usize = 1024;
 /// More thumbnail data than this written after the library was last saved
 /// isn't a crash any more: the library is an older one.
 const CRASH_THUMBS: u64 = 256 << 20;
@@ -49,8 +57,44 @@ enum Entry {
     New,
     /// Other bytes for an object the index has.
     Again,
-    /// An object the index has, copied as it is from there.
-    CopyOf(Location),
+    /// An object the index has, copied as it is. It only takes the other
+    /// one's place once it was read back (see [`PackStore::trust_copies`]).
+    Copy,
+}
+
+/// A copy made while reclaiming space, not in the index yet.
+struct Copied {
+    id: ObjectId,
+    from: Location,
+    to: Location,
+    /// Checksum of what was written.
+    sum: Vec<u8>,
+    /// Its seal was checked on the way. (What has none, or was damaged
+    /// already, is compared with where it came from instead.)
+    sealed: bool,
+}
+
+/// What became of copies that were read back.
+#[derive(Debug, PartialEq)]
+enum Trusted {
+    All,
+    Stopped,
+    /// The drive gave back something else than was written.
+    Bad,
+}
+
+/// Takes the checksum of what is read through it.
+struct Summing<'a, R> {
+    from: R,
+    sum: &'a mut Sha256,
+}
+
+impl<R: Read> Read for Summing<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.from.read(buf)?;
+        self.sum.update(&buf[..n]);
+        Ok(n)
+    }
 }
 
 /// Where an object lives inside the packs.
@@ -224,6 +268,8 @@ enum NotCopied {
 pub struct PackStore {
     dir: PathBuf,
     limit: AtomicU64,
+    /// Checks the seals of what is copied from pack to pack (None: not known, or the vault was let go).
+    key: Mutex<Option<Key>>,
     /// Turned off for good when the vault is let go ([`PackStore::close`]).
     writable: AtomicBool,
     index: Mutex<HashMap<ObjectId, Location>>,
@@ -414,6 +460,7 @@ impl PackStore {
         Self {
             dir: vault_root.join(PACK_DIR),
             limit: AtomicU64::new(DEFAULT_PACK_LIMIT),
+            key: Mutex::new(None),
             writable: AtomicBool::new(writable),
             index: Mutex::new(HashMap::new()),
             media_writer: Mutex::new(None),
@@ -455,6 +502,11 @@ impl PackStore {
         self.limit.store(bytes.max(PACK_HEADER_LEN + 1), Ordering::SeqCst);
     }
 
+    /// The vault's key, so the seals of objects can be checked while they are copied.
+    pub(crate) fn set_key(&self, key: &Key) {
+        *locked(&self.key) = Some(key.clone());
+    }
+
     pub fn dir(&self) -> &Path {
         &self.dir
     }
@@ -469,6 +521,7 @@ impl PackStore {
         self.writable.store(false, Ordering::SeqCst);
         *locked(&self.media_writer) = None;
         *locked(&self.thumb_writer) = None;
+        *locked(&self.key) = None;
     }
 
     fn note(&self, text: String) {
@@ -1168,7 +1221,7 @@ impl PackStore {
                 match entry {
                     Entry::New => self.record(IndexChange::Put(id, loc)),
                     Entry::Again => self.record_again(id, loc, None),
-                    Entry::CopyOf(from) => self.record_again(id, loc, Some(from)),
+                    Entry::Copy => {}
                 }
                 self.note_end(kind, loc.pack, loc.offset + len);
                 drop(guard);
@@ -1295,6 +1348,131 @@ impl PackStore {
             (Err(_), Some(why)) => Ok(Err(why)),
             (Err(e), None) => Err(e),
         }
+    }
+
+    /// Copy an object the index has to the newest pack, exactly as it is
+    /// stored, checking its seal on the way. One that is damaged already is
+    /// carried over byte for byte all the same (true), never left out.
+    fn copy_object(&self, id: ObjectId, from: Location, stop: &dyn Fn() -> bool) -> Result<std::result::Result<(Copied, bool), NotCopied>> {
+        let kind = from.kind;
+        let source = || -> Result<Option<Slice>> {
+            match self.open_at(&id, &from)? {
+                Some(s) => Ok(Some(s)),
+                None => self.open_past_header(&from),
+            }
+        };
+        let nowhere = || Ok(Err(NotCopied::Unreadable(io::Error::other("it isn't where it should be"))));
+        let key = locked(&self.key).clone();
+        let mut damaged = false;
+        // (Twice before it is called damaged: one bad read isn't damage.)
+        for key in key.iter().chain(key.iter()) {
+            let Some(src) = source()? else { return nowhere() };
+            let mut src = match ObjectReader::open_with(src, key, id, Some(kind), true) {
+                Ok(r) if r.is_plain() => {
+                    damaged = false;
+                    break; // no seal to check
+                }
+                Ok(r) => r,
+                Err(Error::Io(e)) => return Ok(Err(NotCopied::Unreadable(e))),
+                Err(_) => {
+                    damaged = true;
+                    continue;
+                }
+            };
+            let mut sum = Sha256::new();
+            let write_failed = AtomicBool::new(false);
+            let (mut why, mut bad) = (None, false);
+            let r = self.append_as(kind, id, Entry::Copy, |w| {
+                let done = src.copy_sealed(stop, &mut |part| {
+                    sum.update(part);
+                    w.write_all(part).map_err(|e| {
+                        write_failed.store(true, Ordering::SeqCst);
+                        Error::Io(e)
+                    })
+                });
+                match done {
+                    Ok(true) => return Ok(()),
+                    Ok(false) => why = Some(NotCopied::Stopped),
+                    Err(e) if write_failed.load(Ordering::SeqCst) => return Err(e),
+                    Err(Error::Io(e)) => why = Some(NotCopied::Unreadable(e)),
+                    Err(_) => bad = true,
+                }
+                Err(Error::Invalid("not copied".into()))
+            });
+            match (r, why) {
+                (Ok(((), to)), _) => return Ok(Ok((Copied { id, from, to, sum: sum.finalize().to_vec(), sealed: true }, false))),
+                (Err(_), Some(why)) => return Ok(Err(why)),
+                (Err(_), None) if bad => damaged = true,
+                (Err(e), None) => return Err(e),
+            }
+        }
+        let Some(src) = source()? else { return nowhere() };
+        let mut sum = Sha256::new();
+        let to = match self.copy_in(kind, id, Entry::Copy, from.len, Summing { from: src, sum: &mut sum }, stop)? {
+            Ok(to) => to,
+            Err(why) => return Ok(Err(why)),
+        };
+        Ok(Ok((Copied { id, from, to, sum: sum.finalize().to_vec(), sealed: false }, damaged)))
+    }
+
+    /// The checksum of what is at this place, read from the drive itself.
+    /// `open`: the pack read last. None: stopped.
+    fn sum_on_drive(&self, open: &mut Option<((u8, u32), DriveFile)>, at: &Location, stop: &dyn Fn() -> bool) -> io::Result<Option<Vec<u8>>> {
+        let which = (at.kind as u8, at.pack);
+        if open.as_ref().is_none_or(|(w, _)| *w != which) {
+            *open = Some((which, DriveFile::open(&self.path(at.kind, at.pack))?));
+        }
+        let Some((_, f)) = open.as_mut() else { return Ok(None) };
+        f.part(at.offset, at.len);
+        f.checksum(stop)
+    }
+
+    /// Copies made while reclaiming space are written out to the drive and
+    /// read back from it. Only those that come back as they were written take
+    /// the place of what they were copied from (counted in `plan`); until
+    /// then the index names the old place, so the old pack can't go.
+    fn trust_copies(&self, copies: &[Copied], plan: &mut CompactPlan, stop: &dyn Fn() -> bool, between: &dyn Fn()) -> Result<Trusted> {
+        // (`unsynced` is the next save's: it flushes them once more.)
+        for (kind, n) in copies.iter().map(|c| (c.to.kind as u8, c.to.pack)).collect::<BTreeSet<_>>() {
+            let kind = if kind == ObjectKind::Media as u8 { ObjectKind::Media } else { ObjectKind::Thumbnail };
+            OpenOptions::new().write(true).open(self.path(kind, n))?.sync_all()?;
+        }
+        let (mut new, mut old) = (None, None);
+        let mut since = 0u64;
+        for c in copies {
+            if since >= 4 * COPY_BYTES {
+                since = 0;
+                between();
+            }
+            since += c.to.len;
+            let mut good = false;
+            // (Twice: a read can go wrong as well.)
+            for _ in 0..2 {
+                if stop() {
+                    return Ok(Trusted::Stopped);
+                }
+                let sums = match self.sum_on_drive(&mut new, &c.to, stop) {
+                    Ok(Some(s)) if c.sealed || s != c.sum => Ok(Some(s)),
+                    Ok(Some(_)) => self.sum_on_drive(&mut old, &c.from, stop),
+                    other => other,
+                };
+                match sums {
+                    Ok(None) => return Ok(Trusted::Stopped),
+                    Ok(Some(s)) if s == c.sum => {
+                        good = true;
+                        break;
+                    }
+                    _ => (new, old) = (None, None),
+                }
+            }
+            if !good {
+                return Ok(Trusted::Bad);
+            }
+            self.record_again(c.id, c.to, Some(c.from));
+            plan.moved += 1;
+            plan.moved_bytes += c.to.len;
+        }
+        Ok(Trusted::All)
     }
 
     /// Flush every pack written to since the last call. Called before the
@@ -1501,7 +1679,10 @@ impl PackStore {
     /// caller can wait there for someone more important.
     ///
     /// A pack with an object that can't be read is left as it is (the other
-    /// packs are still done).
+    /// packs are still done). A copy only counts, and a pack is only in the
+    /// plan, after the copies were read back from the drive; when one doesn't
+    /// come back as it was written, that pack stays and nothing more is done
+    /// (`bad_copies`).
     pub fn compact_paced(&self, min_waste: f64, room: u64, stop: &dyn Fn() -> bool, between: &dyn Fn()) -> Result<CompactPlan> {
         if self.needs_mending() {
             return Err(Error::Invalid("the pack files haven't been compared with the library yet".into()));
@@ -1574,6 +1755,9 @@ impl PackStore {
                     v
                 };
                 let (mut since_bytes, mut since_objects) = (0u64, 0u32);
+                let (mut copies, mut copied_bytes, mut damaged) = (Vec::new(), 0u64, 0);
+                let mut unreadable = None;
+                let mut trusted = Trusted::All;
                 for (id, loc) in entries {
                     if since_bytes >= 4 * COPY_BYTES || since_objects >= 64 {
                         (since_bytes, since_objects) = (0, 0);
@@ -1586,30 +1770,56 @@ impl PackStore {
                     if self.location(&id) != Some(loc) {
                         continue; // deleted (or moved) meanwhile
                     }
-                    let src = match self.open_at(&id, &loc)? {
-                        Some(s) => Some(s),
-                        None => self.open_past_header(&loc)?,
-                    };
-                    let copied = match src {
-                        Some(src) => self.copy_in(kind, id, Entry::CopyOf(loc), loc.len, src, stop)?,
-                        None => Err(NotCopied::Unreadable(io::Error::other("it isn't where it should be"))),
-                    };
-                    match copied {
-                        Ok(_) => {}
+                    match self.copy_object(id, loc, stop)? {
+                        Ok((copy, was_damaged)) => {
+                            copied_bytes += loc.len;
+                            damaged += usize::from(was_damaged);
+                            copies.push(copy);
+                        }
                         Err(NotCopied::Stopped) => {
                             stopped = true;
                             break 'packs;
                         }
                         Err(NotCopied::Unreadable(e)) => {
-                            self.note(format!("{} is left as it is: a file in it can't be read ({e})", pack_file_name(kind, u.pack)));
-                            plan.unreadable += 1;
-                            continue 'packs;
+                            unreadable = Some(e);
+                            break;
                         }
                     }
-                    plan.moved += 1;
-                    plan.moved_bytes += loc.len;
+                    if copied_bytes >= CHECK_BYTES || copies.len() >= CHECK_OBJECTS {
+                        trusted = self.trust_copies(&copies, &mut plan, stop, between)?;
+                        copies.clear();
+                        copied_bytes = 0;
+                        if trusted != Trusted::All {
+                            break;
+                        }
+                    }
                     since_bytes += loc.len;
                     since_objects += 1;
+                }
+                if trusted == Trusted::All && !copies.is_empty() {
+                    trusted = self.trust_copies(&copies, &mut plan, stop, between)?;
+                }
+                if damaged > 0 {
+                    plan.damaged += damaged;
+                    self.note(format!("{}: {damaged} files in it were damaged already, copied as they are", pack_file_name(kind, u.pack)));
+                }
+                match trusted {
+                    Trusted::All => {}
+                    Trusted::Stopped => {
+                        stopped = true;
+                        break 'packs;
+                    }
+                    Trusted::Bad => {
+                        self.note(format!("{} stays: the drive gave back something else than was written when its files were copied", pack_file_name(kind, u.pack)));
+                        plan.bad_copies += 1;
+                        stopped = true;
+                        break 'packs;
+                    }
+                }
+                if let Some(e) = unreadable {
+                    self.note(format!("{} is left as it is: a file in it can't be read ({e})", pack_file_name(kind, u.pack)));
+                    plan.unreadable += 1;
+                    continue;
                 }
                 retired.push((self.path(kind, u.pack), waste));
             }
@@ -1699,6 +1909,10 @@ pub struct CompactPlan {
     pub skipped: usize,
     /// Packs left as they are because a file in them can't be read.
     pub unreadable: usize,
+    /// Objects that were damaged already, copied as they are.
+    pub damaged: usize,
+    /// Copies the drive didn't give back as they were written: the packs they came from stay.
+    pub bad_copies: usize,
 }
 
 #[cfg(test)]
@@ -1742,12 +1956,38 @@ mod tests {
         let (kind, id) = (ObjectKind::Thumbnail, ObjectId([7; 16]));
         let put = |w: &mut EntryWriter, b: &[u8]| w.write_all(b).map_err(Error::from);
         let (_, old) = set.append(kind, id, |w| put(w, b"the old bytes")).unwrap();
-        // Reclaiming space has begun to copy it, and it is stored again before the copy is done.
+        // Reclaiming space has copied it, and it is stored again before the copy counts.
+        let copy = |from: Location| set.copy_object(id, from, &|| false).unwrap().ok().unwrap().0;
+        let trust = |c: Copied| set.trust_copies(&[c], &mut CompactPlan::default(), &|| false, &|| {}).unwrap();
+        let first = copy(old);
         let (_, newer) = set.append_again(kind, id, |w| put(w, b"new")).unwrap();
-        assert!(set.copy_in(kind, id, Entry::CopyOf(old), 13, &b"the old bytes"[..], &|| false).unwrap().is_ok());
+        assert_eq!(trust(first), Trusted::All);
         assert_eq!(set.location(&id), Some(newer));
         // A copy of what is there now counts.
-        let copy = set.copy_in(kind, id, Entry::CopyOf(newer), 3, &b"new"[..], &|| false).unwrap().ok().unwrap();
-        assert_eq!(set.location(&id), Some(copy));
+        let second = copy(newer);
+        let to = second.to;
+        assert_eq!(set.location(&id), Some(newer), "not before it was read back");
+        assert_eq!(trust(second), Trusted::All);
+        assert_eq!(set.location(&id), Some(to));
+    }
+
+    /// The copy is fine, but what it was made from reads differently now: it
+    /// can't be told which one is right, so nothing changes.
+    #[test]
+    fn a_copy_without_a_seal_is_compared_with_where_it_came_from() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(t.path().join(PACK_DIR)).unwrap();
+        let set = PackStore::new(t.path(), true);
+        let (kind, id) = (ObjectKind::Thumbnail, ObjectId([7; 16]));
+        let (_, old) = set.append(kind, id, |w| w.write_all(b"plain bytes").map_err(Error::from)).unwrap();
+        let (copy, damaged) = set.copy_object(id, old, &|| false).unwrap().ok().unwrap();
+        assert!(!damaged && !copy.sealed);
+        let mut f = OpenOptions::new().write(true).open(set.path(kind, old.pack)).unwrap();
+        f.seek(SeekFrom::Start(old.offset)).unwrap();
+        f.write_all(b"P").unwrap();
+        drop(f);
+        let mut plan = CompactPlan::default();
+        assert_eq!(set.trust_copies(&[copy], &mut plan, &|| false, &|| {}).unwrap(), Trusted::Bad);
+        assert_eq!((set.location(&id), plan.moved), (Some(old), 0));
     }
 }

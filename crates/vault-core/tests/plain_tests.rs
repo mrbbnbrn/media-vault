@@ -41,12 +41,16 @@ fn convert_all(v: &mut Vault, conn: &db::Connection) {
     let todo = v.conversion_todo().unwrap();
     let mut later = Vec::new();
     for (k, id) in todo {
-        if let Some(p) = v.convert_one(k, &id).unwrap().remove_after_save {
-            later.push(p);
+        let c = v.convert_one(k, &id).unwrap();
+        if let Some(p) = c.remove_after_save {
+            later.push((p, id, c.sha256));
         }
     }
     save(v, conn);
-    for p in later {
+    for (p, id, sum) in later {
+        if let Some(sum) = sum {
+            v.check_converted(&id, &p, &sum, None).unwrap();
+        }
         v.remove_converted(&p).unwrap();
     }
     let plan = v.compact(1e-9).unwrap();
@@ -200,4 +204,64 @@ fn encrypting_without_a_password_opens_without_asking() {
     let conn = db::deserialize(&bytes).unwrap();
     v.adopt_library(&conn, false).unwrap();
     assert_eq!(&v.read_object(ObjectKind::Media, &id).unwrap()[..], b"hello");
+}
+
+#[test]
+fn an_encrypted_copy_that_went_wrong_does_not_replace_the_file() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("Plain");
+    let mut v = Vault::create_plain(&root, KdfParams::TEST_ONLY).unwrap();
+    let conn = db::create_empty().unwrap();
+    let pic = data(1, 90_000);
+    let (id, _) = v.add_object(ObjectKind::Media, &pic[..]).unwrap();
+    save(&v, &conn);
+    v.begin_encrypted(None).unwrap();
+    let c = v.convert_one(ObjectKind::Media, &id).unwrap();
+    let (file, sum) = (c.remove_after_save.unwrap(), c.sha256.unwrap());
+    save(&v, &conn);
+    v.check_converted(&id, &file, &sum, Some(&sum)).unwrap();
+    v.check_converted(&id, &file, &sum, None).unwrap();
+    // The file was read wrong while it was encrypted (as if: it is another one now).
+    fs::write(&file, data(2, 90_000)).unwrap();
+    assert!(v.check_converted(&id, &file, &sum, Some("another")).is_err());
+    fs::write(&file, &pic).unwrap();
+    // The drive kept something else than was written.
+    let at = v.packs().location(&id).unwrap();
+    let pack = v.packs().path(at.kind, at.pack);
+    let mut raw = fs::read(&pack).unwrap();
+    raw[at.offset as usize + 5000] ^= 1;
+    fs::write(&pack, raw).unwrap();
+    assert!(v.check_converted(&id, &file, &sum, Some(&sum)).is_err());
+}
+
+#[test]
+fn removing_the_encryption_can_be_given_up() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("V");
+    let (mut v, _) = Vault::create(&root, PW, KdfParams::TEST_ONLY).unwrap();
+    let conn = db::create_empty().unwrap();
+    let ids: Vec<ObjectId> = (0..3).map(|i| v.add_object(ObjectKind::Media, &data(i, 40_000)[..]).unwrap().0).collect();
+    let (thumb, _) = v.add_object(ObjectKind::Thumbnail, &b"a small picture"[..]).unwrap();
+    save(&v, &conn);
+    assert!(v.back_to_encrypted().is_err(), "nothing to give up");
+    v.begin_plain().unwrap();
+    for (k, id) in v.conversion_todo().unwrap() {
+        if id != ids[2] {
+            v.convert_one(k, &id).unwrap();
+        }
+    }
+    save(&v, &conn);
+    v.back_to_encrypted().unwrap();
+    assert_eq!(v.conversion_todo().unwrap().len(), 3, "the two that were done, and the thumbnail");
+    convert_all(&mut v, &conn);
+    assert!(!v.header().plain && v.header().has_password() && !root.join("Files").exists());
+    assert!(!contains(&all_bytes(&root), b"a small picture"));
+    drop(v);
+    let v = Vault::unlock(&root, PW, Access::ReadWrite).unwrap();
+    let (bytes, _) = v.load_db().unwrap();
+    v.adopt_library(&db::deserialize(&bytes).unwrap(), false).unwrap();
+    for (i, id) in ids.iter().enumerate() {
+        assert_eq!(v.read_object(ObjectKind::Media, id).unwrap()[..], data(i, 40_000)[..]);
+    }
+    assert_eq!(v.read_object(ObjectKind::Thumbnail, &thumb).unwrap()[..], b"a small picture"[..]);
 }

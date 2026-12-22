@@ -306,7 +306,7 @@ export function listenForJobs() {
     const n = r.Ok?.damaged.length ?? 0;
     endJob('check', {
       failed: !r.Ok || n > 0 || !!r.Ok.drive,
-      summary: !r.Ok ? 'The damage check stopped' : r.Ok.drive ? 'The damage check ended early: the drive stopped answering' : n ? `Damage check finished: ${many(n, 'damaged item')} found` : 'Damage check finished: no damage found',
+      summary: !r.Ok ? 'The damage check stopped' : r.Ok.drive ? 'The damage check ended early: the drive stopped answering' : r.Ok.cancelled && !n ? 'Damage check stopped: it can go on later' : n ? `Damage check finished: ${many(n, 'damaged item')} found` : 'Damage check finished: no damage found',
     });
   });
 
