@@ -3,8 +3,11 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { api, type Item } from './api';
 import { forgetDepth, setDepthCompute } from './depth';
+import { saveViewerPrefs } from './prefs';
+import { resetSpeeds, noteMs } from './speeds3d';
+import { applySubjectSetup, forgetSubjects, setSubjectCompute } from './subject';
 import { dismiss, messagesNow } from './messages';
-import { forgetMade, prepareInBackground, rebuildState, stopRebuild } from './prepare';
+import { forgetMade, prepareInBackground, rebuildState, setOutlinesToo, stopRebuild, whenPlanned } from './prepare';
 
 const FULL = 'There is not enough space on the disk. (os error 112)';
 let saved: Map<number, Uint8Array>;
@@ -106,6 +109,55 @@ it('in a window nobody sees it goes on without waiting on timers', async () => {
     expect(await go()).toContain('5 maps');
     expect(wait).not.toHaveBeenCalled();
   } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it('says how much there is and how long it takes, and leaves out outlines nothing uses', async () => {
+  const store = new Map<string, string>();
+  vi.stubGlobal('localStorage', { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v) });
+  let outlined = 0;
+  setSubjectCompute(async () => {
+    outlined++;
+    return { w: 1, h: 1, data: new Uint8Array([0]) };
+  });
+  applySubjectSetup({ model: 'birefnet', side: 1024 });
+  resetSpeeds();
+  for (let i = 0; i < 3; i++) {
+    noteMs('still:depth:v2-small@518', 60_000);
+    noteMs('still:outline:birefnet@1024', 600_000);
+  }
+  try {
+    const done = go();
+    expect(await whenPlanned()).toBe('5 maps, about 5 minutes');
+    expect(rebuildState().note).toContain('Outlines are left out');
+    await done;
+    expect([made, outlined]).toEqual([5, 0]);
+    expect(rebuildState().plan).toBeNull();
+    // Nothing left: said instead of a time.
+    void go();
+    expect(await whenPlanned()).toContain('Nothing to do');
+    // Ticked: outlines too.
+    saved.clear();
+    forgetMade();
+    setOutlinesToo(true);
+    const more = go();
+    expect(await whenPlanned()).toBe('10 maps, about 55 minutes');
+    await more;
+    expect(outlined).toBe(5);
+    // An effect that needs them is on: without the tick as well.
+    setOutlinesToo(false);
+    await saveViewerPrefs({ depthEdges3d: true });
+    saved.clear();
+    forgetMade();
+    await go();
+    expect(outlined).toBe(10);
+  } finally {
+    await saveViewerPrefs({ depthEdges3d: false });
+    setSubjectCompute(null);
+    forgetSubjects();
+    applySubjectSetup(null);
+    resetSpeeds();
     vi.unstubAllGlobals();
   }
 });
