@@ -709,17 +709,22 @@ impl<R: Read + Seek> ObjectReader<R> {
         self.verify_until(&|| false).map(|_| ())
     }
 
+    /// It is stored with exactly the length it should have. (With this, reading
+    /// it to its end proves as much as [`ObjectReader::verify_all`].)
+    pub fn check_length(&mut self) -> Result<()> {
+        let actual = self.inner.seek(SeekFrom::End(0))?;
+        let expected = self.header.expected_file_len();
+        if actual != expected {
+            return Err(Error::Corrupt(format!("file is {actual} bytes, expected {expected}")));
+        }
+        Ok(())
+    }
+
     /// Like [`ObjectReader::verify_all`], asking `stop` every few megabytes
     /// (false: stopped before the end). A damaged object is
     /// [`Error::Corrupt`]; [`Error::Io`] means the drive couldn't read it.
     pub fn verify_until(&mut self, stop: &dyn Fn() -> bool) -> Result<bool> {
-        let actual = self.inner.seek(SeekFrom::End(0))?;
-        let expected = self.header.expected_file_len();
-        if actual != expected {
-            return Err(Error::Corrupt(format!(
-                "file is {actual} bytes, expected {expected}"
-            )));
-        }
+        self.check_length()?;
         self.cached = None;
         let (n, max) = (self.header.chunk_count(), self.max_run());
         let mut i = 0;
@@ -771,7 +776,7 @@ impl<R: Read + Seek> ObjectReader<R> {
 
 /// A read that failed: damage (what was read isn't what was written), or the
 /// drive itself not answering.
-pub(crate) fn damaged_or_unreadable(e: io::Error) -> Error {
+pub fn damaged_or_unreadable(e: io::Error) -> Error {
     match e.kind() {
         io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => Error::Corrupt(e.to_string()),
         _ => Error::Io(e),
