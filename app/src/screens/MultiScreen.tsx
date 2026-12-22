@@ -15,10 +15,10 @@ import { isPhoneOriginal } from '../phoneoriginal';
 import { useShowing, useWatching } from '../showing';
 import { api, inTauri, onLocked, type FolderCard, type Item, type Named, type TagCount } from '../api';
 import type { Nav } from '../App';
-import { Dropdown, Modal, PromptDialog } from '../components/Dialogs';
+import { ContextMenu, Dropdown, Modal, PromptDialog, type MenuItem } from '../components/Dialogs';
 import { FolderPicker } from '../components/FolderPicker';
 import {
-  CloseIcon, FullscreenIcon, GridIcon, ImportIcon, LoopIcon, MuteIcon, NextIcon, PauseIcon, PlayIcon, PrevIcon, SoundIcon,
+  CloseIcon, FullscreenIcon, GridIcon, HeartIcon, ImportIcon, LoopIcon, MuteIcon, NextIcon, PauseIcon, PlayIcon, PrevIcon, SoundIcon,
 } from '../components/Icons';
 import { lookMenuItems } from '../components/MediaLooks';
 import { Player, type PlayerHandle } from '../components/Player';
@@ -220,7 +220,9 @@ function LayoutThumb({ id }: { id: string }) {
 }
 
 /** `from`: the page of the library it was opened from. */
-export function MultiScreen({ nav, onBack, vault, from }: { nav: Nav; onBack: () => void; vault: boolean; from?: LibView }) {
+export function MultiScreen({ nav, onBack, vault, from, onShowFolder }: { nav: Nav; onBack: () => void; vault: boolean; from?: LibView;
+  /** Leave for this folder of the library (null: not in one), with this item shown. */
+  onShowFolder?: (folder: number | null, item: number) => void }) {
   const vaultPath = nav.app.session?.path ?? '';
   const [was] = useState(() => (remembered?.vault === vaultPath ? remembered : null));
   const [layout, setLayout] = useState(was?.layout ?? (vault ? '4' : '1'));
@@ -451,6 +453,45 @@ export function MultiScreen({ nav, onBack, vault, from }: { nav: Nav; onBack: ()
     setWall((w) => ({ ...w, items: w.items.filter((x) => !gone.has(x.key)) }));
   };
 
+  // ---- favourites straight from a wall ----
+  const pointer = useRef({ x: -1, y: -1 });
+  /** The small heart on the tile just marked (or taken off again). */
+  const [heart, setHeart] = useState<{ x: number; y: number; on: boolean; n: number } | null>(null);
+  useEffect(() => {
+    if (!heart) return;
+    const t = setTimeout(() => setHeart(null), 1400);
+    return () => clearTimeout(t);
+  }, [heart]);
+  const [tileMenu, setTileMenu] = useState<{ x: number; y: number; item: PlayItem } | null>(null);
+  const tileOf = (el: Element | null | undefined) => el?.closest<HTMLElement>('[data-item]') ?? null;
+  const itemOf = (el: HTMLElement | null) => (el ? wall.items.find((i) => i.key === el.dataset.item) : undefined);
+  /** Marked here: looked at again after an undo. */
+  const marked = useRef(new Map<number, PlayItem>());
+  /** `on` left out: the other way round than it is now in the vault. */
+  const favouriteTile = async (item: PlayItem | undefined, on?: boolean) => {
+    if (!item || item.itemId == null || !vault) return void say(vault ? 'Point at a picture first, then F makes it a favourite' : 'Only things in the vault can be favourites');
+    // (Where the tile is now: it may have gone by the time it is saved.)
+    const el = [...(stageRef.current?.querySelectorAll<HTMLElement>('[data-item]') ?? [])].find((e) => e.dataset.item === item.key);
+    const r = el?.getBoundingClientRect();
+    const s = stageRef.current?.getBoundingClientRect();
+    try {
+      const to = on ?? !(await api.getItem(item.itemId)).favourite;
+      await favouriteWithUndo(item, to);
+      item.favourite = to;
+      marked.current.set(item.itemId, item);
+      if (r && s) setHeart((h) => ({ x: Math.max(6, r.left - s.left + 10), y: Math.max(6, r.top - s.top + 10), on: to, n: (h?.n ?? 0) + 1 }));
+      say(`${to ? 'Added' : 'Removed'} “${item.name}” ${to ? 'to' : 'from'} favourites · Ctrl+Z undoes it`, 'done');
+    } catch (e) {
+      say(`Couldn't change the favourite: ${errText(e)}`, 'problem');
+    }
+  };
+  const lookAtMarked = () => marked.current.forEach((item, id) => void api.getItem(id).then((now) => { item.favourite = now.favourite; }, () => {}));
+  /** For the right-click menu of a wall tile. */
+  const tileActs = (item: PlayItem): MenuItem[] => (item.itemId == null || !vault ? [] : [
+    { label: item.favourite ? 'Remove from favourites' : 'Add to favourites', hint: 'F', onSelect: () => void favouriteTile(item, !item.favourite) },
+    ...(onShowFolder ? [{ label: 'Show in folder', hint: 'leaves multi-screen', onSelect: () => onShowFolder(item.folderId, item.itemId!) }] : []),
+  ]);
+
   /** Ctrl+Z: the last change (a favourite here, a deleted layout, or something in the library). */
   const undoHere = async () => {
     if (!vault) return;
@@ -459,6 +500,7 @@ export function MultiScreen({ nav, onBack, vault, from }: { nav: Nav; onBack: ()
       if (!label) return void say('Nothing to undo');
       say(`Undone: ${label}`, 'done');
       handles.current.slice(0, n).forEach((h) => h?.undone());
+      lookAtMarked();
     } catch (e) {
       say(`Couldn't undo: ${errText(e)}`, 'problem');
     }
@@ -471,6 +513,7 @@ export function MultiScreen({ nav, onBack, vault, from }: { nav: Nav; onBack: ()
       const r = await redoLast();
       say(redoText(r), r?.done ? 'done' : 'note');
       if (r?.done) handles.current.slice(0, n).forEach((h) => h?.undone());
+      if (r?.done) lookAtMarked();
     } catch (e) {
       say(`Couldn't do it again: ${errText(e)}`, 'problem');
     }
@@ -485,7 +528,7 @@ export function MultiScreen({ nav, onBack, vault, from }: { nav: Nav; onBack: ()
     if (d) setFocus((f) => Math.min(f, d.count - 1));
   };
 
-  // Keyboard: Space pause all, 1–9 choose a panel, ←/→, M and F (favourite) act on it, F11 clean full screen,
+  // Keyboard: Space pause all, 1–9 choose a panel, ←/→, M and F (favourite; on a wall: the tile under the mouse) act on it, F11 clean full screen,
   // Ctrl+Z undo, Esc.
   // Backspace, Alt+← and the mouse's back button go back, like everywhere.
   const backNow = () => {
@@ -524,7 +567,9 @@ export function MultiScreen({ nav, onBack, vault, from }: { nav: Nav; onBack: ()
       else if (k === 'arrowleft') handles.current[focus]?.prev();
       else if (k === 'm') handles.current[focus]?.toggleMute();
       else if (k === 'f' && !e.ctrlKey && !e.altKey && !e.metaKey) {
-        if (!e.repeat && !isWall) handles.current[focus]?.favourite();
+        if (e.repeat) return;
+        if (!isWall) handles.current[focus]?.favourite();
+        else if (wall.items.length) void favouriteTile(itemOf(tileOf(document.elementFromPoint(pointer.current.x, pointer.current.y))));
       } else if (k === 'f11') {
         e.preventDefault();
         if (!e.repeat) toggleClean();
@@ -837,7 +882,7 @@ export function MultiScreen({ nav, onBack, vault, from }: { nav: Nav; onBack: ()
     changeLayout(id);
   };
   return (
-    <div className={`multi${clean ? ' clean' : ''}${clean && !mouse ? ' no-cursor' : ''}`} onMouseMove={pokeMouse}>
+    <div className={`multi${clean ? ' clean' : ''}${clean && !mouse ? ' no-cursor' : ''}`} onMouseMove={(e) => { pointer.current = { x: e.clientX, y: e.clientY }; pokeMouse(); }}>
       {showBar && !editing && (
         <div className={`mbar${clean ? ' floating' : ''}`}>
           {!vault && <span className="brand-sm">Player</span>}
@@ -913,9 +958,10 @@ export function MultiScreen({ nav, onBack, vault, from }: { nav: Nav; onBack: ()
               </button>
               <Dropdown label={`Source: ${sourceLabel(wall.source)} ▾`} items={pickMenu('wall')} />
             </>
-          ) : (
+          ) : null}
+          {(!isWall || (isMosaic && mosaic.sound) || (isBreathe && breathe.sound)) && (
             <label className="row faint" style={{ gap: 8, fontSize: 13 }}>
-              Master
+              {isWall ? 'Volume' : 'Master'}
               <input type="range" min={0} max={1} step={0.01} value={master} onChange={(e) => setMaster(Number(e.target.value))} aria-label="Master volume" />
             </label>
           )}
@@ -943,7 +989,14 @@ export function MultiScreen({ nav, onBack, vault, from }: { nav: Nav; onBack: ()
         <LayoutEditor start={editing.boxes} name={editing.name} canSave={vault} onCancel={() => setEditing(null)}
           onDone={(boxes) => endEdit(boxes)} onSave={(name, boxes) => endEdit(boxes, name)} />
       ) : isWall ? (
-        <div className="mstage" ref={stageRef}>
+        <div className="mstage" ref={stageRef} onContextMenu={(e) => {
+          // (Wall and Mosaic have a menu of their own, with this in it.)
+          const item = wallSolo ? undefined : itemOf(tileOf(e.target as Element));
+          if (!item || !tileActs(item).length) return;
+          e.preventDefault();
+          setTileMenu({ x: e.clientX, y: e.clientY, item });
+        }}>
+          {heart && <span key={heart.n} className={`tile-heart${heart.on ? '' : ' off'}`} style={{ left: heart.x, top: heart.y }} aria-hidden="true"><HeartIcon filled={heart.on} size={22} /></span>}
           {gridMode ? (
             <GridModeStage mode={gridMode} s={grids} items={wall.items} error={wall.error} paused={allPaused || !!wallSolo} onOpen={setWallSolo}
               pick={<Dropdown className="btn btn-sm" label="Choose what to show ▾" items={pickMenu('wall')} />} />
@@ -960,7 +1013,7 @@ export function MultiScreen({ nav, onBack, vault, from }: { nav: Nav; onBack: ()
               </div>
             )
           ) : wall.items.length && isMosaic ? (
-            <MosaicWall items={wall.items} settings={mosaic} volume={master} paused={allPaused || !!wallSolo} onOpen={setWallSolo} />
+            <MosaicWall items={wall.items} settings={mosaic} volume={master} paused={allPaused || !!wallSolo} onOpen={setWallSolo} more={tileActs} />
           ) : isMosaic ? (
             <div className="panel-empty">
               {wall.error && <span className="error-text">{wall.error}</span>}
@@ -970,7 +1023,7 @@ export function MultiScreen({ nav, onBack, vault, from }: { nav: Nav; onBack: ()
               <Dropdown className="btn btn-sm" label="Choose what to show ▾" items={pickMenu('wall')} />
             </div>
           ) : wall.items.length ? (
-            <Wall items={wall.items} count={wall.count} speed={wall.speed} colour={!!wall.colour} paused={allPaused || !!wallSolo} onOpen={setWallSolo} />
+            <Wall items={wall.items} count={wall.count} speed={wall.speed} colour={!!wall.colour} paused={allPaused || !!wallSolo} onOpen={setWallSolo} more={tileActs} />
           ) : (
             <div className="panel-empty">
               {wall.error && <span className="error-text">{wall.error}</span>}
@@ -1031,6 +1084,7 @@ export function MultiScreen({ nav, onBack, vault, from }: { nav: Nav; onBack: ()
         </div>
       )}
 
+      {tileMenu && <ContextMenu x={tileMenu.x} y={tileMenu.y} title={tileMenu.item.name} items={tileActs(tileMenu.item)} onClose={() => setTileMenu(null)} />}
       {picking?.kind === 'folder' && (
         <FolderPicker title="Play a folder" folders={folders} confirm="Play" topLabel="Everything in the vault" onClose={() => setPicking(null)}
           onPick={async (f) => {

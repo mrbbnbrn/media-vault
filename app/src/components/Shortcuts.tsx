@@ -105,6 +105,14 @@ export const shortcuts = (seek: number, big: number): { group: string; keys: [st
     ],
   },
   {
+    group: 'Text and PDF',
+    keys: [
+      ['Space / Page Down', 'On by a screenful (Shift + Space or Page Up: back)'],
+      ['↑ / ↓, Home / End', 'A little up or down, the start, the end'],
+      ['Page number at the top left', 'Type a page and press Enter to go there; a PDF opens at the page you were on'],
+    ],
+  },
+  {
     group: 'Videos and GIFs',
     keys: [
       ['← / →', `Jump back / forward ${seek} s (change in Settings); at the end → goes to the next item, at the start ← to the previous`],
@@ -141,11 +149,13 @@ export const shortcuts = (seek: number, big: number): { group: string; keys: [st
   {
     group: 'Multi-screen',
     keys: [
-      ['Space', 'Pause / play all'],
+      ['Space', 'Pause / play all (while you watch one alone: only that one)'],
       ['1 – 8', 'Choose a panel'],
       ['← / →, M, F', 'Previous / next, mute and favourite in the chosen panel'],
       ['Ctrl+Z  /  Ctrl+Y', 'Undo the last change (a favourite, a deleted layout…) / do it again'],
       ['Double-click a panel', 'Watch it alone; the others pause. Double-click or Esc to return'],
+      ['F over a wall tile', 'Favourite on/off for the one under the mouse (all six wall modes)'],
+      ['Right-click a wall tile', 'Favourite, show it in its folder; lock it (Wall and Mosaic)'],
       ['Double-click a wall tile', 'Watch it alone; the wall waits'],
       ['F11', 'Clean full screen'],
     ],

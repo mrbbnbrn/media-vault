@@ -26,7 +26,7 @@ import { copyName, isPhoneOriginal, typeBadge } from '../phoneoriginal';
 import { extOfName, savedVolume, saveVolume, storedOnly } from '../kinds';
 import { AudioView, FileView } from './StoredItems';
 import { api, previewUrl, type Bookmark, type FaceBox, type SavedCopy, type ViewerSettings } from '../api';
-import { beatStatusText, useBeatSync } from '../beats';
+import { beatStatusText, useBeatSync, type BeatLive } from '../beats';
 import { clampZoom, isZoomed, MAX_ZOOM, NO_ZOOM, realScale, zoomBy, zoomPercent, zoomTo, zoomToRect } from '../viewerzoom';
 import { clipBox, cssFit, type Box } from '../flip';
 import { BlurBackdrop } from './BlurBackdrop';
@@ -101,6 +101,7 @@ import { aboutTime, prep3dOf, stopPrepare3dOf, usePrep3d } from '../video3d';
 import { allPrepared, findTrack, onTrackChange, trackLook, type TrackIndex, type Video3dChoices } from '../track3d';
 import { Prepare3DDialog } from './Prepare3D';
 import { VIEWED_MS } from '../viewed';
+import { notePdfPage } from '../pdfpages';
 
 export interface PlayerHandle {
   setPaused: (paused: boolean) => void;
@@ -210,6 +211,19 @@ function skipOriginals(p: Playlist<PlayItem>, n: PlayItem | null): PlayItem | nu
 /** The video a tool was opened for, as it was then: what is made is always made from that one. */
 interface VideoAsk { item: PlayItem; id: number; at: number; dur: number; loop: { a: number | null; b: number | null }; width: number; rot: Quarter }
 const NO_LOOP = { a: null, b: null } as { a: number | null; b: number | null };
+
+/** The loudness of the music, drawn on its own (it changes ten times a second). */
+function BeatMeter({ live }: { live: BeatLive }) {
+  const bar = useRef<HTMLSpanElement>(null);
+  useEffect(() => {
+    const draw = () => {
+      if (bar.current) bar.current.style.transform = `scaleY(${Math.max(0.08, Math.min(1, live.level))})`;
+    };
+    draw();
+    return live.on(draw);
+  }, [live]);
+  return <span className="beat-meter" aria-hidden="true"><span ref={bar} /></span>;
+}
 
 export function Player(props: PlayerProps) {
   const { settings: s, onSettings } = props;
@@ -607,12 +621,12 @@ export function Player(props: PlayerProps) {
   const ringOn = prefs.slideRing !== false && slideshow && !mini && !props.compact;
   const beatBase = useRef(0);
   useEffect(() => {
-    beatBase.current = beat.pulse;
+    beatBase.current = beat.live.pulse;
   }, [item?.key, again]); // eslint-disable-line react-hooks/exhaustive-deps
   const ringNow = useRef<() => RingInfo | null>(() => null);
   ringNow.current = () => {
     if (!item || (keepOne && !failed)) return null;
-    if (beatDriving && !failed) return { mode: 'beat', every: beat.every, filled: beatFilled(beat.pulse, beatBase.current, beat.every), running: !halted };
+    if (beatDriving && !failed) return { mode: 'beat', every: beat.every, filled: beatFilled(beat.live.pulse, beatBase.current, beat.every), running: !halted };
     const c = slideClock.current;
     if (c.key === `${item.key}:${again}` && c.ms > 0) return { mode: 'time', frac: clockFrac(c, performance.now()), running: c.since != null, segments: c.segments };
     const v = videoRef.current;
@@ -2057,6 +2071,19 @@ export function Player(props: PlayerProps) {
         openEditor();
         return;
       }
+      // Reading: Space and Page Down go on, as in every reader. (While a slideshow runs, Space stops it.)
+      const step = !isDoc || e.ctrlKey || e.altKey || e.metaKey ? null
+        : k === 'pagedown' || (k === ' ' && !slideshow && !e.shiftKey) ? 1 : k === 'pageup' || (k === ' ' && !slideshow) ? -1
+          : k === 'arrowdown' ? 0.12 : k === 'arrowup' ? -0.12 : k === 'home' ? -Infinity : k === 'end' ? Infinity : null;
+      if (step != null) {
+        e.preventDefault();
+        const el = stageRef.current?.querySelector<HTMLElement>('.doc-scroll');
+        if (!el) return;
+        // (A page keeps a little of the one before; the bars above and below cover some of it.)
+        const top = Number.isFinite(step) ? el.scrollTop + step * Math.max(80, el.clientHeight - 200) : step > 0 ? el.scrollHeight : 0;
+        el.scrollTo({ top, behavior: e.repeat || !Number.isFinite(step) ? 'auto' : 'smooth' });
+        return;
+      }
       if (k === ' ') {
         e.preventDefault();
         if (e.ctrlKey) go('next');
@@ -2199,7 +2226,11 @@ export function Player(props: PlayerProps) {
       );
     if (item.kind === 'file') return <FileView key={item.key} name={item.name} ext={extOfName(item.name)} size={item.size ?? null} />;
     if (item.kind === 'text') return <TextView key={item.key} src={item.src} zoom={docZoom} onError={() => setFailed(true)} />;
-    if (item.kind === 'pdf') return <PdfView key={item.key} src={item.src} zoom={docZoom} onError={() => setFailed(true)} />;
+    if (item.kind === 'pdf') {
+      // (Opened by hand in the viewer: at the page you were on. A slideshow starts each one at its first page.)
+      const id = preloads && !slideshow ? item.itemId : null;
+      return <PdfView key={item.key} src={item.src} zoom={docZoom} onError={() => setFailed(true)} item={id} onPage={id != null ? (n, of) => notePdfPage(id, n, of) : undefined} />;
+    }
     return null;
   }, [item?.key, item?.src, failed, phoneCopy, s.fit, s.transition, audioAgain, docZoom, pixelVideo, keepOne, rot, rot ? stageWH.w : 0, rot ? stageWH.h : 0, isAudio && halted, isAudio ? volume : 0, isAudio && muted]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -2271,7 +2302,7 @@ export function Player(props: PlayerProps) {
   const beatProblem = beatStatusText(beat);
   const beatBadge = s.beatSync && slideshow && !keepOne && (
     <span className={`beat-badge${beatProblem.problem && !paused ? ' problem' : ''}`} title={beatProblem.problem ? beatProblem.text : 'The slideshow follows the music playing on your computer'}>
-      <span className="beat-meter" aria-hidden="true"><span style={{ transform: `scaleY(${Math.max(0.08, Math.min(1, beat.level))})` }} /></span>
+      <BeatMeter live={beat.live} />
       {paused ? 'Beat sync paused' : beatProblem.problem ? "Beat sync can't hear anything (see Slideshow ▾)" : beat.silent || !beat.bpm ? 'Listening… play some music on your computer' : `♪ ${Math.round(beat.bpm)} BPM`}
     </span>
   );
@@ -2431,7 +2462,7 @@ export function Player(props: PlayerProps) {
                 frames={animated ? gifFeed : undefined}
                 track={trackHere && item.itemId != null && (isVideo3d || animated) ? { item: item.itemId, index: trackHere } : undefined}
                 calm={look ? look.calm : true}
-                beat={prefs.depthBeat ? { pulse: beat3d.pulse, kind: prefs.depthBeatKind === 'bounce' ? 'bounce' : 'push', amount: prefs.depthBeatAmount ?? 1 } : undefined}
+                beat={prefs.depthBeat ? { live: beat3d.live, kind: prefs.depthBeatKind === 'bounce' ? 'bounce' : 'push', amount: prefs.depthBeatAmount ?? 1 } : undefined}
                 motion={{ shape: motionChoice(prefs.depthShape), amount: depthMotion ? prefs.depthMotion ?? 1 : 0, speed: prefs.depthSpeed ?? 1 }}
                 halted={(slideshow ? halted : !!props.hold) || !depthMotion}
                 looks={looksHere} sharpen={prefs.sharpen && prefs.smoothFit} />
@@ -2618,7 +2649,7 @@ export function Player(props: PlayerProps) {
             <button type="button" className={`btn btn-primary slideshow${ringOn ? ' ringed' : ''}`} aria-pressed={slideshow && !paused} onClick={toggleSlideshow}
               title={isVideo || isGif ? 'Slideshow' : 'Slideshow (Space)'}>
               {ringOn ? (
-                <SlideRing read={readRing} pulse={beat.pulse}>{slideshow && !paused ? <PauseIcon size={12} /> : <PlayIcon size={12} />}</SlideRing>
+                <SlideRing read={readRing} beats={beat.live}>{slideshow && !paused ? <PauseIcon size={12} /> : <PlayIcon size={12} />}</SlideRing>
               ) : slideshow && !paused ? <PauseIcon /> : <PlayIcon />} Slideshow
             </button>
             <button type="button" className="pbtn lg" aria-label="Next" title={isVideo || isGif ? 'Next (Ctrl+Space)' : 'Next (→)'} onClick={() => go('next')}><NextIcon /></button>

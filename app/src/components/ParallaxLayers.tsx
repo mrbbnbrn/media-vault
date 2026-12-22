@@ -113,7 +113,7 @@ export function ParallaxLayers(props: { items: PlayItem[]; settings: ParallaxSet
             const p = now.get(q.uid) ?? q;
             const b = placeOf(p, screen);
             return (
-              <button key={p.uid} type="button" className={`parallax-piece${hover === p.uid ? ' hover' : ''}`}
+              <button key={p.uid} type="button" data-item={p.item.key} className={`parallax-piece${hover === p.uid ? ' hover' : ''}`}
                 ref={(el) => { if (el) els.current.set(p.uid, el); else els.current.delete(p.uid); }}
                 style={{ width: b.w, height: b.h, transform: place(p), filter: def.blur || def.dim < 1 ? `blur(${def.blur}px) brightness(${def.dim})` : undefined }}
                 title={`${p.item.name} — double-click to watch it alone`}

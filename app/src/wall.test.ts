@@ -16,6 +16,28 @@ describe('wall', () => {
     expect(pickWeighted(items, new Set(['a', 'b']))!.key).not.toBe('z'); // falls back to showing a repeat
     expect(pickWeighted([item('z', 0)], new Set())).toBeNull();
   });
+  it('a long list: the same odds, looked up instead of walked through', () => {
+    const items = Array.from({ length: 2000 }, (_, i) => item(`k${i}`, i === 7 ? 2000 : i === 8 ? 0 : 1));
+    let seven = 0;
+    for (let i = 0; i < 4000; i++) {
+      const k = pickWeighted(items, new Set())!.key;
+      expect(k).not.toBe('k8');
+      if (k === 'k7') seven++;
+    }
+    expect(seven / 4000).toBeGreaterThan(0.45);
+    expect(seven / 4000).toBeLessThan(0.55);
+    // One that nearly always comes up is on screen already: something else.
+    items[7].weight = 1e9;
+    for (let i = 0; i < 20; i++) expect(pickWeighted(items, new Set(['k7']))!.key).not.toBe('k7');
+    // Set to "never" meanwhile: it doesn't come up any more.
+    items[7].weight = 0;
+    for (let i = 0; i < 3000; i++) expect(pickWeighted(items, new Set())!.key).not.toBe('k7');
+    // It doesn't walk through the list for every pick.
+    let read = 0;
+    const counted = items.map((i) => ({ ...i, get weight() { read++; return 1; } }));
+    for (let i = 0; i < 500; i++) pickWeighted(counted, new Set(['k1']));
+    expect(read).toBeLessThan(5000);
+  });
   it('wall sizes', () => {
     expect(wallGrid(12)).toEqual({ cols: 4, rows: 3 });
     expect(wallGrid(20).cols * wallGrid(20).rows).toBe(20);

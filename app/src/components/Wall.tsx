@@ -6,8 +6,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { PlayItem } from '../media';
 import { emptyWhenGone } from '../videopool';
-import { useBad, useHidden } from './gridmedia';
-import { ContextMenu } from './Dialogs';
+import { useBad, useHidden, WallGif } from './gridmedia';
+import { ContextMenu, type MenuItem } from './Dialogs';
 import { LockIcon } from './Icons';
 import { bestMatch, columnOrder, quantile, sortSlots } from '../colour';
 import { measureColours, onColours, rainbowOf, stopMeasuring } from '../colourcache';
@@ -26,8 +26,53 @@ export function wallGrid(n: number): { cols: number; rows: number } {
   return { cols: 6, rows: 5 };
 }
 
+/** From this many items on, a pick is looked up in the running sum of the weights instead of walking through all of them. */
+const LONG_LIST = 500;
+/** A looked-up pick that is on screen already is tried again this often. */
+const TRIES = 40;
+/** The running sum of the weights of a list, made once (and again when one of them has changed). */
+const sums = new WeakMap<PlayItem[], Float64Array>();
+function sumsOf(items: PlayItem[], again = false): Float64Array {
+  const was = sums.get(items);
+  if (was && was.length === items.length && !again) return was;
+  const s = new Float64Array(items.length);
+  let total = 0;
+  items.forEach((i, k) => {
+    total += Math.max(0, i.weight ?? 1);
+    s[k] = total;
+  });
+  sums.set(items, s);
+  return s;
+}
+/** One weighted pick from a long list (null: only ones of weight 0). */
+function lookUp(items: PlayItem[], rnd: () => number): PlayItem | null {
+  for (const again of [false, true]) {
+    const s = sumsOf(items, again);
+    const total = s[s.length - 1];
+    if (!(total > 0)) continue;
+    const x = rnd() * total;
+    let lo = 0;
+    let hi = s.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (s[mid] > x) hi = mid;
+      else lo = mid + 1;
+    }
+    // (Its weight was changed since: summed up again.)
+    if (Math.abs(s[lo] - (lo ? s[lo - 1] : 0) - Math.max(0, items[lo].weight ?? 1)) < 1e-6) return items[lo];
+  }
+  return null;
+}
+
 /** Weighted pick, avoiding `exclude` when there is anything else. */
 export function pickWeighted(items: PlayItem[], exclude: Set<string>, rnd = Math.random): PlayItem | null {
+  if (items.length >= LONG_LIST) {
+    for (let k = 0; k < TRIES; k++) {
+      const it = lookUp(items, rnd);
+      if (!it) break;
+      if (!exclude.has(it.key)) return it;
+    }
+  }
   const w = (i: PlayItem) => i.weight ?? 1;
   const pool = items.filter((i) => w(i) > 0 && !exclude.has(i.key));
   const list = pool.length ? pool : items.filter((i) => w(i) > 0);
@@ -84,7 +129,9 @@ interface Tile {
 
 export function Wall(props: { items: PlayItem[]; count: number; speed: 'calm' | 'normal' | 'fast'; paused: boolean; onOpen: (item: PlayItem) => void;
   /** Colour flow: tiles sit next to ones of similar colour, a rainbow from left to right. */
-  colour?: boolean }) {
+  colour?: boolean;
+  /** More for a tile's right-click menu. */
+  more?: (item: PlayItem) => MenuItem[] }) {
   const { cols, rows } = wallGrid(props.count);
   // Out of sight (minimised): nothing changes and nothing plays.
   const paused = useHidden() || props.paused;
@@ -100,6 +147,8 @@ export function Wall(props: { items: PlayItem[]; count: number; speed: 'calm' | 
   const [locked, setLocked] = useState<Set<string>>(() => new Set());
   const lockedRef = useRef(locked);
   lockedRef.current = locked;
+  /** The tile under the mouse isn't swapped (you may be about to mark or open it). */
+  const hover = useRef<number | null>(null);
   const [menu, setMenu] = useState<{ x: number; y: number; item: PlayItem } | null>(null);
   const toggleLock = (key: string) => setLocked((l) => {
     const next = new Set(l);
@@ -162,7 +211,7 @@ export function Wall(props: { items: PlayItem[]; count: number; speed: 'calm' | 
     const t = setTimeout(() => {
       setTiles((cur) => {
         // Never a locked tile.
-        const free = cur.map((x, j) => (lockedRef.current.has(x.item.key) ? -1 : j)).filter((j) => j >= 0);
+        const free = cur.map((x, j) => (lockedRef.current.has(x.item.key) || j === hover.current ? -1 : j)).filter((j) => j >= 0);
         if (!free.length) return cur;
         const i = free[Math.floor(Math.random() * free.length)];
         const shown = new Set(cur.map((x) => x.item.key));
@@ -198,9 +247,9 @@ export function Wall(props: { items: PlayItem[]; count: number; speed: 'calm' | 
 
   const big = props.count <= 12;
   return (
-    <div ref={ref} className="wall" style={{ gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))`, gridTemplateRows: `repeat(${rows}, minmax(0, 1fr))` }}>
+    <div ref={ref} className="wall" onPointerLeave={() => { hover.current = null; }} style={{ gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))`, gridTemplateRows: `repeat(${rows}, minmax(0, 1fr))` }}>
       {tiles.map((t, i) => (
-        <button key={i} type="button" className={`wall-tile${locked.has(t.item.key) ? ' locked' : ''}`} onDoubleClick={() => props.onOpen(t.item)}
+        <button key={i} type="button" data-item={t.item.key} onPointerEnter={() => { hover.current = i; }} className={`wall-tile${locked.has(t.item.key) ? ' locked' : ''}`} onDoubleClick={() => props.onOpen(t.item)}
           title={`${t.item.name}${locked.has(t.item.key) ? ' (locked)' : ''} — double-click to watch it alone, right-click to ${locked.has(t.item.key) ? 'unlock' : 'lock'}`}
           onContextMenu={(e) => {
             e.preventDefault();
@@ -217,8 +266,8 @@ export function Wall(props: { items: PlayItem[]; count: number; speed: 'calm' | 
                 }} />
             ) : t.item.kind === 'video' || t.item.kind === 'text' || t.item.kind === 'pdf' ? (
               t.item.thumb ? <img src={t.item.thumb} alt="" draggable={false} onError={bad(t.item)} /> : <span className="wall-name">{t.item.name}</span>
-            ) : (
-              <img src={t.item.kind === 'gif' || big || !t.item.thumb ? t.item.src : t.item.thumb} alt="" draggable={false} onError={bad(t.item)} />
+            ) : t.item.kind === 'gif' ? <WallGif src={t.item.src} stopped={paused} onError={bad(t.item)} /> : (
+              <img src={big || !t.item.thumb ? t.item.src : t.item.thumb} alt="" draggable={false} onError={bad(t.item)} />
             )}
           </div>
         </button>
@@ -227,7 +276,7 @@ export function Wall(props: { items: PlayItem[]; count: number; speed: 'calm' | 
         <ContextMenu x={menu.x} y={menu.y} title={menu.item.name} onClose={() => setMenu(null)}
           items={[locked.has(menu.item.key)
             ? { label: 'Unlock', hint: 'it changes again like the others', onSelect: () => toggleLock(menu.item.key) }
-            : { label: 'Lock this one', hint: 'keeps playing on loop', onSelect: () => toggleLock(menu.item.key) }]} />
+            : { label: 'Lock this one', hint: 'keeps playing on loop', onSelect: () => toggleLock(menu.item.key) }, ...(props.more?.(menu.item) ?? [])]} />
       )}
     </div>
   );

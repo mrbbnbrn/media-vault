@@ -7,7 +7,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { PlayItem } from '../media';
 import { pickWeighted, swapKey } from './Wall';
-import { beatStatusText, useBeatSync } from '../beats';
+import { beatStatusText, useBeatLive, useBeatSync } from '../beats';
 import { CALM_WAVE_MS, PULSE_SIZES, SWEEP_MS, swapOnWave, tileToSwap, waveDelays, waveLook, type PulseSettings } from '../pulse';
 import { GRID_MAX_VIDEOS, GridMedia, useBad, useHidden, usePauseVideos } from './gridmedia';
 
@@ -103,7 +103,7 @@ export function PulseGrid(props: { items: PlayItem[]; settings: PulseSettings; p
     <div ref={ref} className="pulse-grid" style={{ gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))`, gridTemplateRows: `repeat(${rows}, minmax(0, 1fr))` }}
       onPointerLeave={() => { hover.current = null; }}>
       {tiles.map((t, i) => (
-        <button key={i} type="button" className="grid-tile" title={`${t.item.name} — double-click to watch it alone`}
+        <button key={i} type="button" className="grid-tile" data-item={t.item.key} title={`${t.item.name} — double-click to watch it alone`}
           onPointerEnter={() => { hover.current = i; }} onDoubleClick={() => props.onOpen(t.item)}>
           <div key={t.gen} className="grid-media">
             <GridMedia item={t.item} onError={bad(t.item)} play={playing.has(i)} stopped={stopped} big={n <= 12} />
@@ -118,11 +118,12 @@ export function PulseGrid(props: { items: PlayItem[]; settings: PulseSettings; p
 /** A small status next to "On the beat": what the app hears, with a dot on every beat. */
 export function PulseBeatChip() {
   const b = useBeatSync({ enabled: true, everyBeats: 1, minSeconds: 0, onAdvance: noop });
+  const { pulse } = useBeatLive(b.live);
   const { text, problem } = beatStatusText(b);
   return (
     <span className={`faint pulse-chip${problem ? ' problem' : ''}`} role="status" title={text}>
       {problem ? 'Can’t hear the music' : !b.silent
-        ? <>{b.bpm ? `${Math.round(b.bpm)} BPM` : 'Finding the beat…'} <span key={b.pulse} className={`beat-dot${b.pulse ? ' hit' : ''}`} /></>
+        ? <>{b.bpm ? `${Math.round(b.bpm)} BPM` : 'Finding the beat…'} <span key={pulse} className={`beat-dot${pulse ? ' hit' : ''}`} /></>
         : 'No music — calm waves'}
     </span>
   );

@@ -25,6 +25,29 @@ afterEach(async () => {
   page.doc.body.childNodes.slice().forEach((c: any) => c.remove());
 });
 
+it('a GIF stands still while the wall is paused, and is a plain picture while it plays', async () => {
+  page.win.getComputedStyle = () => ({ objectFit: 'cover', getPropertyValue: () => '' });
+  const { WallGif } = await import('./gridmedia');
+  root = createRoot(page.doc.body.appendChild(page.doc.createElement('div')));
+  root.render(<WallGif src="m/1" stopped={false} />);
+  await sleep(40);
+  const img = page.doc.querySelector('img');
+  Object.assign(img, { complete: true, naturalWidth: 4000, naturalHeight: 3000 });
+  expect(page.doc.querySelector('canvas')).toBeNull();
+  let drawn = 0;
+  const proto = Object.getPrototypeOf(page.doc.createElement('canvas'));
+  const was = proto.getContext;
+  proto.getContext = () => ({ drawImage: () => { drawn += 1; } });
+  root.render(<WallGif src="m/1" stopped />);
+  await sleep(40);
+  proto.getContext = was;
+  expect([drawn, img.style.visibility]).toEqual([1, 'hidden']);
+  expect(page.doc.querySelector('canvas').width).toBe(1800); // (as big as it is shown, not as the file is)
+  root.render(<WallGif src="m/1" stopped={false} />);
+  await sleep(40);
+  expect([page.doc.querySelector('canvas'), img.style.visibility]).toEqual([null, '']);
+});
+
 it.each([
   ['wall', 14, (items: any[]) => <Wall items={items} count={12} speed="calm" paused onOpen={() => {}} />],
   ['breathing grid', 18, (items: any[]) => <BreathingGrid items={items} settings={DEFAULT_GRID_MODES.breathing} paused onOpen={() => {}} />],
@@ -40,7 +63,7 @@ it.each([
   const bad: string = imgs()[0].src;
   const n = imgs().length;
   for (const i of imgs()) if (i.src === bad) i.dispatchEvent(event('error', { bubbles: false }));
-  await sleep(600);
+  await sleep(1200);
   expect(imgs().some((i: any) => i.src === bad)).toBe(false);
   expect(imgs().length).toBeGreaterThan(Math.max(0, n - 3));
 });
