@@ -349,3 +349,30 @@ longer lists More layers groups (`derived.ts` `isMoreLayersTag`).
 - **Prepare 3D data** makes one layer set (the one in use), not six.
 - The shared drawing surface goes a minute after its last use and on lock (`onesurface.ts`).
 - Border size, Edges and Edge strength apply when the slider is let go.
+
+### 2026-12-22: crisp edges, sharper fill, auto strength, smart camera, SHARP, two more models
+
+Asked for by the user as **options to compare** (all off by default, still pictures only).
+
+- **Why crisp edges:** the depth model's own edges are 1 pixel wide (measured on one photo with the installed Best model); `finish_soft` made
+  them 7, about 35 on a 2560 px screen. More layers (removed 2026-11-27) was made from those softened maps, which is probably where its smears came from.
+- **Crisp edges** (`depthCrisp`; `crisp.ts`, jobs in `lookworker.ts`, asked for in `looklayers.ts`): depth maps are made with `soft` 0 (tag `~0`: nothing
+  grown or blurred), enlarged to 1200 px with the picture as a guide (each pixel at a jump goes to the side its colour belongs to; the line smoothed; near
+  things take 1–2 px of rim along), and behind every jump the far side goes on underneath (`planBehind`, 12 % of the short side). Its colours: the
+  far side **mirrored under its own edge** (`withoutNear`: a ball before a post before a wall gets the post), and over that the fill model's picture
+  only where its broad colours agree (`composeBehind`): between many things LaMa takes them all away and paints the wall. Saved as `plate`, tag
+  `<depth>_h5_<fill>[-s]`; the enlarged map is made again each session. Shader: `uCrisp`, `uBehind` (unit 7), 32 steps closed in on by halving; a hit on the
+  "wall" between two depths draws `marchBehind`. A real surface is told from a wall by the map's own pixel there. The picture keeps still until what lies behind
+  is made, then eases in. Takes over from Sharper depth edges and Depth softness. Videos don't use it.
+- **Sharper fill** (`depthFillSharp`): the fill model gets square cut-outs of 512 px and more around the hole (halved while every piece still sees 60 % picture, at
+  most 12), blended, with the photo's grain on top. For Layered 3D and Crisp edges; tags `…_lama-s`.
+- **Auto strength** (`depthAutoAmount`), **Smart camera** (`depthSmart`): `smart3d.ts`, from the depth map alone (how many full-depth edges a line
+  meets; near middle = arc, ground running away = push, very wide or tall = along it).
+- **Real 3D (SHARP)** (`depthSharp`), an experiment: `sharp.rs` runs Apple's SHARP, `splatdraw.ts` + `Splat3D.tsx` draw its 1.2 million blobs (WebGL2; 146 frames a
+  second at 2536 × 1348 on the user's RTX 4060). 13 s a picture without DirectML's memory pool (35 s with it, 14 GB). Saved as `plate`, tag `sharp@1536` ("MVG1", 23 MB).
+  **Its licence only allows non-commercial research: never put the model in a release.** It goes by hand into `tools\sharp\sharp_fp16.onnx`
+  (huggingface.co/pearsonkyle/Sharp-onnx). A slideshow never starts it, only shows what is saved.
+- **Models:** depth "Crisp" = MoGe-2 Large (`mogemodel.yml`; weights CC BY-NC-SA 4.0, not for commercial use), outline "Fine hair" = BiRefNet HR matting
+  (`subjectmodels.yml`, MIT). Both graphics card only, only used when chosen.
+- Tried: the window tests, and the drawing in Chromium with the user's installed models on Windows' wallpapers and one public photo, side by side with the old
+  drawing. **Not tried in the real app, nor on the user's own photos.**

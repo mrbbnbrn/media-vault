@@ -37,6 +37,9 @@ jobs:
       - name: Convert and check
         run: |
           set -euo pipefail
+          # What went wrong, where it can be read without signing in.
+          exec > >(tee ../convert.log) 2>&1
+          trap 'r=$?; [ $r = 0 ] || { sleep 1; echo "::error::$(tail -c 3000 ../convert.log | sed -e "s/%/%25/g" | sed -e ":a;N;\$!ba;s/\\n/%0A/g")"; }' EXIT
           python .github/scripts/moge_export.py pack
           # In half precision (on an 8 GB card the full one at 700 px took 6.6 s a picture): the network only.
           mkdir -p w && mv pack/model.onnx w/model-fp32.onnx
