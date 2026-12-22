@@ -11,7 +11,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { onlyShown } from '../kinds';
 import { api, mediaUrl, thumbUrl, type FolderCard, type Item } from '../api';
 import { bringBack, moveHome } from '../back';
-import { isRedoKey, peekUndo, plural, type Did } from '../undo';
+import { isRedoKey, peekUndo, plural, type Did, type UndoEntry } from '../undo';
 import { FaceIcon, FolderIcon, TagIcon, TrashIcon } from './Icons';
 import { useLayer } from '../keylayers';
 import { emptyWhenGone } from '../videopool';
@@ -22,7 +22,7 @@ const KEYS = 9;
 /** Enter with nothing typed sends the picture on: not one that has only just appeared (a double press). */
 const SEEN_MS = 350;
 
-type Done = { kind: 'move' | 'trash' | 'tag'; item: Item; index: number; label: string };
+type Done = { kind: 'move' | 'trash' | 'tag'; item: Item; index: number; label: string; step?: UndoEntry | null };
 
 export function QuickSort(props: {
   source: FolderCard | null;
@@ -59,7 +59,7 @@ export function QuickSort(props: {
   /** What was undone here, for Ctrl+Y (anything new clears it). */
   const undone = useRef<Done[]>([]);
   const note1 = (d: Done) => {
-    history.current.push(d);
+    history.current.push({ ...d, step: peekUndo() });
     undone.current = [];
   };
   // Folders made here: the library's own list only catches up when this closes.
@@ -248,6 +248,11 @@ export function QuickSort(props: {
     const h = history.current[history.current.length - 1];
     if (!h) return;
     const top = peekUndo();
+    if (top !== h.step) {
+      // (An import that was started here ended, say: never undone in place of this one.)
+      setNote(top ? `First comes “${top.label}”: undo that in the library` : 'That can’t be undone any more');
+      return;
+    }
     if (!(await props.undo())) {
       // (Given up for good: the next Ctrl+Z is about the one before it here, too.)
       if (peekUndo() !== top) history.current.pop();
@@ -277,6 +282,7 @@ export function QuickSort(props: {
       return;
     }
     undone.current.pop();
+    h.step = peekUndo();
     history.current.push(h);
     if (h.kind === 'tag') setIndex(h.index);
     else {

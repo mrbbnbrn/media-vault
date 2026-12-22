@@ -7,7 +7,7 @@ import { useEffect, useRef, useState } from 'react';
 import { showMade } from '../arrived';
 import { api, onEvent, type ConvertDone, type ConvertTarget, type Item, type VideoToolInfo, type VideoToolProgress } from '../api';
 import { showsResult } from '../toolresults';
-import { plural } from '../undo';
+import { noteBegan, plural } from '../undo';
 import { Modal } from './Dialogs';
 
 const LABEL: Record<ConvertTarget, string> = {
@@ -85,6 +85,7 @@ export function ConvertDialog(props: {
         setDone(d);
       }),
     ]);
+    noteBegan('convert');
     try {
       await api.convertStart({ ids: fits.map((i) => i.id), target, replace });
     } catch (e) {

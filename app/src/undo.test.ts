@@ -1,6 +1,6 @@
 // Undo and redo (Ctrl+Z, Ctrl+Y): what can be done again, in which order, and when that is forgotten.
 
-import { beforeEach, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 import { CantUndo, clearRedo, clearUndo, isRedoKey, peekRedo, peekUndo, pushUndo, redoLast, redoText, undoLast, UndoNote } from './undo';
 
 /** What was done and undone, in order. */
@@ -160,4 +160,53 @@ it('the keys', () => {
   const k = (key: string, o = {}) => isRedoKey({ key, ctrlKey: true, metaKey: false, shiftKey: false, altKey: false, ...o });
   expect([k('y'), k('Z', { shiftKey: true }), k('z'), k('Y', { shiftKey: true }), k('y', { ctrlKey: false }), k('y', { altKey: true })])
     .toEqual([true, true, false, false, false, false]);
+});
+
+describe('something that went on in the background', () => {
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const ended = async (name: string, began: number) => {
+    pushUndo(name, async () => log.push(`-${name}`), async () => log.push(`+${name}`), began);
+    await sleep(1);
+  };
+
+  it('goes below what you did since it began, above what came before', async () => {
+    step('before');
+    await sleep(5);
+    const began = Date.now();
+    await sleep(5);
+    step('mine');
+    await ended('import', began);
+    for (const n of ['mine', 'import', 'before']) expect(await undoLast()).toBe(n);
+  });
+
+  it('does not clear what can be done again', async () => {
+    const began = Date.now();
+    step('mine');
+    await undoLast();
+    await ended('import', began);
+    expect(await redoLast()).toEqual({ label: 'mine', done: true });
+    expect(log).toEqual(['-mine', '+mine']);
+  });
+
+  it('keeps its place when an undo that is at work fails meanwhile', async () => {
+    const began = Date.now();
+    await sleep(5);
+    let fail = (_: Error) => {};
+    pushUndo('mine', () => new Promise((_, no) => { fail = no; }));
+    const u = undoLast();
+    await sleep(1);
+    pushUndo('import', async () => {}, undefined, began);
+    fail(new Error('busy'));
+    await expect(u).rejects.toThrow('busy');
+    await sleep(1);
+    expect(peekUndo()?.label).toBe('mine');
+  });
+
+  it('is not taken over into the next vault', async () => {
+    const began = Date.now();
+    await sleep(5);
+    clearUndo();
+    await ended('import', began);
+    expect(peekUndo()).toBeNull();
+  });
 });

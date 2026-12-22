@@ -218,6 +218,27 @@ describe('an import that a lock cut short', () => {
     ]);
   });
 
+  it('several with a password: asked for one after the other', async () => {
+    world.dropped = { files: 0, folders: 0, unsupported: 0, archives: [{ path: 'D:\\a', name: 'a.7z', parts: 1, needsPassword: true, media: 1, error: null }] };
+    await openLibrary({ kind: 'folders' });
+    goOnImport([left, { ...left, id: 6 }, { ...left, id: 7 }]);
+    const box = () => $('#arch-pw');
+    const answer = async (pw: string, imports: number) => {
+      await until(() => box()?.value === '');
+      box().value = pw;
+      box().dispatchEvent(event('input'));
+      await until(() => $('[role=dialog] .btn-primary')?.disabled === false);
+      $('[role=dialog] form').dispatchEvent(event('submit'));
+      await until(() => calls('start_import').length === imports);
+    };
+    await answer('one', 1);
+    await until(() => box()?.value === '');
+    await click($$('[role=dialog] button').find((b) => b.textContent === 'Cancel')); // (the second: not now)
+    await answer('three', 2);
+    await until(() => !box());
+    expect(calls('start_import').map(([, a]) => [a.rest, a.password])).toEqual([[5, 'one'], [7, 'three']]);
+  });
+
   it('asks for an archive’s password again, and says when the files are gone', async () => {
     world.dropped = { files: 0, folders: 0, unsupported: 0, archives: [{ path: 'D:\\a', name: 'a.7z', parts: 1, needsPassword: true, media: 1, error: null }] };
     await openLibrary({ kind: 'folders' });

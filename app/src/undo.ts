@@ -36,18 +36,40 @@ let undone: UndoEntry[] = [];
 /** Counts new actions; and how often everything was forgotten. */
 let pushed = 0;
 let cleared = 0;
+let clearedAt = 0;
 const subs = new Set<() => void>();
 const notify = () => subs.forEach((f) => f());
 
 /** Record an undoable action (the library also says it): see `pushUndo`. */
-export type Did = (label: string, undo: () => Promise<unknown>, redo?: () => Promise<unknown>) => void;
+export type Did = (label: string, undo: () => Promise<unknown>, redo?: () => Promise<unknown>, began?: number) => void;
 
-export function pushUndo(label: string, undo: () => Promise<unknown>, redo?: () => Promise<unknown>) {
+/**
+ * `began` (ms): it went on by itself in the background since then (an import, a big copy). It goes below what you did
+ * meanwhile, so Ctrl+Z is about your own last action, and Ctrl+Y keeps what it has. One from before the vault was
+ * closed isn't taken: its item numbers would mean other things now.
+ */
+export function pushUndo(label: string, undo: () => Promise<unknown>, redo?: () => Promise<unknown>, began?: number) {
+  if (began != null) {
+    // (An undo at work may still put its step back: after that.)
+    void inTurn(async () => {
+      if (began < clearedAt) return;
+      let i = stack.length;
+      while (i > 0 && stack[i - 1].at > began) i -= 1;
+      stack = [...stack.slice(0, i), { label, undo, redo, at: began }, ...stack.slice(i)].slice(-MAX);
+      notify();
+    });
+    return;
+  }
   pushed += 1;
   stack = [...stack.slice(-(MAX - 1)), { label, undo, redo, at: Date.now() }];
   undone = [];
   notify();
 }
+
+/** When something that ends in the background was asked for ("import-7", "convert"): for `pushUndo`. */
+const asked = new Map<string, number>();
+export const noteBegan = (what: string) => void asked.set(what, Date.now());
+export const beganAt = (what: string): number | undefined => asked.get(what);
 
 // One step at a time: Ctrl+Z pressed twice quickly, or Ctrl+Y while an undo is still at work,
 // waits for the one before it.
@@ -150,6 +172,7 @@ export function clearRedo() {
 
 export function clearUndo() {
   cleared += 1;
+  clearedAt = Date.now();
   stack = [];
   undone = [];
   notify();

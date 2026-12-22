@@ -433,11 +433,11 @@ export function PeopleView(props: {
             if (!off.delete(id)) off.add(id);
             return { ...s, off };
           })}
-          onName={(b) => {
+          onName={(b, seen) => {
             const { u, off } = seeing;
             personFolders(true).catch(() => {});
             const faceIds = u.faceIds.filter((id) => !off.has(id));
-            setNaming({ u, group: { faceIds, what: off.size ? plural(faceIds.length, 'face') : photos(u.photos), not: [...off] }, left: b.left, top: Math.max(8, b.top - 330) });
+            setNaming({ u, group: { faceIds, what: off.size ? plural(faceIds.length, 'face') : photos(u.photos), not: [...off], seen: seen.filter((id) => !off.has(id)) }, left: b.left, top: Math.max(8, b.top - 330) });
           }} />
       )}
       {findMe && <FindMeDialog person={findMe} onClose={(changed) => { setFindMe(null); if (changed) { load(); props.onChanged(); } }} onMessage={setMsg} />}
@@ -471,7 +471,8 @@ function FaceGrid(props: {
 /** "See all" of a found group: the faces least like the others come first, so one look finds the wrong ones. */
 function GroupDialog(props: {
   u: UnknownGroup; label: string; off: Set<number>; onToggle: (id: number) => void;
-  onName: (at: DOMRect) => void; onOpen: (it: Item) => void; onClose: () => void;
+  /** `seen`: the faces that were shown. */
+  onName: (at: DOMRect, seen: number[]) => void; onOpen: (it: Item) => void; onClose: () => void;
 }) {
   const { u, off } = props;
   const [list, setList] = useState<Suggestion[]>([]);
@@ -504,7 +505,7 @@ function GroupDialog(props: {
       <div className="row" style={{ justifyContent: 'flex-end', gap: 8 }}>
         <span className="faint" style={{ marginRight: 'auto', fontSize: 12 }}>{ticked.size.toLocaleString()} of {plural(u.faceIds.length, 'face')} ticked</span>
         <button type="button" className="btn" onClick={props.onClose}>Close</button>
-        <button type="button" className="btn btn-primary" disabled={!ticked.size} aria-haspopup="dialog" onClick={(e) => props.onName(e.currentTarget.getBoundingClientRect())}>Who is this? ▾</button>
+        <button type="button" className="btn btn-primary" disabled={!ticked.size} aria-haspopup="dialog" onClick={(e) => props.onName(e.currentTarget.getBoundingClientRect(), list.map((s) => s.faceId))}>Who is this? ▾</button>
       </div>
     </Modal>
   );

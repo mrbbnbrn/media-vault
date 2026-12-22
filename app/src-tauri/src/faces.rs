@@ -1578,13 +1578,19 @@ pub fn reject(conn: &Connection, face_ids: &[i64], person: i64) -> R<()> {
     Ok(())
 }
 
-/// A new person from these faces (`group`: a found group nobody looked through):
-/// make their person folder, then name the faces. All of it or nothing.
+/// `new_person_seen` where nobody looked at the faces one by one.
+#[cfg(test)]
 pub fn new_person(conn: &Connection, name: &str, parent: Option<i64>, face_ids: &[i64], group: bool) -> R<(i64, Accepted)> {
+    new_person_seen(conn, name, parent, face_ids, group, &[])
+}
+
+/// A new person from these faces (`group`: a found group nobody looked through, but for the faces in `seen`):
+/// make their person folder, then name the faces. All of it or nothing.
+pub fn new_person_seen(conn: &Connection, name: &str, parent: Option<i64>, face_ids: &[i64], group: bool, seen: &[i64]) -> R<(i64, Accepted)> {
     let tx = crate::util::Step::begin(conn).map_err(e)?;
     let id = library::create_folder(&tx, parent, name)?;
     set_person(&tx, id, true)?;
-    let a = if group { accept_group(&tx, face_ids, id, &[])? } else { accept(&tx, face_ids, id)? };
+    let a = if group { accept_group(&tx, face_ids, id, seen)? } else { accept(&tx, face_ids, id)? };
     tx.commit().map_err(e)?;
     Ok((id, a))
 }
@@ -3557,6 +3563,10 @@ mod tests {
         // Looked at one by one: your word counts.
         let a = accept_group(&l.conn(), &all, p, &odd).unwrap();
         assert_eq!((a.named, a.unsure), (13, 0));
+        // The same for a new person named after "See all".
+        let (_, a) = new_person_seen(&l.conn(), "Cem", None, &all, true, &odd[..1]).unwrap();
+        assert_eq!((a.named, a.unsure), (13, 2));
+        assert_eq!(auto(odd[0]).0, 0);
         // A name that is taken: nothing at all has changed.
         library::create_folder(&l.conn(), None, "Taken").unwrap();
         let before = said_about(&l.conn(), &all).unwrap();

@@ -6,6 +6,7 @@
 // notifications show on the lock screen).
 
 import { useSyncExternalStore } from 'react';
+import { noteBegan } from './undo';
 import {
   api, inTauri, onEvent,
   type AnimationDone, type ConvertDone, type CopyProgress, type DamageReport, type ExportDone, type ExportProgress, type ImportProgress,
@@ -273,6 +274,7 @@ const importsDone = new Set<number>();
  */
 export function importAsked(job: number) {
   const id = `import-${job}`;
+  noteBegan(id);
   if (importsDone.has(job) || jobs.some((j) => j.id === id)) return;
   const first = jobs.find((j) => !j.endedAt && (j.id === 'check' || j.id === 'storage' || j.id.startsWith('import-')));
   beginJob({

@@ -242,15 +242,15 @@ export function FaceLayer(props: {
   );
 }
 
-/** A found group named in one go: `not` are the faces you unticked in it. */
-export interface NamedGroup { faceIds: number[]; what: string; not?: number[] }
+/** A found group named in one go: `not` are the faces you unticked in it, `seen` the ticked ones you looked at (the app learns from those too). */
+export interface NamedGroup { faceIds: number[]; what: string; not?: number[]; seen?: number[] }
 
 /** A new person with these faces (any name they had is replaced). Undo: the faces are as before and the new folder goes to the trash. */
 export async function newPerson(name: string, faceIds: number[], group?: NamedGroup, parent: number | null = null): Promise<FacesAccepted> {
   const not = group?.not ?? [];
   const was = await api.facesSaid([...faceIds, ...not]);
   const made = await undoable(`Made the person “${name}”`, async () => {
-    const m = await api.facesNewPerson(name, parent, faceIds, !!group);
+    const m = await api.facesNewPerson(name, parent, faceIds, !!group, group?.seen);
     if (not.length) await api.facesReject(not, m.folder);
     return m;
   }, async (m) => {
@@ -271,7 +271,7 @@ export async function folderAsPerson(f: Pick<FolderCard, 'id' | 'name' | 'person
   return undoable(`Named ${group?.what ?? 'a face'} ${f.name}`, async () => {
     if (!f.person) await api.setPersonFolder(f.id, true);
     try {
-      const a = await api.facesAccept(faceIds, f.id, group && []);
+      const a = await api.facesAccept(faceIds, f.id, group && (group.seen ?? []));
       if (not.length) await api.facesReject(not, f.id);
       return a;
     } catch (e) {
@@ -347,7 +347,7 @@ export function WhoIsIt(props: {
     try {
       const not = props.group?.not ?? [];
       const r = await sayAboutFaces([...ids, ...not], `Named ${what} ${f.name}`, async () => {
-        const a = await api.facesAccept(ids, f.id, props.group && []);
+        const a = await api.facesAccept(ids, f.id, props.group && (props.group.seen ?? []));
         if (not.length) await api.facesReject(not, f.id);
         return a;
       });

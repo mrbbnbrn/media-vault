@@ -712,12 +712,15 @@ fn video_task<D: Serialize + Clone + 'static>(
     std::thread::spawn(move || {
         let mut t = throttle::Throttle::new();
         let done = job(&s, &tool, &cancel, &mut |p| {
-            if t.ready(p.done == p.total) {
+            if t.ready(p.done == p.total) && !s.is_closed() {
                 let _ = app.emit(&format!("{task}-progress"), p);
             }
         });
         inner.tasks.lock().unwrap_or_else(|e| e.into_inner()).remove(task);
-        let _ = app.emit(&format!("{task}-done"), done);
+        // (Closed meanwhile: its window is gone, and another vault may be open by now, where these numbers mean other items.)
+        if !s.is_closed() {
+            let _ = app.emit(&format!("{task}-done"), done);
+        }
     });
     Ok(())
 }
