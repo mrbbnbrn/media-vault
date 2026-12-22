@@ -17,10 +17,12 @@
 import { api, type DepthMap, type SubjectInfo, type SubjectMask, type ViewerSettings } from './api';
 import { viewerPrefs } from './prefs';
 import { savedId, savedOr } from './derived';
+import { depthBefore } from './depth';
 import { Failures } from './failures';
 import { onForget3d } from './forget3d';
 import { pixelsOffThread } from './picturecache';
 import { noteMs, stillSpeed } from './speeds3d';
+import { hintHalfSize } from './halfsize';
 
 /** The size used until the chosen model has said its own. */
 export const SUBJECT_SIDE = 1024;
@@ -114,7 +116,7 @@ export function subjectPack(again = false, model?: string): Promise<SubjectInfo 
 
 // ---- outlines, worked out one at a time ------------------------------------------------------
 
-type Compute = (src: string, s: SubjectSetup) => Promise<SubjectMask | null>;
+type Compute = (src: string, s: SubjectSetup, urgent: boolean) => Promise<SubjectMask | null>;
 
 interface Waiting {
   src: string;
@@ -188,6 +190,7 @@ export function subjectOf(src: string, urgent = false, use?: SubjectSetup): Prom
       w.urgent ||= urgent;
       w.resolve.push(resolve);
     } else waiting.set(key, { src, setup: s, urgent, seq: ++seq, resolve: [resolve] });
+    if (urgent) askedAnew();
     void pump();
   });
 }
@@ -246,6 +249,9 @@ function nextKey(): string {
   return best as string;
 }
 
+/** An outline for the picture on screen was asked for while the queue waits for a depth map. */
+let askedAnew: () => void = () => {};
+
 async function pump() {
   if (busy) return;
   busy = true;
@@ -253,12 +259,20 @@ async function pump() {
     while (waiting.size) {
       const key = nextKey();
       const job = waiting.get(key)!;
+      // The depth goes first (depth.ts); then picked anew: the picture on screen asks for its outline just after its depth.
+      const first = depthBefore(job.src, job.urgent);
+      if (first) {
+        await Promise.race([first, new Promise<void>((r) => (askedAnew = r))]);
+        await null;
+        continue;
+      }
       const gen = generation;
       running = key;
       let m: SubjectMask | null = null;
       let broke = false;
       try {
-        m = savedId(job.src) == null ? await compute(job.src, job.setup) : await savedOr('outline', subjectTag(job.setup), job.src, () => compute(job.src, job.setup));
+        const work = () => compute(job.src, job.setup, job.urgent);
+        m = savedId(job.src) == null ? await work() : await savedOr('outline', subjectTag(job.setup), job.src, work);
       } catch {
         broke = true;
       } finally {
@@ -287,15 +301,16 @@ export function setSubjectSetupForTests(s: SubjectSetup | null) {
   setup = s;
 }
 
-async function computeReal(src: string, s: SubjectSetup): Promise<SubjectMask | null> {
+async function computeReal(src: string, s: SubjectSetup, urgent: boolean): Promise<SubjectMask | null> {
   const side = s.side;
   const t0 = performance.now();
   // Decoded and resized in the worker (picturecache.ts): the window doesn't freeze.
   const got = await pixelsOffThread(src, side, side);
   if (!got) throw new Error("the picture couldn't be read");
   const px = got.data;
-  const m = await api.subjectEstimate({ width: side, height: side, model: s.model }, new Uint8Array(px.buffer, px.byteOffset, px.byteLength));
+  const m = await api.subjectEstimate({ width: side, height: side, model: s.model, urgent }, new Uint8Array(px.buffer, px.byteOffset, px.byteLength));
   noteMs(stillSpeed.outline(s), performance.now() - t0);
+  if (urgent) void hintHalfSize('outline', s.model);
   return m;
 }
 

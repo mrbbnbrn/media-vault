@@ -4,10 +4,13 @@
 // only counted the mouse and keyboard, so walking away from a big import locked
 // the vault halfway and stopped it. While one runs, the app tells the backend
 // it is in use. Locking by hand while one runs asks first (requestLock), and so
-// does closing the window (closing.rs, which hears here whether one runs).
+// does closing the window (closing.rs, which hears here whether one runs). The
+// computer doesn't go to sleep by itself while one runs either (userbusy.rs
+// `keep_awake`; the screen may turn off).
 
 import { api } from './api';
 import { runsOnItsOwn } from './asked3d';
+import { backgroundPaused, onBackgroundPause } from './bgpace';
 import { jobList, onJobs, type Job } from './jobs';
 import { lockVault } from './locking';
 import { onVaultClosed } from './vaultclosed';
@@ -60,11 +63,22 @@ export function startKeepOpen() {
   watchForClose();
 }
 
-/** Tells the backend (at once, and whenever it changes) whether something you started is running. Returns how to stop it. */
+/** Something you started is getting on: the computer has to stay awake for it (3D preparing waits while background work is paused). */
+const needsAwake = () => longJobs().some((j) => !(IN_3D.test(j.id) && backgroundPaused()));
+
+/** Tells the backend (at once, and whenever it changes) whether something you started is running, and to keep the computer awake for it. Returns how to stop it. */
 export function watchForClose(): () => void {
   // (Said at the start too: after a reload of the window it may still think that something runs.)
   let told: boolean | null = null;
+  let awake: boolean | null = null;
   const tell = () => {
+    const stay = needsAwake();
+    if (stay !== awake) {
+      awake = stay;
+      api.keepAwake(stay).catch(() => {
+        awake = null;
+      });
+    }
     const now = longJobs().length > 0;
     if (now === told) return;
     told = now;
@@ -73,7 +87,7 @@ export function watchForClose(): () => void {
     });
   };
   tell();
-  const offs = [onJobs(tell), onVaultClosed(tell)];
+  const offs = [onJobs(tell), onVaultClosed(tell), onBackgroundPause(tell)];
   return () => offs.forEach((o) => o());
 }
 

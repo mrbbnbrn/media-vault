@@ -12,6 +12,16 @@ export interface Search {
   within?: number;
 }
 
+/** What to look for in the names: each word on its own (all of them must be there), "text in quotes" as it stands. */
+export function nameWords(text: string): string[] {
+  const out: string[] = [];
+  for (const m of text.matchAll(/["“”„]([^"“”„]*)["“”„]?|[^\s"“”„]+/g)) {
+    const w = (m[1] ?? m[0]).trim().replace(/^["“”„]$/, '');
+    if (w && !out.includes(w)) out.push(w);
+  }
+  return out;
+}
+
 const KEY = 'searches';
 const MOST = 8;
 let list: Search[] = [];

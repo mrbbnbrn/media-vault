@@ -82,6 +82,9 @@ body.dragging, body.dragging * { cursor: grabbing !important; }
 .looks { display: flex; flex-direction: column; gap: 14px; }
 .looks-head { display: flex; flex-wrap: wrap; align-items: center; gap: 16px; }
 .looks-head .check { min-height: 32px; font-size: var(--fs-md); gap: 8px; }
+.looks-once { gap: 12px; font-size: var(--fs-sm); }
+.looks-once .btn { flex-shrink: 0; }
+.look-at { display: block; color: #fff; overflow: hidden; text-overflow: ellipsis; }
 .look-group { padding: 10px; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); }
 .look-row { display: flex; flex-wrap: wrap; gap: 8px; }
 .look-tile { position: relative; width: 168px; height: 168px; padding: 0; border: 2px solid transparent; border-radius: 9px; overflow: hidden; background: #0b0d10; cursor: pointer; }

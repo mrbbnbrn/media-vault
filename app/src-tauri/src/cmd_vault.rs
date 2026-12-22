@@ -83,20 +83,27 @@ pub(crate) async fn vault_sizes(state: State<'_, Shared>) -> Result<Vec<VaultSiz
     .await
 }
 
+/// Not on the app's main thread: it waits for the disk. (The window sends one at a time, prefs.ts.)
 #[tauri::command]
-pub(crate) fn save_config(
-    app: AppHandle,
-    state: State<'_, Shared>,
-    config: AppConfig,
-) -> Result<AppConfig, String> {
-    let mut cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
-    let mut next = config.sanitized();
-    next.vaults = cfg.vaults.clone(); // vault list is only changed through its own commands
-    next.last_vault = cfg.last_vault.clone();
-    config::save(&state.config_dir, &next).map_err(|e| format!("Couldn't save settings: {e}"))?;
+pub(crate) async fn save_config(app: AppHandle, state: State<'_, Shared>, config: AppConfig) -> Result<AppConfig, String> {
+    let inner = state.inner().clone();
+    let (next, new_key) = blocking(move || {
+        let mut cfg = inner.config.lock().unwrap_or_else(|e| e.into_inner());
+        let mut next = config.sanitized();
+        next.vaults = cfg.vaults.clone(); // vault list is only changed through its own commands
+        next.last_vault = cfg.last_vault.clone();
+        config::save(&inner.config_dir, &next).map_err(|e| format!("Couldn't save settings: {e}"))?;
+        let new_key = next.lock.panic_key != cfg.lock.panic_key;
+        *cfg = next.clone();
+        Ok((next, new_key))
+    })
+    .await?;
+    // After the settings are let go of: asking for a window may wait for the main thread, which may want them.
     nocapture::apply_all(&app, next.block_capture);
     poorfaces::set_rule(&next.poor_faces); // poor faces re-sorted at once
-    *cfg = next.clone();
+    if new_key {
+        crate::panickey::set(&app, &next.lock.panic_key);
+    }
     Ok(next)
 }
 
@@ -479,6 +486,12 @@ pub(crate) fn storage_task(app: AppHandle, state: State<'_, Shared>, task: Strin
                 if r.unreadable > 0 {
                     m.push_str(&format!(" {} pack files were left as they are: a file in them can't be read. Run “Check for damage”.", r.unreadable));
                 }
+                if r.damaged > 0 {
+                    m.push_str(&format!(" {} stored files were damaged already and were kept as they are. Run “Check for damage”.", r.damaged));
+                }
+                if r.bad_copies > 0 {
+                    m.push_str(" Then it stopped: the drive gave back something else than was written to it. Nothing was lost (the old files stay), but have a look at that drive or its cable.");
+                }
                 if r.packs_left > 0 {
                     m.push_str(&format!(" {} unused pack files couldn't be deleted yet (another program has them open, e.g. OneDrive syncing); they go next time.", r.packs_left));
                 }
@@ -506,16 +519,16 @@ struct TaskProgress {
 }
 
 /// Read every item in full to find damage. Reports "check-progress" and
-/// finally "check-done" with the report.
+/// finally "check-done" with the report. `go_on`: from where the last one
+/// stopped. Imports don't wait for it: it only reads, one file at a time.
 #[tauri::command]
-pub(crate) fn check_damage(app: AppHandle, state: State<'_, Shared>) -> Result<(), String> {
+pub(crate) fn check_damage(app: AppHandle, state: State<'_, Shared>, go_on: Option<bool>) -> Result<(), String> {
     let s = sess(&state)?;
     let inner = state.inner().clone();
     let cancel = begin_task(&inner, "check")?;
     std::thread::spawn(move || {
-        let _turn = inner.import_gate.lock().unwrap_or_else(|e| e.into_inner());
         let mut t = throttle::Throttle::new();
-        let r = integrity::run(&s, &cancel, &mut |done, total| {
+        let r = integrity::run(&s, go_on == Some(true), &cancel, &mut |done, total| {
             if t.ready(done == total) {
                 let _ = app.emit("check-progress", TaskProgress { task: "check", done, total });
             }

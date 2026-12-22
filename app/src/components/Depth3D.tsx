@@ -1629,12 +1629,13 @@ export function Depth3D(props: Props) {
     };
   }, [props.src, nw, nh, !!props.mouse, !!props.video, props.track?.index]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Subject effects: this picture's outline, worked out first (the neighbours' ones are worked out ahead by the viewer).
+  // Subject effects: this picture's outline (the neighbours' ones are worked out ahead by the viewer). Its depth goes
+  // first: the picture moves with that alone, and it is much quicker.
   useEffect(() => {
     if (!subjOn) return;
     let alive = true;
     const src = props.src;
-    void subjectOf(src, true).then((m) => {
+    void (props.depth === false ? Promise.resolve(null) : depthOf(src, true)).then(() => (alive ? subjectOf(src, true) : null)).then((m) => {
       if (!alive) return;
       const stats = maskStats(m);
       maskRef.current = m && stats ? { src, mask: m, stats } : null;

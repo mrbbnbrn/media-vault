@@ -1,7 +1,8 @@
 //! Duel mode: two pictures side by side, you pick the better one. Each pick
 //! updates both items' Elo rating (stored in `media.elo`, empty = 1000) and
-//! their duel count, and sets their slideshow weight from the rating, so
-//! "Weighted random" shows your favourites more often.
+//! their duel count, and changes their slideshow weight as much as the rating
+//! changed, so "Random, some more often" shows your favourites more often. A
+//! weight set by hand stays the starting point; "never" stays never.
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -35,10 +36,17 @@ pub fn expected(a: f64, b: f64) -> f64 {
     1.0 / (1.0 + 10f64.powf((b - a) / 400.0))
 }
 
-/// Slideshow weight for a rating: doubles every 200 points above 1000.
-pub fn weight_for(elo: f64) -> f64 {
-    let w = 2f64.powf((elo - START_ELO) / 200.0).clamp(0.25, 20.0);
-    (w * 100.0).round() / 100.0
+/// Lowest weight a duel leads to: never 0, which would mean "never comes up".
+const MIN_WEIGHT: f64 = 0.01;
+
+/// Slideshow weight after a rating went from `before` to `after`: 200 points
+/// up doubles it, 200 down halves it. 0 ("never", set by hand) stays 0.
+pub fn weight_after(weight: f64, before: f64, after: f64) -> f64 {
+    if weight <= 0.0 {
+        return 0.0;
+    }
+    let w = weight * 2f64.powf((after - before) / 200.0);
+    ((w * 10_000.0).round() / 10_000.0).clamp(MIN_WEIGHT, crate::library::MAX_WEIGHT)
 }
 
 /// New ratings (winner, loser) after one duel.
@@ -86,8 +94,8 @@ pub fn result(c: &Connection, winner: i64, loser: i64) -> Result<DuelOutcome, St
     let w = state(c, winner)?;
     let l = state(c, loser)?;
     let (we, le) = rate(w.elo, l.elo);
-    let nw = DuelState { id: winner, elo: we, duels: w.duels + 1, weight: weight_for(we) };
-    let nl = DuelState { id: loser, elo: le, duels: l.duels + 1, weight: weight_for(le) };
+    let nw = DuelState { id: winner, elo: we, duels: w.duels + 1, weight: weight_after(w.weight, w.elo, we) };
+    let nl = DuelState { id: loser, elo: le, duels: l.duels + 1, weight: weight_after(l.weight, l.elo, le) };
     write(c, &nw, Some(we))?;
     write(c, &nl, Some(le))?;
     Ok(DuelOutcome { winner_elo: we, loser_elo: le, winner_weight: nw.weight, loser_weight: nl.weight, before: vec![w, l] })
@@ -119,13 +127,34 @@ mod tests {
     }
 
     #[test]
-    fn weights_follow_the_rating() {
-        assert_eq!(weight_for(1000.0), 1.0);
-        assert_eq!(weight_for(1200.0), 2.0);
-        assert_eq!(weight_for(800.0), 0.5);
-        assert_eq!(weight_for(5000.0), 20.0);
-        assert_eq!(weight_for(0.0), 0.25);
-        assert_eq!(weight_for(1100.0), 1.41);
+    fn weights_change_as_much_as_the_rating() {
+        assert_eq!(weight_after(1.0, 1000.0, 1200.0), 2.0);
+        assert_eq!(weight_after(1.0, 1000.0, 800.0), 0.5);
+        assert_eq!(weight_after(10.0, 1000.0, 1200.0), 20.0);
+        assert_eq!(weight_after(10.0, 1300.0, 1300.0), 10.0);
+        // Within what can be set by hand, and never down to "never".
+        assert_eq!(weight_after(900.0, 1000.0, 1200.0), 1000.0);
+        assert_eq!(weight_after(0.01, 1000.0, 800.0), 0.01);
+        assert!(weight_after(0.01, 984.0, 1000.0) > 0.01, "and up again from there");
+        assert_eq!(weight_after(0.0, 1000.0, 1200.0), 0.0, "never stays never");
+    }
+
+    #[test]
+    fn a_duel_keeps_what_was_set_by_hand() {
+        let c = db::create_empty().unwrap();
+        let (a, b, never) = (add(&c), add(&c), add(&c));
+        crate::library::set_weight(&c, &[a], 10.0).unwrap();
+        crate::library::set_weight(&c, &[b], 500.0).unwrap();
+        crate::library::set_weight(&c, &[never], 0.0).unwrap();
+        let o = result(&c, a, b).unwrap();
+        assert!(o.winner_weight > 10.0 && o.winner_weight < 11.0, "a winner goes up a little: {}", o.winner_weight);
+        assert!(o.loser_weight < 500.0 && o.loser_weight > 450.0, "a loser goes down a little: {}", o.loser_weight);
+        restore(&c, &o.before).unwrap();
+        assert_eq!(ratings(&c, &[a, b]).unwrap(), o.before, "undo is exact");
+        let o = result(&c, never, a).unwrap();
+        assert_eq!(o.winner_weight, 0.0);
+        let o = result(&c, a, never).unwrap();
+        assert_eq!(o.loser_weight, 0.0);
     }
 
     #[test]
@@ -147,7 +176,7 @@ mod tests {
         let b = add(&c);
         let o = result(&c, a, b).unwrap();
         assert!((o.winner_elo - 1016.0).abs() < 1e-9);
-        assert_eq!(o.winner_weight, weight_for(1016.0));
+        assert_eq!(o.winner_weight, weight_after(1.0, 1000.0, 1016.0));
         let now = ratings(&c, &[a, b, 9999]).unwrap();
         assert_eq!(now.len(), 2);
         assert_eq!(now[0].duels, 1);

@@ -5,8 +5,8 @@ import { inPlace } from '../words';
 import { dismissShare } from '../tasks';
 import { PROBLEM_MS, RESULT_MS, useAutoDismiss } from '../autodismiss';
 import { useEffect, useState } from 'react';
-import { api, onEvent, pickFolder, type DamageReport, type LastCheck, type ExportRequest, type LoginInfo } from '../api';
-import { dismissCheck, dismissExport, startExport, useTasks } from '../tasks';
+import { api, onEvent, pickFolder, type CheckLeft, type DamageReport, type LastCheck, type ExportRequest, type LoginInfo } from '../api';
+import { dismissCheck, dismissExport, startCheck, startExport, useTasks } from '../tasks';
 import { formatBytes } from '../theme';
 import { plural } from '../undo';
 import { Modal } from './Dialogs';
@@ -61,15 +61,15 @@ export function DamageReportView(props: { report: DamageReport; onTrashed?: () =
   const live = r.damaged.filter((d) => !d.inTrash);
   return (
     <div className="damage">
-      {r.cancelled && <p className="faint">Stopped early — only part of the vault was checked.</p>}
+      {r.cancelled && <p className="faint">Stopped early: only part of the vault was checked. The next check can go on from here.</p>}
       {r.drive && (
         <div className="error">
           The drive stopped answering, so the check ended early ({r.drive}). That is not damage to your files: check the cable or the drive,
-          then check again.
+          then let the check go on.
         </div>
       )}
       {r.damaged.length === 0 && r.backupsBad.length === 0 ? r.drive ? null : (
-        <p className="row" style={{ gap: 8 }}><ShieldIcon size={18} /> <b>Everything is fine.</b></p>
+        <p className="row" style={{ gap: 8 }}><ShieldIcon size={18} /> <b>{r.cancelled ? 'No damage until then.' : 'Everything is fine.'}</b></p>
       ) : (
         <p className="row" style={{ gap: 8, color: 'var(--danger)' }}><WarnIcon size={18} /> <b>Some damage was found.</b></p>
       )}
@@ -124,6 +124,34 @@ export function LastCheckLine() {
   return <p className="faint" style={{ margin: 0 }}>{lastCheckText(last)}</p>;
 }
 
+/** Settings: "Check now", or "Go on" when the last check didn't get to the end. */
+export function CheckButtons() {
+  const t = useTasks();
+  const [left, setLeft] = useState<CheckLeft | null>(null);
+  const running = !!t.check;
+  useEffect(() => {
+    if (!running) api.checkLeft().then(setLeft).catch(() => {});
+  }, [running]);
+  if (running) {
+    return (
+      <div>
+        <button type="button" className="btn btn-primary" disabled>
+          <ShieldIcon /> Checking… {t.check!.total ? `${t.check!.done.toLocaleString()} / ${t.check!.total.toLocaleString()}` : ''}
+        </button>
+        <button type="button" className="btn" style={{ marginLeft: 8 }} onClick={() => api.cancelTask('check')}>Stop</button>
+      </div>
+    );
+  }
+  return (
+    <div>
+      <button type="button" className="btn btn-primary" onClick={() => void startCheck(!!left)}>
+        <ShieldIcon /> {left ? `Go on (${left.done.toLocaleString()} of ${left.total.toLocaleString()} done)` : 'Check now'}
+      </button>
+      {left && <button type="button" className="btn" style={{ marginLeft: 8 }} onClick={() => void startCheck()}>Start again</button>}
+    </div>
+  );
+}
+
 export function lastCheckText(last: LastCheck | null): string {
   if (!last) return 'This vault has not been checked yet.';
   const on = when(Math.round(last.at / 1000));
@@ -145,7 +173,7 @@ export function TaskCards(props: { paused?: boolean }) {
       {t.checkResult && (
         <div className="icard">
           <div className="row-between">
-            <b>{'error' in t.checkResult ? 'Check stopped' : t.checkResult.report.damaged.length ? 'Damage found' : t.checkResult.report.drive ? 'The drive stopped answering' : 'No damage found'}</b>
+            <b>{'error' in t.checkResult ? 'Check stopped' : t.checkResult.report.damaged.length ? 'Damage found' : t.checkResult.report.drive ? 'The drive stopped answering' : t.checkResult.report.cancelled ? 'Check stopped' : 'No damage found'}</b>
             <span className="row" style={{ gap: 10 }}>
               {'report' in t.checkResult && <button type="button" className="link" onClick={() => setShowReport(true)}>Details</button>}
               <button type="button" className="link" onClick={dismissCheck}>Dismiss</button>

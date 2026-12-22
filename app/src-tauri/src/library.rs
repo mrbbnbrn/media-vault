@@ -1196,11 +1196,21 @@ pub fn trash_items(conn: &Connection, ids: &[i64]) -> R<i64> {
     Ok(stamp)
 }
 
+/// What bringing items back did.
+#[derive(Debug, Clone, Copy, Default, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Restored {
+    /// How many of them are in the library now (the others were deleted for good).
+    pub there: usize,
+    /// How many of those went to the top level, because their folder is gone.
+    pub homeless: usize,
+}
+
 /// Bring items back. Items whose folder is gone (or in the trash) come back
-/// at the top level. Returns how many went to the top level that way.
-pub fn restore_items(conn: &Connection, ids: &[i64]) -> R<usize> {
+/// at the top level.
+pub fn restore_items(conn: &Connection, ids: &[i64]) -> R<Restored> {
     if ids.is_empty() {
-        return Ok(0);
+        return Ok(Restored::default());
     }
     let (ph, args) = id_list(ids);
     let tx = Step::begin(conn).map_err(e)?;
@@ -1213,13 +1223,14 @@ pub fn restore_items(conn: &Connection, ids: &[i64]) -> R<usize> {
             params_from_iter(args.iter().cloned()),
         )
         .map_err(e)?;
-    tx.execute(
-        &format!("UPDATE media SET deleted_at = NULL WHERE id IN ({ph})"),
-        params_from_iter(args),
-    )
-    .map_err(e)?;
+    let there = tx
+        .execute(
+            &format!("UPDATE media SET deleted_at = NULL WHERE id IN ({ph})"),
+            params_from_iter(args),
+        )
+        .map_err(e)?;
     tx.commit().map_err(e)?;
-    Ok(homeless)
+    Ok(Restored { there, homeless })
 }
 
 /// A free name for a folder beside others: "Name", else "Name (2)", "Name (3)", …
@@ -1360,6 +1371,21 @@ pub fn restore_folder(conn: &Connection, id: i64) -> R<()> {
     .map_err(e)?;
     tx.commit().map_err(e)?;
     Ok(())
+}
+
+/// Several deleted folders back. One that was deleted for good is passed over; returns how many are there now.
+pub fn restore_folders(conn: &Connection, ids: &[i64]) -> R<usize> {
+    let mut there = 0;
+    for id in ids {
+        let known: bool = conn
+            .query_row("SELECT EXISTS(SELECT 1 FROM folders WHERE id = ?)", [id], |r| r.get(0))
+            .map_err(e)?;
+        if known {
+            restore_folder(conn, *id)?;
+            there += 1;
+        }
+    }
+    Ok(there)
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -2359,9 +2385,12 @@ mod tests {
         trash_folder(&c, a).unwrap();
         let o = delete_folder_forever(&c, a).unwrap();
         assert_eq!(o.media.len(), 2);
-        restore_items(&c, &[early]).unwrap();
+        // (Those deleted for good are not counted as brought back.)
+        assert_eq!(restore_items(&c, &[early, x]).unwrap().there, 1);
         assert_eq!(get_item(&c, early).unwrap().folder_id, None);
-        let _ = a2;
+        trash_folder(&c, a2).unwrap();
+        assert_eq!(restore_folders(&c, &[a, a2]).unwrap(), 1, "the one that is gone doesn't hold up the other");
+        assert!(folder_exists(&c, a2).unwrap());
 
         // Duplicate checks, names and empty trash.
         trash_items(&c, &[keep]).unwrap();
@@ -2630,7 +2659,7 @@ mod tests {
         assert_eq!((found.len(), found[0].id, found[0].weight), (33_000, 33_000, 2.0));
         assert_eq!(move_items(&c, &ids, Some(to)).unwrap(), 33_000);
         trash_items(&c, &ids).unwrap();
-        assert_eq!(restore_items(&c, &ids).unwrap(), 0);
+        assert_eq!(restore_items(&c, &ids).unwrap(), Restored { there: 33_000, homeless: 0 });
         trash_items(&c, &ids).unwrap();
         assert_eq!(delete_forever(&c, &ids).unwrap().media.len(), 33_000);
         assert!(query_items(&c, &ItemFilter { folder: Some(Some(to)), ..Default::default() }).unwrap().is_empty());

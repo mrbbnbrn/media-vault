@@ -306,7 +306,7 @@ export function listenForJobs() {
     const n = r.Ok?.damaged.length ?? 0;
     endJob('check', {
       failed: !r.Ok || n > 0 || !!r.Ok.drive,
-      summary: !r.Ok ? 'The damage check stopped' : r.Ok.drive ? 'The damage check ended early: the drive stopped answering' : n ? `Damage check finished: ${many(n, 'damaged item')} found` : 'Damage check finished: no damage found',
+      summary: !r.Ok ? 'The damage check stopped' : r.Ok.drive ? 'The damage check ended early: the drive stopped answering' : r.Ok.cancelled && !n ? 'Damage check stopped: it can go on later' : n ? `Damage check finished: ${many(n, 'damaged item')} found` : 'Damage check finished: no damage found',
     });
   });
 
@@ -380,6 +380,12 @@ export function listenForJobs() {
 
   onEvent<StorageProgress>('storage-progress', (p) => updateJob('storage', { done: p.done, total: p.total }, { label: storageLabel(p.task), long: true }));
   onEvent<StorageDone>('storage-done', (d) => endJob('storage', { failed: !d.ok, summary: d.ok ? `${storageLabel(d.task)}: done` : `${storageLabel(d.task)} stopped` }));
+
+  // "Keep in every folder, store once" (LookAlikes.tsx says how it ended).
+  onEvent<[number, number]>('once-progress', ([done, total]) =>
+    updateJob('once', { done: Math.round(done / 1e6), total: Math.max(1, Math.round(total / 1e6)), fraction: total ? done / total : undefined }, {
+      label: 'Comparing exact copies', unit: 'MB', long: true, cancel: () => api.cancelTask('once').catch(() => {}), cancelLabel: 'Stop',
+    }));
 
   // Real copies (Ctrl+C / Ctrl+V).
   onEvent<CopyProgress>('copy-progress', (p) =>

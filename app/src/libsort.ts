@@ -48,6 +48,23 @@ export function sortItems<T extends Sortable>(list: T[], by: SortBy): T[] {
   return sorted(list, 'newest').sort((a, b) => of(b) - of(a));
 }
 
+/**
+ * The page again after a change. By name a big page takes long to sort (a second for 85,000), so when things only left
+ * it, or changed but kept their names, they keep the order they had (`was`).
+ */
+export function sortAgain<T extends Sortable>(list: T[], by: SortBy, was: { by: SortBy; list: T[] } | null): T[] {
+  if (was?.by === by && (by === 'nameAsc' || by === 'nameDesc') && list.length <= was.list.length) {
+    const now = new Map(list.map((i) => [i.key, i]));
+    const kept: T[] = [];
+    for (const old of was.list) {
+      const i = now.get(old.key);
+      if (i && i.name === old.name) kept.push(i);
+    }
+    if (kept.length === list.length) return kept;
+  }
+  return sortItems(list, by);
+}
+
 /** The sorts that mean something on this page, for what is on it. */
 export function sortsFor(v: LibView, items: readonly Item[], now: SortBy): { id: SortBy; label: string; sepBefore?: boolean }[] {
   if (v.kind === 'timeline') return BASE.slice(0, 2);

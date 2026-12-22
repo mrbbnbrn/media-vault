@@ -29,6 +29,12 @@ fn vault_with(playable: PlayableFn) -> (tempfile::TempDir, Arc<Session>, Events)
     let t = tempfile::tempdir().unwrap();
     let (s, _) = session::create(t.path().to_str().unwrap(), "V", "long enough pw", vault_core::KdfParams::TEST_ONLY).unwrap();
     let s = Arc::new(s);
+    let ev = unlocked(&s, playable);
+    (t, s, ev)
+}
+
+/// The transfer starts with this vault, as after an unlock.
+fn unlocked(s: &Arc<Session>, playable: PlayableFn) -> Events {
     let ev: Events = Arc::default();
     let ev2 = ev.clone();
     server::on_unlock(
@@ -40,7 +46,7 @@ fn vault_with(playable: PlayableFn) -> (tempfile::TempDir, Arc<Session>, Events)
         },
         Ports { tcp: 0, udp: 0 },
     );
-    (t, s, ev)
+    ev
 }
 
 fn wait_for(what: &str, mut f: impl FnMut() -> bool) {
@@ -904,7 +910,10 @@ fn others_store_files_while_one_arrives() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let (_t, s, _ev, _pp, mut ph) = connected();
     let root = s.vault().root().to_path_buf();
-    let part = root.join(vault_core::vault::INCOMING_DIR);
+    let parts = || {
+        let dir = std::fs::read_dir(root.join(vault_core::vault::INCOMING_DIR));
+        dir.map_or(0, |d| d.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "part")).count())
+    };
     for (n, len) in [(1u32, 200_000usize), (2, 3_500_000)] {
         let a = bytes(len, 140 + n as u8);
         let name = format!("big{n}.mp4");
@@ -916,7 +925,7 @@ fn others_store_files_while_one_arrives() {
             ph.send(ty::DATA, &[&n.to_be_bytes()[..], c].concat());
         }
         std::thread::sleep(Duration::from_millis(400)); // it has begun
-        assert_eq!(part.exists(), n == 2, "only the big one waits in a file of its own");
+        assert_eq!(parts(), usize::from(n == 2), "only the big one waits in a file of its own");
         let s2 = s.clone();
         let other = within(10, "storing another file", move || {
             let id = crate::import::add_bytes(&s2, None, &format!("edit{n}.jpg"), &bytes(5000, 150)).unwrap();
@@ -931,7 +940,7 @@ fn others_store_files_while_one_arrives() {
         ph.send(ty::ITEM_END, &mvtp::item_end(n, &sha(&a)));
         assert_eq!(ph.recv().0, ty::ITEM_OK);
         assert!(stored(&s, &name).unwrap().1 == a, "the same bytes");
-        assert!(!part.exists(), "nothing left over");
+        assert_eq!(parts(), 0, "nothing left over");
     }
     // A big one that is damaged, and one the phone takes back: not a byte stays.
     let packs = || std::fs::read_dir(root.join("packs")).unwrap().flatten().map(|e| e.metadata().unwrap().len()).sum::<u64>();
@@ -952,7 +961,7 @@ fn others_store_files_while_one_arrives() {
     ph.send_file(r3, b"fine", 64, &sha(b"fine"));
     assert_eq!(ph.recv().0, ty::ITEM_OK);
     assert!(stored(&s, "damaged.mp4").is_none() && stored(&s, "gone.mp4").is_none() && stored(&s, "fine.jpg").is_some());
-    assert!(!part.exists());
+    assert_eq!(parts(), 0);
     server::on_lock();
 }
 
@@ -1057,4 +1066,179 @@ fn lock_during_a_handshake_keeps_no_session() {
     assert!(mvtp::read_body(&mut st).is_err(), "no INFO after the lock started");
     assert!(!s.is_closed());
     assert!(server::status().connected.is_none());
+}
+
+/// What waits for the phone goes on waiting after the vault was locked, and so
+/// does the rest of a send the lock cut off. Stop ends it for good.
+#[test]
+fn what_waits_for_the_phone_outlives_a_lock() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (_t, s, _ev) = vault();
+    let pp = pair(true, true).unwrap();
+    let ids: Vec<i64> = (0..4).map(|i| add(&s, &format!("w{i}.jpg"), &bytes(70_000, 180 + i))).collect();
+    let none = || -> PlayableFn { Box::new(|_, _, _, _| (0, vec![])) };
+    server::send(&ids, &[]).unwrap();
+    server::on_lock();
+    assert_eq!(server::status().waiting, 0);
+    // One was deleted for good meanwhile, and its number belongs to another item now.
+    s.db().execute("UPDATE media SET object_id = ?1 WHERE id = ?2", rusqlite::params!["ab".repeat(16), ids[3]]).unwrap();
+    let ev = unlocked(&s, none());
+    assert_eq!(server::status().waiting, 3);
+
+    // Locked in the middle of the second.
+    let mut ph = Phone::connect(&pp);
+    let off = ph.recv_offer();
+    assert_eq!(off.1.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["w0.jpg", "w1.jpg", "w2.jpg"]);
+    ph.answer(&off, "want");
+    ph.take_file(off.1[0].0);
+    assert_eq!(ph.recv().0, ty::ITEM_START);
+    server::on_lock();
+    drop(ph);
+    wait_for("the cut to be reported", || !done_events(&ev, "send").is_empty());
+    let ev = unlocked(&s, none());
+    assert_eq!(server::status().waiting, 2);
+    let mut ph = Phone::connect(&pp);
+    let off = ph.recv_offer();
+    ph.answer(&off, "want");
+    for (k, (r, name)) in off.1.iter().enumerate() {
+        assert_eq!((name.as_str(), ph.take_file(*r)), (["w1.jpg", "w2.jpg"][k], bytes(70_000, 181 + k as u8)));
+    }
+    wait_for("the rest", || !done_events(&ev, "send").is_empty());
+    let kept = || super::store::kept_unsent(&s.db());
+    wait_for("nothing kept", || kept().is_empty());
+    drop(ph);
+    wait_for("gone", || server::status().connected.is_none());
+
+    // Stopped, or the phone forgotten: gone for good.
+    server::send(&ids[..2], &[]).unwrap();
+    assert!(!kept().is_empty());
+    server::cancel().unwrap();
+    assert!(kept().is_empty());
+    server::send(&ids[..2], &[]).unwrap();
+    server::forget(&server::status().peers[0].id.clone()).unwrap();
+    assert!(kept().is_empty());
+    server::on_lock();
+}
+
+/// The vault's folder as a power cut would leave it now.
+fn as_after_a_power_cut(s: &Session) -> tempfile::TempDir {
+    fn copy(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap().flatten() {
+            let to = to.join(e.file_name());
+            if e.path().is_dir() {
+                copy(&e.path(), &to);
+            } else {
+                std::fs::copy(e.path(), to).unwrap();
+            }
+        }
+    }
+    let t = tempfile::tempdir().unwrap();
+    copy(s.vault().root(), t.path());
+    t
+}
+
+fn open(t: &tempfile::TempDir) -> Arc<Session> {
+    let s = Arc::new(session::unlock(t.path().to_str().unwrap(), "long enough pw").unwrap());
+    crate::strays::after_unlock(&s);
+    s
+}
+
+/// The phone heard "stored", and the power goes before the library is saved:
+/// the file is there with its name, folder, date, tags and heart.
+#[test]
+fn a_power_cut_right_after_stored_loses_nothing() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (_t, s, ev, _pp, mut ph) = connected();
+    let (a, b) = (bytes(20_000, 190), bytes(2_000, 191));
+    ph.send(ty::OFFER, &offer_json(1, &[(1, &a, "sea.jpg", "image", 1), (2, &b, "never.jpg", "image", 1)]));
+    assert_eq!(ph.recv_json(ty::ANSWER)["answers"][1]["a"], "want");
+    ph.send_file(1, &a, 65_536, &sha(&a));
+    assert_eq!(ph.recv().0, ty::ITEM_OK);
+    let cut = as_after_a_power_cut(&s);
+    let s2 = open(&cut);
+    let (id, data, folder) = stored(&s2, "sea.jpg").expect("back in its place");
+    assert!(data == a);
+    let (name, parent): (String, i64) = s2.db().query_row("SELECT name, parent_id FROM folders WHERE id = ?", [folder], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    let above: String = s2.db().query_row("SELECT name FROM folders WHERE id = ?", [parent], |r| r.get(0)).unwrap();
+    assert_eq!((above.as_str(), name.as_str()), ("Tatil", "Bodrum 2026"));
+    let (taken, fav): (i64, i64) = s2.db().query_row("SELECT taken_at, favourite FROM media WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!((taken, fav), (1_751_371_200, 1));
+    let tag: String = s2.db().query_row("SELECT t.name FROM media_tags mt JOIN tags t ON t.id = mt.tag_id WHERE mt.media_id = ?", [id], |r| r.get(0)).unwrap();
+    assert_eq!(tag, "deniz");
+    assert_eq!(crate::strays::look(&s2).unwrap().count, 0, "nothing is asked");
+    assert!(!cut.path().join(vault_core::vault::INCOMING_DIR).exists(), "saved: the notes are gone");
+    drop(s2);
+    assert!(stored(&open(&cut), "sea.jpg").is_some());
+
+    // Its last bytes never reached the drive: it isn't given out as fine.
+    let cut = as_after_a_power_cut(&s);
+    let packs = cut.path().join("packs");
+    let pack = std::fs::read_dir(&packs).unwrap().flatten().map(|e| e.path()).find(|p| p.to_string_lossy().contains("media-")).unwrap();
+    let mut b2 = std::fs::read(&pack).unwrap();
+    let end = b2.len();
+    b2[end - 9_000..].fill(0);
+    std::fs::write(&pack, b2).unwrap();
+    let s2 = open(&cut);
+    assert!(stored(&s2, "sea.jpg").is_none());
+    drop(s2);
+
+    // Deleted for good in this vault, then a crash: it doesn't come back.
+    let gone = stored(&s, "sea.jpg").unwrap().0;
+    crate::library::trash_items(&s.db(), &[gone]).unwrap();
+    crate::cmd_library::delete_for_good(&s, |c| crate::library::delete_forever(c, &[gone])).unwrap();
+    let cut = as_after_a_power_cut(&s);
+    let s2 = open(&cut);
+    assert!(stored(&s2, "sea.jpg").is_none());
+    assert_eq!(crate::strays::look(&s2).unwrap().count, 0);
+    // At the end of the batch the library is saved, and the notes go.
+    ph.send_file(2, &b, 65_536, &sha(&b));
+    assert_eq!(ph.recv().0, ty::ITEM_OK);
+    wait_for("receive done", || !done_events(&ev, "receive").is_empty());
+    assert!(!s.vault().root().join(vault_core::vault::INCOMING_DIR).exists());
+    server::on_lock();
+}
+
+/// An import puts a very big file into the pack, for minutes: files from the
+/// phone are stored meanwhile, and move into the pack when it is free.
+#[test]
+fn a_big_import_doesnt_keep_the_phone_waiting() {
+    struct Slow(mpsc::Receiver<()>);
+    impl std::io::Read for Slow {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            let _ = self.0.recv_timeout(Duration::from_secs(60));
+            Ok(0)
+        }
+    }
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (_t, s, ev, _pp, mut ph) = connected();
+    let (go, wait) = mpsc::channel();
+    let s2 = s.clone();
+    let import = std::thread::spawn(move || {
+        s2.vault().add_object(ObjectKind::Media, std::io::Read::chain(&b"the first part"[..], Slow(wait))).unwrap();
+    });
+    std::thread::sleep(Duration::from_millis(300)); // it has begun
+    let (a, b) = (bytes(20_000, 200), bytes(2_500_000, 201));
+    ph.send(ty::OFFER, &offer_json(1, &[(1, &a, "small.jpg", "image", 1), (2, &b, "big.mp4", "video", -1)]));
+    assert_eq!(ph.recv_json(ty::ANSWER)["answers"][1]["a"], "want");
+    for (r, data) in [(1, &a), (2, &b)] {
+        ph.send_file(r, data, 65_536, &sha(data));
+        assert_eq!(ph.recv(), (ty::ITEM_OK, u32::to_be_bytes(r).to_vec()));
+    }
+    wait_for("receive done", || !done_events(&ev, "receive").is_empty());
+    let same = |s: &Session| stored(s, "small.jpg").unwrap().1 == a && stored(s, "big.mp4").unwrap().1 == b;
+    let apart = || s.vault().loose_objects(ObjectKind::Media).unwrap().len();
+    assert!(same(&s) && apart() == 2);
+    // The power goes now: they are whole, and in a pack after the next unlock.
+    let cut = as_after_a_power_cut(&s);
+    let s3 = open(&cut);
+    assert!(same(&s3));
+    go.send(()).unwrap();
+    import.join().unwrap();
+    wait_for("all in the pack", || apart() == 0);
+    // (One vault at a time: this waited for the other one's import too.)
+    crate::storage::pack_apart(&s3).unwrap();
+    assert!(same(&s3) && !cut.path().join("media").exists());
+    assert!(same(&s) && s.vault().second_source().is_ok());
+    server::on_lock();
 }

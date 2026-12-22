@@ -27,6 +27,10 @@ const FOLDER: &str = "Recovered";
 const LEFT_KEY: &str = "strays:left";
 /// Until when the trash isn't emptied by itself (seconds since 1970).
 const HOLD_KEY: &str = "trash:hold_until";
+/// The time the trash goes by (seconds since 1970), see [`note_clock`].
+const CLOCK_KEY: &str = "trash:clock";
+/// How far that time follows the clock from one unlock to the next.
+const CLOCK_STEP: i64 = 10 * 86_400;
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -107,6 +111,53 @@ pub fn trash_is_held(conn: &Connection) -> bool {
     setting(conn, HOLD_KEY).is_some_and(|until| library::now_secs() < until)
 }
 
+/// The PC's clock may have jumped far ahead since the vault was last open (a
+/// wrong date after its battery died, another system on the same PC): the
+/// trash must not be emptied for that. So the time it goes by only moves on
+/// by [`CLOCK_STEP`] at each unlock. When the vault wasn't open for weeks,
+/// its trash just stays a little longer. Called before anything is saved.
+fn note_clock(s: &Session) {
+    let now = library::now_secs();
+    let file = s.vault().root().join(vault_core::vault::DB_FILE);
+    let db = s.db();
+    let last = setting(&db, CLOCK_KEY).or_else(|| {
+        // Not noted yet: when the library was last saved.
+        let t = std::fs::metadata(file).ok()?.modified().ok()?;
+        Some(t.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64)
+    });
+    let time = now.min(last.unwrap_or(now).saturating_add(CLOCK_STEP));
+    let mut noted = false;
+    // (Once a day is enough.)
+    if setting(&db, CLOCK_KEY).is_none_or(|t| (time - t).abs() >= 86_400) {
+        crate::util::quietly(&db, |c| set_number(c, CLOCK_KEY, time));
+        noted = true;
+    }
+    // Held by a clock that was ahead: not for longer than it is meant to be.
+    let longest = now + library::TRASH_DAYS * 86_400;
+    if setting(&db, HOLD_KEY).is_some_and(|until| until > longest + 86_400) {
+        crate::util::quietly(&db, |c| set_number(c, HOLD_KEY, longest));
+        noted = true;
+    }
+    drop(db);
+    if noted {
+        s.mark_dirty_soft();
+    }
+}
+
+/// What was put in the trash before this (ms) goes for good: as
+/// `library::purge_cutoff`, by the time from [`note_clock`].
+pub fn purge_cutoff(conn: &Connection) -> i64 {
+    let cutoff = library::purge_cutoff();
+    setting(conn, CLOCK_KEY).map_or(cutoff, |t| cutoff.min((t + 86_400 - library::TRASH_DAYS * 86_400) * 1000))
+}
+
+fn set_number(conn: &Connection, key: &str, value: i64) {
+    let _ = conn.execute(
+        "INSERT INTO settings(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value.to_string()],
+    );
+}
+
 fn setting(conn: &Connection, key: &str) -> Option<i64> {
     let v: Option<String> = conn.query_row("SELECT value FROM settings WHERE key = ?", [key], |r| r.get(0)).optional().ok().flatten();
     v?.parse().ok()
@@ -161,6 +212,7 @@ pub fn look(s: &Session) -> Result<Strays, String> {
 /// don't fit together, they are compared, and what was found is told.
 /// Until this is done no space can be reclaimed.
 pub fn after_unlock(s: &Arc<Session>) {
+    note_clock(s);
     let older = s.index.older || s.restored_from_backup.is_some();
     if older {
         hold_trash(&s.db());
@@ -173,6 +225,8 @@ pub fn after_unlock(s: &Arc<Session>) {
     }
     match storage::mend(s) {
         Ok(m) => {
+            // What came from the phone just before a crash gets its place back by itself.
+            crate::transfer::bring_back(s);
             let strangers = m.is_some_and(|m| m.strangers > 0);
             if strangers && !older {
                 // A crash, or an older library nothing else gives away: to be on
@@ -192,6 +246,9 @@ pub fn after_unlock(s: &Arc<Session>) {
 /// Look, and tell the window when there is something to tell.
 pub fn tell(s: &Session) {
     s.tell_strays.store(true, Ordering::SeqCst);
+    if let Err(x) = crate::once::mend(s) {
+        diaglog::note(&format!("items whose file is gone couldn't be helped: {x}"));
+    }
     match look(s) {
         Ok(found) => {
             if found.count > 0 || found.missing > 0 {
@@ -319,7 +376,7 @@ fn put_in_folder(s: &Session, ids: Vec<ObjectId>, cancel: &AtomicBool, progress:
 }
 
 /// Size, SHA-256 and the first bytes. None: stopped.
-fn read_whole(s: &Session, id: &ObjectId, stop: &dyn Fn() -> bool) -> vault_core::Result<Option<(u64, String, Vec<u8>)>> {
+pub(crate) fn read_whole(s: &Session, id: &ObjectId, stop: &dyn Fn() -> bool) -> vault_core::Result<Option<(u64, String, Vec<u8>)>> {
     let mut r = s.vault().open_object(ObjectKind::Media, id)?;
     r.verify_until(stop)?;
     let (mut sha, mut head, mut size) = (Sha256::new(), Vec::new(), 0u64);
@@ -553,6 +610,47 @@ mod tests {
         assert!(!s.index.older);
         assert!(!crate::cmd_library::purge_old_trash(&s).unwrap());
         assert_eq!(s.vault().list_objects(ObjectKind::Media).unwrap().len(), 2);
+    }
+
+    /// The clock jumps ahead by a year (seen from the vault: it was last open a year ago).
+    #[test]
+    fn a_clock_that_jumped_ahead_does_not_empty_the_trash() {
+        const DAY: i64 = 86_400;
+        let t = tempfile::tempdir().unwrap();
+        let (s, _) = session::create(t.path().to_str().unwrap(), "V", "long enough pw", KdfParams::TEST_ONLY).unwrap();
+        let s = Arc::new(s);
+        let now = library::now_secs();
+        let id = import::add_bytes(&s, None, "a.jpg", &[1; 9000]).unwrap();
+        library::trash_items(&s.db(), &[id]).unwrap();
+        let trashed = |days: i64| s.db().execute("UPDATE media SET deleted_at = ?", [(now - days * DAY) * 1000]).unwrap();
+        // Put there the day before the vault was last open.
+        trashed(366);
+        set_number(&s.db(), CLOCK_KEY, now - 365 * DAY);
+        after_unlock(&s);
+        assert!(!crate::cmd_library::purge_old_trash(&s).unwrap(), "one day old, not a year");
+        assert_eq!(setting(&s.db(), CLOCK_KEY), Some(now - 355 * DAY));
+        // The clock is right again: it goes by that at once.
+        set_number(&s.db(), CLOCK_KEY, now + 365 * DAY);
+        set_number(&s.db(), HOLD_KEY, now + 395 * DAY);
+        trashed(29);
+        note_clock(&s);
+        assert!((now..=now + 60).contains(&setting(&s.db(), CLOCK_KEY).unwrap()));
+        assert!(setting(&s.db(), HOLD_KEY).unwrap() <= now + 60 + library::TRASH_DAYS * DAY, "nor held for a year");
+        s.db().execute("DELETE FROM settings WHERE key = ?", [HOLD_KEY]).unwrap();
+        assert!(!crate::cmd_library::purge_old_trash(&s).unwrap());
+        // Day by day it goes when its time has come.
+        set_number(&s.db(), CLOCK_KEY, now - 3 * DAY);
+        trashed(31);
+        note_clock(&s);
+        assert!(crate::cmd_library::purge_old_trash(&s).unwrap());
+        // Nothing noted yet: when the library was saved last counts.
+        s.save().unwrap();
+        s.db().execute("DELETE FROM settings WHERE key = ?", [CLOCK_KEY]).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(s.vault().root().join("meta.db.enc")).unwrap();
+        file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(100 * 86_400)).unwrap();
+        note_clock(&s);
+        let noted = setting(&s.db(), CLOCK_KEY).unwrap();
+        assert!((noted - (now - 90 * DAY)).abs() < 120, "{}", noted - now);
     }
 
     #[test]

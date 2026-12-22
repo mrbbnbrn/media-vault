@@ -9,13 +9,12 @@
 
 import { errText } from '../text';
 import { useEffect, useMemo, useState } from 'react';
-import { api, type DerivedGroup, type DerivedKind, type FaceSplit, type ItemFilter } from '../api';
+import { api, vaultSession, type DerivedGroup, type DerivedKind, type FaceSplit, type ItemFilter } from '../api';
 import { isMoreLayersTag, mapLabel, savedChanged } from '../derived';
-import { forgetDepth } from '../depth';
-import { folderFilters, pictureIds } from '../prepare';
-import { forgetSubjects } from '../subject';
+import { folderFilters, forgetMade, pictureIds } from '../prepare';
 import { trackChanged } from '../track3d';
 import { formatBytes } from '../theme';
+import { endPrepare3dOf } from '../video3d';
 import { plural } from '../undo';
 import { ConfirmDialog, Modal } from './Dialogs';
 
@@ -148,14 +147,16 @@ export function Delete3DData(props: Delete3DTarget & { onClose: () => void; onDo
     return (
       <ConfirmDialog title="Are you sure?" confirm="Delete" danger onClose={props.onClose} cancel="Back" onCancel={() => setConfirming(false)}
         onConfirm={async () => {
-          const n = picGroups.length ? await api.derivedRemove(ids ?? [], picGroups.map((g): [DerivedKind, string] => [g.kind, g.model])) : 0;
-          const t = trackGroups.length ? await api.derivedRemove(moving, trackGroups.map((g): [DerivedKind, string] => [g.kind, g.model])) : 0;
+          const session = vaultSession();
+          const n = picGroups.length ? await api.derivedRemove(ids ?? [], picGroups.map((g): [DerivedKind, string] => [g.kind, g.model]), session) : 0;
+          // (One being prepared right now ends first, or its last piece would come after the deletion.)
+          const ended = trackGroups.length ? await endPrepare3dOf(moving, trackGroups.map((g) => g.model)) : null;
+          const t = trackGroups.length ? await api.derivedRemove(moving, trackGroups.map((g): [DerivedKind, string] => [g.kind, g.model]), session) : 0;
           // Copies in memory would otherwise still be used.
-          forgetDepth();
-          forgetSubjects();
+          if (n) forgetMade();
           if (t) trackChanged();
           savedChanged();
-          props.onDone(`Deleted ${[n ? `${plural(n, 'saved map')} of ${plural(ids?.length ?? 0, 'picture')}` : '', t ? 'the prepared 3D of videos and GIFs' : ''].filter(Boolean).join(' and ')} (${formatBytes(bytes)}) in ${props.what}.`);
+          props.onDone(`Deleted ${[n ? `${plural(n, 'saved map')} of ${plural(ids?.length ?? 0, 'picture')}` : '', t ? 'the prepared 3D of videos and GIFs' : ''].filter(Boolean).join(' and ')} (${formatBytes(bytes)}) in ${props.what}.${ended ? ` Preparing “${ended}” was stopped.` : ''}`);
         }}>
         {picGroups.length > 0 && <>{plural(picGroups.reduce((n, g) => n + g.count, 0), 'saved map')} of {which === 'all' ? 'the pictures' : which === 'noFaces' ? 'the pictures with no faces' : 'the pictures with no faces or only poor faces'}</>}
         {picGroups.length > 0 && trackGroups.length > 0 && ' and '}

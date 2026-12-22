@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const api = { freeCopiesOf: vi.fn(), deleteItems: vi.fn(), restoreItems: vi.fn() };
+const api = { freeCopiesOf: vi.fn(), deleteItems: vi.fn(), restoreItems: vi.fn(async () => ({ there: 1, homeless: 0 })) };
 const changed = vi.fn();
 vi.mock('./api', () => ({ api }));
 vi.mock('./media', () => ({ noteItemsChanged: changed, kickThumbnails: vi.fn() }));

@@ -84,10 +84,10 @@ pub(crate) async fn delete_folders(state: State<'_, Shared>, ids: Vec<i64>) -> R
     edit_db(state.inner(), move |c| library::trash_folders(c, &ids)).await
 }
 
-/// Several folders back from the trash at once (all or none), one save.
+/// Several folders back from the trash at once (all or none; those deleted for good are passed over), one save. Returns how many are there.
 #[tauri::command]
-pub(crate) async fn restore_folders(state: State<'_, Shared>, ids: Vec<i64>) -> Result<(), String> {
-    edit_db(state.inner(), move |c| whole(c, |c| ids.iter().try_for_each(|id| library::restore_folder(c, *id)))).await
+pub(crate) async fn restore_folders(state: State<'_, Shared>, ids: Vec<i64>) -> Result<usize, String> {
+    edit_db(state.inner(), move |c| whole(c, |c| library::restore_folders(c, &ids))).await
 }
 
 #[tauri::command]
@@ -184,7 +184,7 @@ async fn delete_and_clean(
 pub(crate) fn purge_old_trash(s: &session::Session) -> Result<bool, String> {
     /// Items deleted for good in one go.
     const PART: usize = 100;
-    let cutoff = library::purge_cutoff();
+    let cutoff = strays::purge_cutoff(&s.db());
     let mut any = false;
     if !strays::trash_is_held(&s.db()) {
         crate::second::rescue_trash(s, cutoff)?;
@@ -231,7 +231,7 @@ pub(crate) async fn delete_items(state: State<'_, Shared>, ids: Vec<i64>) -> Res
 }
 
 #[tauri::command]
-pub(crate) async fn restore_items(state: State<'_, Shared>, ids: Vec<i64>) -> Result<usize, String> {
+pub(crate) async fn restore_items(state: State<'_, Shared>, ids: Vec<i64>) -> Result<library::Restored, String> {
     edit_db(state.inner(), move |c| library::restore_items(c, &ids)).await
 }
 

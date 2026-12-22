@@ -7,20 +7,33 @@ import { noteCall, noteEvent } from './perf';
 import { open, save } from '@tauri-apps/plugin-dialog';
 export * from './apitypes';
 import type { CoverPos } from './coverframe';
-import type { Copied, FoldersProtected, KeptTrash, TagsOn, UnfinishedImport, ViewableAsked, Viewed } from './apitypes';
+import type { Copied, FacesAccepted, FacesBefore, FoldersProtected, KeptTrash, PanicKeyState, Restored, StoredOnce, Suggestion, TagsOn, UnfinishedImport, ViewableAsked, Viewed } from './apitypes';
 import type { RiverFace } from './riverplay';
 import { lockListeners, mockListeners, mockUpscaleListeners } from './mockbus';
 // The browser preview's stand-in for the backend: loaded only outside the app.
 let mockLoad: Promise<typeof import('./apimock')> | null = null;
 const demo = () => (mockLoad ??= import('./apimock'));
 import type {
-  AppConfig, VaultEntry, SessionInfo, LoginInfo, ExportRequest, ShareRequest, EngineInfo, ScanRequest, ScanStatus, FaceIn, FaceBox, PersonFace, FaceMeasure, FaceEngineStatus, FaceEngineCheck, FaceReview, FaceWas, PeopleMerge, ReviewRequest, OwnerProposal, SortOffers, AnalyseStatus, AnalyseReport, AppState, Kind, Item, FolderCard, FolderBanner, FolderView, ItemFilter, Extracted, TrashView, Stats, Bookmark, TagCount, Named, DropSummary, LocalSet, StorageInfo, CacheInfo, DataInfo, LibraryBackup, StorageTask, LockReason, TransferStatus, TransferQueued, Strays, LastCheck, UpdateInfo, UpdateStatus, SecondMissing, SecondOffer, SecondStatus, SecondWhen,
+  AppConfig, VaultEntry, SessionInfo, LoginInfo, ExportRequest, ShareRequest, EngineInfo, ScanRequest, ScanStatus, FaceIn, FaceBox, PersonFace, FaceMeasure, FaceEngineStatus, FaceEngineCheck, FaceReview, FaceWas, PeopleMerge, ReviewRequest, OwnerProposal, SortOffers, AnalyseStatus, AnalyseReport, AppState, Kind, Item, FolderCard, FolderBanner, FolderView, ItemFilter, Extracted, TrashView, Stats, Bookmark, TagCount, Named, DropSummary, LocalSet, StorageInfo, CacheInfo, DataInfo, LibraryBackup, StorageTask, LockReason, TransferStatus, TransferQueued, Strays, CheckLeft, LastCheck, UpdateInfo, UpdateStatus, SecondMissing, SecondOffer, SecondStatus, SecondWhen,
 } from './apitypes';
+
+let serial = 0;
+/**
+ * The opening of the vault this window has now. Work that saves something later (a model is at it for seconds)
+ * reads this when it begins and gives it along: when that vault was closed meanwhile, and maybe another one
+ * opened, the backend refuses it. Item numbers start at 1 in every vault.
+ */
+export const vaultSession = (): number => serial;
+/** Every answer that names the open vault. */
+function keepSerial<T extends SessionInfo | null | undefined>(s: T): T {
+  if (s?.serial) serial = s.serial;
+  return s;
+}
 
 let lastLogin: LoginInfo | null = null;
 function keepLogin(s: SessionInfo): SessionInfo {
   lastLogin = s.login ?? null;
-  return s;
+  return keepSerial(s);
 }
 /** The login history from the last unlock, once. */
 export function takeLogin(): LoginInfo | null {
@@ -62,10 +75,17 @@ export const api = {
     ]),
   /** The viewer closed (`rest`) or opened: models that keep much of the card are freed a few seconds after it closed (gpuroom.rs). */
   modelsRest: (rest: boolean): Promise<void> => call<void>('models_rest', { rest }),
+  /** 3D preparing nobody asked for may use the graphics card now: nobody uses this computer, or our window is in front, and no other program needs the card (userbusy.rs). */
+  mayPrepareQuietly: (): Promise<boolean> => call<boolean>('may_prepare_quietly'),
+  /** A long job you started runs: the computer doesn't go to sleep by itself meanwhile (userbusy.rs). */
+  keepAwake: (on: boolean): Promise<void> => call<void>('keep_awake', { on }),
   /** How the window is used now: the backend's background loops wait or go slower (bgpace.ts, userbusy.rs). */
   setUserBusy: (u: { busy: boolean; video: boolean; paused: boolean; showing: boolean }) => call<void>('set_user_busy', u),
   /** The vault list comes without sizes the first time (adding them up takes a while): they come here. */
-  getState: () => call<AppState>('get_state'),
+  getState: () => call<AppState>('get_state').then((s) => {
+    keepSerial(s?.session);
+    return s;
+  }),
   vaultSizes: () => call<{ path: string; sizeBytes: number | null }[]>('vault_sizes'),
   saveConfig: (config: AppConfig) => call<AppConfig>('save_config', { config }),
   addVault: (path: string) => call<VaultEntry>('add_vault', { path }),
@@ -73,13 +93,19 @@ export const api = {
   /** `password` null = a vault without a password. */
   /** `encrypt` false: a vault without encryption (no password, no recovery key; `words` is empty). */
   createVault: (parent: string, name: string, password: string | null, encrypt = true) =>
-    call<{ session: SessionInfo; words: string[] }>('create_vault', { parent, name, password, encrypt }),
+    call<{ session: SessionInfo; words: string[] }>('create_vault', { parent, name, password, encrypt }).then((r) => {
+      keepSerial(r?.session);
+      return r;
+    }),
   /** Remove the encryption (the current password is checked first, when there is one). Runs in the background. */
   encryptionOff: (current: string | null) => call<SessionInfo>('encryption_off', { current }),
   /** Encrypt a vault without encryption, with this password or none. Returns the new recovery key. */
   encryptionOn: (password: string | null) => call<{ session: SessionInfo; words: string[] }>('encryption_on', { password }),
   /** Carry on with a paused or interrupted change (false: nothing to carry on with). */
-  encryptionContinue: () => call<boolean>('encryption_continue'),
+  /** `without`: originals that can't be read (EncryptionLeft.objects), deleted for good so it can be finished. */
+  encryptionContinue: (without: string[] = []) => call<boolean>('encryption_continue', { without }),
+  /** Give up removing the encryption: everything is encrypted again, the password stays. */
+  encryptionBack: () => call<SessionInfo>('encryption_back'),
   encryptionStop: () => call<void>('encryption_stop'),
   encryptionRunning: () => call<boolean>('encryption_running'),
   /** Open a vault-without-encryption's Files folder in Explorer. */
@@ -99,6 +125,8 @@ export const api = {
   resetRecovery: (current: string) => call<{ words: string[]; sure: boolean }>('reset_recovery', { current }),
   /** Locks. A reason comes back (and nothing is locked) when the last changes can't be saved, unless `force`. Use lockVault (locking.ts). */
   lock: (force = false) => call<string | null | undefined>('lock_vault', { force }),
+  panicKey: () => call<PanicKeyState | null>('panic_key'),
+  panicKeyPressed: () => call<void>('panic_key_pressed'),
   unsavedSeen: () => call<void>('unsaved_seen'),
   closeQuestionShown: () => call<void>('close_question_shown'),
   closeAnswer: (anyway: boolean) => call<void>('close_answer', { anyway }),
@@ -137,9 +165,10 @@ export const api = {
   deleteFolders: (ids: number[]) => (ids.length ? call<number>('delete_folders', { ids }) : Promise.resolve(0)),
   /** Moves to the trash. */
   deleteItems: (ids: number[]) => call<number>('delete_items', { ids }),
-  restoreItems: (ids: number[]) => call<number>('restore_items', { ids }),
+  restoreItems: (ids: number[]) => call<Restored>('restore_items', { ids }),
   restoreFolder: (id: number) => call<void>('restore_folder', { id }),
-  restoreFolders: (ids: number[]) => (ids.length ? call<void>('restore_folders', { ids }) : Promise.resolve()),
+  /** How many of them are there now (the others were deleted for good). */
+  restoreFolders: (ids: number[]) => (ids.length ? call<number>('restore_folders', { ids }) : Promise.resolve(0)),
   /** How many favourites and free copies these folders hold, subfolders included (asked before deleting them). */
   foldersProtected: (ids: number[]) => call<FoldersProtected>('folders_protected', { ids }),
   /** Delete these folders but keep their favourites and free copies (and the folders holding them), one stamp. */
@@ -213,6 +242,8 @@ export const api = {
   continueWatching: () => call<Item[]>('continue_watching'),
   suggestFolders: (item: number) => call<{ folder: number; reason: 'face'; score: number }[]>('suggest_folders', { item }),
   exactGroups: (folder: number | null) => call<Item[][]>('exact_groups', { folder }),
+  /** Exact copies stay in all their folders and share one stored file; 'once-progress' [bytes read, of how many] while it works. */
+  storeItemsOnce: (groups: number[][]) => call<StoredOnce>('store_items_once', { groups }),
   /** The tags of several items: which, and on how many of them. */
   tagsOfItems: (ids: number[]) => call<TagsOn>('tags_of_items', { ids }),
   /** Returns, per tag, the items that newly got it. */
@@ -319,9 +350,12 @@ export const api = {
   scanLocal: (paths: string[]) => call<LocalSet>('scan_local', { paths }),
 
   // safety
-  checkDamage: () => call<void>('check_damage'),
+  /** `goOn`: from where the last check stopped. */
+  checkDamage: (goOn = false) => call<void>('check_damage', { goOn }),
+  /** A check that didn't get to the end (null: there is none). */
+  checkLeft: () => call<CheckLeft | null>('check_left'),
   lastCheck: () => call<LastCheck | null>('last_check'),
-  cancelTask: (task: 'storage' | 'check' | 'second' | 'export' | 'share' | 'convert' | 'animation' | 'viewable' | 'update' | 'copy') => call<void>('cancel_task', { task }),
+  cancelTask: (task: 'storage' | 'check' | 'second' | 'export' | 'share' | 'convert' | 'animation' | 'viewable' | 'update' | 'copy' | 'once') => call<void>('cancel_task', { task }),
   /** Wi-Fi transfer with the phone (transfer.ts keeps the shared state; events: transfer-status / -progress / -done). */
   transferStatus: () => call<TransferStatus>('transfer_status'),
   /** Pairing mode on for 2 minutes (starts listening if needed). */
@@ -403,14 +437,19 @@ export const api = {
   /** Every recognised person with the photos of them that aren't in their folder yet. */
   /** Every person and their photos outside their folder; or only these items / one folder (with subfolders). */
   facesSortAll: (scope?: { ids?: number[]; folder?: number }) => call<SortOffers>('faces_sort_all', { ids: scope?.ids ?? null, folder: scope?.folder ?? null }),
-  facesAccept: (faceIds: number[], person: number) => call<{ named?: number; moved: number; tagged: number }>('faces_accept', { faceIds, person }),
+  /** `seen` given: a whole group named in one go; the app learns from its typical faces and from those you looked at one by one (`seen`). */
+  facesAccept: (faceIds: number[], person: number, seen?: number[]) => call<FacesAccepted>('faces_accept', { faceIds, person, seen: seen ?? null }),
+  /** "See all" of a found group, the least typical faces first (`sure`: clearly typical). */
+  facesGroup: (faceIds: number[], skip: number, take: number) => call<Suggestion[]>('faces_group', { faceIds, skip, take }),
   facesReject: (faceIds: number[], person: number) => call<void>('faces_reject', { faceIds, person }),
-  facesNewPerson: (name: string, parent: number | null, faceIds: number[]) =>
-    call<{ folder: number; accepted: { moved: number; tagged: number } }>('faces_new_person', { name, parent, faceIds }),
+  /** `group`: a found group named in one go, as in `facesAccept`. */
+  facesNewPerson: (name: string, parent: number | null, faceIds: number[], group = false) =>
+    call<{ folder: number; accepted: FacesAccepted }>('faces_new_person', { name, parent, faceIds, group }),
   /** `hidden`: the "not important" faces too (marked with `hidden`). */
   facesOf: (media: number, hidden = false) => call<FaceBox[]>('faces_of', { media, hidden }),
-  /** "Reset and re-scan": forget every face in these items and look again. */
-  facesReset: (media: number[]) => call<number>('faces_reset', { media }),
+  /** "Reset and re-scan": forget every face in these items and look again. The answer undoes it. */
+  facesReset: (media: number[]) => call<FacesBefore[]>('faces_reset', { media }),
+  facesResetUndo: (before: FacesBefore[]) => call<void>('faces_reset_undo', { before }),
   /** "Disable / Enable face search for this folder" (and its subfolders). Returns how many items left / joined the scan queue. */
   facesFolderOff: (folder: number, off: boolean) => call<number>('faces_folder_off', { folder, off }),
   /** The folders where face search was turned off. */
@@ -527,10 +566,10 @@ export const api = {
   // Saved depth maps and outlines (pictures only; kept in the vault, encrypted)
   /** A saved depth map or outline of an item (exactly what depth_estimate / subject_estimate sent back), or null when none is saved. */
   derivedGet: (item: number, kind: DerivedKind, model: string) => derivedGet(item, kind, model),
-  /** Saves a depth map or outline (the bytes as depth_estimate / subject_estimate sent them back). */
-  derivedPut: (item: number, kind: DerivedKind, model: string, bytes: Uint8Array) => callRaw<void>('derived_put', { item, kind, model }, bytes),
+  /** Saves a depth map or outline (the bytes as depth_estimate / subject_estimate sent them back). `session`: vaultSession() when working it out began. */
+  derivedPut: (item: number, kind: DerivedKind, model: string, bytes: Uint8Array, session: number) => callRaw<void>('derived_put', { session, item, kind, model }, bytes),
   /** Forgets the saved ones (of one kind, all the pictures' kinds with 'pictures', or all); how many were removed. */
-  derivedClear: (kind?: DerivedKind | 'pictures') => call<number>('derived_clear', kind ? { kind } : {}),
+  derivedClear: (kind?: DerivedKind | 'pictures', session = serial) => call<number>('derived_clear', kind ? { session, kind } : { session }),
   derivedStats: () => call<DerivedStats>('derived_stats'),
   /** Items that already have a saved map of this kind for this model. */
   derivedHave: (kind: DerivedKind, model: string) => call<number[]>('derived_have', { kind, model }),
@@ -539,7 +578,9 @@ export const api = {
   /** What is saved for these items, per kind and model. */
   derivedSummary: (items: number[]) => call<DerivedGroup[]>('derived_summary', { items }),
   /** Remove these items' maps of these kinds and models; how many went. */
-  derivedRemove: (items: number[], which: [DerivedKind, string][]) => call<number>('derived_remove', { items, which }),
+  derivedRemove: (items: number[], which: [DerivedKind, string][], session = serial) => call<number>('derived_remove', { session, items, which }),
+  /** Which pieces of an item's prepared 3D are really there under this tag (their numbers). */
+  derivedPieces: (item: number, tag: string) => call<number[]>('derived_pieces', { item, tag }),
   // Prepared 3D for videos (video3d.rs): the frames decoded by ffmpeg, a few at a time
   /** Start decoding a video's frames at this size from `start` seconds on. */
   video3dOpen: (item: number, width: number, height: number, start: number) => call<{ id: number; width: number; height: number }>('video3d_open', { item, width, height, start }),
@@ -916,6 +957,8 @@ export const winshell = {
   clipboardClearOurs: () => call<void>('clipboard_clear_ours'),
   /** What is on the clipboard (undefined in the browser preview). */
   clipboardRead: () => call<ClipboardContent | undefined>('clipboard_read'),
+  /** Changes each time anything is put on the Windows clipboard (0: not known). */
+  clipboardNumber: () => call<number | undefined>('clipboard_number'),
   /** Save a pasted picture as a new item (the same path as saving a video frame). */
   importImageBytes: (folder: number | null, name: string, bytes: Uint8Array) => api.addFileBytes(folder, name, bytes),
 };
@@ -1136,6 +1179,8 @@ export interface DepthRequest {
   detail?: DepthDetail;
   /** Edge softening (1 = as designed, smaller = sharper). */
   soft?: number;
+  /** For the picture on screen: it goes before what is asked for ahead. */
+  urgent?: boolean;
 }
 
 /** A depth map: w × h bytes, 255 = nearest. It covers the whole picture (stretched to a square). */
@@ -1267,6 +1312,8 @@ export interface SubjectRequest {
   height: number;
   /** The chosen model ('' = the best installed). */
   model?: string;
+  /** For the picture on screen: it goes before what is asked for ahead. */
+  urgent?: boolean;
 }
 
 /** A subject outline: w × h bytes, 255 = the subject. It covers the whole picture (stretched to a square). */

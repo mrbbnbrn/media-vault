@@ -6,6 +6,7 @@
 
 pub mod crypto;
 pub mod db;
+mod drive;
 pub mod error;
 pub mod export;
 pub mod half;

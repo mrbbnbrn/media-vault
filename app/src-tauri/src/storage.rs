@@ -260,6 +260,8 @@ pub fn delete_data(s: &Session, what: &str) -> Result<String, String> {
                  UPDATE media SET faces_state = 0, faces_model = 0; VACUUM;",
             )
             .map_err(e)?;
+            // (Nothing is scanned again by itself.)
+            crate::faces::leave_unscanned(&db, "1")?;
             drop(db);
             // Not even the look-alike graph kept in memory survives (it would be saved again).
             crate::faces::forget_cache();
@@ -315,10 +317,14 @@ pub fn smart_data_delete(s: &Session) -> Result<u64, String> {
     Ok(freed)
 }
 
+/// Separate files go into packs one job at a time.
+static PACKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Move items stored as separate files into packs. Safe to interrupt: the
 /// separate files are only deleted after the packed copies are verified and
 /// the library recording them has been saved.
 pub fn convert(s: &Session, progress: &mut dyn FnMut(usize, usize), cancel: &AtomicBool) -> Result<usize, String> {
+    let _one = PACKING.lock().unwrap_or_else(|e| e.into_inner());
     let stop = || cancel.load(Ordering::SeqCst) || s.is_closed();
     let n = s
         .vault()
@@ -330,6 +336,61 @@ pub fn convert(s: &Session, progress: &mut dyn FnMut(usize, usize), cancel: &Ato
         .remove_packed_loose_files()
         .map_err(|e| e.to_string())?;
     Ok(n)
+}
+
+/// Files that came from the phone while the pack was busy (each is a file of
+/// its own, see `Vault::add_received`) go into a pack. As safe to interrupt as
+/// [`convert`]; those of a vault from the first version wait for that button.
+pub fn pack_apart(s: &Session) -> Result<(), String> {
+    let _one = PACKING.lock().unwrap_or_else(|e| e.into_inner());
+    let stop = || s.is_closed();
+    let all = {
+        let v = s.vault();
+        if v.header().version < 2 {
+            return Ok(());
+        }
+        v.loose_objects(ObjectKind::Media).map_err(|e| e.to_string())?
+    };
+    if all.is_empty() {
+        return Ok(());
+    }
+    let mut packed = 0;
+    for id in all {
+        if stop() {
+            return Ok(());
+        }
+        let v = s.vault();
+        let size = v.object_path(ObjectKind::Media, &id).metadata().map_or(0, |m| m.len());
+        if v.is_packed(&id) || !crate::diskspace::has_room(v.root(), size, 256 << 20) {
+            continue;
+        }
+        match v.pack_loose_object(ObjectKind::Media, &id, &stop) {
+            Ok(true) => {
+                s.mark_dirty_bg();
+                packed += 1;
+            }
+            Ok(false) => {} // stopped
+            // It stays as it is; "Check for damage" tells about it if it is damaged.
+            Err(e) => crate::diaglog::note(&format!("a file from the phone couldn't be put into a pack: {}", crate::session::log_error(&e))),
+        }
+    }
+    s.save()?;
+    s.vault().drop_packed_loose().map_err(|e| e.to_string())?;
+    if packed > 0 {
+        crate::diaglog::note(&format!("{packed} files from the phone that had waited beside the packs are in a pack now"));
+    }
+    Ok(())
+}
+
+/// [`pack_apart`] in the background.
+pub fn pack_apart_soon(s: std::sync::Arc<Session>) {
+    let _ = std::thread::Builder::new().name("pack-apart".into()).spawn(move || {
+        if let Err(e) = pack_apart(&s)
+            && !s.is_closed()
+        {
+            crate::diaglog::note(&format!("files from the phone couldn't be put into a pack: {e}"));
+        }
+    });
 }
 
 /// Compare the pack files with the library when they don't fit together
@@ -500,6 +561,10 @@ pub struct ReclaimReport {
     pub skipped_for_space: usize,
     /// Packs left as they are because a file in them can't be read.
     pub unreadable: usize,
+    /// Stored files that were damaged already (carried over as they are).
+    pub damaged: usize,
+    /// Copies the drive didn't give back as they were written (what they were made from stays).
+    pub bad_copies: usize,
 }
 
 /// Who a reclaim steps aside for.
@@ -567,19 +632,26 @@ fn reclaim_auto_with(s: &Session, all: bool, how: Manners) -> Result<ReclaimRepo
 /// anything to do: by then the first pages are shown.
 pub const AFTER_UNLOCK: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// What the two settings ask for: nothing by itself (None), or whether every
+/// pack holding anything deleted is rewritten. "Remove deleted files' bytes
+/// right away" does that on its own, also with the other one off.
+fn reclaims_by_itself(auto: bool, all: bool) -> Option<bool> {
+    (auto || all).then_some(all)
+}
+
 /// With "Reclaim space automatically" on: `after` from now, packs that are
 /// mostly unused space are rewritten in the background; every pack holding
 /// anything deleted with "Remove deleted files' bytes right away" on. Steps
 /// aside for imports and while the window is used. Asked for several times
 /// (several deletions in a row): one reclaim, at the earliest time asked for.
 pub(crate) fn reclaim_soon(inner: crate::Shared, s: std::sync::Arc<Session>, after: std::time::Duration) {
-    let (auto, all) = {
+    let all = {
         let c = inner.config.lock().unwrap_or_else(|e| e.into_inner());
-        (c.auto_reclaim, c.reclaim_all)
+        match reclaims_by_itself(c.auto_reclaim, c.reclaim_all) {
+            Some(all) => all,
+            None => return,
+        }
     };
-    if !auto {
-        return;
-    }
     {
         let at = std::time::Instant::now() + after;
         let mut due = s.reclaim_due.lock().unwrap_or_else(|e| e.into_inner());
@@ -664,6 +736,12 @@ fn reclaim_over(s: &Session, min_waste: f64, cancel: &AtomicBool, how: Manners, 
     if rep.unreadable > 0 {
         line.push_str(&format!("; {} packs left as they are: a file in them can't be read", rep.unreadable));
     }
+    if rep.damaged > 0 {
+        line.push_str(&format!("; {} files were damaged already, carried over as they are", rep.damaged));
+    }
+    if rep.bad_copies > 0 {
+        line.push_str("; THE DRIVE GAVE BACK SOMETHING ELSE THAN WAS WRITTEN: stopped, the old pack stays");
+    }
     if result.is_err() {
         // (The reason may name an item: it is only shown in the window.)
         line.push_str("; stopped by an error");
@@ -711,8 +789,10 @@ fn reclaim_rounds(s: &Session, min_waste: f64, cancel: &AtomicBool, how: Manners
         let plan = packs.compact_paced(min_waste, room, &|| stop() || waiting(), &between).map_err(|e| e.to_string())?;
         rep.skipped_for_space = plan.skipped;
         rep.unreadable = plan.unreadable;
+        rep.damaged += plan.damaged;
+        rep.bad_copies += plan.bad_copies;
         if plan.moved == 0 && plan.retired.is_empty() {
-            if waiting() && !stop() {
+            if waiting() && !stop() && plan.bad_copies == 0 {
                 continue; // nothing done yet: an import came first
             }
             break;
@@ -734,7 +814,8 @@ fn reclaim_rounds(s: &Session, min_waste: f64, cancel: &AtomicBool, how: Manners
         rep.packs_left = left.len();
         // No pack deleted this round (stopped part way, or the old packs are
         // held open by another program): stop, the next reclaim goes on.
-        if removed == 0 && !waiting() {
+        // Nor on a drive that doesn't keep what is written.
+        if rep.bad_copies > 0 || (removed == 0 && !waiting()) {
             break;
         }
     }
@@ -996,6 +1077,14 @@ mod tests {
         let o = library::delete_forever(&s.db(), &[id]).unwrap();
         s.save().unwrap();
         import::remove_objects(s, &o).unwrap();
+    }
+
+    #[test]
+    fn removing_deleted_bytes_right_away_works_on_its_own() {
+        assert_eq!(reclaims_by_itself(false, false), None);
+        assert_eq!(reclaims_by_itself(true, false), Some(false));
+        assert_eq!(reclaims_by_itself(true, true), Some(true));
+        assert_eq!(reclaims_by_itself(false, true), Some(true), "also with the other one off");
     }
 
     #[test]

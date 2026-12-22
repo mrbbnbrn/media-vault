@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Item } from './api';
-import { makeMemories, weekYearsAgo } from './components/Memories';
+import { makeMemories, todays, weekYearsAgo } from './components/Memories';
 
 const at = (y: number, m: number, d: number) => Math.floor(new Date(y, m - 1, d, 15).getTime() / 1000);
 let id = 0;
@@ -23,6 +23,36 @@ describe('Memories: this week in earlier years', () => {
     const m = makeMemories(all, [], [], new Date(2026, 0, 1));
     expect(m.map((x) => x.title)).toEqual(['This week, a year ago']);
     expect(m[0].items.map((i) => i.takenAt)).toEqual([at(2024, 12, 30), at(2024, 12, 31), at(2025, 1, 1), at(2025, 1, 2)]);
+  });
+});
+
+describe('Memories: every day something else', () => {
+  const on = (k: number) => new Date(2026, 9, 1 + k);
+  /** 12 pictures of each of these months. */
+  const months = (list: number[], more: Partial<Item> = {}) => list.flatMap((m) => Array.from({ length: 12 }, (_, i) => item(at(2020, m, 3 + i), more)));
+
+  it('takes turns so that everything comes up', () => {
+    const list = Array.from({ length: 11 }, (_, i) => i);
+    const seen = new Set<number>();
+    for (let d = 100; d < 104; d++) for (const x of todays(list, 3, d)) seen.add(x);
+    expect(seen.size).toBe(11);
+    expect(todays([1, 2], 8, 5)).toEqual([1, 2]);
+  });
+  it('people, seasons, favourite months and quiet folders all get their day', () => {
+    const people = Array.from({ length: 20 }, (_, i) => ({ folder: { id: 100 + i, name: `P${i}` } as never, items: months([1, 4, 7, 10]) }));
+    const folders = Array.from({ length: 6 }, (_, i) => ({ id: i + 1, name: `F${i + 1}` }) as never);
+    const all = folders.flatMap((_, i) => months([i + 1], { folderId: i + 1, favourite: true, views: i }));
+    const titles = (k: number) => makeMemories(all, people, folders, on(k)).map((m) => m.title);
+    expect(titles(0)).toEqual(titles(0));
+    expect(titles(0).filter((t) => /^P/.test(t))).toHaveLength(16);
+    expect(titles(1)).not.toEqual(titles(0));
+    const month = new Set<string>();
+    for (let k = 0; k < 30; k++) titles(k).forEach((t) => month.add(t));
+    const count = (re: RegExp) => [...month].filter((t) => re.test(t)).length;
+    expect(count(/^P/), 'every season of every person').toBe(80);
+    expect(count(/^Favourites of/)).toBe(6);
+    // Only the folders opened least are asked about.
+    expect([...month].filter((t) => t.startsWith('Remember')).sort()).toEqual(['Remember “F1”?', 'Remember “F2”?', 'Remember “F3”?']);
   });
 });
 

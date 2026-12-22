@@ -11,7 +11,9 @@ import { ErrorBoundary } from '../components/ErrorBoundary';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { open } from '@tauri-apps/plugin-dialog';
 import { onlyShown } from '../kinds';
-import { api, inTauri, onLocked, type FolderCard, type Named, type TagCount } from '../api';
+import { isPhoneOriginal } from '../phoneoriginal';
+import { useShowing, useWatching } from '../showing';
+import { api, inTauri, onLocked, type FolderCard, type Item, type Named, type TagCount } from '../api';
 import type { Nav } from '../App';
 import { Dropdown, Modal, PromptDialog } from '../components/Dialogs';
 import { FolderPicker } from '../components/FolderPicker';
@@ -32,6 +34,8 @@ import { setCleanFullscreen } from '../fullscreen';
 import { fromItem, fromLocal, type PlayItem } from '../media';
 import { DEFAULT_PLAYBACK, normalize, type PlaybackSettings } from '../presets';
 import { rememberSound, unmuteVolume, withSound } from '../prefs';
+import { sorted } from '../playlist';
+import { freeSpot } from '../spots';
 import { buildShapes, type ShapePanel, GRID_LAYOUTS, layoutDef, MAX_PANELS, SHAPE_GROUPS, SHAPE_LAYOUTS } from '../shapes';
 import { fitRectInShape } from '../shapefit';
 import { SettingsMenu } from './Viewer';
@@ -78,7 +82,8 @@ export interface LayoutSettings {
   n?: number;
   layout?: string;
   master: number;
-  panels: { source: Source | null; settings: PlaybackSettings }[];
+  /** `at`: the item it was at (only the last set-up keeps it, not a layout saved by name). */
+  panels: { source: Source | null; settings: PlaybackSettings; at?: string }[];
   wall?: { source: Source | null; count: number; speed: WallState['speed']; colour?: boolean };
   /** Mosaic mode (shares the wall's source). Older saves do not have it. */
   mosaic?: MosaicSettings;
@@ -101,13 +106,15 @@ function sourceLabel(s: Source | null): string {
   }
 }
 
+/** What plays in the windows: never music and other files (kinds.ts), nor originals the window can't show (HEIC, MOV…: their viewable copy is there too). */
+const playable = (list: Item[]): PlayItem[] => onlyShown(list).filter((i) => !isPhoneOriginal(i)).map(fromItem);
+
 async function resolve(s: Source): Promise<{ items: PlayItem[]; startKey?: string; title?: string }> {
   switch (s.t) {
-    // Music and other files never play in the windows (kinds.ts).
-    case 'folder': return { items: onlyShown(await api.queryItems({ folder: s.id, recursive: s.recursive })).map(fromItem) };
-    case 'tags': return { items: onlyShown(await api.queryItems({ tags: s.tags })).map(fromItem) };
-    case 'favourites': return { items: onlyShown(await api.queryItems({ favouritesOnly: true })).map(fromItem) };
-    case 'all': return { items: onlyShown(await api.queryItems({})).map(fromItem) };
+    case 'folder': return { items: playable(await api.queryItems({ folder: s.id, recursive: s.recursive })) };
+    case 'tags': return { items: playable(await api.queryItems({ tags: s.tags })) };
+    case 'favourites': return { items: playable(await api.queryItems({ favouritesOnly: true })) };
+    case 'all': return { items: playable(await api.queryItems({})) };
     case 'local': {
       const set = await api.scanLocal(s.paths);
       const items = set.items.map(fromLocal);
@@ -165,7 +172,12 @@ function pickSettings(from: PlaybackSettings, parts: ApplyPart[]): Partial<Playb
 // ---- fit, "Repeat this one" and "Apply to every window…" (end) ----
 
 let nextId = 1;
-const blank = (settings?: PlaybackSettings): Panel => ({ id: nextId++, source: null, settings: settings ?? withSound(DEFAULT_PLAYBACK), items: [] });
+/** A new panel plays shuffled (panels with the same folder would show the same things at once); files opened without a vault play in order. */
+const blank = (vault: boolean, settings?: PlaybackSettings): Panel => ({
+  id: nextId++, source: null, items: [],
+  settings: settings ?? { ...withSound(DEFAULT_PLAYBACK), ...(vault ? { order: 'shuffle' as const } : {}) },
+});
+const sameSource = (a: Source | null, b: Source | null) => !!a && !!b && JSON.stringify(a) === JSON.stringify(b);
 const blankWall = (): WallState => ({ source: null, items: [], count: 20, speed: 'normal' });
 
 /**
@@ -184,6 +196,9 @@ void onLocked(() => {
   remembered = null;
   setFreeLayouts([]);
 }).catch(() => {});
+
+/** Where the panels are is kept this often while they play (ms). */
+const SPOTS_MS = 60_000;
 
 /** One of the layouts that show everything from one source (the wall and its kind). */
 const isWallLayout = (id: string) => id === 'wall' || id === 'mosaic' || id === 'breathe' || isGridMode(id);
@@ -211,7 +226,7 @@ export function MultiScreen({ nav, onBack, vault, from }: { nav: Nav; onBack: ()
   const [layout, setLayout] = useState(was?.layout ?? (vault ? '4' : '1'));
   const [panels, setPanels] = useState<Panel[]>(() => {
     const p = was?.panels ?? [];
-    return [...p, ...Array.from({ length: Math.max(0, MAX_PANELS - p.length) }, () => blank())];
+    return [...p, ...Array.from({ length: Math.max(0, MAX_PANELS - p.length) }, () => blank(vault))];
   });
   const [wall, setWall] = useState<WallState>(was?.wall ?? blankWall());
   const [mosaic, setMosaicState] = useState<MosaicSettings>(rememberedMosaic);
@@ -257,16 +272,39 @@ export function MultiScreen({ nav, onBack, vault, from }: { nav: Nav; onBack: ()
   const isWall = layout === 'wall' || isMosaic || isBreathe || !!gridMode;
   const def = layoutDef(isWall ? '4' : layout);
   const n = isWall ? 0 : def.count;
+  const countRef = useRef(n);
+  countRef.current = n;
 
   /** Chosen by hand since it opened (counts until the last set-up is back). */
   const early = useRef<{ layout?: string; all?: boolean }>({});
   /** Deleted while watching one wall tile alone: they leave the wall when it shows again (the player there keeps its place meanwhile). */
   const wallGone = useRef(new Set<string>());
+  /** The vault has closed (this screen goes in a moment): nothing is remembered from now on, not even what was still loading. */
+  const shut = useRef(false);
+  useEffect(() => onVaultClosed(() => {
+    shut.current = true;
+  }), []);
   useEffect(() => {
+    if (vault && shut.current) return;
     if (restored || !vault) remembered = { vault: vaultPath, layout, panels, master, wall };
   }, [restored, layout, panels, master, wall]); // eslint-disable-line react-hooks/exhaustive-deps
+  /** Where each panel is now (by its id). */
+  const at = useRef(new Map<number, string>());
+  /** The item a panel is at, or will start with (null: not known yet). */
+  const spotOf = (p: Panel): string | null => {
+    const key = at.current.get(p.id);
+    if (key && p.items.some((x) => x.key === key)) return key;
+    return p.startKey ?? (p.settings.order === 'shuffle' || p.settings.order === 'random' || p.settings.order === 'weighted' ? null : sorted(p.items, p.settings.order)[0]?.key ?? null);
+  };
+  /** A start of its own for a panel, away from the other windows with the same things. */
+  const ownSpot = (p: Panel, items: PlayItem[], others: Panel[]): string | undefined => {
+    const taken = others.map(spotOf).filter((k): k is string => k != null);
+    return taken.length ? freeSpot(items, p.settings.order, taken) : undefined;
+  };
   // Left while one tile of a wall was on its own: what was deleted there isn't in the remembered wall.
+  // The panels carry on where they were.
   useEffect(() => () => {
+    if (remembered) remembered.panels = remembered.panels.map((p) => ({ ...p, startKey: spotOf(p) ?? undefined }));
     const gone = wallGone.current;
     if (remembered && gone.size) remembered.wall = { ...remembered.wall, items: remembered.wall.items.filter((x) => !gone.has(x.key)) };
   }, []);
@@ -321,7 +359,7 @@ export function MultiScreen({ nav, onBack, vault, from }: { nav: Nav; onBack: ()
 
   /** The newest choice per panel: an older one whose list comes later doesn't replace it. */
   const asked = useRef(new Map<number | 'wall', Source>());
-  const assign = useCallback(async (idx: number | 'wall', source: Source) => {
+  const assign = useCallback(async (idx: number | 'wall', source: Source, from?: string) => {
     asked.current.set(idx, source);
     const late = () => asked.current.get(idx) !== source;
     try {
@@ -333,7 +371,10 @@ export function MultiScreen({ nav, onBack, vault, from }: { nav: Nav; onBack: ()
         setWall((w) => ({ ...w, source: src, items, error: items.length ? undefined : 'No pictures, GIFs or videos there.' }));
         return;
       }
-      setPanels((ps) => ps.map((p, i) => (i === idx ? { ...p, source: src, items: r.items, startKey: r.startKey, chosen: (p.chosen ?? 0) + 1, error: r.items.length ? undefined : 'Nothing to play there.' } : p)));
+      setPanels((ps) => ps.map((p, i) => (i === idx ? { ...p, source: src, items: r.items,
+        // Where it was last time; else its own spot when other windows show the same.
+        startKey: r.startKey ?? (from && r.items.some((x) => x.key === from) ? from : ownSpot(p, r.items, ps.slice(0, countRef.current).filter((o, j) => j !== i && sameSource(o.source, src)))),
+        chosen: (p.chosen ?? 0) + 1, error: r.items.length ? undefined : 'Nothing to play there.' } : p)));
     } catch (e) {
       if (late()) return;
       // (An empty one keeps what it should show: a drive that isn't there today may be back tomorrow.)
@@ -367,6 +408,17 @@ export function MultiScreen({ nav, onBack, vault, from }: { nav: Nav; onBack: ()
     setAllPaused(p);
     handles.current.slice(0, n).forEach((h) => h?.setPaused(p));
   };
+  /** Space and the Pause button: every panel, or only the one you watch alone (the others wait anyway). */
+  const alonePaused = solo != null ? !!handles.current[solo]?.isPaused() : null;
+  const togglePause = () => {
+    const h = solo != null ? handles.current[solo] : null;
+    if (h) h.setPaused(!h.isPaused());
+    else if (solo == null) pauseAll(!allPaused);
+  };
+  // A wall goes on by itself: it counts as playing (no locking while you watch), and background work slows down.
+  const wallPlays = isWall && !editing && wall.items.length > 0 && !allPaused && !wallSolo;
+  useWatching('wall', wallPlays);
+  useShowing(wallPlays);
 
   // ---- solo: one panel full size, the others wait ---------------------------------------
 
@@ -380,6 +432,7 @@ export function MultiScreen({ nav, onBack, vault, from }: { nav: Nav; onBack: ()
     });
     soloResume.current = resume;
     setSolo(i);
+    setFocus(i); // the keys act on the one you see
     setHover(null);
   };
   const exitSolo = () => {
@@ -465,8 +518,8 @@ export function MultiScreen({ nav, onBack, vault, from }: { nav: Nav; onBack: ()
         backNow();
         return;
       }
-      if (k === ' ') { e.preventDefault(); pauseAll(!allPaused); }
-      else if (/^[1-9]$/.test(k) && Number(k) <= n) setFocus(Number(k) - 1);
+      if (k === ' ') { e.preventDefault(); togglePause(); }
+      else if (solo == null && /^[1-9]$/.test(k) && Number(k) <= n) setFocus(Number(k) - 1);
       else if (k === 'arrowright') handles.current[focus]?.next();
       else if (k === 'arrowleft') handles.current[focus]?.prev();
       else if (k === 'm') handles.current[focus]?.toggleMute();
@@ -497,11 +550,11 @@ export function MultiScreen({ nav, onBack, vault, from }: { nav: Nav; onBack: ()
 
   // ---- saved layouts ---------------------------------------------------------------------
 
-  const setupNow = (): LayoutSettings => ({
+  const setupNow = (withSpots = false): LayoutSettings => ({
     n: isWall ? 4 : n,
     layout,
     master,
-    panels: panels.slice(0, Math.max(n, 1)).map((p) => ({ source: p.source, settings: p.settings })),
+    panels: panels.slice(0, Math.max(n, 1)).map((p) => ({ source: p.source, settings: p.settings, ...(withSpots && p.source ? { at: spotOf(p) ?? undefined } : {}) })),
     wall: { source: wall.source, count: wall.count, speed: wall.speed, colour: !!wall.colour },
     mosaic,
     breathe,
@@ -510,9 +563,26 @@ export function MultiScreen({ nav, onBack, vault, from }: { nav: Nav; onBack: ()
   });
   // Every change is the last set-up from now on (kept in the vault).
   useEffect(() => {
-    if (vault && restored) rememberSetup(setupNow());
+    if (vault && restored && !shut.current) rememberSetup(setupNow(true));
   }, [vault, restored, layout, panels, master, wall, mosaic, breathe, grids]); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => keepSetup, []);
+  // …with where each panel is: now and then while it plays, and when you leave.
+  const noteSpots = useRef(() => {});
+  const noted = useRef('');
+  noteSpots.current = () => {
+    if (!vault || !restored || !n || shut.current) return;
+    const spots = panels.slice(0, n).map(spotOf).join();
+    if (spots === noted.current) return;
+    noted.current = spots;
+    rememberSetup(setupNow(true));
+  };
+  useEffect(() => {
+    const t = setInterval(() => noteSpots.current(), SPOTS_MS);
+    return () => {
+      clearInterval(t);
+      noteSpots.current();
+      keepSetup();
+    };
+  }, []);
   const saveLayout = async (name: string) => {
     const settings = setupNow();
     await api.saveNamed('layout', { id: null, name, settings });
@@ -526,11 +596,11 @@ export function MultiScreen({ nav, onBack, vault, from }: { nav: Nav; onBack: ()
     const s = l.settings;
     const id = restoreFree(s.layout ?? String(s.n ?? 4), s.free, l.id ?? l.name);
     const count = isWallLayout(id) ? 0 : layoutDef(id).count;
-    const fresh = Array.from({ length: MAX_PANELS }, (_, i) => blank(normalize(s.panels?.[i]?.settings)));
+    const fresh = Array.from({ length: MAX_PANELS }, (_, i) => blank(vault, s.panels?.[i]?.settings ? normalize(s.panels[i].settings) : undefined));
     setPanels(fresh);
     changeLayout(id, false);
     setMaster(typeof s.master === 'number' ? s.master : 0.8);
-    (s.panels ?? []).slice(0, count).forEach((p, i) => p.source && filling.push(assign(i, p.source)));
+    (s.panels ?? []).slice(0, count).forEach((p, i) => p.source && filling.push(assign(i, p.source, p.at)));
     if (s.wall) {
       setWall({ ...blankWall(), count: WALL_SIZES.includes(s.wall.count) ? s.wall.count : 20, speed: s.wall.speed ?? 'normal', colour: s.wall.colour === true });
       if (s.wall.source) filling.push(assign('wall', s.wall.source));
@@ -561,7 +631,7 @@ export function MultiScreen({ nav, onBack, vault, from }: { nav: Nav; onBack: ()
         say(`Couldn't delete the layout: ${errText(e)}`, 'problem');
       }
     } })),
-  ], [layouts, vault, free.list, layout, stage]); // eslint-disable-line react-hooks/exhaustive-deps
+  ], [layouts, vault, free.list, layout, stage, solo]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const pickMenu = (idx: number | 'wall') => [
     ...(vault ? [
@@ -573,6 +643,8 @@ export function MultiScreen({ nav, onBack, vault, from }: { nav: Nav; onBack: ()
     ] : []),
     { label: 'Files on this PC…', onSelect: () => pickLocal(idx, false) },
     { label: 'A folder on this PC…', onSelect: () => pickLocal(idx, true) },
+    ...(idx !== 'wall' && n > 1 && panels[idx]?.source && panels[idx].items.length
+      ? [{ label: 'Same in every window', hint: 'each at its own spot', sepBefore: true, onSelect: () => applyToAll(idx, ['source']) }] : []),
     ...(idx !== 'wall' && panels[idx]?.source
       ? [{ label: 'Clear this panel', danger: true, onSelect: () => {
         asked.current.delete(idx);
@@ -617,10 +689,23 @@ export function MultiScreen({ nav, onBack, vault, from }: { nav: Nav; onBack: ()
     const patch = pickSettings(src.settings, parts);
     // The same things to show, as this panel found them (the library isn't asked again for every window).
     const show = parts.includes('source') && src.source;
-    setPanels((all) => all.map((p, j) => (j < n && j !== from ? {
-      ...p, settings: { ...p.settings, ...patch },
-      ...(show ? { source: src.source, items: src.items, startKey: src.startKey, error: src.error, chosen: (p.chosen ?? 0) + 1 } : {}),
-    } : p)));
+    if (show) {
+      if (solo != null) exitSolo(); // (the windows it gives it to start playing)
+      panels.forEach((_, j) => j < n && j !== from && asked.current.delete(j)); // (what was still on its way for them doesn't come any more)
+    }
+    setPanels((all) => {
+      const same: Panel[] = [all[from]];
+      return all.map((p, j) => {
+        if (j >= n || j === from) return p;
+        const next: Panel = { ...p, settings: { ...p.settings, ...patch } };
+        if (!show) return next;
+        // Each at a spot of its own.
+        next.startKey = ownSpot(next, src.items, same) ?? freeSpot(src.items, next.settings.order, []);
+        Object.assign(next, { source: src.source, items: src.items, error: src.error, chosen: (p.chosen ?? 0) + 1 });
+        same.push({ ...next, id: -1 - j }); // (what it plays now says nothing about where it will be)
+        return next;
+      });
+    });
   };
 
   const shapes = useMemo(() => (def.kind === 'shape' && !isWall ? buildShapes(def.id, stage.w, stage.h) : []), [def, isWall, stage.w, stage.h]);
@@ -641,6 +726,8 @@ export function MultiScreen({ nav, onBack, vault, from }: { nav: Nav; onBack: ()
           // Fit / Original size in a shape: the whole media inside the shape's outline.
           fitArea={shaped && !alone && shapes[i] ? (a) => fitRectInShape(turnedShape(shapes[i]), a) : undefined}
           autoSlideshow
+          onCurrent={(it) => void (it ? at.current.set(p.id, it.key) : at.current.delete(p.id))}
+          onPaused={() => bump((x) => x + 1)}
           masterVolume={master}
           masterMuted={masterMuted}
           compact
@@ -791,7 +878,7 @@ export function MultiScreen({ nav, onBack, vault, from }: { nav: Nav; onBack: ()
           )}
           {vault && (
             <button type="button" className={`btn btn-sm${isBreathe ? ' accent-soft' : ''}`} onClick={() => changeLayout('breathe')}
-              title="A calm slideshow that slowly breathes — and can beat like a heart to your music">Breathe</button>
+              title="One to four big pictures at a time that slowly breathe, and can beat like a heart to your music">Breathe slideshow</button>
           )}
           {vault && <GridModeButtons current={layout} onPick={(id) => changeLayout(id)} />}
           <button type="button" className="btn btn-sm" onClick={() => openEditor()} title="Draw your own layout from boxes">Edit layout</button>
@@ -833,8 +920,8 @@ export function MultiScreen({ nav, onBack, vault, from }: { nav: Nav; onBack: ()
             </label>
           )}
           <div className="row" style={{ marginLeft: 'auto', gap: 8 }}>
-            <button type="button" className="btn btn-sm" onClick={() => pauseAll(!allPaused)}>
-              {allPaused ? <><PlayIcon size={13} /> Play all</> : <><PauseIcon size={13} /> Pause all</>}
+            <button type="button" className="btn btn-sm" onClick={togglePause}>
+              {alonePaused != null ? alonePaused ? <><PlayIcon size={13} /> Play</> : <><PauseIcon size={13} /> Pause</> : allPaused ? <><PlayIcon size={13} /> Play all</> : <><PauseIcon size={13} /> Pause all</>}
             </button>
             {!isWall && (
               <button type="button" className="btn btn-sm" onClick={() => setMasterMuted((m) => !m)} aria-pressed={masterMuted}>
@@ -867,7 +954,7 @@ export function MultiScreen({ nav, onBack, vault, from }: { nav: Nav; onBack: ()
               <div className="panel-empty">
                 {wall.error && <span className="error-text">{wall.error}</span>}
                 <GridIcon size={26} />
-                <b>Breathe</b>
+                <b>Breathe slideshow</b>
                 <span className="muted">A calm slideshow: each picture or video slowly breathes, then fades into the next. Turn on “Beat like a heart” and it pulses with the music you are playing.</span>
                 <Dropdown className="btn btn-sm" label="Choose what to show ▾" items={pickMenu('wall')} />
               </div>

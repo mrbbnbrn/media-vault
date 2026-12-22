@@ -268,8 +268,19 @@ pub(crate) async fn faces_sort_all(state: State<'_, Shared>, ids: Option<Vec<i64
 }
 
 #[tauri::command]
-pub(crate) async fn faces_accept(state: State<'_, Shared>, face_ids: Vec<i64>, person: i64) -> Result<faces::Accepted, String> {
-    edit_db(state.inner(), move |c| faces::accept(c, &face_ids, person)).await
+pub(crate) async fn faces_accept(state: State<'_, Shared>, face_ids: Vec<i64>, person: i64, seen: Option<Vec<i64>>) -> Result<faces::Accepted, String> {
+    // `seen` given: a group named in one go, and the faces of it you looked at one by one.
+    edit_db(state.inner(), move |c| match &seen {
+        Some(seen) => faces::accept_group(c, &face_ids, person, seen),
+        None => faces::accept(c, &face_ids, person),
+    })
+    .await
+}
+
+/// "See all" of a found group, the least typical faces first.
+#[tauri::command]
+pub(crate) async fn faces_group(state: State<'_, Shared>, face_ids: Vec<i64>, skip: usize, take: usize) -> Result<Vec<faces::Suggestion>, String> {
+    read_db(state.inner(), move |c| faces::group_faces(c, &face_ids, skip, take)).await
 }
 
 #[tauri::command]
@@ -290,9 +301,10 @@ pub(crate) async fn faces_new_person(
     name: String,
     parent: Option<i64>,
     face_ids: Vec<i64>,
+    group: Option<bool>,
 ) -> Result<NewPerson, String> {
     edit_db(state.inner(), move |c| {
-        let (folder, accepted) = faces::new_person(c, &name, parent, &face_ids)?;
+        let (folder, accepted) = faces::new_person(c, &name, parent, &face_ids, group.unwrap_or(false))?;
         Ok(NewPerson { folder, accepted })
     })
     .await
@@ -309,9 +321,10 @@ pub(crate) async fn faces_matches(state: State<'_, Shared>, face: i64) -> Result
     read_db(state.inner(), move |c| faces::face_matches(c, face)).await
 }
 
-/// "Reset and re-scan" the faces of these items (viewer right-click).
+/// "Reset and re-scan" the faces of these items (viewer right-click). Returns
+/// what was forgotten, for undo (`faces_reset_undo`).
 #[tauri::command]
-pub(crate) async fn faces_reset(state: State<'_, Shared>, media: Vec<i64>) -> Result<usize, String> {
+pub(crate) async fn faces_reset(state: State<'_, Shared>, media: Vec<i64>) -> Result<Vec<faces::FacesBefore>, String> {
     // Asked for by hand: these come first.
     let n = edit_db(state.inner(), move |c| {
         let n = faces::reset(c, &media)?;
@@ -321,6 +334,14 @@ pub(crate) async fn faces_reset(state: State<'_, Shared>, media: Vec<i64>) -> Re
     .await?;
     analyse::kick();
     Ok(n)
+}
+
+#[tauri::command]
+pub(crate) async fn faces_reset_undo(state: State<'_, Shared>, before: Vec<faces::FacesBefore>) -> Result<(), String> {
+    edit_db(state.inner(), move |c| faces::put_faces_back(c, &before)).await?;
+    facescan::recount();
+    analyse::kick();
+    Ok(())
 }
 
 #[tauri::command]

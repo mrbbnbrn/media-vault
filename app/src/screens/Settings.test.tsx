@@ -14,9 +14,9 @@ vi.setConfig({ testTimeout: 40_000 });
 makePage();
 const { createRoot } = await import('react-dom/client');
 const { mock, mockEmit } = await import('../apimock');
-const { setPrefsConfig } = await import('../prefs');
+const { currentConfig, setPrefsConfig } = await import('../prefs');
 const { Settings, SETTINGS_PAGES } = await import('./Settings');
-const { findSettings, plainTitle } = await import('../settingssearch');
+const { ALSO, findSettings, plainTitle } = await import('../settingssearch');
 const { spaceRows } = await import('../components/FreeSpace');
 const { clearJobs, jobList, listenForJobs } = await import('../jobs');
 listenForJobs();
@@ -40,6 +40,8 @@ const SIZES: Record<string, unknown> = {
   derived_stats: { depthCount: 50, depthBytes: 6e9, outlineCount: 40, outlineBytes: 1e9, layerCount: 0, layerBytes: 0, trackCount: 3, trackBytes: 20e9 },
   strays_info: { count: 2, bytes: 1e5, missing: 0, tell: false },
   engine_info: { mode: 'builtin', available: true, version: '1' },
+  second_status: { notPossible: null, running: null, copy: { path: 'E:\\copy', here: true, when: 'day', remindDays: 14, updatedAt: 1.7e12, items: 9, bytes: 9e9, checkedAt: null, check: '', checkOk: true,
+    oldPassword: false, repairable: 0, lost: 0, ask: null, full: false, trouble: null } },
 };
 const calls: string[] = [];
 const deleted: unknown[] = [];
@@ -106,7 +108,7 @@ function settingsIn(at: any, p: SettingsPage, in3d = false): SettingEntry[] {
     const row3d = e.classList.contains('setting3d');
     const title = row ? e.querySelector('.title').textContent : row3d ? e.querySelector('.check')?.textContent || e.previousSibling.textContent : e.textContent;
     const text = row ? e.querySelector('.desc')?.textContent : row3d ? e.querySelector('.note')?.textContent : under(e);
-    return { page: p, title: plainTitle(title), text: clean(text), ...(in3d ? { in3d: true } : {}) };
+    return { page: p, title: plainTitle(title), text: clean(text), ...(in3d ? { in3d: true, tab: $('.tabs3d .on').dataset.tab } : {}) };
     // (The window's own title, and the version, which changes with every build.)
   }).filter((x: SettingEntry) => !(in3d && x.title === '3D settings') && !/^Media Vault /.test(x.title));
 }
@@ -140,12 +142,25 @@ describe('every setting', () => {
   it('has a short explanation next to it, on every page and in the 3D settings window', async () => {
     for (const [p] of SETTINGS_PAGES) {
       await open(p);
+      // On a busy PC a row that is looked up first (the folders left out) comes later than that.
+      for (let was = '', k = 0; k < 50 && was !== $('.settings main').textContent; k++) {
+        was = $('.settings main').textContent;
+        await sleep(150);
+      }
       look($('.settings main'), p);
       if (p === 'ai') {
         await click($$('.setting').find((s) => s.querySelector('.title').textContent === '3D settings').querySelector('button'));
         await until(() => $('.modal .setting3d'), 'the 3D settings window opens');
-        expect($$('.modal .setting3d').length).toBeGreaterThan(30);
-        look($('.modal'), p, true);
+        let rows = 0;
+        for (const id of $$('.tabs3d button').map((b) => b.dataset.tab)) {
+          await click($(`.tabs3d [data-tab="${id}"]`));
+          const folded = $$('.modal .setting3d').length;
+          for (let k = 0; k < 9 && $('.modal .amounts3d'); k++) await click($('.modal .amounts3d'));
+          if (id === 'wiggle') expect([folded, $$('.modal .setting3d').length]).toEqual([1, 7]);
+          rows += $$('.modal .setting3d').length;
+          look($('.modal'), p, true);
+        }
+        expect(rows).toBeGreaterThan(30);
       }
       root!.unmount();
       for (const c of [...page.doc.body.childNodes]) c.remove();
@@ -232,12 +247,53 @@ describe('searching the settings', () => {
     }
   });
 
-  it('opens the 3D settings window for a setting in there', async () => {
-    await open('about');
-    await type('wiggle speed');
-    await click($('.settings-hit'));
-    await until(() => $('.modal .setting-found'), 'it is marked');
-    expect($('.setting-found').previousSibling.textContent).toBe('Wiggle speed');
+  it('opens the 3D settings window for a setting in there, also when its effect is off (its amounts are folded away)', async () => {
+    expect(currentConfig()!.viewer.depthWiggle).toBeFalsy();
+    for (const [q, title, tab] of [['wiggle speed', 'Wiggle speed', 'wiggle'], ['beat strength', 'Beat strength', 'motion'], ['softness', 'Depth softness', 'edges']]) {
+      await open('about');
+      await type(q);
+      await click($('.settings-hit'));
+      await until(() => $('.modal .setting-found'), 'it is marked');
+      expect($('.setting-found').previousSibling.textContent).toBe(title);
+      expect($('.tabs3d .on').dataset.tab).toBe(tab);
+      root!.unmount();
+      for (const c of [...page.doc.body.childNodes]) c.remove();
+    }
+  });
+
+  it('finds ordinary words for the same thing, and American spelling', () => {
+    const first = (q: string) => findSettings(q, name)[0]?.title;
+    expect(first('color')).toBe('Accent colour');
+    expect(first('minimized')).toBe('Lock when the app is minimised');
+    expect(first('font')).toBe('Interface size');
+    expect(first('autoplay')).toBeTruthy();
+    for (const [q, title] of [['theme', 'Background'], ['sound', 'Play with sound'], ['volume', 'Volume'], ['restore', 'Library backups'], ['shortcut', 'Panic key'],
+      ['minimize', 'Lock when the app is minimised'], ['remind', 'Second copy'], ['remind', 'Remind me'], ['update by itself', 'Update it by itself']]) {
+      expect(findSettings(q, name).map((e) => e.title), q).toContain(title);
+    }
+    // Every setting that has extra words is still called that.
+    const titles = new Set(findSettings('e', name).concat(findSettings('o', name)).map((e) => e.title));
+    expect(Object.keys(ALSO).filter((t) => !titles.has(t))).toEqual([]);
+  });
+
+  it('offers the settings of the second copy only when there is one', async () => {
+    const was = SIZES.second_status;
+    const found = async () => {
+      await open('about');
+      await type('remind');
+      await sleep(150);
+      const t = $$('.settings-hit b').map((b) => b.textContent);
+      root!.unmount();
+      for (const c of [...page.doc.body.childNodes]) c.remove();
+      return t;
+    };
+    expect(await found()).toContain('Remind me');
+    SIZES.second_status = { notPossible: null, copy: null, running: null };
+    try {
+      expect(await found()).toEqual(['Second copy']);
+    } finally {
+      SIZES.second_status = was;
+    }
   });
 
   it('opens on the page it was last on, unless one was asked for', async () => {
@@ -249,6 +305,76 @@ describe('searching the settings', () => {
     root!.unmount();
     await open('phone');
     expect($('.settings nav .active').textContent).toBe('Phone transfer');
+  });
+});
+
+describe('changing a setting', () => {
+  const rowOf = (title: string) => $$('.setting').find((s) => s.querySelector('.title')?.textContent.startsWith(title));
+  const put = async (box: any, v: string) => {
+    box.value = v;
+    box.dispatchEvent(event('input'));
+    await sleep(20);
+  };
+
+  it('a click on its name or explanation switches it', async () => {
+    await open('viewer');
+    const row = () => rowOf('Sharpen after smoothing');
+    const was = currentConfig()!.viewer.sharpen;
+    await click(row().querySelector('.title'));
+    expect(currentConfig()!.viewer.sharpen).toBe(!was);
+    await click(row().querySelector('.desc'));
+    expect(currentConfig()!.viewer.sharpen).toBe(was);
+    await click(row().querySelector('.toggle'));
+    expect(currentConfig()!.viewer.sharpen, 'the switch itself still counts once').toBe(!was);
+  });
+
+  it('a number can be typed in peace: it is used on Enter or when you leave the box', async () => {
+    await open('viewer');
+    const box = () => $('#seek-small');
+    await put(box(), '');
+    expect(box().value).toBe('');
+    expect(currentConfig()!.viewer.seekSeconds).toBe(5);
+    await put(box(), '1');
+    await put(box(), '12');
+    expect(currentConfig()!.viewer.seekSeconds).toBe(5);
+    box().dispatchEvent(event('keydown', { key: 'Enter' }));
+    await sleep(20);
+    expect(currentConfig()!.viewer.seekSeconds).toBe(12);
+    await put(box(), '9000');
+    box().dispatchEvent(event('focusout'));
+    await sleep(20);
+    expect(currentConfig()!.viewer.seekSeconds).toBe(600);
+    await put(box(), '');
+    box().dispatchEvent(event('focusout'));
+    await sleep(20);
+    expect(currentConfig()!.viewer.seekSeconds, 'emptied: as it was').toBe(600);
+    expect(box().value).toBe('600');
+    // Leaving the page with the mouse's back button: what was typed counts too.
+    await put(box(), '7');
+    root!.unmount();
+    root = null;
+    await sleep(20);
+    expect(currentConfig()!.viewer.seekSeconds).toBe(7);
+  });
+
+  it('the interface size changes when the slider is let go, not under the mouse', async () => {
+    await open('appearance');
+    await put($('#uiscale'), '1.25');
+    await put($('#uiscale'), '1.5');
+    expect(currentConfig()!.look.uiScale).toBe(1);
+    expect(rowOf('Interface size').textContent).toContain('150%');
+    $('#uiscale').dispatchEvent(event('pointerup'));
+    await sleep(20);
+    expect(currentConfig()!.look.uiScale).toBe(1.5);
+  });
+
+  it('a colour too dark to see is said and used lighter', async () => {
+    await open('appearance');
+    await put($('.swatch input'), '#7a0000');
+    expect(currentConfig()!.accent).toBe('#7a0000');
+    expect($('.settings main').textContent).toContain('too dark to see');
+    await click(button('Teal'));
+    expect($('.settings main').textContent).not.toContain('too dark to see');
   });
 });
 

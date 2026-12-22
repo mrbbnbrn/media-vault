@@ -52,6 +52,14 @@ describe('after an import', () => {
     expect(calls('tags_of_items')[0][1]).toEqual({ ids: [11, 12] });
   });
 
+  it('says so when they are not in a folder', async () => {
+    await openLibrary({ kind: 'all' });
+    imported({ folders: 1, folder: null });
+    await until(card);
+    expect(card().textContent).toContain('2 imported into “Not in a folder”');
+    expect(button('Quick sort…')).toBeTruthy();
+  });
+
   it('“Tag them” in the settings goes to the library first: its window is there', async () => {
     const opened: unknown[] = [];
     setViewOpener((v) => {

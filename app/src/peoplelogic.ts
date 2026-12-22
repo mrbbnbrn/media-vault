@@ -43,3 +43,7 @@ export const groupLabel = (index: number) => `Person ${index + 1}`;
 
 /** "1 photo", "312 photos". */
 export const photos = (n: number) => `${n.toLocaleString()} ${n === 1 ? 'photo' : 'photos'}`;
+
+/** After naming a whole group: the faces the app doesn't learn from. */
+export const unsureNote = (n: number | undefined) =>
+  n ? ` ${n.toLocaleString()} ${n === 1 ? "face looks less like the others: the app checks it again" : 'faces look less like the others: the app checks them again'} by itself.` : '';

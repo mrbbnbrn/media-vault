@@ -3,9 +3,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { unsavedText } from './components/Dialogs';
 import { beginJob, clearJobs, endJob, importAsked, jobList, listenForJobs } from './jobs';
-import { noteMark, onlyVisible, resetMarks, startMarks, stillThere } from './lookmarks';
+import { markedNote, noteMark, onlyVisible, resetMarks, startMarks, stillThere, toStoreOnce } from './lookmarks';
 import { PlaySlots } from './playslots';
 import { groupBy } from './screens/library/helpers';
+import { sortAgain, sortItems } from './libsort';
 import { nextAfter, sameIds } from './selection';
 import { initialTabs, replaceView } from './tabs/tabs';
 import { convertText, resultShows, showsResult } from './toolresults';
@@ -27,6 +28,33 @@ describe('what is selected when things leave', () => {
     expect(sameIds(new Set([1, 2]), new Set([2, 1]))).toBe(true);
     expect(sameIds(new Set([1, 2]), new Set([1, 3]))).toBe(false);
     expect(sameIds(new Set([1]), new Set([1, 2]))).toBe(false);
+  });
+});
+
+describe('a page sorted by name, after a change', () => {
+  type One = Parameters<typeof sortItems>[0][number] & { fav?: boolean };
+  const one = (key: string, name: string, more: Partial<One> = {}): One => ({ key, name, added: 0, size: 1, durationMs: null, views: 0, lastViewedAt: null, ...more });
+  const page = Array.from({ length: 20_000 }, (_, i) => one(String(i), `Picture ${(i * 7919) % 20_000} é.jpg`));
+  const was = { by: 'nameAsc' as const, list: sortItems(page, 'nameAsc') };
+
+  it('keeps its order when things leave it or change without a new name, and that is quick', () => {
+    const next = page.filter((x) => x.key !== '5').map((x) => (x.key === '7' ? { ...x, fav: true } : x));
+    const t = performance.now();
+    const again = sortAgain(next, 'nameAsc', was);
+    const quick = performance.now() - t;
+    const t2 = performance.now();
+    const fresh = sortItems(next, 'nameAsc');
+    expect(quick).toBeLessThan(performance.now() - t2);
+    expect(again).toEqual(fresh);
+    expect(again.find((x) => x.key === '7')?.fav).toBe(true);
+  });
+  it('is sorted anew when one got another name, came in, or the sort is another', () => {
+    const few = [one('1', 'a'), one('2', 'b'), one('3', 'c')];
+    const w = { by: 'nameAsc' as const, list: few };
+    const names = (l: One[]) => l.map((x) => x.name).join('');
+    expect(names(sortAgain([few[0], { ...few[1], name: 'z' }, few[2]], 'nameAsc', w))).toBe('acz');
+    expect(names(sortAgain([few[2], one('4', 'aa'), few[0]], 'nameAsc', w))).toBe('aaac');
+    expect(names(sortAgain(few, 'nameDesc', w))).toBe('cba');
   });
 });
 
@@ -57,7 +85,7 @@ describe('a click beside a window', () => {
 
 describe('look-alikes', () => {
   afterEach(resetMarks);
-  const g = (...groups: number[][]) => groups.map((x) => x.map((id) => ({ id })));
+  const g = (...groups: number[][]) => groups.map((x) => x.map((id) => ({ id, favourite: false, folderId: 1, size: 100 })));
 
   it('everything but the best is marked; what you unmarked stays so when the groups are made again', () => {
     expect([...startMarks(g([1, 2, 3], [4, 5]))]).toEqual([2, 3, 5]);
@@ -68,6 +96,36 @@ describe('look-alikes', () => {
     noteMark(2, false);
     resetMarks();
     expect([...startMarks(g([1, 2, 3]))]).toEqual([2, 3]);
+  });
+
+  it('a favourite never starts out marked, and on Loose nothing does', () => {
+    const [group] = g([1, 2, 3]);
+    group[1].favourite = true;
+    expect([...startMarks([group])]).toEqual([3]);
+    expect([...startMarks([group], { loose: true })]).toEqual([]);
+  });
+
+  it('exact copies in different folders stay: only a second one in the same folder is marked', () => {
+    // 1 and 4 in one folder, 2 and 5 in another, 3 looks alike but is another file.
+    const [group] = g([1, 2, 3, 4, 5]);
+    group[1].folderId = group[4].folderId = 2;
+    const same = (id: number) => (id === 3 ? null : 1);
+    expect([...startMarks([group], { same })]).toEqual([3, 4, 5]);
+    // All in one folder: as ever, all but the best.
+    expect([...startMarks(g([1, 2]), { same: () => 1 })]).toEqual([2]);
+  });
+
+  it('the question before deleting names favourites and folders that lose their copy', () => {
+    const groups = g([1, 2, 3], [4, 5]);
+    groups[0][1].favourite = true;
+    groups[0][2].folderId = 2;
+    expect(markedNote(groups, new Set([5]))).toBe('');
+    expect(markedNote(groups, new Set([2, 3]))).toBe('1 is a favourite, 1 is in a folder where no copy stays');
+    expect(markedNote(groups, new Set([4, 5]))).toBe('in 1 group nothing is kept at all');
+  });
+
+  it('only what isn’t marked is stored once', () => {
+    expect(toStoreOnce(g([1, 2, 3], [4, 5]), new Set([3, 5]))).toEqual({ groups: [[1, 2]], bytes: 100 });
   });
 
   it('what went to the trash leaves its group, and a lone picture is no group', () => {

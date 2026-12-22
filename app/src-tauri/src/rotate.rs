@@ -465,6 +465,9 @@ pub fn replace_from(s: &Session, item: i64, bytes: impl Read, quarter: u8, lossl
 
 /// Put the old file back (Ctrl+Z). The rotated file is removed.
 pub fn undo(s: &Session, t: &Turned) -> Result<(), String> {
+    if crate::once::joined(&t.new_object) {
+        return Err("Since then it was stored once with the same picture in another folder, so this can't be undone.".into());
+    }
     let orphans = {
         let db = s.db();
         let mut keep = retired(&db)?;

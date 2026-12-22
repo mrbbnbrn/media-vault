@@ -2370,7 +2370,7 @@ mod tests {
         for f in &back.folders {
             library::restore_folder(&db, *f).unwrap();
         }
-        assert_eq!(library::restore_items(&db, &back.items).unwrap(), 0);
+        assert_eq!(library::restore_items(&db, &back.items).unwrap().homeless, 0);
         assert_eq!(library::find_child(&db, Some(one), "morning").unwrap(), Some(morning));
         // Nothing left to take: nothing happens.
         take_back(&db, &r.ids, &r.new_folders).unwrap();

@@ -407,6 +407,14 @@ fn verdict(c: &mut Closing, unsaved: bool, quiet: bool, now: Instant) -> Verdict
     Verdict::SaveFirst
 }
 
+/// The app is on its way out: its window won't come back (unless its last
+/// save fails, and then this is false again).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn going() -> bool {
+    let c = closing();
+    c.saving || c.anyway || ENDING.load(Ordering::SeqCst)
+}
+
 /// Windows is shutting down or signing out: nothing is asked any more.
 fn shutting_down() -> bool {
     #[cfg(windows)]
@@ -562,12 +570,13 @@ pub fn close_answer(app: AppHandle, state: State<'_, Shared>, anyway: bool) {
     }
 }
 
+static ENDING: AtomicBool = AtomicBool::new(false);
+
 /// The app ends, or its window died: save what is still unsaved, and wait
 /// for a vault that is still being let go. Never longer than `EXIT_WAITS`.
 pub fn finish(app: &AppHandle) {
     // Asked to exit, then exiting: once is enough.
-    static DONE: AtomicBool = AtomicBool::new(false);
-    if DONE.swap(true, Ordering::SeqCst) {
+    if ENDING.swap(true, Ordering::SeqCst) {
         return;
     }
     let inner = app.state::<Shared>().inner().clone();
@@ -602,6 +611,8 @@ pub fn finish(app: &AppHandle) {
             );
         }
     }
+    // Settings that are being written are written to the end.
+    drop(inner.config.lock().unwrap_or_else(|e| e.into_inner()));
     PENDING.wait(end.saturating_duration_since(Instant::now()));
 }
 

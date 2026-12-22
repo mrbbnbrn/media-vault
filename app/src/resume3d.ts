@@ -2,11 +2,12 @@
 // after the next unlock: what was asked for is kept in the vault (asked3d.ts). It
 // waits until the library has shown and you have had a moment, then works as
 // always, stepping aside while you use the window. A message says so, with
-// "Don't". When the app stopped three times in a row with nothing done (a
+// "Don't", and offers to keep the vault open and the computer awake until it is
+// done (by itself it stops when the vault locks because you left). When the app stopped three times in a row with nothing done (a
 // graphics card that brings it down, say), it only offers to go on.
 
 import { api, type Item } from './api';
-import { leftFromBefore, startOnItsOwn, startsSoFar, takeLeft, type Asked3d } from './asked3d';
+import { leftFromBefore, startOnItsOwn, startsSoFar, takeLeft, untilDone, type Asked3d } from './asked3d';
 import { say } from './messages';
 import { prepareInBackground, stopRebuild } from './prepare';
 import type { Video3dChoices } from './trackformat';
@@ -63,11 +64,15 @@ export async function resumeLeft(gone: () => boolean = () => false): Promise<voi
     return;
   }
   startOnItsOwn(go);
-  say(`3D preparing goes on where it stopped: ${what}.`, 'note', { label: "Don't", run: () => {
-    if (gone()) return;
-    stopPrepare3d();
-    stopRebuild();
-  } });
+  say(`3D preparing goes on where it stopped: ${what}. It waits again when the vault locks by itself.`, 'note', [
+    // (For the night: no auto-lock and no sleep until it is done.)
+    { label: "Keep going until it's done", run: () => { if (!gone()) untilDone(); } },
+    { label: "Don't", run: () => {
+      if (gone()) return;
+      stopPrepare3d();
+      stopRebuild();
+    } },
+  ]);
 }
 
 /** App, once the library has shown: returns how to call it off. */

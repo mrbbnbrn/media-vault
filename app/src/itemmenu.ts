@@ -4,6 +4,7 @@
 
 import type { MenuItem } from './components/Dialogs';
 import { api } from './api';
+import { bringBack } from './back';
 import { noteItemsChanged } from './media';
 import { pushUndo } from './undo';
 
@@ -42,7 +43,7 @@ export async function trashFromViewer(id: number, going: () => void = () => {}):
   await api.deleteItems([id]);
   noteItemsChanged();
   pushUndo('Moved 1 item to the trash', async () => {
-    await api.restoreItems([id]);
+    await bringBack([id]);
     noteItemsChanged();
   }, async () => {
     await api.deleteItems([id]);
