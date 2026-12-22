@@ -1,9 +1,9 @@
 // Preparing pictures: what counts as done is what is in the vault, not what was worked out.
 
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { api, type Item } from './api';
+import { api, DEFAULT_VIEWER, type AppConfig, type Item } from './api';
 import { forgetDepth, setDepthCompute } from './depth';
-import { saveViewerPrefs } from './prefs';
+import { setPrefsConfig } from './prefs';
 import { resetSpeeds, noteMs } from './speeds3d';
 import { applySubjectSetup, forgetSubjects, setSubjectCompute } from './subject';
 import { dismiss, messagesNow } from './messages';
@@ -116,6 +116,11 @@ it('in a window nobody sees it goes on without waiting on timers', async () => {
 it('says how much there is and how long it takes, and leaves out outlines nothing uses', async () => {
   const store = new Map<string, string>();
   vi.stubGlobal('localStorage', { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v) });
+  const kinds = new Map<string, Uint8Array>();
+  vi.mocked(api.derivedHave).mockImplementation(async (k) => [...kinds.keys()].filter((x) => x.startsWith(`${k}|`)).map((x) => Number(x.split('|')[1])));
+  vi.mocked(api.derivedGet).mockImplementation(async (id, k) => kinds.get(`${k}|${id}`) ?? null);
+  vi.mocked(api.derivedPut).mockImplementation(async (id, k, _m, b) => void kinds.set(`${k}|${id}`, b));
+  const prefs = (depthEdges3d: boolean) => setPrefsConfig({ viewer: { ...DEFAULT_VIEWER, depthEdges3d } } as unknown as AppConfig);
   let outlined = 0;
   setSubjectCompute(async () => {
     outlined++;
@@ -138,7 +143,7 @@ it('says how much there is and how long it takes, and leaves out outlines nothin
     void go();
     expect(await whenPlanned()).toContain('Nothing to do');
     // Ticked: outlines too.
-    saved.clear();
+    kinds.clear();
     forgetMade();
     setOutlinesToo(true);
     const more = go();
@@ -147,13 +152,13 @@ it('says how much there is and how long it takes, and leaves out outlines nothin
     expect(outlined).toBe(5);
     // An effect that needs them is on: without the tick as well.
     setOutlinesToo(false);
-    await saveViewerPrefs({ depthEdges3d: true });
-    saved.clear();
+    prefs(true);
+    kinds.clear();
     forgetMade();
     await go();
     expect(outlined).toBe(10);
   } finally {
-    await saveViewerPrefs({ depthEdges3d: false });
+    prefs(false);
     setSubjectCompute(null);
     forgetSubjects();
     applySubjectSetup(null);
