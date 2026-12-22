@@ -38,6 +38,7 @@ jobs:
         run: |
           set -euo pipefail
           # What went wrong, where it can be read without signing in.
+          export PYTHONWARNINGS=ignore
           exec > >(tee ../convert.log) 2>&1
           trap 'r=$?; [ $r = 0 ] || { sleep 1; echo "::error::$(tail -c 3000 ../convert.log | sed -e "s/%/%25/g" | sed -e ":a;N;\$!ba;s/\\n/%0A/g")"; }' EXIT
           python .github/scripts/moge_export.py pack

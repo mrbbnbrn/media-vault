@@ -222,7 +222,9 @@ def main():
     positions = position_nodes(m.graph)
     print(f"{len(positions)} operators for positions stay float32")
     if ARGS.only:
-        outside = {n.name for n in m.graph.node if not n.name.startswith(ARGS.only)}
+        # (Not the very last operator: the converter only casts the output back after one it converted.)
+        last = {o.name for o in m.graph.output}
+        outside = {n.name for n in m.graph.node if not n.name.startswith(ARGS.only) and not last & set(n.output)}
         print(f"{len(outside)} operators outside {ARGS.only} stay float32")
         positions |= outside
     half = float16.convert_float_to_float16(m, keep_io_types=True, op_block_list=block, node_block_list=sorted(positions))
