@@ -90,7 +90,7 @@ jobs:
       - name: Convert and check against PyTorch
         run: |
           set -euo pipefail
-          # At 2048 px the check needs more memory than the runner has.
+          # At 1536 px the check needs more memory than the runner has.
           if [ "$BASE" = birefnet-hr-matting ]; then
             sudo swapoff -a; sudo fallocate -l 30G /mvswap && sudo chmod 600 /mvswap && sudo mkswap /mvswap && sudo swapon /mvswap; free -g; df -h /
           fi

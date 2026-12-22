@@ -161,7 +161,7 @@ pub const BEST: &str = "birefnet";
 /// The same two in half precision, for the graphics card only (much quicker there).
 pub const FAST16: &str = "birefnet-lite-fp16";
 pub const BEST16: &str = "birefnet-fp16";
-/// BiRefNet HR matting at 2048 px, for hair and other fine edges; graphics card only. Only used when chosen.
+/// BiRefNet HR matting at 1536 px, for hair and other fine edges; graphics card only. Only used when chosen.
 pub const HAIR: &str = "birefnet-hr-matting-fp16";
 /// The models the app knows about, so the ones not installed can be offered
 /// too: (id, name, model, download).

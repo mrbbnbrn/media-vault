@@ -8,7 +8,7 @@ Used by .github/workflows/subjectmodels.yml.
 (the PyTorch half and the ONNX half each run in a process of their own).
 
 <id> is "birefnet-lite" (ZhengPeng7/BiRefNet_lite), "birefnet"
-(ZhengPeng7/BiRefNet) or "birefnet-hr-matting" (ZhengPeng7/BiRefNet_HR-matting, 2048 px); the weights are pinned to a commit below.
+(ZhengPeng7/BiRefNet) or "birefnet-hr-matting" (ZhengPeng7/BiRefNet_HR-matting, at 1536 px); the weights are pinned to a commit below.
 
 Writes <out dir>/model.onnx (fp32, one 1 × 3 × 1024 × 1024 ImageNet-normalised
 picture in, the finest 1 × 1 × 1024 × 1024 mask logits out), <out dir>/export.json
@@ -58,8 +58,8 @@ if MODE != "--check":
     OUT.mkdir(parents=True, exist_ok=True)
 
 # The square size the model takes (BiRefNet is trained at 1024; smaller needs far less memory).
-# The high-resolution matting one is trained at 2048.
-SIDE = int(os.environ.get("BIREFNET_SIDE", "2048" if ID == "birefnet-hr-matting" else "1024"))
+# The high-resolution matting one is trained at 2048; there it took 32 s a picture on an 8 GB card, so 1536.
+SIDE = int(os.environ.get("BIREFNET_SIDE", "1536" if ID == "birefnet-hr-matting" else "1024"))
 MEAN = np.array([0.485, 0.456, 0.406], np.float32)
 STD = np.array([0.229, 0.224, 0.225], np.float32)
 MODELS = {
