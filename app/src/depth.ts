@@ -21,6 +21,7 @@ import { Failures } from './failures';
 import { onForget3d } from './forget3d';
 import { pixelsOffThread } from './picturecache';
 import { noteMs, stillSpeed } from './speeds3d';
+import { hintHalfSize } from './halfsize';
 
 /** The Fast model's input size, and the size used until the chosen model has said its own. */
 export const DEPTH_SIDE = 518;
@@ -129,7 +130,7 @@ export function depthPack(again = false, choice?: { model: string; detail: Depth
 
 // ---- depth maps, worked out one at a time ------------------------------------------------------
 
-type Compute = (src: string, s: DepthSetup) => Promise<DepthMap | null>;
+type Compute = (src: string, s: DepthSetup, urgent: boolean) => Promise<DepthMap | null>;
 
 interface Waiting {
   src: string;
@@ -268,6 +269,16 @@ export function depthAhead(srcs: string[], max = AHEAD_MAX) {
   void pump();
 }
 
+/**
+ * A depth map that goes before the outline of `src`: its own (the picture moves with that alone, and it is quick),
+ * or, when that outline is only wanted ahead, the one of the picture on screen. Settles when it is there or isn't
+ * wanted any more; null: none.
+ */
+export function depthBefore(src: string, urgent: boolean): Promise<void> | null {
+  for (const w of waiting.values()) if (w.src === src || (w.urgent && !urgent)) return new Promise((r) => w.resolve.push(() => r()));
+  return null;
+}
+
 /** The next one to work out: the newest urgent one, else the most wanted ahead, else the oldest. */
 function nextKey(): string {
   let best: string | null = null;
@@ -298,7 +309,8 @@ async function pump() {
       let broke = false;
       try {
         // A still picture in the vault: its saved depth map if there is one (and a new one is saved).
-        m = savedId(job.src) == null ? await compute(job.src, job.setup) : await savedOr('depth', depthTag(job.setup), job.src, () => compute(job.src, job.setup));
+        const work = () => compute(job.src, job.setup, job.urgent);
+        m = savedId(job.src) == null ? await work() : await savedOr('depth', depthTag(job.setup), job.src, work);
       } catch {
         broke = true;
       } finally {
@@ -321,7 +333,7 @@ export function setDepthCompute(f: Compute | null) {
   compute = f ?? computeReal;
 }
 
-async function computeReal(src: string, s: DepthSetup): Promise<DepthMap | null> {
+async function computeReal(src: string, s: DepthSetup, urgent: boolean): Promise<DepthMap | null> {
   const side = s.side;
   const t0 = performance.now();
   // Straight to the model's size (square; the map is stretched back over the picture),
@@ -329,8 +341,9 @@ async function computeReal(src: string, s: DepthSetup): Promise<DepthMap | null>
   const got = await pixelsOffThread(src, side, side);
   if (!got) throw new Error("the picture couldn't be read");
   const px = got.data;
-  const m = await api.depthEstimate({ width: side, height: side, model: s.model, detail: s.detail, soft: s.soft ?? 1 }, new Uint8Array(px.buffer, px.byteOffset, px.byteLength));
+  const m = await api.depthEstimate({ width: side, height: side, model: s.model, detail: s.detail, soft: s.soft ?? 1, urgent }, new Uint8Array(px.buffer, px.byteOffset, px.byteLength));
   noteMs(stillSpeed.depth(s), performance.now() - t0);
+  if (urgent) void hintHalfSize('depth', s.model);
   return m;
 }
 

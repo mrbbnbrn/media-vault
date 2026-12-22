@@ -286,8 +286,11 @@ export function transitionPlan(e: Effect, dir: 1 | -1, fromPx = 0, spot: Spot = 
 /**
  * How long a transition takes: the setting, but with beat sync never longer
  * than about a third of the time between changes, so it keeps up with fast music.
+ * `stayMs`: how long the item stays in a slideshow (null: as long as it likes); the
+ * transition never takes more than about a third of that, so a quick one is fully seen.
  */
-export function transitionMs(setting: number, beatBpm: number | null, beatEvery: number): number {
+export function transitionMs(setting: number, beatBpm: number | null, beatEvery: number, stayMs: number | null = null): number {
   if (beatBpm && beatBpm > 0) return Math.max(60, Math.min(setting, (60000 / beatBpm) * beatEvery * 0.35));
+  if (stayMs != null) return Math.max(20, Math.min(setting, stayMs * 0.35));
   return setting;
 }

@@ -4,26 +4,29 @@ import { PhoneTransferSection } from '../components/PhoneTransfer';
 import { api, DEFAULT_LOOK, DEFAULT_VIEWER, onEvent, type AppConfig, type LookSettings, type ViewerSettings, type StorageDone, type StorageInfo } from '../api';
 import type { Nav } from '../App';
 import { Busy, ErrorBox, PasswordPair, TopBar, passwordsOk } from '../components/Chrome';
-import { BackIcon, ExportIcon, ShieldIcon, WarnIcon } from '../components/Icons';
+import { BackIcon, ExportIcon, WarnIcon } from '../components/Icons';
 import { autoLocks, NO_PASSWORD_WARNING } from '../vaultpick';
-import { DamageReportView, ExportDialog, LastCheckLine } from '../components/Safety';
+import { CheckButtons, DamageReportView, ExportDialog, LastCheckLine } from '../components/Safety';
 import { FreeSpaceSection, startStorage } from '../components/FreeSpace';
 import { SecondCopySection } from '../components/SecondCopy';
 import { UpscalerSection } from '../components/Upscale';
 import { DepthSection } from '../components/Depth3D';
 import { FaceSection } from '../components/FaceEngine';
 import { PoorFaceSettingsView } from '../components/PoorFaceSettings';
-import { startCheck, useTasks } from '../tasks';
+import { useTasks } from '../tasks';
 import { inTauri, type DataInfo, type EngineInfo, type LibraryBackup } from '../api';
 import { ConfirmDialog } from '../components/Dialogs';
 import { errText } from '../text';
-import { ACCENTS, applyAccent, formatBytes } from '../theme';
+import { ACCENTS, applyAccent, formatBytes, visibleAccent } from '../theme';
 import { STYLES } from '../look';
 import { GrowthSpark } from '../components/VaultGrowth';
 import { LeftOutFolders } from '../components/LeftOutFolders';
 import { UpdateSection } from '../components/UpdateSection';
 import { setNotifyWhenDone, useJobs } from '../jobs';
-import { setFaceBoxes, useFaceBoxes, useAppConfig, saveAppConfig } from '../prefs';
+import { rememberSound, setFaceBoxes, unmuteVolume, useFaceBoxes, useAppConfig, saveAppConfig } from '../prefs';
+import { PanicKeyRow } from '../components/PanicKey';
+import { CheckWords } from '../components/CheckWords';
+import { keyText, USUAL_PANIC_KEY } from '../panickey';
 import { useLayer } from '../keylayers';
 import type { SettingsPage } from '../settingslink';
 import { cleanSideWidth, SIDE_DEFAULT } from '../sidebarwidth';
@@ -31,7 +34,8 @@ import { setFaceScanWhen, useFaceScanWhen, type ScanWhen } from '../ml/facescan'
 import { Toggle } from '../components/Toggle';
 import { SettingsSearchBox, useSettingsSearch } from '../components/SettingsSearch';
 import { lastPage, rememberPage, showSetting, type SettingEntry } from '../settingssearch';
-import { DepthSettingsDialog } from '../components/DepthSettings';
+import { DepthSettingsDialog, useOnRelease } from '../components/DepthSettings';
+import { PREVIEWS } from './library/helpers';
 
 type Section = SettingsPage;
 
@@ -57,13 +61,13 @@ export function Settings({ nav, page, at }: { nav: Nav; page?: SettingsPage; at?
   };
   // Searching: what is found shows instead of the page; picking one goes there and marks it.
   const [q, setQ] = useState('');
-  const [window3d, setWindow3d] = useState(false);
+  const [window3d, setWindow3d] = useState<SettingEntry | null>(null);
   const marking = useRef(() => {});
   useEffect(() => () => marking.current(), []);
   const search = useSettingsSearch(q, setQ, (p) => SETTINGS_PAGES.find(([id]) => id === p)?.[1] ?? '', (e: SettingEntry) => {
     setQ('');
     goTo(e.page);
-    if (e.in3d) setWindow3d(true);
+    if (e.in3d) setWindow3d(e);
     marking.current();
     marking.current = showSetting(e);
   }, { password: nav.app.session?.hasPassword !== false, encrypted: nav.app.session?.encrypted !== false && !nav.app.session?.converting });
@@ -117,6 +121,9 @@ export function Settings({ nav, page, at }: { nav: Nav; page?: SettingsPage; at?
   const setLock = (patch: Partial<AppConfig['lock']>) => update({ ...cfg, lock: { ...cfg.lock, ...patch } });
   const viewer = { ...DEFAULT_VIEWER, ...(cfg.viewer ?? {}) };
   const setViewer = (patch: Partial<ViewerSettings>) => update({ ...cfg, viewer: { ...viewer, ...patch } });
+
+  // (Used when you let go: the window changes its size, and the slider would slip away from under the mouse.)
+  const size = useOnRelease(look.uiScale, (uiScale) => void setLook({ uiScale }));
 
   const custom = !ACCENTS.some((a) => a.hex === cfg.accent);
   // Esc, Backspace, Alt+← or the mouse's back button go back to the library (not while typing in a
@@ -174,12 +181,15 @@ export function Settings({ nav, page, at }: { nav: Nav; page?: SettingsPage; at?
                     </button>
                   ))}
                   <label className={`swatch${custom ? ' checked' : ''}`}>
-                    <span className="dot" style={{ background: custom ? cfg.accent : 'conic-gradient(#2ec4b6, #5b9cf0, #a78bfa, #f07a8c, #e8a54b, #9ccc54, #2ec4b6)' }} />
+                    <span className="dot" style={{ background: custom ? visibleAccent(cfg.accent) : 'conic-gradient(#2ec4b6, #5b9cf0, #a78bfa, #f07a8c, #e8a54b, #9ccc54, #2ec4b6)' }} />
                     Custom…
                     <input type="color" value={cfg.accent} aria-label="Custom accent colour"
                       onChange={(e) => update({ ...cfg, accent: e.target.value.toLowerCase() })} />
                   </label>
                 </div>
+                {custom && visibleAccent(cfg.accent) !== cfg.accent && (
+                  <p className="faint" role="status" style={{ margin: 0 }}>The colour you picked is too dark to see on the dark background, so a lighter shade of it is used.</p>
+                )}
               </section>
 
               <div className="divider" />
@@ -197,10 +207,10 @@ export function Settings({ nav, page, at }: { nav: Nav; page?: SettingsPage; at?
                 </div>
                 <div className="setting">
                   <div className="text">
-                    <label className="title" htmlFor="uiscale">Interface size · {Math.round(look.uiScale * 100)}%</label>
-                    <span className="desc">Also Ctrl + plus and Ctrl + minus anywhere; Ctrl + 0 or Ctrl + * resets it.</span>
+                    <label className="title" htmlFor="uiscale">Interface size · {Math.round(size.value * 100)}%</label>
+                    <span className="desc">Also Ctrl + plus and Ctrl + minus anywhere; Ctrl + 0 or Ctrl + * resets it. The slider is used when you let go of it.</span>
                   </div>
-                  <input id="uiscale" type="range" min={0.5} max={2} step={0.05} value={look.uiScale} onChange={(e) => setLook({ uiScale: Number(e.target.value) })} />
+                  <input id="uiscale" type="range" min={0.5} max={2} step={0.05} {...size} />
                 </div>
                 <div className="setting">
                   <div className="text">
@@ -241,6 +251,27 @@ export function Settings({ nav, page, at }: { nav: Nav; page?: SettingsPage; at?
                   </div>
                   <button type="button" className="btn btn-sm" disabled={!look.topBar.length} onClick={() => setLook({ topBar: [] })}>Reset top bar</button>
                 </div>
+              </section>
+
+              <div className="divider" />
+
+              <section className="section">
+                <h2>Library grid</h2>
+                <div className="setting">
+                  <div className="text">
+                    <label className="title" htmlFor="grid-preview">Play videos and GIFs in the grid</label>
+                    <span className="desc">Right on their tiles, always without sound. The Preview menu in the library’s top bar is the same choice.</span>
+                  </div>
+                  <select id="grid-preview" className="input" value={cfg.preview} onChange={(e) => update({ ...cfg, preview: e.target.value as AppConfig['preview'] })}>
+                    {PREVIEWS.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}
+                  </select>
+                </div>
+                <Toggle title="Show the whole video on hover" desc="The video or GIF under the mouse is shown uncropped while it plays." disabled={cfg.preview === 'off'}
+                  on={!!cfg.wholeOnHover} set={(v) => update({ ...cfg, wholeOnHover: v })} />
+                <Toggle title="Lightest video previews" desc="Only the tiny preview clips play in the grid; the one under the mouse still plays the real video. Off: the real videos play when your PC keeps up." disabled={cfg.preview === 'off'}
+                  on={cfg.previewQuality === 'tiny'} set={(v) => update({ ...cfg, previewQuality: v ? 'tiny' : 'auto' })} />
+                <Toggle title="Show pictures at their true shape" desc="Nothing is cropped. Off: tiles of the same size with the edges cropped. Also in the library’s View ▾ menu."
+                  on={!!cfg.gridShape} set={(v) => update({ ...cfg, gridShape: v })} />
               </section>
 
               <div className="divider" />
@@ -287,16 +318,39 @@ export function Settings({ nav, page, at }: { nav: Nav; page?: SettingsPage; at?
                     <label className="title" htmlFor="seek-small">← and → jump</label>
                     <span className="desc">On pictures the arrow keys still go to the previous and next item.</span>
                   </div>
-                  <span className="row"><input id="seek-small" className="input small" type="number" min={1} max={600} value={viewer.seekSeconds}
-                    onChange={(e) => setViewer({ seekSeconds: Math.max(1, Math.min(600, Number(e.target.value) || 5)) })} /> seconds</span>
+                  <span className="row"><SecondsBox id="seek-small" max={600} value={viewer.seekSeconds} set={(v) => setViewer({ seekSeconds: v })} /> seconds</span>
                 </div>
                 <div className="setting">
                   <div className="text">
                     <label className="title" htmlFor="seek-big">Shift + ← and → jump</label>
                     <span className="desc">Ctrl + ← and → step one frame (and pause). Ctrl + Space and Shift + Space go to the next and previous item.</span>
                   </div>
-                  <span className="row"><input id="seek-big" className="input small" type="number" min={1} max={3600} value={viewer.seekBigSeconds}
-                    onChange={(e) => setViewer({ seekBigSeconds: Math.max(1, Math.min(3600, Number(e.target.value) || 30)) })} /> seconds</span>
+                  <span className="row"><SecondsBox id="seek-big" max={3600} value={viewer.seekBigSeconds} set={(v) => setViewer({ seekBigSeconds: v })} /> seconds</span>
+                </div>
+              </section>
+
+              <div className="divider" />
+
+              <section className="section">
+                <h2>Moving on</h2>
+                <Toggle title="Drag or click at the sides to move on" desc="Drag sideways beside the picture, or click at the far left or right, for the previous or next item. Also in the viewer’s View ▾ menu."
+                  on={viewer.swipeNav !== false} set={(v) => setViewer({ swipeNav: v })} />
+                <Toggle title="Show the time to the next slide" desc="In a slideshow, a small ring around the Slideshow button runs down until the next item comes."
+                  on={viewer.slideRing !== false} set={(v) => setViewer({ slideRing: v })} />
+              </section>
+
+              <div className="divider" />
+
+              <section className="section">
+                <h2>Sound</h2>
+                <Toggle title="Play with sound" desc="Videos you open start with sound. The speaker button and M in the viewer switch the same thing, and what you choose there is remembered here."
+                  on={!viewer.muted && viewer.soundVolume > 0} set={(v) => rememberSound(!v, v ? unmuteVolume(viewer.soundVolume) : viewer.soundVolume)} />
+                <div className="setting">
+                  <div className="text">
+                    <label className="title" htmlFor="volume">Volume · {Math.round(viewer.soundVolume * 100)}%</label>
+                    <span className="desc">How loud videos start. The volume you last used in the viewer; music files have their own.</span>
+                  </div>
+                  <input id="volume" type="range" min={0} max={1} step={0.05} value={viewer.soundVolume} onChange={(e) => rememberSound(Number(e.target.value) === 0, Number(e.target.value))} />
                 </div>
               </section>
 
@@ -307,6 +361,20 @@ export function Settings({ nav, page, at }: { nav: Nav; page?: SettingsPage; at?
                 <Toggle title="Show controls while the mouse moves" desc="They fade away again after a moment. When off, only the keyboard controls playback."
                   on={cfg.fullscreenControlsOnMouse} set={(v) => update({ ...cfg, fullscreenControlsOnMouse: v })} />
               </section>
+
+              <div className="divider" />
+
+              <section className="section">
+                <h2>River</h2>
+                <div className="setting">
+                  <div className="text">
+                    <span className="title">Discovery river</span>
+                    <span className="desc">Its speed, direction, layers, and whether pictures or faces float by are set in the river itself: move the mouse to the bottom of it. They are remembered.</span>
+                  </div>
+                  <button type="button" className="btn btn-sm" disabled={!Object.entries(RIVER).some(([k, v]) => String(viewer[k as keyof typeof RIVER] ?? v) !== String(v))}
+                    onClick={() => setViewer(RIVER)}>Reset river</button>
+                </div>
+              </section>
             </>
           )}
           {section === 'security' && (
@@ -316,14 +384,14 @@ export function Settings({ nav, page, at }: { nav: Nav; page?: SettingsPage; at?
                 {nav.app.session && !autoLocks(nav.app.session) && (
                   <div className="info" role="note">
                     This vault has no password, so it never locks by itself; these settings apply to vaults with a password.
-                    You can still lock it by hand with the Lock button or Ctrl + Shift + L.
+                    You can still lock it by hand with the Lock button or {keyText(cfg.lock.panicKey || USUAL_PANIC_KEY)}.
                   </div>
                 )}
                 <div className="setting">
                   <div className="text">
                     <label className="title" htmlFor="idle">Lock when I’m idle for</label>
                     <span className="desc">
-                      Idle means no mouse or keyboard use <b style={{ color: '#d6d4cf', fontWeight: 500 }}>and</b> nothing playing.
+                      Idle means no mouse or keyboard use {cfg.lock.idleWholePc ? 'on this PC' : 'in this app'} <b style={{ color: '#d6d4cf', fontWeight: 500 }}>and</b> nothing playing.
                       A running slideshow, video or multi-screen never counts as idle.
                     </span>
                   </div>
@@ -336,19 +404,26 @@ export function Settings({ nav, page, at }: { nav: Nav; page?: SettingsPage; at?
                     <option value={60}>1 hour</option>
                   </select>
                 </div>
+                <div className="setting">
+                  <div className="text">
+                    <label className="title" htmlFor="idle-where">What counts as using it</label>
+                    <span className="desc">
+                      This app: only the mouse and keyboard in Media Vault’s window count, so it also locks while you work in another program.
+                      The whole PC: it stays open as long as you use the PC at all, in any program. For the idle time above and the 1 hour below.
+                    </span>
+                  </div>
+                  <select id="idle-where" className="input" value={cfg.lock.idleWholePc ? 'pc' : 'app'} onChange={(e) => setLock({ idleWholePc: e.target.value === 'pc' })}>
+                    <option value="app">This app</option>
+                    <option value="pc">The whole PC</option>
+                  </select>
+                </div>
                 <Toggle title="Lock when Windows locks or the PC sleeps" desc="Recommended. Happens even during a slideshow."
                   on={cfg.lock.onSystemLock} set={(v) => setLock({ onSystemLock: v })} />
                 <Toggle title="Lock when the app is minimised" desc="Off by default, so minimising a playing video is fine."
                   on={cfg.lock.onMinimize} set={(v) => setLock({ onMinimize: v })} />
                 <Toggle title="Lock after 1 hour without input, even while playing" desc="A safety net in case you fall asleep watching."
                   on={cfg.lock.safetyNetMinutes > 0} set={(v) => setLock({ safetyNetMinutes: v ? 60 : 0 })} />
-                <div className="setting">
-                  <div className="text">
-                    <span className="title">Panic key</span>
-                    <span className="desc">Locks instantly and minimises the window, even mid-video. Works while the app is in the background.</span>
-                  </div>
-                  <span className="kbd">Ctrl + Shift + L</span>
-                </div>
+                <PanicKeyRow value={cfg.lock.panicKey || USUAL_PANIC_KEY} onChange={(panicKey) => void setLock({ panicKey })} />
               </section>
 
               <div className="divider" />
@@ -396,8 +471,32 @@ export function Settings({ nav, page, at }: { nav: Nav; page?: SettingsPage; at?
           )}
         </main>}
       </div>
-      {window3d && <DepthSettingsDialog prefs={viewer} onClose={() => setWindow3d(false)} />}
+      {window3d && <DepthSettingsDialog prefs={viewer} find={window3d} onClose={() => setWindow3d(null)} />}
     </>
+  );
+}
+
+/** The river's settings as they were at first. */
+const RIVER = {
+  riverFlow: DEFAULT_VIEWER.riverFlow, riverDensity: DEFAULT_VIEWER.riverDensity, riverLayers: DEFAULT_VIEWER.riverLayers, riverDir: DEFAULT_VIEWER.riverDir,
+  riverMode: DEFAULT_VIEWER.riverMode, riverKinds: DEFAULT_VIEWER.riverKinds, riverPeople: DEFAULT_VIEWER.riverPeople, riverFaceMin: DEFAULT_VIEWER.riverFaceMin,
+};
+
+/** A number of seconds: used on Enter or when you leave the box, never half typed. Emptied: it stays what it was. */
+function SecondsBox({ id, value, max, set }: { id: string; value: number; max: number; set: (v: number) => void }) {
+  const [typed, setTyped] = useState<string | null>(null);
+  const use = () => {
+    if (typed == null) return;
+    setTyped(null);
+    const n = Math.max(1, Math.min(max, Number(typed)));
+    if (typed.trim() && Number.isFinite(n) && n !== value) set(n);
+  };
+  const last = useRef(use);
+  last.current = use;
+  useEffect(() => () => last.current(), []);
+  return (
+    <input id={id} className="input small" type="number" min={1} max={max} value={typed ?? value} onChange={(e) => setTyped(e.target.value)}
+      onBlur={use} onKeyDown={(e) => e.key === 'Enter' && use()} />
   );
 }
 
@@ -482,6 +581,11 @@ function VaultSection({ nav }: { nav: Nav }) {
   }
 
   const recoveryForm = (
+    <>
+    <CheckWords />
+
+    <div className="divider" />
+
     <form className="section" onSubmit={newRecovery} style={{ maxWidth: 520 }}>
       <h2>New recovery key</h2>
       <p className="muted" style={{ margin: 0, lineHeight: 1.6 }}>
@@ -500,6 +604,7 @@ function VaultSection({ nav }: { nav: Nav }) {
         </button>
       </div>
     </form>
+    </>
   );
 
   // Not encrypted (or being changed): only the encryption choice applies.
@@ -745,15 +850,10 @@ function CheckAndExportSection() {
         <h2>Check for damage</h2>
         <p className="muted" style={{ margin: 0, lineHeight: 1.6 }}>
           Reads every item, thumbnail, preview clip and library backup in full and checks it against its encryption seal, so even
-          a single changed byte on the disk is found. Takes a while for big vaults; you can keep using the app.
+          a single changed byte on the disk is found. Takes a while for big vaults; you can keep using the app, and stop it at any time: the next check goes on from there.
         </p>
         <LastCheckLine />
-        <div>
-          <button type="button" className="btn btn-primary" disabled={!!t.check} onClick={() => startCheck()}>
-            <ShieldIcon /> {t.check ? `Checking… ${t.check.total ? `${t.check.done.toLocaleString()} / ${t.check.total.toLocaleString()}` : ''}` : 'Check now'}
-          </button>
-          {t.check && <button type="button" className="btn" style={{ marginLeft: 8 }} onClick={() => api.cancelTask('check')}>Stop</button>}
-        </div>
+        <CheckButtons />
         {t.checkResult && 'report' in t.checkResult && <DamageReportView report={t.checkResult.report} />}
         {t.checkResult && 'error' in t.checkResult && <div className="error">{t.checkResult.error}</div>}
       </section>
@@ -866,9 +966,11 @@ function BackgroundSection({ cfg, update }: { cfg: AppConfig; update: (c: AppCon
         <Toggle title="Make viewable copies of MOV, HEIC and similar files" on={cfg.viewableCopies !== false} set={(v) => update({ ...cfg, viewableCopies: v })}
           desc="Some pictures and videos can't be shown here as they are (HEIC, TIFF, MOV, MKV, AVI and a few more). When you add one, the original is kept untouched and a JPG or MP4 copy is made next to it, in the background. It uses the video tool and some extra space. Off: only the original is kept; right-click it for “Make a viewable copy”." />
         <Toggle title="Give back unused space automatically" on={cfg.autoReclaim !== false} set={(v) => update({ ...cfg, autoReclaim: v })}
-          desc="After deleting for good (from the trash, emptying it, or after 30 days) and after each unlock, pack files that are at least a quarter unused space are rewritten in the background, a few GB at a time, and the old ones deleted. Space left by replaced thumbnails, previews and 3D data is freed too. Details in diagnostics.log." />
+          desc="After deleting for good (from the trash, emptying it, or after 30 days) and after each unlock, pack files that are at least a quarter unused space are rewritten in the background, a few GB at a time, and the old ones deleted. Smaller amounts follow while nobody is at the PC. Off: the space stays taken until you give it back in Free up space, or until the switch below does it. Space left by replaced thumbnails, previews and 3D data is freed too. Details in diagnostics.log." />
+        <Toggle title="Check the vault for damage by itself" on={cfg.selfCheck !== false} set={(v) => update({ ...cfg, selfCheck: v })}
+          desc="While nobody is at the PC, the vault is read through a few GB at a time, all of it about once a month. You only hear about it when something is damaged; what your second copy still has good is put right from it." />
         <Toggle title="Remove deleted files' bytes right away" on={cfg.reclaimAll === true} set={(v) => update({ ...cfg, reclaimAll: v })}
-          desc="Off: packs with only a little unused space are left as they are (what's deleted in them can't be read: its keys are gone). On: every pack holding anything deleted is rewritten, so nothing of it stays in the vault folder. Much more disk writing, and in a synced folder (OneDrive) whole packs are uploaded again." />
+          desc="Off: packs with only a little unused space are left as they are (what's deleted in them can't be read: its keys are gone). On: every pack holding anything deleted is rewritten, so nothing of it stays in the vault folder; this works by itself, also with the switch above off. Much more disk writing, and in a synced folder (OneDrive) whole packs are uploaded again." />
         <Toggle title="Notify me when long jobs finish"
           desc="A Windows notification when an import, export or scan that took a while finishes while you're in another app. It only gives counts, never names."
           on={cfg.notifyDone !== false} set={(v) => { setNotifyWhenDone(v); update({ ...cfg, notifyDone: v }); }} />

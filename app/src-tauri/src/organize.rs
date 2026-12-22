@@ -3,6 +3,8 @@
 //! where-should-this-go suggestions for quick sort.
 
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde::{Deserialize, Serialize};
@@ -149,17 +151,73 @@ pub struct Copied {
     pub folders: Vec<i64>,
     /// It stopped part way: why. What was copied until then stays (and can be undone).
     pub error: Option<String>,
+    /// Stopped with the Stop button (the same goes for what was copied until then).
+    pub cancelled: bool,
+}
+
+/// "copy-progress"
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CopyProgress {
+    /// Items, and the bytes of their files.
+    pub done: usize,
+    pub total: usize,
+    pub bytes: u64,
+    pub total_bytes: u64,
+}
+
+/// A copy at work: how far it is, and whether it has to stop.
+struct Copying<'a> {
+    s: &'a Session,
+    cancel: &'a AtomicBool,
+    now: CopyProgress,
+    tell: &'a mut dyn FnMut(&CopyProgress),
+}
+
+impl Copying<'_> {
+    fn go_on(&self) -> Result<(), String> {
+        if self.s.is_closed() {
+            Err("The vault was locked.".into())
+        } else if self.cancel.load(Ordering::SeqCst) {
+            Err("stopped".into())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn copied(&mut self) {
+        self.now.done += 1;
+        (self.tell)(&self.now);
+    }
+}
+
+/// Counts what is read of the file being copied, and ends it soon after Stop or a lock.
+struct Counted<'c, 'a, T>(&'c mut Copying<'a>, T);
+
+impl<T: Read> Read for Counted<'_, '_, T> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.go_on().map_err(std::io::Error::other)?;
+        let n = self.1.read(buf)?;
+        self.0.now.bytes += n as u64;
+        (self.0.tell)(&self.0.now);
+        Ok(n)
+    }
 }
 
 /// Re-encrypt a stored file as a new, independent one.
-fn duplicate_object(s: &Session, kind: ObjectKind, hex: &str) -> Result<String, String> {
+fn duplicate_object(s: &Session, kind: ObjectKind, hex: &str, counted: Option<&mut Copying>) -> Result<String, String> {
     let id = ObjectId::from_hex(hex).map_err(|x| x.to_string())?;
     let reader = s.vault().open_object(kind, &id).map_err(|x| x.to_string())?;
-    let (new, _) = s.vault().add_object(kind, reader).map_err(|x| x.to_string())?;
-    Ok(new.to_hex())
+    let made = match counted {
+        Some(c) => s.vault().add_object(kind, Counted(c, reader)),
+        None => s.vault().add_object(kind, reader),
+    };
+    Ok(made.map_err(|x| x.to_string())?.0.to_hex())
 }
 
-fn copy_one(s: &Session, id: i64, folder: Option<i64>) -> Result<i64, String> {
+fn copy_one(work: &mut Copying, id: i64, folder: Option<i64>) -> Result<i64, String> {
+    let s = work.s;
+    work.go_on()?;
     let (obj, thumb, preview, tiny): (String, Option<String>, Option<String>, Option<String>) = {
         let db = s.db();
         still_there(&db, folder)?;
@@ -168,11 +226,12 @@ fn copy_one(s: &Session, id: i64, folder: Option<i64>) -> Result<i64, String> {
         })
         .map_err(e)?
     };
-    let new_obj = duplicate_object(s, ObjectKind::Media, &obj)?;
+    // (Stopped in the middle of a file: what was written of it goes again.)
+    let new_obj = duplicate_object(s, ObjectKind::Media, &obj, Some(&mut *work)).map_err(|x| work.go_on().err().unwrap_or(x))?;
     let dup = |o: Option<String>| -> Option<String> {
         match o.as_deref() {
             Some("") => Some(String::new()),
-            Some(x) => duplicate_object(s, ObjectKind::Thumbnail, x).ok(),
+            Some(x) => duplicate_object(s, ObjectKind::Thumbnail, x, None).ok(),
             None => None,
         }
     };
@@ -207,6 +266,8 @@ fn copy_one(s: &Session, id: i64, folder: Option<i64>) -> Result<i64, String> {
                 let _ = v.delete_object(kind, &x);
             }
         }
+    } else {
+        work.copied();
     }
     made
 }
@@ -214,7 +275,14 @@ fn copy_one(s: &Session, id: i64, folder: Option<i64>) -> Result<i64, String> {
 /// Real copies of items and folders (with everything inside) into `target`.
 /// Folder names that are taken get " (2)". Undo = trash what was made. If it
 /// stops part way, what was made until then is returned with the reason.
-pub fn copy_into(s: &Session, ids: &[i64], folders: &[i64], target: Option<i64>, progress: &mut dyn FnMut(usize, usize)) -> Result<Copied, String> {
+pub fn copy_into(
+    s: &Session,
+    ids: &[i64],
+    folders: &[i64],
+    target: Option<i64>,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(&CopyProgress),
+) -> Result<Copied, String> {
     // Refuse copying a folder into itself.
     if let Some(t) = target {
         let inside = library::descendants(&s.db(), folders)?;
@@ -245,18 +313,15 @@ pub fn copy_into(s: &Session, ids: &[i64], folders: &[i64], target: Option<i64>,
         ));
     }
     let mut out = Copied::default();
-    let mut done = 0;
+    let mut work = Copying { s, cancel, now: CopyProgress { done: 0, total, bytes: 0, total_bytes: bytes }, tell: progress };
+    (work.tell)(&work.now);
     let all = (|| -> Result<(), String> {
         for &id in ids {
-            if s.is_closed() {
-                return Err("The vault was locked.".into());
-            }
-            out.items.push(copy_one(s, id, target)?);
-            done += 1;
-            progress(done, total);
+            out.items.push(copy_one(&mut work, id, target)?);
         }
         for &f in folders {
-            copy_folder(s, f, target, Some(&mut out.folders), &mut done, total, progress)?;
+            work.go_on()?;
+            copy_folder(&mut work, f, target, Some(&mut out.folders))?;
         }
         Ok(())
     })();
@@ -264,6 +329,10 @@ pub fn copy_into(s: &Session, ids: &[i64], folders: &[i64], target: Option<i64>,
         s.mark_dirty();
     }
     match all {
+        Err(_) if cancel.load(Ordering::SeqCst) && !s.is_closed() => {
+            out.cancelled = true;
+            Ok(out)
+        }
         Err(why) if out.items.is_empty() && out.folders.is_empty() => Err(why),
         Err(why) => {
             out.error = Some(if crate::diskspace::is_full_error(&why) { "The vault's drive is full.".into() } else { why });
@@ -274,22 +343,15 @@ pub fn copy_into(s: &Session, ids: &[i64], folders: &[i64], target: Option<i64>,
 }
 
 /// `made`: the copy of a chosen folder itself is noted there (what is inside goes with it).
-fn copy_folder(
-    s: &Session,
-    f: i64,
-    parent: Option<i64>,
-    made: Option<&mut Vec<i64>>,
-    done: &mut usize,
-    total: usize,
-    progress: &mut dyn FnMut(usize, usize),
-) -> Result<(), String> {
+fn copy_folder(work: &mut Copying, f: i64, parent: Option<i64>, made: Option<&mut Vec<i64>>) -> Result<(), String> {
+    let s = work.s;
     let (name, color, emoji): (String, Option<String>, Option<String>) = s
         .db()
         .query_row("SELECT name, color, emoji FROM folders WHERE id = ?", [f], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .map_err(e)?;
     let new_f = {
         let db = s.db();
-        let free = library::free_name(&db, parent, &name, -1)?;
+        let free = library::numbered_name(&db, parent, &name)?;
         let id = library::create_folder(&db, parent, &free)?;
         db.execute("UPDATE folders SET color = ?, emoji = ? WHERE id = ?", params![color, emoji, id]).map_err(e)?;
         db.execute("INSERT OR IGNORE INTO folder_tags(folder_id, tag_id) SELECT ?2, tag_id FROM folder_tags WHERE folder_id = ?1", params![f, id])
@@ -319,17 +381,13 @@ fn copy_folder(
     };
     let mut copied = Vec::with_capacity(items.len());
     for id in items {
-        if s.is_closed() {
-            return Err("The vault was locked.".into());
-        }
-        copied.push((id, copy_one(s, id, Some(new_f))?));
-        *done += 1;
-        progress(*done, total);
+        copied.push((id, copy_one(work, id, Some(new_f))?));
     }
     // The copy keeps the banner (its own copy of the picture when that was copied too).
     crate::banner::copy(&s.db(), f, new_f, &copied)?;
     for k in kids {
-        copy_folder(s, k, Some(new_f), None, done, total, progress)?;
+        work.go_on()?;
+        copy_folder(work, k, Some(new_f), None)?;
     }
     Ok(())
 }
@@ -643,6 +701,11 @@ pub struct TagUse {
     pub color: Option<String>,
     pub items: Vec<i64>,
     pub folders: Vec<i64>,
+    /// After merging it into another tag: who had that one already (undoing leaves it on them).
+    #[serde(default)]
+    pub both_items: Vec<i64>,
+    #[serde(default)]
+    pub both_folders: Vec<i64>,
 }
 
 fn tag_use(conn: &Connection, name: &str) -> R<Option<(i64, TagUse)>> {
@@ -663,6 +726,7 @@ fn tag_use(conn: &Connection, name: &str) -> R<Option<(i64, TagUse)>> {
             color,
             items: ids("SELECT media_id FROM media_tags WHERE tag_id = ?")?,
             folders: ids("SELECT folder_id FROM folder_tags WHERE tag_id = ?")?,
+            ..Default::default()
         },
     )))
 }
@@ -673,13 +737,18 @@ pub fn rename_tag(conn: &Connection, old: &str, new: &str) -> R<TagUse> {
     if new.is_empty() {
         return Err("Give the tag a name.".into());
     }
-    let (id, before) = tag_use(conn, old)?.ok_or("That tag doesn't exist any more.")?;
+    let (id, mut before) = tag_use(conn, old)?.ok_or("That tag doesn't exist any more.")?;
     let tx = Step::begin(conn).map_err(e)?;
     let other: Option<i64> = tx
         .query_row("SELECT id FROM tags WHERE name = ? COLLATE NOCASE AND id <> ?", params![new, id], |r| r.get(0))
         .optional()
         .map_err(e)?;
     if let Some(o) = other {
+        let both = |sql: &str| -> R<Vec<i64>> {
+            tx.prepare(sql).map_err(e)?.query_map([id, o], |r| r.get(0)).map_err(e)?.collect::<rusqlite::Result<_>>().map_err(e)
+        };
+        before.both_items = both("SELECT media_id FROM media_tags WHERE tag_id = ?1 INTERSECT SELECT media_id FROM media_tags WHERE tag_id = ?2")?;
+        before.both_folders = both("SELECT folder_id FROM folder_tags WHERE tag_id = ?1 INTERSECT SELECT folder_id FROM folder_tags WHERE tag_id = ?2")?;
         tx.execute("INSERT OR IGNORE INTO media_tags(media_id, tag_id) SELECT media_id, ?2 FROM media_tags WHERE tag_id = ?1", params![id, o]).map_err(e)?;
         tx.execute("INSERT OR IGNORE INTO folder_tags(folder_id, tag_id) SELECT folder_id, ?2 FROM folder_tags WHERE tag_id = ?1", params![id, o]).map_err(e)?;
         tx.execute("DELETE FROM media_tags WHERE tag_id = ?", [id]).map_err(e)?;
@@ -710,10 +779,12 @@ pub fn restore_tag(conn: &Connection, u: &TagUse, current: Option<&str>) -> R<()
         && let Some((cid, now)) = tag_use(&tx, c)?
     {
         // Take the tag off what only got it through the rename/merge.
-        for i in now.items.iter().filter(|i| u.items.contains(i)) {
+        let had = |all: &[i64], both: &[i64]| -> HashSet<i64> { all.iter().copied().collect::<HashSet<_>>().difference(&both.iter().copied().collect()).copied().collect() };
+        let (items, folders) = (had(&u.items, &u.both_items), had(&u.folders, &u.both_folders));
+        for i in now.items.iter().filter(|i| items.contains(i)) {
             tx.execute("DELETE FROM media_tags WHERE media_id = ? AND tag_id = ?", params![i, cid]).map_err(e)?;
         }
-        for f in now.folders.iter().filter(|f| u.folders.contains(f)) {
+        for f in now.folders.iter().filter(|f| folders.contains(f)) {
             tx.execute("DELETE FROM folder_tags WHERE folder_id = ? AND tag_id = ?", params![f, cid]).map_err(e)?;
         }
         let left: i64 = tx
@@ -1086,18 +1157,20 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let (s, _) = crate::session::create(t.path().to_str().unwrap(), "V", "long enough pw", vault_core::KdfParams::TEST_ONLY).unwrap();
         let mk = |name: &str, n: usize| crate::import::add_bytes(&s, None, name, &vec![n as u8; n]).unwrap();
+        let go = AtomicBool::new(false);
         let ids: Vec<i64> = (1..=3).map(|k| mk(&format!("{k}.jpg"), 1000 * k)).collect();
         let files = || s.vault().list_objects(ObjectKind::Media).unwrap().len();
         let gone = library::create_folder(&s.db(), None, "Gone").unwrap();
         library::trash_folder(&s.db(), gone).unwrap();
         assert!(free_copy(&s.db(), &ids, Some(gone)).is_err());
-        assert!(copy_into(&s, &ids, &[], Some(gone), &mut |_, _| {}).is_err());
+        assert!(copy_into(&s, &ids, &[], Some(gone), &go, &mut |_| {}).is_err());
         assert_eq!(files(), 3);
         // The folder goes while files are copied into it: what was made stays in
         // the list (for undo), and the file that couldn't be recorded is removed.
         let into = library::create_folder(&s.db(), None, "Into").unwrap();
-        let out = copy_into(&s, &ids, &[], Some(into), &mut |done, _| {
-            if done == 2 {
+        let mut there = true;
+        let out = copy_into(&s, &ids, &[], Some(into), &go, &mut |p| {
+            if p.done == 2 && std::mem::take(&mut there) {
                 library::trash_folder(&s.db(), into).unwrap();
             }
         })
@@ -1108,7 +1181,7 @@ mod tests {
         {
             let _turn = crate::diskspace::TEST_TURN.lock().unwrap_or_else(|e| e.into_inner());
             crate::diskspace::set_test_free(s.vault().root(), Some(1 << 20));
-            let r = copy_into(&s, &ids, &[], None, &mut |_, _| {});
+            let r = copy_into(&s, &ids, &[], None, &go, &mut |_| {});
             crate::diskspace::set_test_free(s.vault().root(), None);
             assert!(r.unwrap_err().contains("free space"));
         }
@@ -1116,9 +1189,25 @@ mod tests {
         let top = library::create_folder(&s.db(), None, "Top").unwrap();
         let inner = library::create_folder(&s.db(), Some(top), "Inner").unwrap();
         crate::import::add_bytes(&s, Some(inner), "i.jpg", b"i").unwrap();
-        let out = copy_into(&s, &[], &[top], None, &mut |_, _| {}).unwrap();
+        // Stop in the middle of the second file: the first copy stays (for Ctrl+Z), nothing is left of the second.
+        let before = files();
+        let stop = AtomicBool::new(false);
+        let mut last = (0, 0, 0);
+        let out = copy_into(&s, &ids, &[], None, &stop, &mut |p| {
+            last = (p.done, p.bytes, p.total_bytes);
+            if p.done == 1 && p.bytes > 1000 {
+                stop.store(true, Ordering::SeqCst);
+            }
+        })
+        .unwrap();
+        assert_eq!((out.items.len(), out.error, out.cancelled), (1, None, true));
+        assert_eq!((last, files()), ((1, 3000, 6000), before + 1));
+        // (The next one isn't stopped by that.)
+        let out = copy_into(&s, &[], &[top], None, &go, &mut |_| {}).unwrap();
         assert_eq!((out.folders.len(), out.error), (1, None));
         assert!(library::find_child(&s.db(), Some(out.folders[0]), "Inner").unwrap().is_some());
+        let name: String = s.db().query_row("SELECT name FROM folders WHERE id = ?", [out.folders[0]], |r| r.get(0)).unwrap();
+        assert_eq!(name, "Top (2)");
     }
 
     #[test]
@@ -1137,6 +1226,16 @@ mod tests {
         let list = tag_list(&c).unwrap();
         assert_eq!(list.iter().map(|t| (t.name.as_str(), t.items)).collect::<Vec<_>>(), vec![("beach", 1), ("sea", 1)]);
         assert_eq!(list[0].color.as_deref(), Some("#ff0000"));
+        // Things that had both keep the other one.
+        library::tag_items(&c, &[a, b], &["beach".into(), "sea".into()]).unwrap();
+        library::untag_items(&c, &[b], "beach").unwrap();
+        let f = library::create_folder(&c, None, "F").unwrap();
+        library::tag_folder(&c, f, &["beach".into(), "sea".into()]).unwrap();
+        let before = rename_tag(&c, "beach", "sea").unwrap();
+        assert_eq!((&before.both_items, &before.both_folders), (&vec![a], &vec![f]));
+        restore_tag(&c, &before, Some("sea")).unwrap();
+        let list = tag_list(&c).unwrap();
+        assert_eq!(list.iter().map(|t| (t.name.as_str(), t.items, t.folders)).collect::<Vec<_>>(), vec![("beach", 1, 1), ("sea", 2, 1)]);
         let gone = delete_tag(&c, "sea").unwrap();
         assert_eq!(tag_list(&c).unwrap().len(), 1);
         restore_tag(&c, &gone, None).unwrap();

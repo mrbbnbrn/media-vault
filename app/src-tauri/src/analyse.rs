@@ -145,7 +145,7 @@ fn window_faces_sql() -> String {
 pub fn window_faces_left(conn: &Connection) -> R<i64> {
     conn.prepare_cached(&format!(
         "SELECT COUNT(*) FROM media INDEXED BY media_faces_queued WHERE faces_state = 2 AND deleted_at IS NULL{}{}",
-        faces::off_sql(),
+        faces::waits_sql(),
         window_faces_sql()
     ))
     .map_err(e)?
@@ -167,7 +167,7 @@ pub fn window_faces(conn: &Connection, limit: i64) -> R<Vec<faces::ScanTask>> {
     let only = if a.asked_only { format!(" AND {asked}") } else { String::new() };
     conn.prepare_cached(&format!(
         "SELECT id, kind, duration_ms FROM media WHERE faces_state = 2 AND deleted_at IS NULL{}{}{only} ORDER BY {}id LIMIT ?",
-        faces::off_sql(),
+        faces::waits_sql(),
         window_faces_sql(),
         facescan::order()
     ))
@@ -211,9 +211,9 @@ fn todo_sql(here: &str, asked_only: bool) -> String {
 fn faces_where(asked_only: bool) -> String {
     let asked = if asked_only { facescan::asked_sql() } else { String::new() };
     match (asked_only, asked.is_empty()) {
-        (false, _) => faces::off_sql(),
+        (false, _) => faces::waits_sql(),
         (true, true) => " AND 0".into(),
-        (true, false) => format!("{} AND {asked}", faces::off_sql()),
+        (true, false) => format!("{} AND {asked}", faces::waits_sql()),
     }
 }
 
@@ -648,10 +648,16 @@ fn run_loop(app: &AppHandle, s: &Session, stop: &AtomicBool) {
         send(false);
     };
     let mut naming = Naming::new();
+    let mut newcomers = facescan::Newcomers::default();
     let mut idle = true;
     while !stop.load(Ordering::SeqCst) && !s.is_closed() {
         let c = caps();
         let tasks = select(&s.db(), c, ROUND, None).unwrap_or_default();
+        // Whatever came in since (an import, the phone, a copy the app made) is scanned too.
+        // (Not while the face scan is paused: it is looked at when that ends.)
+        if tasks.is_empty() && c.faces && newcomers.queue(s).unwrap_or(0) > 0 {
+            continue;
+        }
         // Poor faces: faces found before they were measured, a few pictures
         // at a time when there's nothing else to do (names are kept).
         if tasks.is_empty() && c.faces && !c.asked_only && crate::poorfaces::measure_round(s, &here_sql()) > 0 {

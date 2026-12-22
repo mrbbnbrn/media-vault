@@ -9,6 +9,16 @@ export interface LockSettings {
   onSystemLock: boolean;
   onMinimize: boolean;
   safetyNetMinutes: number;
+  /** The combination that locks from anywhere, like "Ctrl+Shift+L" (panickey.ts). */
+  panicKey: string;
+  /** What counts as input for both: any program on this PC (true), or only this window (also when missing). */
+  idleWholePc?: boolean;
+}
+
+/** The panic key; `everywhere` false: another program has it, so it only works in this window. */
+export interface PanicKeyState {
+  key: string;
+  everywhere: boolean;
 }
 
 export interface ViewerSettings {
@@ -204,6 +214,8 @@ export interface AppConfig {
   autoReclaim?: boolean;
   /** The automatic reclaim rewrites every pack holding anything deleted (off: only packs at least a quarter unused). */
   reclaimAll?: boolean;
+  /** The vault is read through for damage while nobody is at the PC. On when missing. */
+  selfCheck?: boolean;
   /** Today's pick after unlocking (off: it never pops up). */
   todaysPick?: boolean;
   /** The face scan is paused (remembered across restarts). */
@@ -310,6 +322,8 @@ export interface LastCheck {
 }
 
 export interface SessionInfo {
+  /** This opening of the vault (counted since the app started): what is saved for it names it (api.ts vaultSession). */
+  serial?: number;
   path: string;
   name: string;
   items: number;
@@ -348,6 +362,23 @@ export interface DamageReport {
   backupsBad: string[];
   cancelled: boolean;
   seconds: number;
+  /** Found by the vault itself while nobody was at the PC (then only `damaged` and `repaired` count). */
+  byItself?: boolean;
+  /** Damaged items that are good again, from the second copy. */
+  repaired?: number;
+}
+
+/** How far a check for damage got that didn't get to the end. */
+export interface CheckLeft {
+  at: number;
+  done: number;
+  total: number;
+}
+
+/** Originals that can't be read, so removing (or adding) the encryption can't be finished with them. */
+export interface EncryptionLeft {
+  objects: string[];
+  items: DamageReport['damaged'];
 }
 
 export interface ExportRequest {
@@ -370,6 +401,8 @@ export interface ExportDone {
   bytes: number;
   failed: [string, string][];
   folder: string;
+  /** Files whose camera info couldn't be removed although the setting asks for it, by kind ("HEIC"). */
+  infoKept?: Record<string, number>;
   cancelled: boolean;
   error: string | null;
 }
@@ -399,6 +432,7 @@ export interface ShareDone {
   archiveBytes: number;
   parts: string[];
   failed: [string, string][];
+  infoKept?: Record<string, number>;
   cancelled: boolean;
   error: string | null;
 }
@@ -639,7 +673,31 @@ export interface SortOffers {
   failed?: number;
   /** How many people you confirmed faces of (0: there is nobody to sort by yet). */
   people?: number;
-  offers: { folder: number; name: string; items: Item[] }[];
+  /** `elsewhere`: items of it that are in another person's folder, with that person's name (they are copied, not moved). */
+  offers: { folder: number; name: string; items: Item[]; elsewhere?: [number, string][] }[];
+}
+
+/** `unsure`: faces of a group less like the rest: named for now, the app doesn't learn from them and checks them again. */
+export interface FacesAccepted {
+  named?: number;
+  unsure?: number;
+  moved: number;
+  tagged: number;
+}
+
+/** An item's faces before "Reset faces", for undo (faces.rs `FacesBefore`; only handed back). */
+export interface FacesBefore {
+  media: number;
+}
+
+/** What "Keep in every folder, store once" did (once.rs). */
+export interface StoredOnce {
+  /** Items that share another one's file now. */
+  items: number;
+  bytes: number;
+  /** Files left alone: unreadable, or not the same after all. */
+  left: number;
+  stopped: boolean;
 }
 
 /** Why the face scan waits or goes slowly now (facescan.rs). */
@@ -987,6 +1045,8 @@ export interface DropSummary {
   folders: number;
   archives: ArchiveInfo[];
   unsupported: number;
+  /** What can't be imported, and why. */
+  problems?: [string, string][];
 }
 
 export interface ImportProgress {
@@ -996,6 +1056,14 @@ export interface ImportProgress {
   bytes: number;
   current: string;
   source: string;
+}
+
+/** What bringing items back from the trash did. */
+export interface Restored {
+  /** How many of them are in the library now (the others were deleted for good). */
+  there: number;
+  /** How many of those are outside the folders now, because their folder is gone. */
+  homeless: number;
 }
 
 export interface ImportReport {
@@ -1015,6 +1083,28 @@ export interface ImportReport {
   /** How many folders they are in (not in a folder counts as one), and which it is when it is only one (null: not in a folder). */
   folders?: number;
   folder?: number | null;
+  /** Added, but not as one might expect: (name, what happened instead). */
+  notes?: [string, string][];
+  /** New items whose very same file was in another folder before: (the new one, the one there), and their size together. */
+  elsewhere?: [number, number][];
+  elsewhereBytes?: number;
+  /** The folders it made, each after the one it is in. */
+  newFolders?: number[];
+}
+
+/** An import that a lock or a closed app cut short (unfinished.rs). */
+export interface UnfinishedImport {
+  id: number;
+  paths: string[];
+  target: number | null;
+  archiveFolder: boolean;
+  keepArchives: boolean;
+  /** It was given an archive password. */
+  password: boolean;
+  /** When it began (seconds). */
+  since: number;
+  done: number;
+  total: number;
 }
 
 /** What "Make a viewable copy" did with the chosen items (viewable.rs). */
@@ -1049,6 +1139,16 @@ export interface Copied {
   items: number[];
   folders: number[];
   error: string | null;
+  /** Stopped with the Stop button. */
+  cancelled: boolean;
+}
+
+/** "copy-progress" */
+export interface CopyProgress {
+  done: number;
+  total: number;
+  bytes: number;
+  totalBytes: number;
 }
 
 export interface LocalItem {
@@ -1247,6 +1347,8 @@ export interface TransferPairing {
 export interface TransferStatus {
   listening: boolean;
   port: number | null;
+  /** False: another program has the port the phone looks for this PC on (tried again by itself). */
+  findable?: boolean;
   peers: TransferPeer[];
   /** Name of the connected phone. */
   connected: string | null;
@@ -1289,6 +1391,8 @@ export interface TransferDone {
   locked?: boolean;
   /** Where the received items are: their folder when it is one, else "Received from phone". */
   folder: number | null;
+  /** The folder "Received from phone". */
+  landing?: number | null;
   /** The received items. */
   ids?: number[];
 }
@@ -1312,6 +1416,8 @@ export interface TransferQueued {
   items: number;
   /** Left out: the phone's vault takes only pictures, GIFs and videos. */
   skipped?: number;
+  /** Left out: a file and its viewable copy go only once. */
+  doubles?: number;
   /** The phone isn't here: they go when it connects. */
   waiting?: boolean;
 }

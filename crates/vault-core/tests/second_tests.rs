@@ -732,6 +732,37 @@ fn starting_over_looks_for_damage_first() {
     assert!(tree(&w.copy()) == before, "the good one is still there");
 }
 
+/// A file from the phone that isn't in a pack yet is in the vault all the same: it is told as what it is.
+#[test]
+fn starting_over_waits_for_files_beside_the_packs() {
+    let mut w = World::new();
+    let ids: Vec<ObjectId> = (0..6).map(|_| w.add(ObjectKind::Media, 40_000)).collect();
+    w.save();
+    w.update_all();
+    let late = w.add(ObjectKind::Media, 40_000);
+    w.add(ObjectKind::Media, 40_000);
+    let at = w.v().packs().location(&late).unwrap();
+    let pack = fs::read(w.v().packs().path(at.kind, at.pack)).unwrap();
+    let file = w.v().object_path(ObjectKind::Media, &late);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, &pack[at.offset as usize..(at.offset + at.len) as usize]).unwrap();
+    w.v().packs().remove(&late);
+    w.save();
+    let token = w.token.borrow().clone();
+    let src = w.v().second_source().unwrap();
+    let library = fs::metadata(w.root().join("meta.db.enc")).unwrap().len();
+    let free = |_: &Path| Some((16 << 20) + 2 * library + 20_000);
+    let before = tree(&w.copy());
+    let over = || second::update(&src, &w.copy(), &w.copy_id, &How { token: token.as_deref(), free: &free, start_over: true, ..How::until(&|| false) });
+    let r = over();
+    assert!(matches!(r, Err(Error::Waiting(1))), "{r:?}");
+    // One that really is gone is another matter.
+    fs::remove_file(&file).unwrap();
+    let r = over();
+    assert!(matches!(&r, Err(Error::Invalid(m)) if m.contains("misses files")), "{r:?}");
+    assert!(tree(&w.copy()) == before && ids.len() == 6, "the old copy is still there");
+}
+
 /// The encryption was taken off and put on again: another key, every object
 /// anew. The copy opens with the old password until it is whole again.
 #[test]

@@ -47,6 +47,9 @@ export function setShowing(on: boolean) {
   tellBackend();
 }
 
+/** The window can't be seen (minimised): nobody is using it, and its timers only run now and then. Work you asked for goes on without stepping aside. */
+export const unseen = () => typeof document !== 'undefined' && document.hidden && !pausedAll;
+
 const idle = (timeout: number) =>
   new Promise<void>((r) => {
     const w = globalThis as unknown as { requestIdleCallback?: (cb: () => void, o?: { timeout: number }) => number };

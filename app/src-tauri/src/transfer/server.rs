@@ -2,11 +2,11 @@
 //! vault is unlocked, pairing (§5), finding (§6) and the session handshake
 //! (§7). One connected phone at a time; `conn.rs` takes over after the handshake.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -61,6 +61,13 @@ const REPLAY_KEEP: Duration = Duration::from_secs(20 * 60);
 /// The whole handshake must be done within this.
 const HANDSHAKE_TIME: Duration = Duration::from_secs(10);
 
+/// While the port for being found is taken, it is asked for this often.
+const PORT_AGAIN: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 2000 });
+
+fn port_of(u: &UdpSocket) -> Option<u16> {
+    u.local_addr().ok().map(|a| a.port())
+}
+
 // ---- what the window sees --------------------------------------------------------
 
 #[derive(Clone, Serialize, Debug, PartialEq)]
@@ -87,6 +94,8 @@ pub struct PairingDto {
 pub struct Status {
     pub listening: bool,
     pub port: Option<u16>,
+    /// False: another program has the port phones look for this PC on (tried again by itself).
+    pub findable: bool,
     pub peers: Vec<PeerDto>,
     pub connected: Option<String>,
     pub pairing: Option<PairingDto>,
@@ -98,7 +107,7 @@ pub struct Status {
 impl Status {
     /// No vault is open (nobody is named).
     fn off() -> Self {
-        Status { listening: false, port: None, peers: vec![], connected: None, pairing: None, busy: false, waiting: 0 }
+        Status { listening: false, port: None, findable: true, peers: vec![], connected: None, pairing: None, busy: false, waiting: 0 }
     }
 }
 
@@ -131,6 +140,8 @@ pub struct Done {
     pub locked: bool,
     /// Where the received items are.
     pub folder: Option<i64>,
+    /// "Received from phone" (when batches that went to different folders are told as one).
+    pub landing: Option<i64>,
     /// The received items (to tag or sort them).
     pub ids: Vec<i64>,
     // For the log: how much, how long, and why files failed (ITEM_FAILED reasons).
@@ -213,7 +224,7 @@ struct Listeners {
     udp_port: Option<u16>,
 }
 
-/// Items for a phone that isn't here (now). Only in memory: gone when the vault locks.
+/// Items for a phone that isn't here (now). Kept in the library too, see `Rt::keep_list`.
 struct Waiting {
     /// None: the first paired phone that comes (several are paired, none was here yet).
     peer: Option<String>,
@@ -243,6 +254,12 @@ pub struct Rt {
     /// The phone that was connected last (while this vault is open).
     last_peer: Mutex<Option<String>>,
     waiting: Mutex<Vec<Waiting>>,
+    /// What waited is being handed to the phone that came: for a moment it is in neither place.
+    handing: AtomicUsize,
+    /// The list as the library has it (`store::unsent_text`). Held while it is written.
+    kept: Mutex<String>,
+    /// Connections that may still have something to send, also one that just closed.
+    senders: Mutex<Vec<Arc<Conn>>>,
     copies: Mutex<Copies>,
     listeners: Mutex<Option<Listeners>>,
     pairing: Mutex<Option<Pairing>>,
@@ -281,10 +298,22 @@ pub fn is_home_address(ip: IpAddr) -> bool {
 pub fn on_unlock(s: Arc<Session>, hooks: Hooks, ports: Ports) {
     on_lock(); // anything left from another vault
     let root = s.vault().root().to_path_buf();
-    let (peers, identity) = {
+    let (peers, identity, kept, unsent) = {
         let db = s.db();
-        (store::peers(&db), store::identity(&db).map(Arc::new))
+        let kept = store::kept_unsent(&db);
+        let unsent = store::read_unsent(&db, &kept);
+        (store::peers(&db), store::identity(&db).map(Arc::new), kept, unsent)
     };
+    // What waited when this vault was locked goes on waiting (for a phone that is still paired).
+    let known: HashSet<String> = peers.iter().map(|p| p.id()).collect();
+    let waiting: Vec<Waiting> = unsent
+        .into_iter()
+        .filter(|u| !known.is_empty() && u.peer.as_ref().is_none_or(|p| known.contains(p)))
+        .map(|u| Waiting { peer: u.peer, ids: u.items.into_iter().map(|(id, _)| id).collect(), breaks: u.breaks.into_iter().collect() })
+        .collect();
+    if !waiting.is_empty() {
+        diaglog::note(&format!("transfer: {} items still wait for the phone", waiting.iter().map(|w| w.ids.len()).sum::<usize>()));
+    }
     let rt = Arc::new(Rt {
         s,
         hooks,
@@ -294,7 +323,10 @@ pub fn on_unlock(s: Arc<Session>, hooks: Hooks, ports: Ports) {
         peers: Mutex::new(peers),
         identity: Mutex::new(identity),
         last_peer: Mutex::new(None),
-        waiting: Mutex::new(Vec::new()),
+        waiting: Mutex::new(waiting),
+        handing: AtomicUsize::new(0),
+        kept: Mutex::new(kept),
+        senders: Mutex::new(Vec::new()),
         copies: Mutex::new(Copies::default()),
         listeners: Mutex::new(None),
         pairing: Mutex::new(None),
@@ -314,9 +346,15 @@ pub fn on_lock() {
     let Some(rt) = RT.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
     // Before taking the connection: a handshake finishing now sees this under the same lock.
     rt.stopped.store(true, Ordering::SeqCst);
+    rt.keep_list_for_lock();
     lock(&rt.waiting).clear();
     lock(&rt.copies).cancel.store(true, Ordering::SeqCst);
     let conn = rt.conn.lock().unwrap_or_else(|e| e.into_inner()).take();
+    // (After that: a handshake adds to these while it holds `conn`.)
+    lock(&rt.senders).clear();
+    // The keys go now, whoever still holds this for a moment.
+    lock(&rt.peers).clear();
+    *lock(&rt.identity) = None;
     if let Some(c) = conn {
         c.bye(true, Some("This vault locked.".into()));
     }
@@ -334,11 +372,21 @@ pub fn status() -> Status {
 pub fn reload() {
     if let Some(rt) = current() {
         let (peers, identity) = {
+            let mut kept = lock(&rt.kept);
             let db = rt.s.db();
+            // What waits goes on waiting, as far as it is still the same item in this library.
+            let same: HashSet<i64> = store::read_unsent(&db, &kept).into_iter().flat_map(|u| u.items).map(|(id, _)| id).collect();
+            let mut waiting = lock(&rt.waiting);
+            for w in waiting.iter_mut() {
+                w.ids.retain(|id| same.contains(id));
+            }
+            waiting.retain(|w| !w.ids.is_empty());
+            *kept = store::kept_unsent(&db);
             (store::peers(&db), store::identity(&db).map(Arc::new))
         };
         *lock(&rt.peers) = peers;
         *lock(&rt.identity) = identity;
+        rt.keep_list();
         rt.update_listening();
         rt.status_changed();
     }
@@ -368,10 +416,11 @@ pub fn pair_start() -> Result<(), String> {
         return Err("Media Vault couldn't start listening on the network. Is another copy of it running?".into());
     }
     rt.status_changed();
-    // Pairing mode ends by itself.
-    let rt2 = rt.clone();
+    // Pairing mode ends by itself. (Holding nothing meanwhile: a vault that is locked is let go at once.)
+    let rt2 = Arc::downgrade(&rt);
     std::thread::spawn(move || {
         std::thread::sleep(PAIRING_TIME + Duration::from_millis(200));
+        let Some(rt2) = rt2.upgrade() else { return };
         let mut p = rt2.pairing.lock().unwrap_or_else(|e| e.into_inner());
         if p.as_ref().is_some_and(|p| p.state == "waiting" && p.until <= Instant::now()) {
             *p = None;
@@ -426,6 +475,7 @@ pub fn forget(id: &str) -> Result<(), String> {
         // What waited for this phone goes with it.
         let none_left = lock(&rt.peers).is_empty();
         lock(&rt.waiting).retain(|w| !none_left && w.peer.as_deref() != Some(id));
+        rt.keep_list();
         rt.s.mark_dirty();
         let _ = rt.s.save();
         let conn = rt.conn.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -444,6 +494,8 @@ pub struct Queued {
     pub items: usize,
     /// Left out: the phone's vault takes only pictures, GIFs and videos (`items::PHONE_KINDS`).
     pub skipped: usize,
+    /// Left out: an original and its viewable copy go once (`playable::doubles`).
+    pub doubles: usize,
     /// The phone isn't here: they go when it connects.
     pub waiting: bool,
 }
@@ -453,8 +505,8 @@ pub fn send(media: &[i64], folders: &[i64]) -> Result<Queued, String> {
     let rt = need()?;
     let conn = rt.conn.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if let Some(c) = conn.filter(|c| !c.is_closed()) {
-        let (items, skipped) = c.queue_send(media, folders, HashMap::new())?;
-        return Ok(Queued { items, skipped, waiting: false });
+        let (items, skipped, doubles) = c.queue_send(media, folders, HashMap::new())?;
+        return Ok(Queued { items, skipped, doubles, waiting: false });
     }
     let for_peer = {
         let peers = lock(&rt.peers);
@@ -472,9 +524,10 @@ pub fn send(media: &[i64], folders: &[i64]) -> Result<Queued, String> {
     let ids: Vec<i64> = ob.items.iter().map(|o| o.media_id).collect();
     let items = ids.len();
     rt.keep_for_later(for_peer.as_deref(), ids, HashMap::new());
+    rt.keep_list();
     rt.status_changed();
     rt.send_waiting_soon(); // it may have connected this moment
-    Ok(Queued { items, skipped: ob.skipped, waiting: true })
+    Ok(Queued { items, skipped: ob.skipped, doubles: ob.doubles, waiting: true })
 }
 
 /// Stop: what is being sent and received, and what waits for the phone.
@@ -485,8 +538,17 @@ pub fn cancel() -> Result<(), String> {
     if let Some(c) = conn {
         c.cancel_all();
     }
+    rt.keep_list();
     rt.status_changed();
     Ok(())
+}
+
+/// Received items that got their place back after a crash: playable copies of
+/// those that need one (`s` is the open vault).
+pub fn copies_for(s: &Arc<Session>, ids: Vec<i64>) {
+    if let Some(rt) = current().filter(|rt| Arc::ptr_eq(&rt.s, s)) {
+        rt.queue_copies(ids);
+    }
 }
 
 /// Stop making playable copies (the originals stay as they are).
@@ -537,6 +599,71 @@ impl Rt {
         n
     }
 
+    /// Everything that still has to go to a phone: what waits, and what a
+    /// connection hasn't sent yet.
+    fn unsent(&self) -> Vec<store::Waits> {
+        let mut out: Vec<store::Waits> = Vec::new();
+        for c in lock(&self.senders).iter() {
+            out.push((Some(c.peer_id.clone()), c.unsent(), BTreeMap::new()));
+        }
+        for w in lock(&self.waiting).iter() {
+            out.push((w.peer.clone(), w.ids.clone(), w.breaks.iter().map(|(k, v)| (*k, *v)).collect()));
+        }
+        // Once per phone (while it changes places, an item can be in both).
+        let mut seen: HashSet<(Option<String>, i64)> = HashSet::new();
+        for (peer, ids, _) in &mut out {
+            ids.retain(|id| seen.insert((peer.clone(), *id)));
+        }
+        out
+    }
+
+    /// Keep the list in the library, so it survives locking and closing.
+    /// Called after every change of it, holding nothing.
+    pub fn keep_list(&self) {
+        let mut kept = lock(&self.kept);
+        if self.is_stopped() || self.handing.load(Ordering::SeqCst) > 0 {
+            return; // `on_lock` does it / it is done when they are handed over
+        }
+        let list = self.unsent();
+        let db = self.s.db();
+        if self.is_stopped() {
+            return;
+        }
+        self.write_list(&db, list, &mut kept);
+    }
+
+    /// The same while the vault locks: how far a send got. Never waits long
+    /// for the library: without this, the list from before the send began
+    /// stays, and the phone says what it has already.
+    fn keep_list_for_lock(&self) {
+        let until = Instant::now() + Duration::from_millis(500);
+        while self.handing.load(Ordering::SeqCst) == 0 {
+            if let Ok(mut kept) = self.kept.try_lock()
+                && let Some(db) = self.s.try_db()
+            {
+                self.write_list(&db, self.unsent(), &mut kept);
+                return;
+            }
+            if Instant::now() > until {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn write_list(&self, db: &rusqlite::Connection, list: Vec<store::Waits>, kept: &mut String) {
+        match store::unsent_text(db, list) {
+            Ok(text) if text == *kept => {}
+            Ok(text) => {
+                if store::keep_unsent(db, &text).is_ok() {
+                    *kept = text;
+                    self.s.mark_dirty();
+                }
+            }
+            Err(e) => diaglog::note(&format!("transfer: what waits for the phone couldn't be kept: {e}")),
+        }
+    }
+
     /// The phone that is here and has said hello.
     fn ready_conn(&self) -> Option<Arc<Conn>> {
         lock(&self.conn).clone().filter(|c| !c.is_closed() && lock(&c.info).is_some())
@@ -555,12 +682,15 @@ impl Rt {
                 let mut w = lock(&rt.waiting);
                 let (mine, others) = std::mem::take(&mut *w).into_iter().partition(|x| x.peer.as_deref().is_none_or(|p| p == c.peer_id));
                 *w = others;
+                rt.handing.fetch_add(1, Ordering::SeqCst);
                 mine
             };
             for x in mine {
                 // Items deleted meanwhile are simply left out.
                 let _ = c.queue_send(&x.ids, &[], x.breaks);
             }
+            rt.handing.fetch_sub(1, Ordering::SeqCst);
+            rt.keep_list();
             rt.status_changed();
         });
     }
@@ -700,6 +830,7 @@ impl Rt {
         Status {
             listening: l.is_some(),
             port: l.as_ref().map(|l| l.tcp_port),
+            findable: l.as_ref().is_none_or(|l| l.udp_port.is_some()),
             peers: peers
                 .iter()
                 .map(|p| PeerDto {
@@ -737,7 +868,11 @@ impl Rt {
                 Ok(l) => {
                     let found = if l.udp_port.is_some() { "" } else { " (the phone can't find it by itself: UDP port busy)" };
                     diaglog::note(&format!("transfer: listening on port {}{found}", l.tcp_port));
+                    let missing = l.udp_port.is_none().then(|| (l.stop.clone(), l.tcp_port));
                     *self.listeners.lock().unwrap_or_else(|e| e.into_inner()) = Some(l);
+                    if let Some((stop, tcp_port)) = missing {
+                        self.become_findable(stop, tcp_port);
+                    }
                 }
                 Err(e) => diaglog::note(&format!("transfer: can't listen ({e})")),
             }
@@ -758,18 +893,42 @@ impl Rt {
         let tcp_port = tcp.local_addr()?.port();
         // Without the UDP port the phone can still reach a known address directly.
         let udp = UdpSocket::bind(("0.0.0.0", self.ports.udp)).ok();
-        let udp_port = udp.as_ref().and_then(|u| u.local_addr().ok()).map(|a| a.port());
+        let udp_port = udp.as_ref().and_then(port_of);
         let stop = Arc::new(AtomicBool::new(false));
         let (rt, st) = (self.clone(), stop.clone());
         std::thread::Builder::new().name("transfer-accept".into()).spawn(move || rt.accept_loop(tcp, st))?;
         if let Some(u) = udp {
-            u.set_read_timeout(Some(Duration::from_millis(500)))?;
-            let (rt, st) = (self.clone(), stop.clone());
-            std::thread::Builder::new()
-                .name("transfer-find".into())
-                .spawn(move || rt.udp_loop(u, st, tcp_port))?;
+            self.answer_on(u, stop.clone(), tcp_port)?;
         }
         Ok(Listeners { stop, tcp_port, udp_port })
+    }
+
+    fn answer_on(self: &Arc<Self>, u: UdpSocket, stop: Arc<AtomicBool>, tcp_port: u16) -> io::Result<()> {
+        u.set_read_timeout(Some(Duration::from_millis(500)))?;
+        let rt = self.clone();
+        std::thread::Builder::new().name("transfer-find".into()).spawn(move || rt.udp_loop(u, stop, tcp_port)).map(|_| ())
+    }
+
+    /// Another program (or the vault locked just before) still has the port
+    /// phones look for this PC on: asked for again until it is free.
+    fn become_findable(self: &Arc<Self>, stop: Arc<AtomicBool>, tcp_port: u16) {
+        let weak = Arc::downgrade(self);
+        let _ = std::thread::Builder::new().name("transfer-port".into()).spawn(move || {
+            loop {
+                std::thread::sleep(PORT_AGAIN);
+                let Some(rt) = weak.upgrade().filter(|rt| !rt.is_stopped() && !stop.load(Ordering::SeqCst)) else { return };
+                let Ok(u) = UdpSocket::bind(("0.0.0.0", rt.ports.udp)) else { continue };
+                let port = port_of(&u);
+                if rt.answer_on(u, stop.clone(), tcp_port).is_ok() {
+                    if let Some(l) = lock(&rt.listeners).as_mut().filter(|l| Arc::ptr_eq(&l.stop, &stop)) {
+                        l.udp_port = port;
+                    }
+                    diaglog::note("transfer: the phone can find this PC now");
+                    rt.status_changed();
+                }
+                return;
+            }
+        });
     }
 
     // ---- UDP: being found (§5.1, §6) -------------------------------------------------------
@@ -1042,6 +1201,11 @@ impl Rt {
             .into_iter()
             .find(|p| p.pair_key().is_some_and(|pk| mvtp::hint(&mvtp::disc_key(&pk), &np) == hint))
             .ok_or(mvtp::Error::Protocol("unknown phone"))?;
+        // Another phone is in the middle of something: this one tries again by itself in a while.
+        let other = lock(&self.conn).clone().filter(|c| !c.is_closed() && c.peer_id != peer.id());
+        if other.is_some_and(|c| c.in_use()) {
+            return Err(mvtp::Error::Protocol("another phone is being served"));
+        }
         let phone_id = peer.public().ok_or(mvtp::Error::Protocol("bad stored key"))?;
         let pair_key = peer.pair_key().ok_or(mvtp::Error::Protocol("bad stored key"))?;
         let me = lock(&self.identity).clone().ok_or(mvtp::Error::Protocol("no identity"))?;
@@ -1072,6 +1236,11 @@ impl Rt {
             drop(cur);
             c.bye(true, Some("This vault locked.".into()));
             return Ok(());
+        }
+        {
+            let mut senders = lock(&self.senders);
+            senders.retain(|x| !x.unsent().is_empty());
+            senders.push(c.clone());
         }
         *cur = Some(c);
         drop(cur);

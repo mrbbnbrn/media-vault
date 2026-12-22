@@ -21,8 +21,8 @@
 // so it goes on after the next unlock.
 
 import { useSyncExternalStore } from 'react';
-import { api, mediaUrl, onLocked, type DepthMap, type DerivedKind, type SubjectMask } from './api';
-import { backgroundPaused, giveWay } from './bgpace';
+import { api, mediaUrl, onLocked, vaultSession, type DepthMap, type DerivedKind, type SubjectMask } from './api';
+import { backgroundPaused, giveWay, unseen } from './bgpace';
 import { Conveyor } from './conveyor';
 import { saveViewerPrefs, viewerPrefs } from './prefs';
 import { beginJob, endJob, updateJob } from './jobs';
@@ -30,8 +30,9 @@ import { depthChoice, depthTag, edgesSetting, lastSpeed, pivotOf, setupOf, type 
 import { lastSubjectSpeed, maskStats, subjectChoice, subjectDepth, subjectSetupOf, subjectTag, type SubjectSetup } from './subject';
 import { bgDepthNear, edgesStrength } from './layers';
 import { inpaintChoice, inpaintPack } from './inpaint';
-import { savedChanged } from './derived';
+import { driveFull, savedChanged } from './derived';
 import { allPrepared, cleanChoices, END_SLACK, findTrack, needsOutline, packIndex, parseIndex, trackChanged, trackTag, type TrackIndex, type Video3dChoices } from './track3d';
+import { say } from './messages';
 import { askedVideo, forgetVideos, gotOn, videoOver } from './asked3d';
 import { alignTo, COLS, fillStillGood, ROWS, roundInfo, smoothInfo, tileSize, type FrameInfo } from './video3dmath';
 import { knownMs, noteMs } from './speeds3d';
@@ -232,8 +233,9 @@ let stopAll = false;
 let stopOne: number | null = null;
 /** The vault locked: nothing can be saved any more, so nothing is finished either. */
 let locked = false;
-/** The choices of the one being prepared now. */
+/** The choices of the one being prepared now, and the tag it is saved under (null: not known yet). */
 let currentChoices: Video3dChoices | null = null;
+let currentTag: string | null = null;
 let queue: { it: Want3d; c: Video3dChoices }[] = [];
 let done = 0;
 let failed = 0;
@@ -279,6 +281,38 @@ export function stopPrepare3dOf(id: number) {
   set({ queue: queued(), stopping: stopAll || stopOne != null });
 }
 
+/** Once this is so (looked at whenever the state changes). */
+function when(so: () => boolean): Promise<void> {
+  return new Promise((r) => {
+    const look = () => {
+      if (!so()) return;
+      subs.delete(look);
+      r();
+    };
+    subs.add(look);
+    look();
+  });
+}
+
+/**
+ * Before all prepared 3D is deleted: stops everything, and returns once nothing more of it is saved (what the
+ * models are at right now is finished first; its last piece would come after the deletion, with a list naming the
+ * deleted ones).
+ */
+export async function endPrepare3d(): Promise<void> {
+  stopPrepare3d();
+  await when(() => !state.running);
+}
+
+/** The same before these items' 3D under these tags is deleted: only when one of them is being prepared now. Returns its name (null: none was). */
+export async function endPrepare3dOf(ids: number[], tags: string[]): Promise<string | null> {
+  const now = state.current;
+  if (!now || !ids.includes(now.id) || (currentTag != null && !tags.includes(currentTag))) return null;
+  stopPrepare3dOf(now.id);
+  await when(() => state.current?.id !== now.id);
+  return now.name;
+}
+
 void onLocked(() => {
   locked = true;
   halt();
@@ -296,6 +330,9 @@ async function run() {
   done = 0;
   failed = 0;
   lastError = '';
+  /** The vault's drive is full: it ends, and goes on after the next unlock. */
+  let full = false;
+  const session = vaultSession();
   set({ running: true, stopping: false });
   /** Frames done and to do, over everything in the queue (for the ring: its time left follows from it). */
   let doneFrames = 0;
@@ -305,6 +342,7 @@ async function run() {
       const { it, c } = queue.shift()!;
       stopOne = null;
       currentChoices = c;
+      currentTag = null;
       set({ current: { id: it.id, name: it.name, fraction: 0, left: null }, queue: queued(), stopping: false });
       updateJob(JOB, { total: done + failed + 1 + queue.length, detail: it.name });
       const stopped = () => stopAll || stopOne === it.id;
@@ -312,7 +350,8 @@ async function run() {
       try {
         const setup = await setupFor(c);
         if (!setup) throw new Error("3D needs a depth pack (Settings → AI & 3D).");
-        const whole = await prepareOne(it, setup, c, (f, left) => {
+        currentTag = setup.tag;
+        const whole = await prepareOne(it, setup, c, session, (f, left) => {
           set({ current: { id: it.id, name: it.name, fraction: f, left } });
           if (stopped()) return;
           const all = doneFrames + mine + queue.reduce((n, q) => n + framesOf(q.it, q.c.every).frames, 0);
@@ -322,7 +361,7 @@ async function run() {
         }, stopped);
         // Replaces what it had: its 3D made with other choices goes now that the new one is whole
         // (stopped or failed before that, the old one keeps playing).
-        if (whole) await forgetOthers(it.id, setup.tag).catch((e) => console.warn("The video's older 3D couldn't be deleted:", e));
+        if (whole) await forgetOthers(it.id, setup.tag, session).catch((e) => console.warn("The video's older 3D couldn't be deleted:", e));
         if (whole) {
           done++;
           over(it.id);
@@ -331,9 +370,14 @@ async function run() {
         // (Stopped, or the vault locked under it: that isn't a failure.)
         if (!stopped()) {
           failed++;
-          lastError = `${it.name}: ${errText(e)}`;
+          full = driveFull(errText(e));
+          lastError = full ? "the vault's drive is full" : `${it.name}: ${errText(e)}`;
           set({ lastError });
-          over(it.id); // (tried again only when asked for)
+          if (full) {
+            // (Everything after it would fail the same way. What was asked for stays in the vault's list.)
+            halt();
+            say("Preparing 3D for videos stopped: the vault's drive is full. What's done is kept. Free up some space there; the rest goes on after the next unlock.", 'problem');
+          } else over(it.id); // (tried again only when asked for)
           console.warn('Preparing 3D failed:', lastError);
         }
       }
@@ -341,8 +385,9 @@ async function run() {
       updateJob(JOB, { done: done + failed });
     }
   } finally {
-    const stopped = stopAll;
+    const stopped = stopAll && !full;
     currentChoices = null;
+    currentTag = null;
     set({ running: false, stopping: false, current: null });
     endJob(JOB, {
       failed: failed > 0 && done === 0,
@@ -608,7 +653,7 @@ const ASIDE_MS = 4000;
 /** Steps aside for you, and waits as long as background work is paused. Returns how long it waited (ms). */
 async function stepAside(stopped: () => boolean): Promise<number> {
   // (Nobody is looking: on with it. A hidden window's timers also only run now and then.)
-  if (typeof document !== 'undefined' && document.hidden && !backgroundPaused()) return 0;
+  if (unseen()) return 0;
   const t0 = performance.now();
   await giveWay(() => stopped() || (!backgroundPaused() && performance.now() - t0 > ASIDE_MS));
   return performance.now() - t0;
@@ -632,15 +677,25 @@ export function setPrepSource(f: typeof realSource | null) {
 }
 
 /** One video or GIF. True once all of it is prepared (false: stopped part way; what was made is kept). */
-async function prepareOne(it: Want3d, s: Setup, c: Video3dChoices, progress: (f: number, left: number | null) => void, stopped: () => boolean): Promise<boolean> {
+async function prepareOne(it: Want3d, s: Setup, c: Video3dChoices, session: number, progress: (f: number, left: number | null) => void, stopped: () => boolean): Promise<boolean> {
   const name = (k: string) => `${s.tag}.${k}`;
+  /** Into the vault this was asked for in, never into one opened after it was locked. */
+  const put = async (k: string, bytes: Uint8Array) => {
+    if (locked) throw new Error('The vault was locked.');
+    await api.derivedPut(it.id, 'track', name(k), bytes, session);
+  };
   let index = parseIndex(await api.derivedGet(it.id, 'track', name('i')));
   if (index) {
+    // Pieces its list names but that aren't there (deleted while it was being prepared): on from the first of them.
+    const there = new Set(await api.derivedPieces(it.id, s.tag));
+    const gap = index.segs.findIndex((g) => !there.has(g.n));
+    if (gap >= 0) index = { ...index, segs: index.segs.slice(0, gap), complete: false, short: undefined };
     // Made with the same setup (only how it plays may have changed): its choices are saved at once.
     index.choices = c;
-    await api.derivedPut(it.id, 'track', name('i'), packIndex(index));
+    await put('i', packIndex(index));
     trackChanged(it.id);
     if (allPrepared(index)) {
+      await dropLeftOver(it.id, index, session);
       progress(1, 0);
       return true;
     }
@@ -666,12 +721,12 @@ async function prepareOne(it: Want3d, s: Setup, c: Video3dChoices, progress: (f:
     const save = async (p: Piece) => {
       const bytes = p.bytes instanceof Uint8Array ? p.bytes : new Uint8Array(p.bytes);
       const n = idx.segs.length ? idx.segs[idx.segs.length - 1].n + 1 : 0;
-      await api.derivedPut(it.id, 'track', name(`s${n}`), bytes);
+      await put(`s${n}`, bytes);
       idx.segs.push({ n, t0: p.t0, t1: p.t1, frames: p.frames, bytes: bytes.length });
       idx.v = 2;
       idx.made = Date.now();
       idx.codec = init.codec;
-      await api.derivedPut(it.id, 'track', name('i'), packIndex(idx));
+      await put('i', packIndex(idx));
       trackChanged(it.id);
       savedChanged();
       gotOn();
@@ -832,8 +887,9 @@ async function prepareOne(it: Want3d, s: Setup, c: Video3dChoices, progress: (f:
       if (!idx.segs.length) throw new Error('no frames came out of it');
       idx.complete = true;
       if (!allPrepared(idx)) idx.short = true;
-      await api.derivedPut(it.id, 'track', name('i'), packIndex(idx));
+      await put('i', packIndex(idx));
       trackChanged(it.id);
+      await dropLeftOver(it.id, idx, session);
       progress(1, 0);
       return true;
     }
@@ -846,11 +902,24 @@ async function prepareOne(it: Want3d, s: Setup, c: Video3dChoices, progress: (f:
   }
 }
 
+/** Pieces a finished track doesn't name go: made again from the start, it can have fewer than before. (Not worth failing for.) */
+async function dropLeftOver(id: number, i: TrackIndex, session: number) {
+  try {
+    const named = new Set(i.segs.map((g) => g.n));
+    const extra = (await api.derivedPieces(id, i.tag)).filter((n) => !named.has(n));
+    if (!extra.length) return;
+    await api.derivedDropPieces(id, i.tag, extra, session);
+    savedChanged();
+  } catch (e) {
+    console.warn("Left-over 3D pieces couldn't be deleted:", e);
+  }
+}
+
 /** Delete an item's prepared 3D made with any other tag than `keep` ('' = all of it). */
-export async function forgetOthers(id: number, keep: string) {
+export async function forgetOthers(id: number, keep: string, session: number) {
   const tags = (await api.derivedSummary([id])).filter((g) => g.kind === 'track' && g.model !== keep).map((g) => g.model);
   if (!tags.length) return;
-  await api.derivedRemove([id], tags.map((t): [DerivedKind, string] => ['track', t]));
+  await api.derivedRemove([id], tags.map((t): [DerivedKind, string] => ['track', t]), session);
   trackChanged(id);
   savedChanged();
 }

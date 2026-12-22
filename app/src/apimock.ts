@@ -36,6 +36,9 @@ export const mockBackups: LibraryBackup[] = [5, 3, 2, 1, 0.2].map((days, i) => {
   return { name: `meta-${String(at).padStart(15, '0')}.db.enc`, atMs: at, bytes: 380_000 + i * 8000 };
 });
 
+/** Counts the vaults opened here (SessionInfo.serial). */
+let mockSerial = 0;
+
 /** What smart search (no longer in the app) left in the preview's library, until deleted in Settings → Free up space. */
 const mockSmartData = { items: 1284, bytes: 1284 * 1024 };
 
@@ -43,7 +46,7 @@ export const mock = {
   state: {
     config: {
       accent: '#2ec4b6',
-      lock: { idleMinutes: 15, onSystemLock: true, onMinimize: false, safetyNetMinutes: 0 },
+      lock: { idleMinutes: 15, onSystemLock: true, onMinimize: false, safetyNetMinutes: 0, panicKey: 'Ctrl+Shift+L', idleWholePc: false },
       fullscreenControlsOnMouse: true,
       preview: 'hover',
       wholeOnHover: false,
@@ -89,7 +92,7 @@ export const mock = {
     if (cmd === 'delete_folders' || cmd === 'restore_folders') {
       let n = 0;
       for (const id of a.ids as number[]) n += Number((await this.call(cmd.slice(0, -1), { id })) ?? 0);
-      return n;
+      return cmd === 'restore_folders' ? (a.ids as number[]).length : n;
     }
     await new Promise((r) => setTimeout(r, cmd.startsWith('unlock') || cmd === 'create_vault' ? 600 : 50));
     // Wi-Fi transfer with a pretend phone (mocktransfer.ts).
@@ -113,6 +116,7 @@ export const mock = {
     const s = this.state;
     const passwordless = (path: string) => !!s.vaults.find((v) => v.path === path)?.passwordless;
     const session = (path: string, needsNewPassword = false): SessionInfo => ({
+      serial: ++mockSerial,
       path,
       name: path.split('\\').pop() ?? path,
       items: 0,
@@ -190,6 +194,8 @@ export const mock = {
       }
       case 'encryption_continue':
         return false;
+      case 'encryption_back':
+        return s.session;
       case 'encryption_stop':
         return;
       case 'encryption_running':
@@ -203,6 +209,8 @@ export const mock = {
       case 'tag_items':
       case 'untag_items':
         return [];
+      case 'check_recovery':
+        return String(a.words).toLowerCase().match(/[a-z]+/g)?.join(' ') === WORDS.join(' ');
       case 'reset_recovery':
         return { words: WORDS, sure: true };
       // Deleting folders but keeping their favourites and free copies (the demo answers with its own items).
@@ -223,11 +231,21 @@ export const mock = {
         return;
       case 'strays_info':
         return { count: 0, bytes: 0, missing: 0, tell: false } satisfies Strays;
+      case 'old_models':
+      case 'old_models_delete':
+        return 0;
       case 'last_check':
+      case 'check_left':
         return null;
       case 'lock_vault':
         s.session = null;
         lockListeners.forEach((l) => l('manual'));
+        return;
+      case 'panic_key':
+        return { key: s.config.lock.panicKey, everywhere: true };
+      case 'panic_key_pressed':
+        s.session = null;
+        lockListeners.forEach((l) => l('panicKey'));
         return;
       case 'forget_vault':
         s.vaults = s.vaults.filter((v) => v.path !== a.path);
@@ -276,7 +294,18 @@ export const mock = {
         return { ms: a.id === 'lama' ? 260 : 60, device: 'gpu', loadMs: 600, side: 512 } satisfies InpaintBenchmark;
       case 'inpaint_forget':
         return;
+      case 'may_prepare_quietly':
+        return true;
+      case 'keep_awake':
+        return;
+      case 'derived_pieces': {
+        const own = `${a.item}|track|${a.tag}.s`;
+        return [...mockDerived.keys()].filter((k) => k.startsWith(own)).map((k) => Number(k.slice(own.length))).sort((x, y) => x - y);
+      }
+      case 'derived_drop_pieces':
+        return (a.pieces as number[]).filter((n) => mockDerived.delete(`${a.item}|track|${a.tag}.s${n}`)).length;
       case 'derived_put': {
+        if ((a.session ?? 0) !== mockSerial) throw new Error('The vault was closed meanwhile.');
         const b = a.data as Uint8Array;
         mockDerived.set(`${a.item}|${a.kind}|${a.model}`, b.slice());
         return;
@@ -412,6 +441,7 @@ export const mock = {
       case 'faces_unreadable':
       case 'faces_said':
       case 'similar_needed':
+      case 'faces_reset_undo':
       case 'faces_of':
       case 'river_faces':
         return [];
@@ -504,10 +534,21 @@ export const mock = {
         return null;
       case 'playable_copy':
         return null;
+      case 'suggest_folders':
+        return [];
+      case 'clipboard_number':
+        return 0;
       case 'make_viewable':
         return { copying: (a.ids as number[]).length, shown: 0, already: 0, noTool: false };
       case 'copy_into':
-        return { items: a.ids, folders: a.folders, error: null };
+        return { items: a.ids, folders: a.folders, error: null, cancelled: false };
+      case 'trash_folder_items':
+      case 'imports_unfinished':
+        return [];
+      case 'import_undo':
+        return { items: a.ids, folders: a.folders };
+      case 'convert_redo':
+        return a.swaps;
       case 'faces_folder_off':
       case 'faces_stop':
       case 'faces_delete_folder':

@@ -150,15 +150,26 @@ fn is_away(u: Using, idle: Duration) -> bool {
     !u.hands && !u.video && !u.showing && idle >= AWAY_AFTER
 }
 
-/// How long nobody used the keyboard or the mouse, in any program.
+/// How long nobody used the keyboard or the mouse, in any program (None: Windows doesn't say).
 #[cfg(windows)]
-fn idle_for() -> Duration {
+pub fn pc_idle() -> Option<Duration> {
     use windows::Win32::System::SystemInformation::GetTickCount;
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
     let mut i = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
     // SAFETY: plain reads of the system's clock and the time of the last input, into our own struct.
     let (ok, tick) = unsafe { (GetLastInputInfo(&mut i).as_bool(), GetTickCount()) };
-    if ok { Duration::from_millis(tick.wrapping_sub(i.dwTime) as u64) } else { Duration::ZERO }
+    ok.then(|| Duration::from_millis(tick.wrapping_sub(i.dwTime) as u64))
+}
+
+/// Only Windows is asked.
+#[cfg(not(windows))]
+pub fn pc_idle() -> Option<Duration> {
+    None
+}
+
+#[cfg(windows)]
+fn idle_for() -> Duration {
+    pc_idle().unwrap_or(Duration::ZERO)
 }
 
 /// Elsewhere only the window's own word is known: since your hands last rested.
@@ -172,6 +183,87 @@ fn idle_for() -> Duration {
     }
     r.get_or_insert_with(Instant::now).elapsed()
 }
+
+/// 3D preparing nobody asked for may use the graphics card now: nobody uses this computer, or our
+/// window is in front (the window itself knows whether it is being used), and no other program
+/// needs the card.
+#[tauri::command]
+pub async fn may_prepare_quietly() -> bool {
+    tauri::async_runtime::spawn_blocking(|| {
+        let (in_front, full_screen) = others();
+        may_prepare(in_front, full_screen, idle_for()) && !crate::gpuroom::card_wanted()
+    })
+    .await
+    .unwrap_or(false)
+}
+
+fn may_prepare(in_front: bool, full_screen: bool, idle: Duration) -> bool {
+    in_front || (!full_screen && idle >= AWAY_AFTER)
+}
+
+/// Whether one of our windows is in front, and whether a game, a film or a presentation fills the screen.
+/// (A game played with a controller counts as no input at all.)
+#[cfg(windows)]
+fn others() -> (bool, bool) {
+    use windows::Win32::UI::Shell::{QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    let mut pid = 0u32;
+    // SAFETY: plain questions to the system; the window may be gone by then (the number then stays 0).
+    let state = unsafe {
+        GetWindowThreadProcessId(GetForegroundWindow(), &mut pid);
+        SHQueryUserNotificationState()
+    };
+    let full = state.is_ok_and(|s| s == QUNS_BUSY || s == QUNS_RUNNING_D3D_FULL_SCREEN || s == QUNS_PRESENTATION_MODE);
+    (pid == std::process::id(), full)
+}
+
+#[cfg(not(windows))]
+fn others() -> (bool, bool) {
+    (true, false)
+}
+
+// ---- keeping the computer awake --------------------------------------------------------------
+
+/// A long job you started runs (keepopen.ts says so, and when it ended): the computer doesn't go to
+/// sleep by itself meanwhile. The screen may still turn off, and sleep you choose yourself still works.
+#[tauri::command]
+pub fn keep_awake(on: bool) {
+    let mut a = AWAKE.lock().unwrap_or_else(|e| e.into_inner());
+    match (on, a.is_some()) {
+        (true, false) => *a = stay_awake(),
+        (false, true) => *a = None,
+        _ => {}
+    }
+}
+
+/// Dropping the sender ends the thread that asked for it.
+static AWAKE: Mutex<Option<std::sync::mpsc::Sender<()>>> = Mutex::new(None);
+
+/// Windows ties the request to the thread that makes it: one of its own, which waits until it is over.
+fn stay_awake() -> Option<std::sync::mpsc::Sender<()>> {
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    std::thread::Builder::new()
+        .name("stay-awake".into())
+        .spawn(move || {
+            say_awake(true);
+            let _ = rx.recv();
+            say_awake(false);
+        })
+        .ok()?;
+    Some(tx)
+}
+
+#[cfg(windows)]
+fn say_awake(on: bool) {
+    use windows_sys::Win32::System::Power::{ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState};
+    // SAFETY: sets this thread's own request; nothing is passed by address.
+    unsafe {
+        SetThreadExecutionState(if on { ES_CONTINUOUS | ES_SYSTEM_REQUIRED } else { ES_CONTINUOUS });
+    }
+}
+
+#[cfg(not(windows))]
+fn say_awake(_on: bool) {}
 
 /// `paused` and `showing` are new (2026-12): an older page leaves them out.
 #[tauri::command]
@@ -233,6 +325,25 @@ mod tests {
         assert!(!is_away(Using { video: true, ..NONE }, secs(900)), "watching a film");
         assert!(!is_away(Using { showing: true, ..NONE }, secs(900)), "the museum is open");
         assert!(is_away(Using { paused: true, ..NONE }, secs(900)));
+    }
+
+    #[test]
+    fn quiet_preparing_leaves_the_computer_to_whoever_uses_it() {
+        assert!(may_prepare(true, true, secs(0)), "our own window, full screen or not");
+        assert!(!may_prepare(false, false, secs(30)), "working in another program");
+        assert!(may_prepare(false, false, secs(120)), "nobody there");
+        assert!(!may_prepare(false, true, secs(900)), "a film, or a game with a controller");
+    }
+
+    #[test]
+    fn the_request_to_stay_awake_ends() {
+        keep_awake(true);
+        keep_awake(true);
+        assert!(AWAKE.lock().unwrap().is_some());
+        keep_awake(false);
+        assert!(AWAKE.lock().unwrap().is_none());
+        let tx = stay_awake().unwrap();
+        assert!(tx.send(()).is_ok(), "the thread waits");
     }
 
     #[test]

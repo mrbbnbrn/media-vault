@@ -1,11 +1,12 @@
 // The 3D settings window (the viewer's 3D ▾ menu, and Settings → AI & 3D):
 // every 3D choice with its amounts. The motion (the shape the camera follows, how
 // far and how fast, the mouse, GIFs and videos, the beat), the subject, the 3D
-// looks (Focus, Border fill, Wiggle), and which models work it all out. The
+// looks (Focus, Border fill, Wiggle), and which models work it all out, on tabs;
+// the amounts of an effect that is off are folded away. The
 // choices' names and explanations are threedwords.ts', the same as in the menu.
 // Every row says what it does (the test in screens/Settings.test.tsx checks it).
 
-import { useEffect, useRef, useState, type ChangeEvent, type ReactNode } from 'react';
+import { createContext, useContext, useEffect, useRef, useState, type ChangeEvent, type KeyboardEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import type { ViewerSettings } from '../api';
 import { autoSoft, depthPack, depthSetup, edgesSetting, MOTION_LABELS, MOTION_SHAPES, motionChoice, NO_DEPTH_PACK, shapeOutline, type MotionChoice } from '../depth';
@@ -18,6 +19,7 @@ import { Modal } from './Dialogs';
 import { InpaintModelChoice } from './InpaintModels';
 import { edgesStrength } from '../layers';
 import { openSettings } from '../settingslink';
+import type { SettingEntry, Tab3d } from '../settingssearch';
 import { WORDS_3D as W, type Words } from '../threedwords';
 
 const CHOICES: MotionChoice[] = ['random', ...MOTION_SHAPES];
@@ -61,7 +63,7 @@ function ShapeIcon({ shape }: { shape: MotionChoice }) {
  * A slider whose value is used once you let go of it (the mouse button or the key): these values are part of
  * what the saved 3D data is made with, so every step on the way made and saved a new set.
  */
-function useOnRelease(value: number, apply: (v: number) => void) {
+export function useOnRelease(value: number, apply: (v: number) => void) {
   const [held, setHeld] = useState<number | null>(null);
   const last = useRef<number | null>(null);
   const letGo = () => {
@@ -149,20 +151,41 @@ const Choice = (props: { of: Words; on: boolean | undefined; onChange: (on: bool
   <Check checked={!!props.on} label={props.of.name} note={props.of.text} onChange={props.onChange} />
 );
 
-const Heading = ({ title, note }: { title: string; note: string }) => (
-  <>
-    <span style={{ alignSelf: 'start', paddingTop: 12, fontWeight: 600 }}>{title}</span>
-    <span className="faint" style={{ fontSize: 12, paddingTop: 12 }}>{note}</span>
-  </>
-);
+/** The search looks for something in the window: nothing is folded away then. */
+const Unfolded = createContext(false);
 
-/** The 3D looks for still pictures (docs/picture-3d-looks-plan.md): Focus, Wiggle. */
-function LooksSettings({ prefs }: { prefs: ViewerSettings }) {
+/** The amounts of an effect: shown while it is on, else one click away. */
+function Amounts({ on, children }: { on: boolean | undefined; children: ReactNode }) {
+  const all = useContext(Unfolded);
+  const [open, setOpen] = useState(all);
+  if (on || open) return <>{children}</>;
+  return (
+    <>
+      <span />
+      <div><button type="button" className="link amounts3d" aria-expanded={false} onClick={() => setOpen(true)}>Show its settings</button></div>
+    </>
+  );
+}
+
+/** The tabs, with what each is for. */
+const TABS: { id: Tab3d; name: string; note: string }[] = [
+  { id: 'motion', name: 'Motion', note: 'For pictures, and for GIFs and videos that are prepared.' },
+  { id: 'subject', name: 'Subject', note: 'For still pictures. Works with or without the motion and the mouse.' },
+  { id: 'edges', name: 'Edges and layers', note: 'For still pictures.' },
+  { id: 'focus', name: 'Focus', note: 'For still pictures. Flat ones (documents, screenshots) are left as they are.' },
+  { id: 'wiggle', name: 'Wiggle', note: 'For still pictures.' },
+  { id: 'models', name: 'Models', note: 'What works it out. Speed tests are in Settings → AI & 3D.' },
+];
+/** The tab it was last on (until the app closes). */
+let lastTab: Tab3d = 'motion';
+
+/** Focus, for still pictures (docs/picture-3d-looks-plan.md). */
+function FocusSettings({ prefs }: { prefs: ViewerSettings }) {
   const set = saveViewerPrefs;
   return (
     <>
-      <Heading title="Focus" note="For still pictures. Flat ones (documents, screenshots) are left as they are." />
       <Choice of={W.focus} on={prefs.depthFocus} onChange={(v) => set({ depthFocus: v })} />
+      <Amounts on={prefs.depthFocus}>
       <Seg label="Focus on" value={prefs.depthFocusOn ?? 'subject'} onChange={(v) => set({ depthFocusOn: v })}
         options={[['subject', 'The subject'], ['mouse', 'Under the mouse'], ['face', 'The biggest face']]}
         note="What stays sharp. The subject needs the outline model (else the middle of the picture); the biggest face needs the picture's face data (else the subject)." />
@@ -179,9 +202,18 @@ function LooksSettings({ prefs }: { prefs: ViewerSettings }) {
         note="Bright spots in the blur bloom into soft discs, the lens look. A little slower." />
       <Check checked={!!prefs.depthFocusMini} label="Miniature" onChange={(v) => set({ depthFocusMini: v })}
         note="A sharp band across the middle, top and bottom blurred: things look like toys (the depth isn't used for this one)." />
+      </Amounts>
+    </>
+  );
+}
 
-      <Heading title="Wiggle" note="For still pictures." />
+/** Wiggle, for still pictures. */
+function WiggleSettings({ prefs }: { prefs: ViewerSettings }) {
+  const set = saveViewerPrefs;
+  return (
+    <>
       <Choice of={W.wiggle} on={prefs.depthWiggle} onChange={(v) => set({ depthWiggle: v })} />
+      <Amounts on={prefs.depthWiggle}>
       <Seg label="Views" value={Math.min(4, Math.max(2, prefs.depthWiggleViews ?? 3))} onChange={(v) => set({ depthWiggleViews: v })}
         options={[[2, '2'], [3, '3'], [4, '4']]} note="How many viewpoints it jumps between. How far apart they are follows Motion amount and 3D depth." />
       <Slider id="dp-wspeed" label="Wiggle speed" min={3} max={8} step={0.5}
@@ -196,6 +228,7 @@ function LooksSettings({ prefs }: { prefs: ViewerSettings }) {
       <Seg label="GIF width" value={prefs.depthWiggleGifWidth === 480 || prefs.depthWiggleGifWidth === 800 ? prefs.depthWiggleGifWidth : 640}
         onChange={(v) => set({ depthWiggleGifWidth: v })} options={[[480, '480 px'], [640, '640 px'], [800, '800 px']]}
         note="The saved GIF's width. Bigger = sharper and a larger file (the 3D ▾ entry shows about how big)." />
+      </Amounts>
     </>
   );
 }
@@ -217,7 +250,18 @@ function SoftnessSlider({ prefs }: { prefs: ViewerSettings }) {
   );
 }
 
-export function DepthSettingsDialog({ prefs, onClose }: { prefs: ViewerSettings; onClose: () => void }) {
+/** `find`: opened by the settings search for this one: its tab, with nothing folded away. */
+export function DepthSettingsDialog({ prefs, onClose, find }: { prefs: ViewerSettings; onClose: () => void; find?: SettingEntry }) {
+  const [tab, setTab] = useState<Tab3d>(find?.tab ?? lastTab);
+  lastTab = tab;
+  const tabKeys = (e: KeyboardEvent<HTMLElement>) => {
+    const by = e.key === 'ArrowRight' ? 1 : e.key === 'ArrowLeft' ? -1 : 0;
+    if (!by) return;
+    e.preventDefault();
+    const i = (TABS.findIndex((t) => t.id === tab) + by + TABS.length) % TABS.length;
+    setTab(TABS[i].id);
+    (e.currentTarget.children[i] as HTMLElement | undefined)?.focus();
+  };
   const shape = motionChoice(prefs.depthShape);
   // What is missing for the depth and the subject effects, if anything (asked anew each time the window opens).
   const [noDepth, setNoDepth] = useState<string | null>(null);
@@ -233,13 +277,24 @@ export function DepthSettingsDialog({ prefs, onClose }: { prefs: ViewerSettings;
   const set = saveViewerPrefs;
   // Drawn over the whole window: inside the viewer's top bar it would fade away with the controls.
   return createPortal(
-    <Modal title="3D settings" onClose={onClose}>
+    <Modal title="3D settings" onClose={onClose} wide>
       <div className="muted" style={{ fontSize: 13, lineHeight: 1.6 }}>
         {noDepth ?? 'The switches are also in the viewer’s 3D ▾ menu. Everything is worked out offline, once per picture, and saved in the vault (encrypted).'}
       </div>
+      <div role="tablist" aria-label="3D settings" className="seg tabs3d" onKeyDown={tabKeys}>
+        {TABS.map((t) => (
+          <button key={t.id} type="button" role="tab" aria-selected={tab === t.id} tabIndex={tab === t.id ? 0 : -1} data-tab={t.id}
+            className={tab === t.id ? 'on' : ''} onClick={() => setTab(t.id)}>{t.name}</button>
+        ))}
+      </div>
+      <Unfolded.Provider value={!!find}>
+      <div role="tabpanel" aria-label={TABS.find((t) => t.id === tab)!.name} className="panel3d" key={tab}>
+      <span className="faint" style={{ fontSize: 12 }}>{(tab === 'subject' && noSubject) || TABS.find((t) => t.id === tab)!.note}</span>
       <div className="form-grid">
-        <Heading title="Motion" note="For pictures, and for GIFs and videos that are prepared." />
+        {tab === 'motion' && <>
         <Choice of={W.motion} on={prefs.depthAuto} onChange={(v) => set({ depthAuto: v })} />
+        {/* (Wiggle uses the amount too.) */}
+        <Amounts on={prefs.depthAuto || prefs.depthWiggle}>
         <Row label="Motion shape" top note={MOTION_ABOUT[shape]}>
           <div role="radiogroup" aria-label="Motion shape" className="shape-pick">
             {CHOICES.map((c) => (
@@ -254,48 +309,68 @@ export function DepthSettingsDialog({ prefs, onClose }: { prefs: ViewerSettings;
           value={prefs.depthMotion ?? 1} onChange={(v) => set({ depthMotion: v })} />
         <Slider id="dp-speed" label="Motion speed" note="How fast the camera goes round (100% = once round in 9 seconds)."
           min={0.25} max={20} step={0.05} value={prefs.depthSpeed ?? 1} onChange={(v) => set({ depthSpeed: v })} />
+        </Amounts>
         <Choice of={W.mouse} on={prefs.depthMouse} onChange={(v) => set({ depthMouse: v })} />
+        <Amounts on={prefs.depthMouse}>
         <Slider id="dp-react" label="Mouse reaction" note="Higher = you move the mouse less for the picture to lean all the way."
           min={0.3} max={3} step={0.1} value={prefs.depthReact ?? 1} onChange={(v) => set({ depthReact: v })} />
+        </Amounts>
         <Slider id="dp-depth" label="3D depth" note="How strongly near things move against far ones, for the gentle motion and the mouse." min={0.3} max={3} step={0.1}
           value={prefs.depthAmount ?? 1} onChange={(v) => set({ depthAmount: v })} />
         <Choice of={W.moving} on={prefs.depthMoving} onChange={(v) => set({ depthMoving: v })} />
+        <Amounts on={prefs.depthMoving}>
         <Slider id="dp-moving" label="GIF and video depth" note="The same for GIFs and videos, separate from pictures. Their other effects are ticked in their Prepare 3D window." min={0.2} max={3} step={0.1}
           value={prefs.depthMovingAmount ?? 0.6} onChange={(v) => set({ depthMovingAmount: v })} />
+        </Amounts>
         <Choice of={W.beat} on={prefs.depthBeat} onChange={(v) => set({ depthBeat: v })} />
+        <Amounts on={prefs.depthBeat}>
         <Seg label="Each beat" value={prefs.depthBeatKind ?? 'push'} onChange={(v) => set({ depthBeatKind: v })}
           options={[['push', 'Small push in'], ['bounce', 'Little bounce']]} note="What the picture does on each beat." />
         <Slider id="dp-beat" label="Beat strength" note="How strong each push or bounce is." min={0.2} max={3} step={0.1}
           value={prefs.depthBeatAmount ?? 1} onChange={(v) => set({ depthBeatAmount: v })} />
+        </Amounts>
+        </>}
 
-        <Heading title="The subject" note={noSubject ?? 'For still pictures. Works with or without the motion and the mouse.'} />
+        {tab === 'subject' && <>
         <Choice of={W.lift} on={prefs.depthLift} onChange={(v) => set({ depthLift: v })} />
+        <Amounts on={prefs.depthLift}>
         <Slider id="dp-lift" label="Lift-off amount" note="How far the subject comes forward (100% = about 3.5% bigger)." min={0.3} max={3} step={0.1}
           value={prefs.depthLiftAmount ?? 1} onChange={(v) => set({ depthLiftAmount: v })} />
+        </Amounts>
         <Choice of={W.subjectOnly} on={prefs.depthSubjectOnly} onChange={(v) => set({ depthSubjectOnly: v })} />
+        </>}
 
-        <Heading title="Edges and layers" note="For still pictures." />
+        {tab === 'edges' && <>
         <SoftnessSlider prefs={prefs} />
         <Choice of={W.edges} on={prefs.depthEdges3d} onChange={(v) => set({ depthEdges3d: v })} />
+        <Amounts on={prefs.depthEdges3d}>
         <ReleaseSlider id="dp-edges3d" label="Edge strength" min={0.2} max={1} step={0.05}
           value={edgesStrength(prefs.depthEdgesStrength)} onChange={(v) => set({ depthEdgesStrength: v })}
           note="How firmly the depth follows the outline. Used when you let go of the slider." />
+        </Amounts>
         <Choice of={W.layered} on={prefs.depthLayered} onChange={(v) => set({ depthLayered: v })} />
         <Choice of={W.border} on={prefs.depthBorder} onChange={(v) => set({ depthBorder: v })} />
+        <Amounts on={prefs.depthBorder}>
         <ReleaseSlider id="dp-bsize" label="Border size" min={0.04} max={0.15} step={0.01}
           value={prefs.depthBorderSize ?? 0.08} onChange={(v) => set({ depthBorderSize: v })}
           note="How much is painted around the picture (share of its short side). Used when you let go of the slider; each size is painted once per picture." />
         <Seg label="Use the border for" value={prefs.depthBorderUse === 'moves' ? 'moves' : 'zoom'} onChange={(v) => set({ depthBorderUse: v })}
           options={[['zoom', 'Less zoom'], ['moves', 'Bigger moves']]}
           note="Less zoom: your framing is kept while it moves. Bigger moves: the camera goes up to 3 times as far." />
+        </Amounts>
+        </>}
 
-        <LooksSettings prefs={prefs} />
+        {tab === 'focus' && <FocusSettings prefs={prefs} />}
+        {tab === 'wiggle' && <WiggleSettings prefs={prefs} />}
 
-        <Heading title="Models" note="What works it out. Speed tests are in Settings → AI & 3D." />
+        {tab === 'models' && <>
         <Row label="Depth" top note="How near or far each part of the picture is. Everything in 3D uses it."><DepthModelChoice /></Row>
         <Row label="Subject outline" top note={`Finds the subject, for ${W.lift.name}, ${W.subjectOnly.name}, ${W.edges.name}, ${W.layered.name} and ${W.focus.name} on the subject.`}><SubjectModelChoice /></Row>
         <Row label="Background fill" top note={`Paints what is hidden, for ${W.layered.name} and ${W.border.name}.`}><InpaintModelChoice /></Row>
+        </>}
       </div>
+      </div>
+      </Unfolded.Provider>
       <div className="row" style={{ justifyContent: 'space-between' }}>
         {/* Speed tests, saved 3D data and the rest: Settings → AI & 3D. */}
         <button type="button" className="link" onClick={() => { onClose(); openSettings('ai', 'settings-3d'); }}>Saved 3D data and speed tests…</button>

@@ -36,7 +36,7 @@ export function viewTitle(v: LibView, folder: FolderCard | null): string {
     case 'recent': return 'Recently added';
     case 'viewed': return 'Recently viewed';
     case 'timeline': return 'Timeline';
-    case 'trash': return 'Trash';
+    case 'trash': return v.folder != null ? `“${v.name ?? 'Folder'}” in the trash` : 'Trash';
     case 'stats': return 'Statistics';
     case 'search': return 'Search';
     case 'people': return 'People';

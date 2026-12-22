@@ -19,6 +19,7 @@ const { setPrefsConfig } = await import('../prefs');
 const { MultiScreen } = await import('./MultiScreen');
 const { forgetVault } = await import('../vaultclosed');
 const { sourceOf } = await import('../multiscreenmemory');
+const { anythingPlaying } = await import('../activity');
 
 /** The vault: its settings, its folders, what is asked of it. */
 let ui: Map<string, string>;
@@ -29,8 +30,13 @@ let fails: Set<string>;
 let held: (() => void)[] | null;
 /** What happens while the last set-up is being read. */
 let slow: (() => unknown) | null = null;
+/** What every query finds. */
+let items: any[];
+const picture = (id: number, name = `${id}.jpg`) => ({ id, kind: 'image', name, ext: name.split('.')[1], folderId: 1, width: 10, height: 10, weight: 1, tags: [], mime: 'image/jpeg' });
 const preview = mock.call;
+let lastCall = 0;
 mock.call = (async (cmd: string, a: Record<string, unknown>) => {
+  lastCall = Date.now();
   if (fails.has(cmd)) throw 'the drive is gone';
   switch (cmd) {
     case 'ui_get': {
@@ -49,7 +55,7 @@ mock.call = (async (cmd: string, a: Record<string, unknown>) => {
       asked.push(a.filter as Record<string, unknown>);
       const h = held;
       if (h) await new Promise<void>((r) => h.push(r));
-      return [{ id: 1, kind: 'image', name: 'a.jpg', folderId: 1, width: 10, height: 10, tags: [], mime: 'image/jpeg' }];
+      return structuredClone(items);
     }
     default: return preview(cmd, a);
   }
@@ -62,13 +68,15 @@ const nav: any = { app, go: () => {}, refresh: async () => app };
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 let root: { unmount: () => void } | null = null;
+let shownIn: any[] = [];
 let host: any = null;
 async function open(from: any = { kind: 'folders' }) {
   host = page.doc.body.appendChild(page.doc.createElement('div'));
   const r = createRoot(host);
   root = r;
-  r.render(<MultiScreen nav={nav} vault from={from} onBack={() => {}} />);
-  await sleep(150);
+  r.render(<MultiScreen nav={nav} vault from={from} onBack={() => {}} onShowFolder={(f, i) => { shownIn.push([f, i]); }} />);
+  // (Until it has asked for everything it wants.)
+  do await sleep(400); while (Date.now() - lastCall < 350);
 }
 async function leave() {
   root?.unmount();
@@ -92,6 +100,7 @@ beforeEach(() => {
   asked = [];
   fails = new Set();
   held = null;
+  items = [picture(1, 'a.jpg')];
 });
 afterEach(async () => {
   await leave();
@@ -122,7 +131,7 @@ describe('Multi-screen', () => {
     ui.set('multiscreen', JSON.stringify(SETTINGS));
     slow = () => drops.to!(['C:\\x.jpg'], 'player:0');
     await open();
-    await sleep(100);
+    await sleep(600);
     await leave();
     const s = kept();
     expect(s.panels.map((p: any) => p.source?.t)).toEqual(['local', 'favourites']);
@@ -136,7 +145,7 @@ describe('Multi-screen', () => {
       await sleep(20);
     };
     await open();
-    await sleep(100);
+    await sleep(600);
     await leave();
     expect([kept().layout, kept().panels[0].source]).toEqual(['wall', folderSource(1, 'Alpha')]);
   });
@@ -189,6 +198,171 @@ describe('Multi-screen', () => {
     ui = new Map(); // another vault
     await leave();
     await sleep(1700);
+    expect(ui.has('multiscreen')).toBe(false);
+  });
+
+  // ---- several windows ----
+  const two = (order?: string, more: any = {}) => JSON.stringify({ layout: '2', master: 1, panels: [0, 1].map(() => ({ source: folderSource(1, 'Alpha'), settings: { ...(order ? { order } : {}), imageSeconds: 600 }, ...more })) });
+  const many = () => Array.from({ length: 10 }, (_, i) => picture(i + 1, `${String.fromCharCode(97 + i)}.jpg`));
+  const press = async (key: string) => {
+    page.doc.body.dispatchEvent(event('keydown', { key }));
+    await sleep(60);
+  };
+  /** (React tells it a moment after it has drawn.) */
+  const soon = async (what: () => boolean) => {
+    for (const end = Date.now() + 5000; !what() && Date.now() < end;) await sleep(10);
+    expect(what()).toBe(true);
+  };
+  const click = async (b: any) => {
+    b.dispatchEvent(event('click'));
+    await sleep(80);
+  };
+  const named = (text: string, from: any = page.doc) => from.querySelectorAll('button').find((b: any) => b.textContent.trim() === text || b.getAttribute('aria-label') === text);
+  const panels = () => page.doc.querySelectorAll('.panel');
+  const playing = () => panels().map((p: any) => p.querySelector('.pbtn.main').getAttribute('aria-label') === 'Pause');
+
+  it('two windows with the same folder start at different places, and each comes back where it was', async () => {
+    items = many();
+    ui.set('multiscreen', two('nameAsc'));
+    await open();
+    await click(named('Next', panels()[1]));
+    await leave();
+    expect(kept().panels.map((p: any) => p.at)).toEqual(['v1', 'v7']);
+    await open(); // in the same session
+    await leave();
+    expect(kept().panels.map((p: any) => p.at)).toEqual(['v1', 'v7']);
+    lock();
+    await open(); // and after the vault was closed
+    await leave();
+    expect(kept().panels.map((p: any) => p.at)).toEqual(['v1', 'v7']);
+    expect(kept().panels[0].settings.order).toBe('nameAsc'); // (a set-up keeps its own order)
+  });
+
+  it('new panels are shuffled, and one click gives a source to every window, each at its own spot', async () => {
+    items = many();
+    await open({ kind: 'folder', id: 1 });
+    await click(named('Source…', panels()[0]));
+    await click(page.doc.querySelectorAll('.menu-item').find((b: any) => b.textContent.includes('Same in every window')));
+    await leave();
+    const p = kept().panels;
+    expect(p.map((x: any) => x.source?.id)).toEqual([1, 1, 1, 1]);
+    expect(p.map((x: any) => x.settings.order)).toEqual(['shuffle', 'shuffle', 'shuffle', 'shuffle']);
+    expect(new Set(p.map((x: any) => x.at)).size).toBe(4);
+  });
+
+  it('watching one alone: Space and the keys act on that one only', async () => {
+    items = many();
+    ui.set('multiscreen', two('nameAsc'));
+    await open();
+    await click(named('Watch this one alone', panels()[1]));
+    expect(playing()).toEqual([false, true]);
+    await press(' ');
+    expect(playing()).toEqual([false, false]);
+    expect(named('Play')).toBeTruthy();
+    await press(' ');
+    expect(playing()).toEqual([false, true]);
+    await press('1'); // (that window can't be seen)
+    await press('ArrowRight');
+    await press('Escape');
+    expect(playing()).toEqual([true, true]);
+    await leave();
+    expect(kept().panels.map((p: any) => p.at)).toEqual(['v1', 'v7']);
+  });
+
+  it('a layout chosen from the menu while one is alone shows all its windows', async () => {
+    items = many();
+    ui.set('multiscreen', two('nameAsc'));
+    const was = mock.call;
+    mock.call = (async (cmd: string, a: any) => (cmd === 'list_named' ? (a.kind === 'layout' ? [{ id: 5, name: 'Mine', settings: JSON.parse(two()) }] : []) : was(cmd as never, a))) as typeof mock.call;
+    try {
+      await open();
+      await click(named('Watch this one alone', panels()[1]));
+      expect(page.doc.querySelectorAll('.panel.solo').length).toBe(1);
+      await click(named('Layouts ▾'));
+      await click(page.doc.querySelectorAll('.menu-item').find((b: any) => b.textContent.includes('Mine') && !b.textContent.includes('Delete')));
+      expect(page.doc.querySelectorAll('.panel.solo').length).toBe(0);
+    } finally {
+      mock.call = was;
+    }
+  });
+
+  it('a wall counts as playing until it is paused, and leaves out what the window cannot show', async () => {
+    items = [picture(1, 'a.heic'), picture(2, 'b.jpg')];
+    await open({ kind: 'folder', id: 1 });
+    await leave();
+    expect(kept().panels[0].at).toBe('v2');
+    ui.set('multiscreen', JSON.stringify({ layout: 'wall', master: 1, panels: [], wall: { source: folderSource(1, 'Alpha'), count: 12, speed: 'calm' } }));
+    lock();
+    await open();
+    expect(page.doc.querySelectorAll('.wall-tile').every((t: any) => t.getAttribute('title').startsWith('b.jpg'))).toBe(true);
+    await soon(() => anythingPlaying() === true);
+    await press(' ');
+    await soon(() => anythingPlaying() === false);
+    await press(' ');
+    await soon(() => anythingPlaying() === true);
+    await leave();
+    await soon(() => anythingPlaying() === false);
+  });
+
+  it('F marks the wall tile under the mouse, Ctrl+Z undoes it, and the right-click menu has it too', async () => {
+    const hearts = new Set<number>();
+    const was = mock.call;
+    mock.call = (async (cmd: string, a: any) => {
+      if (cmd === 'get_item') return { ...picture(a.id), favourite: hearts.has(a.id) };
+      if (cmd === 'set_favourite') return void a.ids.forEach((i: number) => ((a.favourite ?? a.on) ? hearts.add(i) : hearts.delete(i)));
+      return was(cmd as never, a);
+    }) as typeof mock.call;
+    try {
+      items = [picture(4, 'd.jpg')];
+      ui.set('multiscreen', JSON.stringify({ layout: 'pulse', master: 1, panels: [], wall: { source: folderSource(1, 'Alpha'), count: 12, speed: 'calm' } }));
+      await open();
+      const tile = page.doc.querySelector('[data-item]');
+      page.under = tile;
+      await press('f');
+      await sleep(60);
+      expect([...hearts]).toEqual([4]);
+      expect(page.doc.querySelectorAll('.tile-heart').length).toBe(1);
+      page.doc.body.dispatchEvent(event('keydown', { key: 'z', ctrlKey: true }));
+      await sleep(100);
+      expect(hearts.size).toBe(0);
+      tile.dispatchEvent(event('contextmenu'));
+      await sleep(80);
+      const act = (text: string) => page.doc.querySelectorAll('.menu-item').find((b: any) => b.textContent.includes(text));
+      await click(act('Add to favourites'));
+      await sleep(60);
+      expect([...hearts]).toEqual([4]);
+      tile.dispatchEvent(event('contextmenu'));
+      await sleep(80);
+      expect(act('Remove from favourites')).toBeTruthy();
+      await click(act('Show in folder'));
+      expect(shownIn).toEqual([[1, 4]]);
+    } finally {
+      mock.call = was;
+      page.under = null;
+    }
+  });
+
+  it('Mosaic and Breathe have a volume while their sound is on', async () => {
+    const slider = () => page.doc.querySelectorAll('input').find((i: any) => i.getAttribute('aria-label') === 'Master volume');
+    for (const [layout, more] of [['mosaic', { mosaic: { sound: true } }], ['breathe', { breathe: { sound: true } }]] as const) {
+      ui.set('multiscreen', JSON.stringify({ layout, master: 0.4, panels: [], wall: { source: folderSource(1, 'Alpha'), count: 12, speed: 'calm' }, ...more }));
+      lock();
+      await open();
+      expect(slider()).toBeTruthy();
+      await click(page.doc.querySelectorAll('button').find((b: any) => /^ ?Sound (on|under)/.test(b.textContent)));
+      expect(slider()).toBeUndefined();
+      await leave();
+    }
+  });
+
+  it('where the windows are never goes into the next vault', async () => {
+    items = many();
+    ui.set('multiscreen', two('nameAsc'));
+    await open();
+    await click(named('Next', panels()[1]));
+    lock();
+    ui = new Map();
+    await leave();
     expect(ui.has('multiscreen')).toBe(false);
   });
 

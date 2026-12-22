@@ -6,7 +6,7 @@
 import { event, makePage, page } from './fakepage';
 import { fits } from '../mocknarrow';
 import type { LibView } from '../screens/Library';
-import type { FoldersProtected, Item, Kind } from '../api';
+import type { Copied, DropSummary, FoldersProtected, Item, Kind, TrashView } from '../api';
 
 makePage();
 // (As in the app: keys only go to what is on top.)
@@ -37,6 +37,11 @@ export const world = {
   fails: {} as Record<string, string>,
   protected: { favourites: 0, copies: 0, originals: 0, total: 0 } as FoldersProtected,
   /** Tags: their colour, the items and the folders that have them. */
+  /** What `copy_into` and `inspect_drop` answer. */
+  copied: { items: [], folders: [], error: null, cancelled: false } as Copied,
+  dropped: { files: 1, folders: 0, archives: [], unsupported: 0 } as DropSummary,
+  /** Deleted folders (what is inside: the items in the trash that are in them). */
+  trashFolders: [] as TrashView['folders'],
   tags: {} as Record<string, { color: string | null; items: number[]; folders: number[] }>,
 };
 /** Tags nothing has any more are forgotten, with their colour (like in the vault). */
@@ -126,10 +131,29 @@ mock.call = async (cmd: string, a: any) => {
       case 'ui_set': world.ui[a.key] = a.value; return null;
       case 'continue_watching': return world.items.filter((i) => i.resumeMs != null).sort((x, y) => y.views - x.views);
       case 'get_item': return world.items.find((i) => i.id === a.id);
-      case 'move_items': set(a.ids, { folderId: a.folder }); return a.ids.length;
+      case 'move_items':
+        if (a.folder != null && !world.folders.some((f) => f.id === a.folder)) throw new Error('The target folder no longer exists.');
+        set(a.ids, { folderId: a.folder }); return a.ids.length;
       case 'set_favourite': set(a.ids, { favourite: a.favourite ?? a.on }); return null;
       case 'delete_items': a.ids.forEach((x: number) => world.trash.add(x)); return null;
-      case 'restore_items': a.ids.forEach((x: number) => world.trash.delete(x)); return a.ids.length;
+      case 'restore_items': a.ids.forEach((x: number) => world.trash.delete(x)); return { there: world.items.filter((i) => a.ids.includes(i.id)).length, homeless: 0 };
+      case 'import_undo': case 'copy_into': {
+        if (cmd === 'copy_into') return world.copied;
+        const items = a.ids.filter((x: number) => !world.trash.has(x));
+        items.forEach((x: number) => world.trash.add(x));
+        return { items, folders: a.folders };
+      }
+      case 'inspect_drop': return world.dropped;
+      case 'trash_view': return { folders: world.trashFolders, items: [], totalItems: world.trashFolders.length, totalBytes: 5 };
+      case 'trash_folder_items': return world.trashFolders.some((f) => f.id === a.id) ? world.items.filter((i) => i.folderId === a.id && !alive(i)).map((i) => ({ ...i, deletedAt: 9 })) : [];
+      case 'store_items_once': return { items: a.groups.length, bytes: 4_000_000, left: 0, stopped: false };
+      case 'start_import': return 77;
+      case 'convert_undo': case 'convert_redo':
+        for (const s of a.swaps) {
+          world.trash.delete(cmd === 'convert_undo' ? s.old : s.new);
+          world.trash.add(cmd === 'convert_undo' ? s.new : s.old);
+        }
+        return a.swaps;
       case 'move_folders': for (const [id, p] of a.moves) world.folders.find((f) => f.id === id)!.parentId = p; return { done: a.moves.length, error: null };
       case 'create_folder': {
         const id = 1 + Math.max(0, ...world.folders.map((f) => f.id));
@@ -174,6 +198,7 @@ mock.call = async (cmd: string, a: any) => {
         return { total: a.ids.length, own: own.filter((t) => t.items), inherited: [] };
       }
       case 'items_by_ids': return a.ids.map((id: number) => world.items.find((i) => i.id === id)).filter((i?: Item) => i && alive(i));
+      case 'rename_many': for (const [id, name] of a.items) set([id], { name }); for (const [id, name] of a.folders) world.folders.find((f) => f.id === id)!.name = name; return null;
       case 'set_note': { const i = world.items.find((x) => x.id === a.id)!; const was = i.note; i.note = a.note || null; return was; }
       case 'library_stats': return {
         items: 1, bytes: 1, folders: 1, tags: 0, favourites: 0, neverViewed: 2, totalViews: 3, trashItems: 0, trashBytes: 0,
@@ -245,7 +270,8 @@ export function closeLibrary() {
   undo.clearUndo();
   forgetVault();
   for (let id = 0; id < 500; id++) dismiss(id);
-  Object.assign(world, { folders: [], items: [], log: [], wait: {}, fails: {}, protected: { favourites: 0, copies: 0, originals: 0, total: 0 }, tags: {}, ui: {} });
+  Object.assign(world, { folders: [], items: [], log: [], wait: {}, fails: {}, protected: { favourites: 0, copies: 0, originals: 0, total: 0 }, tags: {}, ui: {}, trashFolders: [],
+    copied: { items: [], folders: [], error: null, cancelled: false }, dropped: { files: 1, folders: 0, archives: [], unsupported: 0 } });
   for (const s of [world.trash, world.leftOut]) s.clear();
 }
 

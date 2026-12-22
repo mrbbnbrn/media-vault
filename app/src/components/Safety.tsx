@@ -1,12 +1,13 @@
 // Safety tools: export decrypted copies, check for damage, login history.
 
+import { infoKeptText } from '../infokept';
 import { errText } from '../text';
 import { inPlace } from '../words';
 import { dismissShare } from '../tasks';
 import { PROBLEM_MS, RESULT_MS, useAutoDismiss } from '../autodismiss';
 import { useEffect, useState } from 'react';
-import { api, onEvent, pickFolder, type DamageReport, type LastCheck, type ExportRequest, type LoginInfo } from '../api';
-import { dismissCheck, dismissExport, startExport, useTasks } from '../tasks';
+import { api, onEvent, pickFolder, type CheckLeft, type DamageReport, type LastCheck, type ExportRequest, type LoginInfo } from '../api';
+import { dismissCheck, dismissExport, startCheck, startExport, useTasks } from '../tasks';
 import { formatBytes } from '../theme';
 import { plural } from '../undo';
 import { Modal } from './Dialogs';
@@ -58,28 +59,36 @@ export function ExportDialog(props: { request: Omit<ExportRequest, 'dest'>; what
 export function DamageReportView(props: { report: DamageReport; onTrashed?: () => void }) {
   const r = props.report;
   const [moved, setMoved] = useState(false);
+  const mended = r.repaired ?? 0;
   const live = r.damaged.filter((d) => !d.inTrash);
   return (
     <div className="damage">
-      {r.cancelled && <p className="faint">Stopped early — only part of the vault was checked.</p>}
+      {r.byItself && (
+        <p className="muted" style={{ margin: 0 }}>
+          Found by the vault’s own check while you were away.
+          {mended > 0 && ` ${plural(mended, 'damaged file')} ${mended === 1 ? 'was' : 'were'} put right from the second copy.`}
+          {' '}If it happens again, have a look at the vault’s drive.
+        </p>
+      )}
+      {r.cancelled && <p className="faint">Stopped early: only part of the vault was checked. The next check can go on from here.</p>}
       {r.drive && (
         <div className="error">
           The drive stopped answering, so the check ended early ({r.drive}). That is not damage to your files: check the cable or the drive,
-          then check again.
+          then let the check go on.
         </div>
       )}
-      {r.damaged.length === 0 && r.backupsBad.length === 0 ? r.drive ? null : (
-        <p className="row" style={{ gap: 8 }}><ShieldIcon size={18} /> <b>Everything is fine.</b></p>
+      {r.damaged.length === 0 && r.backupsBad.length === 0 ? r.drive || r.byItself ? null : (
+        <p className="row" style={{ gap: 8 }}><ShieldIcon size={18} /> <b>{r.cancelled ? 'No damage until then.' : 'Everything is fine.'}</b></p>
       ) : (
         <p className="row" style={{ gap: 8, color: 'var(--danger)' }}><WarnIcon size={18} /> <b>Some damage was found.</b></p>
       )}
-      <p className="muted" style={{ fontSize: 13 }}>
+      {!r.byItself && <p className="muted" style={{ fontSize: 13 }}>
         Checked {plural(r.itemsChecked, 'item')} ({formatBytes(r.bytesChecked)}) in {Math.max(1, Math.round(r.seconds))} s.
         {' '}{plural(r.backupsOk, 'library backup')} OK{r.backupsBad.length ? `, ${r.backupsBad.length} damaged` : ''}.
         {r.thumbsRedone > 0 && ` ${plural(r.thumbsRedone, 'damaged thumbnail')} will be made again.`}
         {r.madeRedone > 0 && ` ${plural(r.madeRedone, 'damaged preview or 3D file')} will be made again.`}
         {r.vaultFilesFixed > 0 && ' A damaged copy of the vault’s own files (key file or library) was found and written again.'}
-      </p>
+      </p>}
       {r.damaged.length > 0 && (
         <>
           <div className="damage-list">
@@ -124,6 +133,34 @@ export function LastCheckLine() {
   return <p className="faint" style={{ margin: 0 }}>{lastCheckText(last)}</p>;
 }
 
+/** Settings: "Check now", or "Go on" when the last check didn't get to the end. */
+export function CheckButtons() {
+  const t = useTasks();
+  const [left, setLeft] = useState<CheckLeft | null>(null);
+  const running = !!t.check;
+  useEffect(() => {
+    if (!running) api.checkLeft().then(setLeft).catch(() => {});
+  }, [running]);
+  if (running) {
+    return (
+      <div>
+        <button type="button" className="btn btn-primary" disabled>
+          <ShieldIcon /> Checking… {t.check!.total ? `${t.check!.done.toLocaleString()} / ${t.check!.total.toLocaleString()}` : ''}
+        </button>
+        <button type="button" className="btn" style={{ marginLeft: 8 }} onClick={() => api.cancelTask('check')}>Stop</button>
+      </div>
+    );
+  }
+  return (
+    <div>
+      <button type="button" className="btn btn-primary" onClick={() => void startCheck(!!left)}>
+        <ShieldIcon /> {left ? `Go on (${left.done.toLocaleString()} of ${left.total.toLocaleString()} done)` : 'Check now'}
+      </button>
+      {left && <button type="button" className="btn" style={{ marginLeft: 8 }} onClick={() => void startCheck()}>Start again</button>}
+    </div>
+  );
+}
+
 export function lastCheckText(last: LastCheck | null): string {
   if (!last) return 'This vault has not been checked yet.';
   const on = when(Math.round(last.at / 1000));
@@ -136,7 +173,9 @@ export function TaskCards(props: { paused?: boolean }) {
   const t = useTasks();
   const [showReport, setShowReport] = useState(false);
   const damage = !!t.checkResult && 'report' in t.checkResult && t.checkResult.report.damaged.length > 0;
-  useAutoDismiss(t.checkResult, dismissCheck, damage ? PROBLEM_MS * 3 : RESULT_MS, !!props.paused || showReport);
+  // (What the vault found by itself stays until it is read.)
+  const own = !!t.checkResult && 'report' in t.checkResult && !!t.checkResult.report.byItself;
+  useAutoDismiss(t.checkResult, dismissCheck, damage ? PROBLEM_MS * 3 : RESULT_MS, !!props.paused || showReport || own);
   // (As long as a problem: there is a button to press.)
   useAutoDismiss(t.exportDone, dismissExport, PROBLEM_MS, !!props.paused);
   useAutoDismiss(t.shareDone, dismissShare, PROBLEM_MS, !!props.paused);
@@ -145,7 +184,7 @@ export function TaskCards(props: { paused?: boolean }) {
       {t.checkResult && (
         <div className="icard">
           <div className="row-between">
-            <b>{'error' in t.checkResult ? 'Check stopped' : t.checkResult.report.damaged.length ? 'Damage found' : t.checkResult.report.drive ? 'The drive stopped answering' : 'No damage found'}</b>
+            <b>{'error' in t.checkResult ? 'Check stopped' : t.checkResult.report.damaged.length ? 'Damage found' : own ? 'Damage found and repaired' : t.checkResult.report.drive ? 'The drive stopped answering' : t.checkResult.report.cancelled ? 'Check stopped' : 'No damage found'}</b>
             <span className="row" style={{ gap: 10 }}>
               {'report' in t.checkResult && <button type="button" className="link" onClick={() => setShowReport(true)}>Details</button>}
               <button type="button" className="link" onClick={dismissCheck}>Dismiss</button>
@@ -164,6 +203,7 @@ export function TaskCards(props: { paused?: boolean }) {
             {t.exportDone.error ?? `${plural(t.exportDone.exported, 'file')} (${formatBytes(t.exportDone.bytes)}) written to ${t.exportDone.folder}`}
             {t.exportDone.failed.length > 0 && ` · ${t.exportDone.failed.length} couldn't be exported (${t.exportDone.failed.slice(0, 3).map((f) => f[0]).join(', ')}${t.exportDone.failed.length > 3 ? '…' : ''})`}
           </span>
+          {infoKeptText(t.exportDone.infoKept) && <span className="muted" style={{ fontSize: 13 }}>{infoKeptText(t.exportDone.infoKept)}.</span>}
           {t.exportDone.exported > 0 && <div className="row" style={{ marginTop: 8 }}><MadeButton what="export" label="Open folder" /></div>}
         </div>
       )}

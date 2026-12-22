@@ -6,9 +6,11 @@
 
 pub mod crypto;
 pub mod db;
+mod drive;
 pub mod error;
 pub mod export;
 pub mod half;
+pub mod keylock;
 pub mod known;
 pub mod multipart;
 pub mod open;

@@ -14,6 +14,7 @@ import { useLayer } from '../keylayers';
 import { say } from '../messages';
 import { errText } from '../text';
 import { pushUndo } from '../undo';
+import { onVaultClosed } from '../vaultclosed';
 import { ContextMenu, PromptDialog, type MenuItem } from './Dialogs';
 import { CloseIcon, PlusIcon, UndoIcon } from './Icons';
 import './layouteditor.css';
@@ -35,6 +36,12 @@ function shapeName(w: number, h: number): string | null {
   return null;
 }
 
+/** The boxes of the last drawing that was left without saving: offered when the editor opens again. */
+let unsaved: FreeBox[] | null = null;
+onVaultClosed(() => {
+  unsaved = null;
+});
+
 export function LayoutEditor(props: {
   start: FreeBox[];
   /** Set when changing a saved layout ("Done" then saves to it). */
@@ -46,6 +53,7 @@ export function LayoutEditor(props: {
 }) {
   const [boxes, setBoxesRaw] = useState<FreeBox[]>(() => tidyZ(props.start.slice(0, MAX_BOXES)));
   const [history, setHistory] = useState<FreeBox[][]>([]);
+  const [offer, setOffer] = useState(unsaved);
   const [sel, setSel] = useState<number | null>(null);
   const [guides, setGuides] = useState<{ x: number[]; y: number[] }>({ x: [], y: [] });
   const [menu, setMenu] = useState<{ x: number; y: number; i: number } | null>(null);
@@ -66,6 +74,11 @@ export function LayoutEditor(props: {
     return () => ro.disconnect();
   }, []);
 
+  /** Closing without saving: the boxes are kept for the next time (no question). */
+  const cancel = () => {
+    if (history.length && boxes.length) unsaved = boxes;
+    props.onCancel();
+  };
   /** Change the boxes, remembering the old ones for Undo. */
   const change = (next: FreeBox[], before = boxes) => {
     setHistory((h) => [...h.slice(-49), before]);
@@ -167,7 +180,7 @@ export function LayoutEditor(props: {
 
   // ---- keys ------------------------------------------------------------------------------------
 
-  const layer = useLayer(true, { name: 'layout editor', onBack: () => props.onCancel() });
+  const layer = useLayer(true, { name: 'layout editor', onBack: () => cancel() });
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.target as HTMLElement).closest('input, textarea, select, [role=dialog]')) return;
@@ -214,6 +227,7 @@ export function LayoutEditor(props: {
     setBusy(true);
     try {
       await f();
+      unsaved = null;
     } finally {
       setBusy(false);
     }
@@ -228,6 +242,10 @@ export function LayoutEditor(props: {
         </button>
         <button type="button" className="btn btn-sm" disabled={!boxes.length} onClick={() => { change([]); setSel(null); }}>Start empty</button>
         <button type="button" className="btn btn-sm" disabled={!history.length} onClick={undo} title="Undo (Ctrl+Z)"><UndoIcon size={13} /> Undo</button>
+        {offer && (
+          <button type="button" className="btn btn-sm accent-soft" title="The boxes you drew last time and left without saving (Ctrl+Z takes them away again)"
+            onClick={() => { change(offer); setSel(null); setOffer(null); }}>Bring back my last drawing</button>
+        )}
         <span className="faint le-hint">Drag to move, drag the edges to resize, right-click a box for more. Hold Alt to place freely.</span>
         <div className="row" style={{ marginLeft: 'auto', gap: 8 }}>
           <span className="faint le-count">{boxes.length} of {MAX_BOXES} boxes</span>
@@ -236,7 +254,7 @@ export function LayoutEditor(props: {
           <button type="button" className="btn btn-sm btn-primary" disabled={!boxes.length || busy}
             title={props.name ? `Save the changes to “${props.name}” and play it` : 'Play this layout (not saved)'}
             onClick={() => finish(() => props.onDone(forSaving(boxes).boxes))}>Done</button>
-          <button type="button" className="btn btn-sm" onClick={props.onCancel}>Cancel</button>
+          <button type="button" className="btn btn-sm" onClick={cancel}>Cancel</button>
         </div>
       </div>
       <div className="mstage le-stage" ref={stageRef} onPointerDown={() => setSel(null)} onContextMenu={(e) => e.preventDefault()}>
@@ -280,7 +298,10 @@ export function LayoutEditor(props: {
       {saving && (
         <PromptDialog title="Save layout as" label="Name" confirm="Save" initial={props.name ?? ''} onClose={() => setSaving(false)}
           hint="It shows up under “My layouts” in the shapes menu and in Layouts."
-          onSubmit={(name) => props.onSave(name, forSaving(boxes).boxes)} />
+          onSubmit={async (name) => {
+            await props.onSave(name, forSaving(boxes).boxes);
+            unsaved = null;
+          }} />
       )}
     </div>
   );

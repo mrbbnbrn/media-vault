@@ -25,7 +25,7 @@ import { folderKeeps, loadShows, peekShows, resumeAt, updateShow, type FolderSho
 import { DEFAULT_PLAYBACK, depthToCarryOver, normalize, type PlaybackSettings } from '../presets';
 import { TRANSITIONS } from '../transitions';
 import { saveViewerPrefs, useViewerPrefs, viewerPrefs, withSound } from '../prefs';
-import { setCleanFullscreen } from '../fullscreen';
+import { isCleanFullscreen, setCleanFullscreen } from '../fullscreen';
 import { useLayer } from '../keylayers';
 
 /** The timing settings last used: this run's, else the ones saved last time (every change is saved). */
@@ -73,6 +73,8 @@ export function Viewer(props: {
   onShowFolder?: (item: PlayItem) => void;
   /** Each item it shows (the river and the museum look at those again when it closes). */
   onSeen?: (item: PlayItem) => void;
+  /** Opened over the river or the museum: when that is in full screen, the viewer is too, and gives it back so. */
+  overShow?: boolean;
   /** Everything of a person (their person folder id), from a face box. */
   onShowPerson?: (folderId: number) => void;
   onOpenPerson?: (folderId: number) => void;
@@ -225,7 +227,8 @@ export function Viewer(props: {
   const [presets, setPresets] = useState<Named<PlaybackSettings>[]>([]);
   const [presetName, setPresetName] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
-  const [clean, setClean] = useState(false);
+  const [overFull] = useState(() => !!props.overShow && isCleanFullscreen());
+  const [clean, setClean] = useState(overFull);
 
   useEffect(() => {
     if (vault) api.listNamed<PlaybackSettings>('preset').then((list) => {
@@ -254,7 +257,9 @@ export function Viewer(props: {
       else void saveViewerPrefs({ lastPlayback: keep });
     }, 500);
   }, [settings]); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => () => void setCleanFullscreen(false), []);
+  useEffect(() => () => {
+    if (!overFull) void setCleanFullscreen(false);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   const toggleClean = async () => {
     const next = !clean;

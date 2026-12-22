@@ -565,6 +565,20 @@ pub async fn clipboard_read() -> Result<ClipboardContent, String> {
     }
 }
 
+/// A number that changes each time something is put on the Windows clipboard, by any program (0: not known).
+/// Cut and Copy in the app note it: while it is still the same at Paste, nothing newer was copied elsewhere.
+#[tauri::command]
+pub fn clipboard_number() -> u32 {
+    #[cfg(windows)]
+    {
+        win::clipboard_number()
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
 /// The vault was locked: our items can't be pasted any more, so take them
 /// off the clipboard. Safe to call from any thread.
 pub fn on_lock(app: &AppHandle) {

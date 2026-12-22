@@ -13,6 +13,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, params};
 use vault_core::{ObjectId, PlainFile};
@@ -29,16 +30,37 @@ static RUNNING: Mutex<()> = Mutex::new(());
 /// The library's change count when files were last arranged (nothing to do if it's the same).
 static ARRANGED_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Like [`arrange`], but only if the library changed since last time (the watcher calls this every few seconds).
+/// Files that couldn't be moved (another program has them open): when to try
+/// again, and how long to wait after that. Each try writes the library.
+static AGAIN: Mutex<Option<(Instant, Duration)>> = Mutex::new(None);
+const FIRST_WAIT: Duration = Duration::from_secs(60);
+const LONGEST_WAIT: Duration = Duration::from_secs(16 * 60);
+
+/// Like [`arrange`], but only if the library changed since last time, or it
+/// is time to try again what couldn't be moved (the watcher calls this every few seconds).
 pub fn arrange_if_changed(s: &Session) -> Result<usize, String> {
     let now = s.changes();
-    if ARRANGED_AT.load(std::sync::atomic::Ordering::SeqCst) == now {
+    let again = *AGAIN.lock().unwrap_or_else(|e| e.into_inner());
+    if ARRANGED_AT.load(std::sync::atomic::Ordering::SeqCst) == now && again.is_none_or(|(at, _)| Instant::now() < at) {
         return Ok(0);
     }
-    let n = arrange(s)?;
-    // Its own changes don't count as new ones.
-    ARRANGED_AT.store(if n == 0 { now } else { s.changes() }, std::sync::atomic::Ordering::SeqCst);
-    Ok(n)
+    let done = arrange_now(s);
+    // Its own changes don't count as new ones (what somebody else changed meanwhile does).
+    let own = done.as_ref().map_or(s.changes() - now, |d| d.own);
+    ARRANGED_AT.store(now + own, std::sync::atomic::Ordering::SeqCst);
+    let wait = again.map_or(FIRST_WAIT, |(_, w)| (w * 2).min(LONGEST_WAIT));
+    *AGAIN.lock().unwrap_or_else(|e| e.into_inner()) = done.as_ref().map_or(true, |d| d.failed > 0).then(|| (Instant::now() + wait, wait));
+    done.map(|d| d.moved)
+}
+
+/// What [`arrange`] did.
+#[derive(Default)]
+struct Arranged {
+    moved: usize,
+    /// Files left where they are: they couldn't be moved.
+    failed: usize,
+    /// Times the library was marked as changed for this.
+    own: u64,
 }
 
 /// A name usable as a file or folder name on Windows (and not one of ours).
@@ -193,11 +215,15 @@ fn cname_matches_number(cname: &str, name: &str) -> bool {
 
 /// Put every file where it belongs now. How many moved.
 pub fn arrange(s: &Session) -> Result<usize, String> {
+    arrange_now(s).map(|d| d.moved)
+}
+
+fn arrange_now(s: &Session) -> Result<Arranged, String> {
     let _one = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
     {
         let v = s.vault();
         if !(v.header().is_plain() || v.conversion() == Some("plain")) {
-            return Ok(0);
+            return Ok(Arranged::default());
         }
     }
     let (moves, gone) = {
@@ -228,8 +254,9 @@ pub fn arrange(s: &Session) -> Result<usize, String> {
         (moves, gone)
     };
     if moves.is_empty() && gone.is_empty() {
-        return Ok(0);
+        return Ok(Arranged::default());
     }
+    let mut done = Arranged::default();
     // 1. Record (with where each file is now), and save.
     {
         let db = s.db();
@@ -243,6 +270,7 @@ pub fn arrange(s: &Session) -> Result<usize, String> {
                 let back = format!("{}/{o}", vault_core::vault::NEW_FILES_DIR);
                 if let Err(err) = v.move_media_file(&id, &back) {
                     eprintln!("Couldn't put an unused file back in .new: {err}");
+                    done.failed += 1;
                     continue;
                 }
                 v.set_media_file(id, None);
@@ -259,7 +287,6 @@ pub fn arrange(s: &Session) -> Result<usize, String> {
     s.mark_dirty();
     s.save()?;
     // 2. Move, 3. forget where they were.
-    let mut moved = 0;
     for (o, cur, to) in &moves {
         let Ok(id) = ObjectId::from_hex(o) else { continue };
         let r = s.vault().move_media_file(&id, to);
@@ -268,11 +295,12 @@ pub fn arrange(s: &Session) -> Result<usize, String> {
             Ok(()) => {
                 db.execute("UPDATE plain_files SET prev = NULL WHERE object_id = ?", [o]).map_err(e)?;
                 s.vault().set_media_file(id, Some(PlainFile { path: to.clone(), prev: None }));
-                moved += 1;
+                done.moved += 1;
             }
             Err(err) => {
                 // Left where it was (e.g. something else has that name): tried again next time.
                 eprintln!("Couldn't move a file to {to}: {err}");
+                done.failed += 1;
                 match cur {
                     Some(c) => {
                         db.execute("UPDATE plain_files SET path = ?2, prev = NULL WHERE object_id = ?1", params![o, c]).map_err(e)?;
@@ -287,12 +315,38 @@ pub fn arrange(s: &Session) -> Result<usize, String> {
         }
     }
     s.mark_dirty();
-    Ok(moved)
+    done.own = 2;
+    Ok(done)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_that_cannot_be_moved_is_not_tried_again_all_the_time() {
+        let t = tempfile::tempdir().unwrap();
+        let s = crate::session::create_plain(t.path().to_str().unwrap(), "P", vault_core::KdfParams::TEST_ONLY).unwrap();
+        let folder = crate::library::create_folder(&s.db(), None, "Cats").unwrap();
+        crate::import::add_bytes(&s, Some(folder), "tom.jpg", b"tom").unwrap();
+        // Something is in the way where the folder should be.
+        let cats = s.vault().files_dir().join("Cats");
+        std::fs::write(&cats, b"not a folder").unwrap();
+        assert_eq!(arrange_if_changed(&s), Ok(0));
+        let after = s.changes();
+        for _ in 0..3 {
+            assert_eq!(arrange_if_changed(&s), Ok(0));
+        }
+        assert_eq!(s.changes(), after, "the library isn't written again for it");
+        // A change of yours is looked at as always, and what failed is tried when its time has come.
+        std::fs::remove_file(&cats).unwrap();
+        assert_eq!(arrange_if_changed(&s), Ok(0), "not yet");
+        AGAIN.lock().unwrap().as_mut().unwrap().0 = Instant::now();
+        assert_eq!(arrange_if_changed(&s), Ok(1));
+        assert_eq!(std::fs::read(cats.join("tom.jpg")).unwrap(), b"tom");
+        assert!(AGAIN.lock().unwrap().is_none());
+        assert_eq!(arrange_if_changed(&s), Ok(0));
+    }
 
     #[test]
     fn names_are_made_safe_for_windows() {

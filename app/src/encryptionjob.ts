@@ -4,8 +4,9 @@
 // vault is opened again.
 
 import { useSyncExternalStore } from 'react';
-import { api, onEvent, type SessionInfo } from './api';
+import { api, onEvent, type EncryptionLeft, type SessionInfo } from './api';
 import { beginJob, endJob, updateJob } from './jobs';
+import { onVaultClosed } from './vaultclosed';
 
 export interface EncryptionState {
   /** "plain" (removing encryption) or "encrypted" (adding it) while running. */
@@ -13,7 +14,7 @@ export interface EncryptionState {
   done: number;
   total: number;
   /** How it ended (null while running or before). */
-  result: { ok: boolean; stopped: boolean; message: string } | null;
+  result: { ok: boolean; stopped: boolean; message: string; left?: EncryptionLeft } | null;
 }
 
 let state: EncryptionState = { to: null, done: 0, total: 0, result: null };
@@ -22,6 +23,8 @@ const set = (p: Partial<EncryptionState>) => {
   state = { ...state, ...p };
   subs.forEach((f) => f());
 };
+// (It may name files.)
+onVaultClosed(() => set({ to: null, done: 0, total: 0, result: null }));
 const JOB = 'encryption';
 const label = (to: string) => (to === 'plain' ? 'Removing encryption' : 'Encrypting the vault');
 
@@ -35,9 +38,9 @@ export function listenForEncryption(onDone: () => void) {
     set({ to: p.to, done: p.done, total: p.total, result: null });
     updateJob(JOB, { done: p.done, total: p.total });
   });
-  void onEvent<{ to: string; ok: boolean; stopped: boolean; message: string }>('encryption-done', (d) => {
-    endJob(JOB, { failed: !d.ok, summary: d.ok ? (d.to === 'plain' ? 'Encryption removed' : 'Vault encrypted') : undefined });
-    set({ to: null, result: { ok: d.ok, stopped: d.stopped, message: d.message } });
+  void onEvent<{ to: string; ok: boolean; stopped: boolean; message: string; left?: EncryptionLeft }>('encryption-done', (d) => {
+    endJob(JOB, { failed: !d.ok, summary: d.ok ? (d.to === 'plain' ? 'Encryption removed' : 'Vault encrypted') : d.left?.objects.length ? 'Some files can’t be read: see Settings → Security' : undefined });
+    set({ to: null, result: { ok: d.ok, stopped: d.stopped, message: d.message, left: d.left } });
     onDone();
   });
 }

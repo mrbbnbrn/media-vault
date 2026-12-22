@@ -417,8 +417,17 @@ fn look(s: &Session, chosen: &Path, measure: bool) -> Result<Offer, String> {
         return Err(why);
     }
     let root = s.vault().root().to_path_buf();
-    let src = s.vault().second_source().map_err(friendly)?;
-    let size = src.size().map_err(friendly)?;
+    let (src, waiting) = {
+        let v = s.vault();
+        (v.second_source().map_err(friendly)?, v.own_files(false).map_err(friendly)?)
+    };
+    let mut size = src.size().map_err(friendly)?;
+    // (Files from the phone that go into a pack before the copy is made.)
+    for (_, _, file) in waiting {
+        let n = std::fs::metadata(file).map_or(0, |m| m.len());
+        size.bytes += n;
+        size.biggest = size.biggest.max(n);
+    }
     let mut o = Offer { bytes: size.bytes, free: diskspace::free_bytes(chosen), ..Offer::default() };
     match place(&root, src.vault_id(), chosen) {
         Ok((path, again)) => (o.path, o.again) = (path.display().to_string(), again),
@@ -562,6 +571,11 @@ impl Job<'_> {
                 size_text(need - free.min(need))
             ),
             Error::FileTooBig(n) => too_big(n),
+            Error::Waiting(n) => format!(
+                "The old copy isn't deleted yet: {} from your phone still {} to go into a pack file first (the vault's drive may be too full for that). Free some space on the vault's drive and update again.",
+                files(n),
+                if n == 1 { "has" } else { "have" }
+            ),
             Error::Invalid(m) if m.contains("already open") => "The second copy is open in another program. Close it there and try again.".into(),
             Error::Io(_) if !self.s.vault().root().is_dir() => "The vault's drive isn't there any more.".into(),
             Error::Io(_) if !is_it(&self.dir, &self.st.copy_id) => "The second copy's drive isn't there any more. What was copied is kept; the next update goes on from there.".into(),
@@ -587,12 +601,17 @@ impl Job<'_> {
         if s.vault().packs().needs_mending() {
             storage::mend(s)?;
         }
+        let packed = storage::pack_apart(s, self.stop)?;
+        if (self.stop)() {
+            return Ok(End::Stopped);
+        }
         if s.is_dirty() {
             s.save()?;
         }
-        let (src, key) = {
+        let (src, key, left_out) = {
             let v = s.vault();
-            (v.second_source().map_err(friendly)?, key_mark(v.header()))
+            let waiting = v.own_files(false).map_err(friendly)?;
+            (v.second_source().map_err(friendly)?, key_mark(v.header()), waiting.iter().filter(|f| !s.is_retired(&f.1)).count())
         };
         // (On its own line: the vault must not be held while the copy is made, or locking would wait for it.)
         let older = s.vault().packs().is_older();
@@ -633,7 +652,12 @@ impl Job<'_> {
                 let _ = s.save();
                 let repairable = load(s).map_or(0, |st| st.healed.len());
                 let mut text = format!("The second copy is up to date: {}, {}.", files(u.items), size_text(u.bytes));
-                if u.lost.is_empty() && repairable == 0 {
+                // (One that came just now is no trouble.)
+                let stuck = left_out > 0 && (packed.no_room > 0 || packed.failed > 0 || packed.bad > 0);
+                if left_out > 0 {
+                    text.push_str(&not_in_it(left_out, &packed));
+                }
+                if u.lost.is_empty() && repairable == 0 && !stuck {
                     return Ok(End::Done(Said::ok(text)));
                 }
                 if !u.lost.is_empty() {
@@ -662,7 +686,17 @@ impl Job<'_> {
         }
     }
 
+    /// Files from the phone go into a pack first (why they can't is told by the next update).
+    fn pack_first(&self) {
+        if let Err(e) = storage::pack_apart(self.s, self.stop)
+            && !self.s.is_closed()
+        {
+            diaglog::note(&format!("second copy: files from the phone couldn't be put into a pack: {e}"));
+        }
+    }
+
     fn check(&self) -> Result<End, String> {
+        self.pack_first();
         let src = self.s.vault().second_source().map_err(friendly)?;
         let t0 = Instant::now();
         let c = second::check(&src, &self.dir, &self.st.copy_id, &self.how()).map_err(|e| {
@@ -714,6 +748,7 @@ impl Job<'_> {
             }
         };
         let objects: Vec<ObjectId> = hexes.iter().filter_map(|h| ObjectId::from_hex(h).ok()).collect();
+        self.pack_first();
         let src = s.vault().second_source().map_err(friendly)?;
         let r = second::repair(&src, &self.dir, &objects, &self.how()).map_err(|e| {
             diaglog::note(&format!("second copy: repair FAILED: {}", log_error(&e)));
@@ -724,6 +759,8 @@ impl Job<'_> {
         let saved = s.save();
         let r = r?;
         saved?;
+        // (A damaged one that was still a file of its own: the good one in a pack takes its place.)
+        self.pack_first();
         diaglog::note(&format!("second copy: {} originals put right from it, {} were fine, {} not good there either, {} couldn't be read", r.put_right.len(), r.fine.len(), r.not.len(), r.unreadable.len()));
         let right: Vec<String> = r.put_right.iter().map(|id| id.to_hex()).collect();
         // Whatever was looked at is good now, or can't be helped.
@@ -758,7 +795,7 @@ impl Job<'_> {
             let v = s.vault();
             let sizes = v.packs().sizes().map_err(friendly)?;
             for (id, size) in ids {
-                if !v.packs().in_place(&id, &sizes) {
+                if !v.has_original(&id, &sizes) {
                     need += size;
                     missing.push(id);
                 }
@@ -798,6 +835,21 @@ impl Job<'_> {
 }
 
 /// What to say about those the copy's drive didn't give this time.
+/// Files from the phone that couldn't go into a pack, so the copy doesn't have them yet, and why.
+fn not_in_it(n: usize, p: &storage::Packed) -> String {
+    let (are, they) = if n == 1 { ("isn't", "it") } else { ("aren't", "them") };
+    let why = if p.no_room > 0 {
+        format!("the vault's drive is too full to put {they} into a pack file ({} has to be free there)", size_text(p.no_room))
+    } else if p.bad > 0 {
+        "the vault's drive gave back something else than was written to it. Check that drive or its cable".to_string()
+    } else if p.failed > 0 {
+        format!("the vault's drive can't read {they}. “Check for damage” shows which")
+    } else {
+        "the next update copies ".to_string() + they
+    };
+    format!(" {} from your phone {are} in it yet: {why}.", files(n))
+}
+
 fn couldnt_read(r: &second::Repaired) -> String {
     match r.unreadable.len() {
         0 => String::new(),
@@ -906,8 +958,9 @@ fn arrive(s: &Session) -> Result<(Setup, PathBuf), String> {
 }
 
 /// Run a job to its end and tell the window. `by_hand`: you pressed a button
-/// (it waits less for the window, and says when all went well).
-fn run(inner: &Shared, s: &Arc<Session>, cancel: &AtomicBool, what: What, by_hand: bool, job: impl FnOnce(&Job) -> Result<End, String>) -> Result<End, String> {
+/// (it waits less for the window, and says when all went well). `only_while`:
+/// it ends as soon as this doesn't hold any more, instead of waiting for the window.
+fn run(inner: &Shared, s: &Arc<Session>, cancel: &AtomicBool, what: What, by_hand: bool, only_while: Option<&dyn Fn() -> bool>, job: impl FnOnce(&Job) -> Result<End, String>) -> Result<End, String> {
     static RUNS: AtomicU64 = AtomicU64::new(0);
     let number = RUNS.fetch_add(1, Ordering::SeqCst) + 1;
     let tell = Mutex::new(throttle::Throttle::new());
@@ -921,7 +974,7 @@ fn run(inner: &Shared, s: &Arc<Session>, cancel: &AtomicBool, what: What, by_han
             closing::tell("second-progress", r);
         }
     };
-    let stop = || cancel.load(Ordering::SeqCst) || s.is_closed() || s.vault().conversion().is_some();
+    let stop = || cancel.load(Ordering::SeqCst) || s.is_closed() || s.is_converting() || only_while.is_some_and(|w| !w());
     let between = || {
         // A repair holds the imports' turn itself.
         let adding = || what != What::Repair && !inner.imports.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
@@ -929,7 +982,7 @@ fn run(inner: &Shared, s: &Arc<Session>, cancel: &AtomicBool, what: What, by_han
             std::thread::sleep(Duration::from_millis(300));
         }
         // (Background work that is paused: what you start by hand still runs.)
-        if !(by_hand && userbusy::now().paused) {
+        if only_while.is_none() && !(by_hand && userbusy::now().paused) {
             userbusy::give_way_for(if by_hand { Work::Asked } else { Work::Quiet }, &stop);
         }
     };
@@ -963,11 +1016,42 @@ fn by_hand(inner: &Shared, s: &Arc<Session>, what: What, job: impl FnOnce(&Job) 
     std::thread::spawn(move || {
         // A repair writes into the vault's packs: not while files are added.
         let _turn = (what == What::Repair).then(|| inner.import_gate.lock().unwrap_or_else(|e| e.into_inner()));
-        let ended = run(&inner, &s, &cancel, what, true, job);
+        let ended = run(&inner, &s, &cancel, what, true, None, job);
         // Told in every case: a job without an end would keep the next vault open.
         closing::tell("second-done", if s.is_closed() { Said::default() } else { said(ended) });
     });
     Ok(())
+}
+
+/// A check nobody asked for found these items damaged (away.rs): those the
+/// copy has good are put right from it, when its drive is there and nothing
+/// else is being done with it. (Every part is authenticated before it is
+/// taken, and what was stored is read back.) It ends as soon as `go` doesn't
+/// hold any more. Returns the items that are good now.
+pub(crate) fn repair_by_itself(inner: &Shared, s: &Arc<Session>, items: &[i64], go: &dyn Fn() -> bool) -> Vec<i64> {
+    let there = load(s).is_some_and(|st| st.updated_at.is_some() && find(&st).is_some());
+    if !there || running().is_some() || not_possible(s).is_some() {
+        return Vec::new();
+    }
+    // It writes into the vault's packs: not while files are added (or anything
+    // else has that turn: another time then), and not for longer than nobody needs it.
+    if !go() {
+        return Vec::new();
+    }
+    let _turn = match inner.import_gate.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return Vec::new(),
+    };
+    let Ok(cancel) = begin_task(inner, TASK) else { return Vec::new() };
+    let ended = run(inner, s, &cancel, What::Repair, false, Some(go), |j| j.repair(Some(items)));
+    let repaired = match ended {
+        Ok(End::Done(x)) => x.repaired,
+        _ => Vec::new(),
+    };
+    // (Without a word: away.rs says it.)
+    closing::tell("second-done", if s.is_closed() { Said::default() } else { Said { repaired: repaired.clone(), ..Said::default() } });
+    repaired
 }
 
 /// Before the vault's files are all written anew (its encryption is taken
@@ -1060,7 +1144,7 @@ fn look_after(inner: &Shared, s: &Arc<Session>, w: &mut Watch) -> Option<Said> {
         if here {
             w.missing_at = None;
             let cancel = begin_task(inner, TASK).ok()?;
-            let ended = run(inner, s, &cancel, What::Update, false, |j| j.update(None, false));
+            let ended = run(inner, s, &cancel, What::Update, false, None, |j| j.update(None, false));
             return match ended {
                 Ok(End::Done(x)) => {
                     w.done = true;
@@ -1522,6 +1606,46 @@ mod tests {
         assert!(!s.has_user_changes(), "its new place is saved");
         let End::Done(x) = h.job(|j| j.repair(None)).unwrap() else { panic!() };
         assert!(x.repaired.is_empty());
+    }
+
+    /// Files that came from the phone while the pack was busy: one is damaged,
+    /// one doesn't fit into a pack. The rest is copied all the same.
+    #[test]
+    fn files_that_wait_beside_the_packs_never_stop_the_second_copy() {
+        let _turn = diskspace::TEST_TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let h = home();
+        let s = &h.s;
+        let (_, good) = add(s, 1, 5000);
+        let (_, broken) = add(s, 2, 9000);
+        damage(s, &broken);
+        storage::as_from_the_phone(s, &broken);
+        assert!(s.vault().is_apart(&broken));
+        h.set();
+        let End::Done(x) = h.update() else { panic!() };
+        assert!(x.error && x.text.as_deref().unwrap().contains("1 file is damaged in the vault"), "{:?}", x.text);
+        assert!(s.vault().is_packed(&broken) && !s.vault().is_apart(&broken));
+        assert_eq!(load(s).unwrap().items, 2);
+
+        let (_, late) = add(s, 3, 7000);
+        storage::as_from_the_phone(s, &late);
+        let root = s.vault().root().to_path_buf();
+        diskspace::set_test_free(&root, Some(200 << 20));
+        let full = h.job(|j| j.update(None, false));
+        let looked = h.job(|j| j.check());
+        let waits = h.job(|j| j.explain(Error::Waiting(1)));
+        assert!(waits.contains("1 file from your phone still has to go"), "{waits}");
+        diskspace::set_test_free(&root, None);
+        let End::Done(x) = full.unwrap() else { panic!() };
+        assert!(x.error && x.text.as_deref().unwrap().contains("1 file from your phone isn't in it yet: the vault's drive is too full"), "{:?}", x.text);
+        assert!(matches!(looked, Ok(End::Done(_))), "{looked:?}");
+        s.vault().verify_object(ObjectKind::Media, &late).unwrap();
+
+        // With room it goes into a pack before a check too, and is in the copy after the next update.
+        assert!(matches!(h.job(|j| j.check()), Ok(End::Done(_))));
+        assert!(s.vault().is_packed(&late) && !s.vault().is_apart(&late));
+        assert!(matches!(h.update(), End::Done(_)));
+        assert_eq!(load(s).unwrap().items, 3);
+        s.vault().verify_object(ObjectKind::Media, &good).unwrap();
     }
 
     #[test]

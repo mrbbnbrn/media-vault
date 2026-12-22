@@ -1,7 +1,7 @@
 // What an import or the phone just brought in, and what its message offers for it:
 // "Show them" (a page with exactly those), "Tag them", "Quick sort".
 
-import { api } from './api';
+import { api, type UnfinishedImport } from './api';
 import { openFolder, openLibraryView } from './folderlink';
 import { say, type MessageAction } from './messages';
 import { errText } from './text';
@@ -22,8 +22,8 @@ export function keepArrived(ids: number[]): number {
 }
 export const arrivedIds = (lot: number): number[] => lots.get(lot) ?? [];
 
-/** The library: opens its tag window, or quick sort, for these. */
-interface Host { tag: (ids: number[]) => void; sort: (ids: number[]) => void }
+/** The library: opens its tag window, quick sort or "Move to…" for these, or goes on with imports that were cut short. */
+interface Host { tag: (ids: number[]) => void; sort: (ids: number[]) => void; move: (ids: number[]) => void; trash: (ids: number[]) => Promise<unknown>; goOn: (left: UnfinishedImport[]) => void }
 let host: Host | null = null;
 export function setArrivedHost(h: Host | null) {
   host = h;
@@ -45,6 +45,16 @@ export async function showMade(ids: number[]) {
 }
 export function tagArrived(ids: number[]) {
   host?.tag(ids);
+}
+export function moveArrived(ids: number[]) {
+  host?.move(ids);
+}
+/** To the trash, with Ctrl+Z. */
+export const trashArrived = async (ids: number[]) => void (await host?.trash(ids));
+/** (Shown in the library: its password window, its messages.) */
+export function goOnImport(left: UnfinishedImport[]) {
+  openLibraryView(null);
+  host?.goOn(left);
 }
 /** (Quick sort takes the whole window: out of the viewer or the settings first.) */
 export function sortArrived(ids: number[]) {

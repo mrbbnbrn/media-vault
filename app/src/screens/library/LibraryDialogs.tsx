@@ -6,9 +6,14 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { api, mediaUrl, thumbUrl, type DropSummary, type FolderCard, type ImportReport, type Item, type Kind } from '../../api';
 import { Modal } from '../../components/Dialogs';
-import { showArrived, sortArrived, tagArrived } from '../../arrived';
+import { moveArrived, showArrived, sortArrived, tagArrived, trashArrived } from '../../arrived';
+import { say } from '../../messages';
+import { endJob } from '../../jobs';
+import { plural } from '../../undo';
+import { nameWords } from '../../searches';
 import { formatBytes } from '../../theme';
 import { emptyWhenGone } from '../../videopool';
+import { NO_FOLDER } from '../../words';
 
 const COVER_PAGE = 600;
 
@@ -57,6 +62,46 @@ export function ArchivePasswordDialog(props: { summary: DropSummary; onClose: ()
   );
 }
 
+/** "230 of these are already in other folders (4.1 GB)": keep them as copies that take no space, or take the new ones out again. */
+function Elsewhere({ pairs, bytes }: { pairs: [number, number][]; bytes: number }) {
+  const [now, setNow] = useState<'ask' | 'busy' | 'done'>('ask');
+  const [text, setText] = useState('');
+  const n = pairs.length;
+  const run = async (what: () => Promise<string>) => {
+    setNow('busy');
+    try {
+      setText(await what());
+      setNow('done');
+    } catch (e) {
+      say(errText(e), 'problem');
+      setNow('ask');
+    }
+  };
+  const keep = () => run(async () => {
+    try {
+      const r = await api.storeItemsOnce(pairs.map(([fresh, there]) => [there, fresh]));
+      return r.items ? `${plural(r.items, 'copy takes', 'copies take')} no space of ${r.items === 1 ? 'its' : 'their'} own: ${formatBytes(r.bytes)} freed.${r.stopped ? ' Then it was stopped.' : ''}` : 'Nothing was changed.';
+    } finally {
+      // (A moment later: its last progress message may come after the answer.)
+      setTimeout(() => endJob('once'), 300);
+    }
+  });
+  const remove = () => run(async () => {
+    await trashArrived(pairs.map(([fresh]) => fresh));
+    return `${plural(n, 'new one is', 'new ones are')} in the trash. The ones in the other folders stay.`;
+  });
+  if (now === 'done') return <div className="muted" style={{ fontSize: 13, marginTop: 6 }}>{text}</div>;
+  return (
+    <div className="stack" style={{ gap: 6, marginTop: 6, fontSize: 13 }}>
+      <span>{count(n)} of these {n === 1 ? 'is' : 'are'} already in other folders ({formatBytes(bytes)}).</span>
+      <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+        <button type="button" className="btn btn-sm" disabled={now === 'busy'} title="They stay in both folders, and their files are stored once" onClick={keep}>{now === 'busy' ? 'Working…' : 'Keep them as copies that take no space'}</button>
+        <button type="button" className="btn btn-sm" disabled={now === 'busy'} title="To the trash (Ctrl+Z brings them back)" onClick={remove}>Remove the new ones</button>
+      </div>
+    </div>
+  );
+}
+
 /** What an import did, and what next: look at the new things, tag them, sort them into folders. */
 export function ImportSummary({ r, where, onClose }: {
   r: ImportReport;
@@ -75,7 +120,7 @@ export function ImportSummary({ r, where, onClose }: {
         <button type="button" className="link" onClick={onClose}>Dismiss</button>
       </div>
       <div style={{ fontSize: 13, lineHeight: 1.6 }}>
-        {count(r.imported)} imported{where ? ` into “${where}”` : (r.folders ?? 0) > 1 ? ` into ${count(r.folders!)} folders` : ''} ({formatBytes(r.bytes)} in {Math.max(1, Math.round(r.seconds))} s)
+        {count(r.imported)} imported{where ? ` into “${where}”` : (r.folders ?? 0) > 1 ? ` into ${count(r.folders!)} folders` : r.folders === 1 && r.folder == null ? ` into “${NO_FOLDER}”` : ''} ({formatBytes(r.bytes)} in {Math.max(1, Math.round(r.seconds))} s)
         {r.duplicates > 0 && <> · {r.duplicates} already in that folder{had.length > 0 && <> (<button type="button" className="link" aria-expanded={which} onClick={() => setWhich((x) => !x)}>{which ? 'hide' : 'which?'}</button>)</>}</>}
         {r.skippedCount > 0 && <> · {r.skippedCount} system files (like Thumbs.db) skipped</>}
       </div>
@@ -90,10 +135,13 @@ export function ImportSummary({ r, where, onClose }: {
           {r.failed.length > 3 && !more && <button type="button" className="link" onClick={() => setMore(true)}>Show all {r.failed.length}</button>}
         </div>
       )}
+      {(r.notes ?? []).slice(0, 3).map(([n, what], i) => <div key={i} className="muted" style={{ fontSize: 13, overflowWrap: 'anywhere' }}>“{n}” was {what}.</div>)}
+      {!!r.elsewhere?.length && <Elsewhere pairs={r.elsewhere} bytes={r.elsewhereBytes ?? 0} />}
       {ids.length > 0 && (
-        <div className="row" style={{ gap: 8, marginTop: 8 }}>
+        <div className="row" style={{ gap: 8, marginTop: 8, flexWrap: 'wrap' }}>
           <button type="button" className="btn btn-sm btn-primary" onClick={() => { onClose(); showArrived(ids); }}>Show {ids.length === 1 ? 'it' : 'them'}</button>
           <button type="button" className="btn btn-sm" onClick={() => tagArrived(ids)}>Tag {ids.length === 1 ? 'it' : 'them'}…</button>
+          <button type="button" className="btn btn-sm" title="All of them into another folder" onClick={() => moveArrived(ids)}>Move {ids.length === 1 ? 'it' : 'them'} to…</button>
           <button type="button" className="btn btn-sm" title="Go through them one by one and send each to a folder" onClick={() => sortArrived(ids)}>Quick sort…</button>
         </div>
       )}
@@ -121,7 +169,7 @@ export function CoverPicker(props: { folder: FolderCard; onClose: () => void; on
     setBig(null);
     setLimit(COVER_PAGE);
     const media: Kind[] = ['image', 'gif', 'video'];
-    const words = q.trim().split(/\s+/).filter(Boolean);
+    const words = nameWords(q);
     const t = setTimeout(() => {
       const filter = source === 'here' ? { folder: f.id, recursive: true }
         : source === 'person' ? { people: [f.id], kinds: media }

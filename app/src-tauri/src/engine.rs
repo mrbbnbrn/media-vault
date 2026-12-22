@@ -154,6 +154,18 @@ pub fn delete_crash_dumps(profiles: &[PathBuf]) -> usize {
     n
 }
 
+/// Short of memory, the engine moves parts of what the page holds (pictures
+/// being shown) into files of its own, and takes them away when it closes.
+/// What a hard end left of them goes before it starts again.
+pub fn delete_blob_files(profiles: &[PathBuf]) {
+    for p in profiles {
+        let dir = p.join("EBWebView").join("Default").join("blob_storage");
+        if dir.is_dir() && std::fs::remove_dir_all(&dir).is_err() {
+            crate::diaglog::note("the web engine's files for big pictures couldn't be deleted (tried again next time)");
+        }
+    }
+}
+
 // ---- opening the window -------------------------------------------------------------------------
 
 /// Opens the main window (tauri.conf.json describes it; `create: false` there,
@@ -301,6 +313,18 @@ mod tests {
         put(&of(&a, "Web Data"));
         forget_typed_text(t.path(), &all);
         assert!(of(&a, "Web Data").exists());
+    }
+
+    #[test]
+    fn what_the_engine_moved_out_of_memory_goes_and_nothing_else() {
+        let t = tempfile::tempdir().unwrap();
+        let of = |f: &str| t.path().join("EBWebView").join("Default").join(f);
+        put(&of("blob_storage/0b1c/3"));
+        put(&of("Local Storage/leveldb/000003.log"));
+        put(&of("Preferences"));
+        delete_blob_files(&[t.path().to_path_buf(), t.path().join("none")]);
+        assert!(!of("blob_storage").exists());
+        assert!(of("Local Storage/leveldb/000003.log").exists() && of("Preferences").exists());
     }
 
     #[test]

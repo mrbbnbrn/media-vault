@@ -2,6 +2,7 @@
 //! vault core. All crypto happens here in Rust; the UI never sees keys.
 
 mod access;
+mod away; // what the vault does for itself while nobody is at the PC
 mod closing; // locking, closing the window, ending the app
 mod dbguard; // the open library, and who holds it
 mod headercopy; // a copy of vault.json outside the vault
@@ -75,6 +76,9 @@ mod selftest;
 mod session;
 mod share7z;
 mod organize;
+mod once; // the same picture in several folders: every item stays, the file is stored once
+mod onecopy; // starting the app twice: the window that is open comes to the front
+mod panickey; // the key that locks from anywhere
 mod outside; // what was written outside the vault (an export, an archive), shown in Explorer
 mod similar;
 mod sketch;
@@ -102,6 +106,9 @@ mod upscale;
 mod upscale_img;
 mod winshell;
 mod transfer; // Wi-Fi transfer with the phone (MVTP/1)
+mod takeplace; // "Convert and replace the original": the new item takes its place, with undo
+mod unzip; // .zip archives, unpacked straight into the vault
+mod unfinished; // imports cut short by a lock: offered again after the next unlock
 mod viewable; // viewable copies of MOV, HEIC… files added on the PC
 mod windowstate;
 // "Why is this here?" for search results, and the slot machine's data.
@@ -124,7 +131,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use tauri::{AppHandle, Emitter, Manager, WindowEvent};
-use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+use tauri_plugin_global_shortcut::ShortcutState;
 use vault_core::KdfParams;
 
 use activity::{Activity, LockReason, SleepDetector};
@@ -151,10 +158,6 @@ pub struct Inner {
 }
 
 type Shared = Arc<Inner>;
-
-fn panic_shortcut() -> Shortcut {
-    Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyL)
-}
 
 /// Lock the open vault (see closing.rs). Safe to call any time, never waits.
 fn lock_now(app: &AppHandle, inner: &Inner, reason: LockReason) {
@@ -216,6 +219,7 @@ fn start_background(inner: Shared, s: Arc<Session>) {
         if s2.is_closed() {
             return;
         }
+        storage::pack_apart_soon(s2.clone());
         match cmd_library::purge_old_trash(&s2) {
             Ok(true) => cmd_library::reclaim_soon(inner2.clone(), s2.clone()),
             Ok(false) => {}
@@ -260,6 +264,7 @@ fn start_background(inner: Shared, s: Arc<Session>) {
     });
     sketch::backfill(s.clone());
     thumbpages::start(s.clone());
+    away::start(inner.clone(), s.clone());
     mappack::start(inner, s.clone());
     meta::backfill(s);
 }
@@ -404,6 +409,7 @@ fn start_watcher(app: AppHandle, inner: Shared) {
         let mut told: Option<session::SaveTrouble> = None;
         loop {
             std::thread::sleep(Duration::from_secs(2));
+            panickey::look_again(&app);
             let slept = sleep.tick(SystemTime::now());
             let Some(open) = inner.session.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
                 told = None;
@@ -453,7 +459,13 @@ fn start_watcher(app: AppHandle, inner: Shared) {
             } else if lock.on_system_lock && windows_session_locked() {
                 Some(LockReason::SystemLocked)
             } else {
-                inner.activity.lock().unwrap_or_else(|e| e.into_inner()).check(Instant::now(), &lock)
+                let mut a = inner.activity.lock().unwrap_or_else(|e| e.into_inner());
+                if lock.idle_whole_pc
+                    && let Some(ago) = userbusy::pc_idle()
+                {
+                    a.pc_input(Instant::now(), ago);
+                }
+                a.check(Instant::now(), &lock)
             };
             if let Some(r) = reason {
                 lock_now(&app, &inner, r);
@@ -476,15 +488,52 @@ pub(crate) fn save_open(app: &AppHandle) {
     }
 }
 
+/// Windows writes a memory dump of a program that crashes (when that is
+/// switched on: some graphics drivers do) and may send a report. A dump of
+/// this app can hold pictures and keys, so Windows is asked not to make one,
+/// neither of it nor of the programs it starts (the video tool), which take
+/// the first of these over from it. Its own lines in diagnostics.log stay.
+///
+/// Two things are asked: no error report after an ordinary crash, and none
+/// when a library of the graphics runtime gives up by itself (C `abort`).
+/// Not covered: a "fail fast" end (damaged memory found by Windows, Rust's own
+/// abort). Windows documents no way for a program to turn dumps off for those,
+/// only settings of the whole PC, which this app leaves alone.
+fn no_crash_dumps() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode};
+        const CALL_REPORTFAULT: u32 = 2;
+        unsafe extern "C" {
+            /// Of the C runtime, which the app and the AI runtime share.
+            fn _set_abort_behavior(flags: u32, mask: u32) -> u32;
+        }
+        // SAFETY: both only set flags of this process.
+        unsafe {
+            SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+            _set_abort_behavior(0, CALL_REPORTFAULT);
+        }
+    }
+}
+
 // ---- entry point -----------------------------------------------------------------
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    no_crash_dumps();
     // An update being swapped in, or one that was interrupted: before anything else.
     if update::at_start() {
         return;
     }
     let config_dir = config::config_dir();
+    // One copy at a time: a second start shows the window that is open. (Kept until the app has ended.)
+    let _only = match onecopy::start(&config_dir, selftest::enabled()) {
+        onecopy::Start::Shown => return,
+        onecopy::Start::Silent if selftest::enabled() => {
+            std::process::exit(selftest::finish(false, "another copy of the app is open"))
+        }
+        only => only,
+    };
     let cfg = config::load(&config_dir);
     diaglog::init(&config_dir);
     diaglog::watch_panics();
@@ -498,6 +547,7 @@ pub fn run() {
     let profiles = engine::profiles(&config_dir);
     engine::forget_typed_text(&config_dir, &profiles);
     engine::delete_crash_dumps(&profiles);
+    engine::delete_blob_files(&profiles);
     std::thread::spawn(|| diaglog::note(&format!("graphics card: {}", engine::graphics_cards())));
     let inner: Shared = Arc::new(Inner {
         config_dir,
@@ -514,15 +564,15 @@ pub fn run() {
         engine,
     });
 
-    let panic = panic_shortcut();
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         // Local "job finished" toasts (no network).
         .plugin(tauri_plugin_notification::init())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
-                .with_handler(move |app, shortcut, event| {
-                    if shortcut == &panic && event.state() == ShortcutState::Pressed {
+                .with_handler(move |app, _, event| {
+                    // (The panic key is the only one there is, see panickey.rs.)
+                    if event.state() == ShortcutState::Pressed {
                         let inner = app.state::<Shared>().inner().clone();
                         lock_now(app, &inner, LockReason::PanicKey);
                     }
@@ -561,9 +611,9 @@ pub fn run() {
             engine::open_window(app.handle())?;
             // The window starts hidden: put it back where it was, then show it.
             windowstate::restore(app.handle(), &inner.config_dir);
-            // The panic key is a convenience; if another program owns the
-            // shortcut the app still works.
-            let _ = app.global_shortcut().register(panic_shortcut());
+            onecopy::listen(app.handle(), &inner.config_dir);
+            let key = inner.config.lock().unwrap_or_else(|e| e.into_inner()).lock.panic_key.clone();
+            panickey::ask_for(app.handle(), &key);
             if selftest::enabled() {
                 match selftest::prepare(&inner.local) {
                     Ok((s, info)) => {
@@ -626,6 +676,8 @@ pub fn run() {
             transfer::transfer_cancel,
             transfer::transfer_copies_stop,
             nocapture::capture_hold,
+            panickey::panic_key,
+            panickey::panic_key_pressed,
             cmd_vault::get_state,
             cmd_vault::vault_sizes,
             cmd_vault::save_config,
@@ -634,6 +686,7 @@ pub fn run() {
             cmd_vault::create_vault,
             cmd_vault::unlock,
             cmd_vault::unlock_with_recovery,
+            cmd_vault::check_recovery,
             cmd_vault::open_vault,
             cmd_vault::turn_password_off,
             cmd_vault::set_password,
@@ -648,6 +701,8 @@ pub fn run() {
             closing::close_work_answer,
             cmd_vault::report_activity,
             userbusy::set_user_busy,
+            userbusy::may_prepare_quietly,
+            userbusy::keep_awake,
             gpuroom::models_log,
             gpuroom::models_fit,
             gpuroom::models_rest,
@@ -676,6 +731,7 @@ pub fn run() {
             cmd_library::trash_view,
             cmd_library::delete_forever,
             cmd_library::delete_folder_forever,
+            cmd_library::trash_folder_items,
             cmd_library::empty_trash,
             cmd_library::set_pinned,
             cmd_library::set_folder_look,
@@ -749,6 +805,9 @@ pub fn run() {
             strays::strays_info,
             strays::strays_leave,
             integrity::last_check,
+            integrity::check_left,
+            storage::old_models,
+            storage::old_models_delete,
             cmd_library::extract_folder,
             cmd_library::unextract_folder,
             cmd_misc::ui_set,
@@ -756,6 +815,9 @@ pub fn run() {
             cmd_media::check_archive_password,
             cmd_media::start_import,
             cmd_media::cancel_import,
+            cmd_media::import_undo,
+            unfinished::imports_unfinished,
+            unfinished::imports_forget,
             cmd_media::scan_local,
             cmd_misc::selftest_info,
             cmd_vault::storage_info,
@@ -787,6 +849,9 @@ pub fn run() {
             cmd_faces::faces_new_person,
             cmd_faces::faces_of,
             cmd_faces::faces_reset,
+            cmd_faces::faces_reset_undo,
+            cmd_faces::faces_group,
+            cmd_faces::faces_accept_all,
             cmd_faces::faces_folder_off,
             cmd_faces::faces_off_folders,
             cmd_faces::faces_stop,
@@ -853,9 +918,12 @@ pub fn run() {
             cmd_library::continue_watching,
             cmd_library::suggest_folders,
             cmd_similar::exact_groups,
+            once::store_items_once,
             // video tool
             cmd_media::video_tool_info,
             cmd_media::convert_start,
+            cmd_media::convert_undo,
+            cmd_media::convert_redo,
             cmd_media::animation_start,
             cmd_media::cut_start,
             cmd_media::add_copy_bytes,
@@ -868,6 +936,7 @@ pub fn run() {
             winshell::clipboard_put_files,
             winshell::clipboard_clear_ours,
             winshell::clipboard_read,
+            winshell::clipboard_number,
             // duel mode (duel.rs)
             cmd_misc::duel_ratings,
             cmd_misc::duel_result,
@@ -917,6 +986,8 @@ pub fn run() {
             derived::derived_clear,
             derived::derived_stats,
             derived::derived_have,
+            derived::derived_pieces,
+            derived::derived_drop_pieces,
             derived::derived_summary,
             derived::derived_remove,
             video3d::video3d_open,
@@ -926,6 +997,7 @@ pub fn run() {
             encryption::encryption_off,
             encryption::encryption_on,
             encryption::encryption_continue,
+            encryption::encryption_back,
             encryption::encryption_stop,
             encryption::encryption_running,
             encryption::open_files_folder,

@@ -39,6 +39,8 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use crate::cardturn::Rank;
+use crate::gpuroom;
 use crate::modelslot::ModelSlot;
 use crate::onnxmodel;
 use crate::{depth, faceid, subject, upscale, upscale_img};
@@ -696,6 +698,9 @@ pub struct InpaintRequest {
     /// The chosen model ("" or absent = best installed).
     #[serde(default)]
     pub model: String,
+    /// It is for the picture on screen (else it was asked for ahead, and lets those go first).
+    #[serde(default)]
+    pub urgent: bool,
 }
 
 /// Body: 4 bytes (little-endian) of JSON length, the request as JSON, then RGBA
@@ -736,7 +741,7 @@ pub async fn inpaint_estimate(request: tauri::ipc::Request<'_>) -> Result<tauri:
     let (req, rgba, mask) = split_body(body)?;
     let rgba = Zeroizing::new(rgba.to_vec());
     let mask = Zeroizing::new(mask.to_vec());
-    let filled = tauri::async_runtime::spawn_blocking(move || estimate(&rgba, &mask, req.width, req.height, &req.model)).await.map_err(|e| e.to_string())??;
+    let filled = tauri::async_runtime::spawn_blocking(move || gpuroom::ranked(if req.urgent { Rank::Screen } else { Rank::Behind }, || estimate(&rgba, &mask, req.width, req.height, &req.model))).await.map_err(|e| e.to_string())??;
     Ok(tauri::ipc::Response::new(filled.to_bytes()))
 }
 
@@ -794,6 +799,9 @@ mod tests {
         assert_eq!((r.width, r.height, r.model.as_str(), px.len(), m), (2, 1, "", 8, &[0u8, 255][..]));
         let b = body(br#"{"width":1,"height":1,"model":"lama"}"#, &[0, 0, 0, 255, 255]);
         assert_eq!(split_body(&b).unwrap().0.model, LAMA);
+        assert!(!split_body(&b).unwrap().0.urgent, "asked for ahead unless it says so");
+        let b = body(br#"{"width":1,"height":1,"urgent":true}"#, &[0, 0, 0, 255, 255]);
+        assert!(split_body(&b).unwrap().0.urgent);
         // Missing or extra bytes, a length past the end, a silly size: refused.
         assert!(split_body(&body(br#"{"width":2,"height":1}"#, &[0; 9])).is_err(), "mask short");
         assert!(split_body(&body(br#"{"width":2,"height":1}"#, &[0; 11])).is_err(), "too much");

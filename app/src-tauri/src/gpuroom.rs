@@ -20,6 +20,9 @@
 //!   What a model needs is measured here: its peak while it runs, and the
 //!   (smaller) part it keeps between runs, because the big models run without
 //!   DirectML's memory pool (upscale.rs `Pool`).
+//! - **A model too big for the card stays** beside the small ones although they
+//!   get slow (loading it again takes longer), until the runs it slows down
+//!   have lost more time than loading it takes: then it goes (`Squeeze`).
 //! - **A log** of the last runs (device, waiting, loading and running times) for
 //!   the timing panel (`models_log`), and one line in diagnostics.log per load,
 //!   failure, fall-back and slow run (model names and sizes only).
@@ -31,7 +34,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::cardturn::{Desk, FaceRun, Turn};
+use crate::cardturn::{Desk, FaceRun, Rank, Turn};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -52,9 +55,26 @@ impl Kind {
 
 static DESK: Desk = Desk::new();
 
+thread_local! {
+    /// What this thread's turns are for (`ranked`).
+    static RANK: std::cell::Cell<Rank> = const { std::cell::Cell::new(Rank::Screen) };
+}
+
 /// Wait for this model's turn on the graphics card (held while it loads and runs).
 pub fn turn() -> Turn<'static> {
-    DESK.turn()
+    DESK.turn(RANK.get())
+}
+
+/// Do this with turns of that rank: the picture on screen goes before what is asked for ahead (cardturn.rs).
+pub fn ranked<T>(rank: Rank, f: impl FnOnce() -> T) -> T {
+    struct Back(Rank);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            RANK.set(self.0);
+        }
+    }
+    let _back = Back(RANK.replace(rank));
+    f()
 }
 
 /// The same for one run of the face scan's small models (cardturn.rs).
@@ -126,8 +146,38 @@ const FULL: f64 = 0.95;
 /// (`gpu-fit.json` next to the settings: model names, sizes and times only) so
 /// the 3D settings can say so before the first run.
 static SIZES: Mutex<BTreeMap<String, Size>> = Mutex::new(BTreeMap::new());
-/// The last budget Windows gave the app on the card (bytes).
-static LAST_BUDGET: Mutex<u64> = Mutex::new(0);
+/// What Windows lets the app use on the card.
+static BUDGET: Mutex<Budget> = Mutex::new(Budget { now: 0, usual: 0, top: 0, low_since: None });
+
+/// What Windows lets the app use of the card (bytes). It gives less while another program
+/// needs the card: that is what fits now, but no reason to call a model too big for this card.
+#[derive(Debug, Clone, Copy)]
+struct Budget {
+    now: u64,
+    usual: u64,
+    /// The most seen since it is lower than usual, and since when.
+    top: u64,
+    low_since: Option<Instant>,
+}
+
+/// Lower for this long: that is the usual now (a smaller card, a program that always runs).
+const NEW_USUAL: Duration = Duration::from_secs(3600);
+
+impl Budget {
+    fn note(&mut self, b: u64, at: Instant) {
+        self.now = b;
+        if b as f64 >= self.usual as f64 * 0.95 {
+            self.usual = self.usual.max(b);
+            (self.top, self.low_since) = (0, None);
+            return;
+        }
+        self.top = self.top.max(b);
+        if at.saturating_duration_since(*self.low_since.get_or_insert(at)) >= NEW_USUAL {
+            self.usual = self.top;
+            (self.top, self.low_since) = (0, None);
+        }
+    }
+}
 static STORE: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
 /// The model each kind ran last (what is loaded when the kind is loaded).
 static LAST_MODEL: Mutex<[Option<String>; 3]> = Mutex::new([None, None, None]);
@@ -176,7 +226,8 @@ pub fn load_store(config_dir: &std::path::Path) {
     if let Ok(b) = std::fs::read(&path) {
         let st = read_store(&b);
         *SIZES.lock().unwrap_or_else(|e| e.into_inner()) = st.models;
-        *LAST_BUDGET.lock().unwrap_or_else(|e| e.into_inner()) = st.budget_mb << 20;
+        let b = st.budget_mb << 20;
+        *budget() = Budget { now: b, usual: b, top: 0, low_since: None };
     }
     *STORE.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
 }
@@ -185,7 +236,7 @@ fn save_store() {
     let Some(path) = STORE.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return };
     let st = Stored {
         version: STORE_VERSION,
-        budget_mb: *LAST_BUDGET.lock().unwrap_or_else(|e| e.into_inner()) >> 20,
+        budget_mb: budget().usual >> 20,
         models: SIZES.lock().unwrap_or_else(|e| e.into_inner()).clone(),
     };
     if let Ok(b) = serde_json::to_vec_pretty(&st) {
@@ -193,17 +244,27 @@ fn save_store() {
     }
 }
 
+fn budget() -> std::sync::MutexGuard<'static, Budget> {
+    BUDGET.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn budget_now() -> Option<u64> {
-    let b = *LAST_BUDGET.lock().unwrap_or_else(|e| e.into_inner());
+    let b = budget().now;
+    (b > 0).then_some(b)
+}
+
+fn budget_usual() -> Option<u64> {
+    let b = budget().usual;
     (b > 0).then_some(b)
 }
 
 fn note_budget(card: Option<(u64, u64)>) {
     if let Some((_, b)) = card {
-        let mut last = LAST_BUDGET.lock().unwrap_or_else(|e| e.into_inner());
-        let changed = (*last >> 26) != (b >> 26); // (saved again when it moves by 64 MB or more)
-        *last = b;
-        drop(last);
+        let mut all = budget();
+        let was = all.usual;
+        all.note(b, Instant::now());
+        let changed = (was >> 26) != (all.usual >> 26); // (saved again when it moves by 64 MB or more)
+        drop(all);
         if changed {
             save_store();
         }
@@ -244,7 +305,9 @@ fn note_time(model: &str, gpu: bool, ms: f64) {
         let s = all.entry(model.to_string()).or_default();
         let t = if gpu { &mut s.ms } else { &mut s.cpu_ms };
         let first = *t <= 0.0;
-        *t = if first { ms } else { *t * 0.8 + ms * 0.2 };
+        // (One far slower than usual, with another program on the card, hardly counts.)
+        let part = if far_slower(ms, *t) { 0.02 } else { 0.2 };
+        *t = if first { ms } else { *t * (1.0 - part) + ms * part };
         first
     };
     let mut saved = TIMES_SAVED.lock().unwrap_or_else(|e| e.into_inner());
@@ -256,12 +319,19 @@ fn note_time(model: &str, gpu: bool, ms: f64) {
 }
 
 /// This model needs more of the card than Windows lets the app use, even on its own:
-/// it runs anyway (slower), and isn't freed for the others or they for it (reloading costs more).
+/// it runs anyway (slower).
 pub fn too_big(model: &str) -> bool {
-    match (size_of(model), budget_now()) {
-        (Some(s), Some(b)) if s.peak_mb > 0 => !fits(0, s.peak_mb << 20, b),
-        _ => false,
-    }
+    over(size_of(model), budget_usual())
+}
+
+/// The same for what Windows lets the app use right now: it isn't freed for the others or they for it
+/// (reloading costs more; but see `Squeeze`).
+fn too_big_now(model: &str) -> bool {
+    over(size_of(model), budget_now())
+}
+
+fn over(size: Option<Size>, budget: Option<u64>) -> bool {
+    size.zip(budget).is_some_and(|(s, b)| s.peak_mb > 0 && !fits(0, s.peak_mb << 20, b))
 }
 
 /// Room a model still needs on the card for a run (bytes): all of it when it
@@ -289,7 +359,7 @@ fn ran(k: Kind, model: &str) {
 }
 
 fn loaded_too_big(k: Kind) -> bool {
-    LAST_MODEL.lock().unwrap_or_else(|e| e.into_inner())[idx(k)].clone().is_some_and(|m| too_big(&m))
+    LAST_MODEL.lock().unwrap_or_else(|e| e.into_inner())[idx(k)].clone().is_some_and(|m| too_big_now(&m))
 }
 
 /// What the other kinds' loaded models that don't fit on their own keep on the card (bytes).
@@ -329,7 +399,7 @@ pub struct Fit {
 
 #[tauri::command]
 pub fn models_fit() -> Vec<Fit> {
-    let b = budget_now().unwrap_or(0);
+    let b = budget_usual().unwrap_or(0);
     let known = |v: f64| (v > 0.0).then_some(v);
     SIZES
         .lock()
@@ -397,6 +467,93 @@ pub fn far_slower(ms: f64, best: f64) -> bool {
     ms > best * 3.0 + 400.0
 }
 
+// ---- a big model that slows the others down -------------------------------------------------------
+
+/// How long loading a model takes when that wasn't measured (ms), and as it was here, per model.
+const LOAD_GUESS_MS: f64 = 8000.0;
+static LOAD_MS: Mutex<BTreeMap<String, f64>> = Mutex::new(BTreeMap::new());
+/// The runs were as slow after the big one was freed: it is left alone this long.
+const NO_USE: Duration = Duration::from_secs(600);
+
+/// Runs of one kind in a row that were far slower than usual here, while a model too big for the card kept
+/// most of it. Freeing that one costs loading it again, so it goes only once the runs have lost as much time
+/// as that takes: they never lose more than about twice what the best choice would have cost, and a model
+/// isn't freed and loaded again for every picture.
+#[derive(Debug, Default)]
+struct Squeeze {
+    kind: Option<Kind>,
+    runs: u32,
+    lost_ms: f64,
+    /// It was freed for these runs just now: did that help?
+    freed: bool,
+    not_before: Option<Instant>,
+}
+
+static SQUEEZE: Mutex<Squeeze> = Mutex::new(Squeeze { kind: None, runs: 0, lost_ms: 0.0, freed: false, not_before: None });
+
+impl Squeeze {
+    /// A run of this kind ended, `lost` ms slower than usual (None: an ordinary one, or the first after
+    /// loading). `beside`: a big model leaves it no room, and takes `reload` ms to load. True: free that one now.
+    fn ran(&mut self, kind: Kind, lost: Option<f64>, beside: bool, reload: f64, at: Instant) -> bool {
+        if self.kind != Some(kind) {
+            *self = Squeeze { kind: Some(kind), not_before: self.not_before, ..Default::default() };
+        }
+        let freed = std::mem::take(&mut self.freed);
+        let Some(lost) = lost else {
+            (self.runs, self.lost_ms) = (0, 0.0);
+            return false;
+        };
+        if freed {
+            // Without it they are as slow (another program has the card): it wasn't the reason.
+            self.not_before = Some(at + NO_USE);
+        }
+        if !beside || self.not_before.is_some_and(|t| at < t) {
+            return false;
+        }
+        self.runs += 1;
+        self.lost_ms += lost;
+        let go = self.runs >= 2 && self.lost_ms >= reload;
+        if go {
+            (self.runs, self.lost_ms, self.freed) = (0, 0.0, true);
+        }
+        go
+    }
+}
+
+/// A run was far slower than usual here: since then something else may need the card.
+static SLOWED: Mutex<Option<Instant>> = Mutex::new(None);
+/// Work nobody asked for stays off the card this long after that.
+const STAY_OFF: Duration = Duration::from_secs(180);
+
+/// Another program needs the card now: Windows lets the app use much less of it than usual, or a model
+/// was far slower than usual a moment ago.
+pub fn card_wanted() -> bool {
+    let slowed = SLOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| t.elapsed() < STAY_OFF);
+    slowed || card_memory().zip(budget_usual()).is_some_and(|((_, b), usual)| much_less(b, usual))
+}
+
+fn much_less(now: u64, usual: u64) -> bool {
+    (now as f64) < usual as f64 * 0.8
+}
+
+/// The big ones that keep most of the card, freed for this kind; their names for the log.
+fn free_big_ones(keep: Kind) -> String {
+    let big: Vec<Kind> = KINDS.into_iter().filter(|&k| k != keep && loaded(k) && loaded_too_big(k)).collect();
+    big.iter().for_each(|&k| unload(k));
+    names(&big)
+}
+
+/// How long the big ones beside this kind take to load (ms).
+fn reload_ms(keep: Kind) -> f64 {
+    let last = LAST_MODEL.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let known = LOAD_MS.lock().unwrap_or_else(|e| e.into_inner());
+    KINDS
+        .into_iter()
+        .filter(|&k| k != keep && loaded(k) && loaded_too_big(k))
+        .map(|k| last[idx(k)].as_ref().and_then(|m| known.get(m)).copied().unwrap_or(LOAD_GUESS_MS))
+        .sum()
+}
+
 /// Before a model runs (holding its turn): if what it still needs wouldn't fit
 /// beside the others, free them, the least recently used first, until it does.
 /// Returns the card's memory before loading and a note for the log.
@@ -407,7 +564,7 @@ pub fn fit(keep: Kind, model: &str, is_loaded: bool) -> (Option<u64>, String) {
     let need = still_needs(size_of(model), is_loaded);
     // Too big even on its own, or no room beside a model that is: freeing the
     // small ones would only make them load again.
-    if too_big(model) || no_room_beside(kept_by_big_ones(keep), need, budget) {
+    if too_big_now(model) || no_room_beside(kept_by_big_ones(keep), need, budget) {
         return (Some(used), String::new());
     }
     let mut freed = Vec::new();
@@ -503,6 +660,14 @@ pub fn after(r: &Ran) -> (String, Option<(u64, u64)>) {
         }
     }
     let ms = r.took.as_secs_f64() * 1000.0 / r.count.max(1) as f64;
+    // Its usual time here, before this run joins it: the quickest since the vault was opened, or as kept.
+    let best = r.size_key.and_then(|k| BEST_MS.lock().unwrap_or_else(|e| e.into_inner()).get(k).copied());
+    let kept = size_of(model).map(|s| s.ms).filter(|t| *t > 0.0);
+    let usual = best.into_iter().chain(kept).reduce(f64::min);
+    let lost = usual.filter(|u| !r.fresh && far_slower(ms, *u)).map(|u| (ms - u) * r.count.max(1) as f64);
+    if lost.is_some() {
+        *SLOWED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    }
     if !r.fresh {
         note_time(model, true, ms);
     }
@@ -520,18 +685,31 @@ pub fn after(r: &Ran) -> (String, Option<(u64, u64)>) {
         }
     }
     let full = card.is_some_and(|(u, b)| !fits(u, 0, b));
+    let big = kept_by_big_ones(keep);
+    let beside = big > 0 && !too_big_now(model) && (full || card.is_some_and(|(_, b)| no_room_beside(big, still_needs(size_of(model), false), b)));
+    let reload = if beside { reload_ms(keep) } else { 0.0 };
+    if SQUEEZE.lock().unwrap_or_else(|e| e.into_inner()).ran(keep, lost, beside, reload, Instant::now()) {
+        let freed = free_big_ones(keep);
+        return (format!("slow for a while beside a model too big for the graphics card: freed {freed}"), card_memory().or(card));
+    }
+    // (Only when it was: a big model or a full card alone doesn't say why this one took so long.)
+    let than = lost.and(usual).map(|u| format!("slower than usual here (usually {:.1} s)", u / 1000.0));
     if !(full || slow) {
-        return (String::new(), card);
+        return (than.unwrap_or_default(), card);
     }
     if too_big(model) {
-        return ("too big for the graphics card on its own: runs slower".into(), card);
+        let big = "too big for the graphics card on its own";
+        return (than.map_or_else(|| format!("{big}: runs slower"), |t| format!("{big}, and {t}")), card);
+    }
+    if too_big_now(model) {
+        return ("less of the graphics card than usual (another program uses it): runs slower".into(), card);
     }
     if card.is_some_and(|(_, b)| no_room_beside(kept_by_big_ones(keep), still_needs(size_of(model), false), b)) {
         return ("slower: a model too big for the graphics card is loaded".into(), card);
     }
     let others = others_loaded(keep);
     if others.is_empty() {
-        return (if full { "the graphics card is full".into() } else { String::new() }, card);
+        return (if full { "the graphics card is full".into() } else { than.unwrap_or_default() }, card);
     }
     others.iter().for_each(|&k| unload(k));
     card = card_memory().or(card);
@@ -557,7 +735,7 @@ static RESTS: AtomicU64 = AtomicU64::new(0);
 /// Keeps a good part of the card (a quarter or more of what the app may use).
 fn keeps_much(k: Kind) -> bool {
     let model = LAST_MODEL.lock().unwrap_or_else(|e| e.into_inner())[idx(k)].clone();
-    let Some((s, b)) = model.as_deref().and_then(size_of).zip(budget_now()) else { return false };
+    let Some((s, b)) = model.as_deref().and_then(size_of).zip(budget_usual()) else { return false };
     s.held_mb << 20 >= b / 4
 }
 
@@ -727,12 +905,25 @@ const SLOW_RUN_MS: f64 = 3000.0;
 const LINES_PER_TEN_MIN: u32 = 40;
 static LINES: Mutex<Option<(Instant, u32)>> = Mutex::new(None);
 
-/// The line about a run for diagnostics.log (None: an ordinary one, nothing to say).
-fn line_of(r: &Run, count: usize) -> Option<String> {
+/// What helps to tell why a run was slow (MB).
+#[derive(Debug, Default, Clone, Copy)]
+struct Around {
+    /// The most the model takes while it runs (what is in use afterwards is much less).
+    peak_mb: Option<u64>,
+    /// What all programs together have in use on the card.
+    whole_mb: Option<u64>,
+    /// Asked for ahead or in the background, not for the picture on screen.
+    behind: bool,
+}
+
+/// A run with something to say in diagnostics.log.
+fn worth_a_line(r: &Run, count: usize) -> bool {
+    r.load_ms > 0.0 || !r.note.is_empty() || r.run_ms / count.max(1) as f64 >= SLOW_RUN_MS
+}
+
+/// The line about a run for diagnostics.log.
+fn line_of(r: &Run, count: usize, around: Around) -> String {
     let per = r.run_ms / count.max(1) as f64;
-    if r.load_ms <= 0.0 && r.note.is_empty() && per < SLOW_RUN_MS {
-        return None;
-    }
     let mut s = format!("model: {} {} on the {}", r.kind, r.model, if r.device == "gpu" { "graphics card" } else { "processor" });
     if r.load_ms > 0.0 {
         s.push_str(&format!(" · loaded in {:.1} s", r.load_ms / 1000.0));
@@ -743,13 +934,62 @@ fn line_of(r: &Run, count: usize) -> Option<String> {
     if r.wait_ms > 1000.0 {
         s.push_str(&format!(" · waited {:.1} s", r.wait_ms / 1000.0));
     }
+    s.push_str(if around.behind { " · in the background" } else { " · for the screen" });
+    if let Some(p) = around.peak_mb {
+        s.push_str(&format!(" · needs {p} MB while it runs"));
+    }
     if let (Some(u), Some(b)) = (r.card_used_mb, r.card_budget_mb) {
-        s.push_str(&format!(" · card {u} of {b} MB"));
+        s.push_str(&format!(" · card after it {u} of {b} MB"));
+    }
+    if let Some(w) = around.whole_mb {
+        s.push_str(&format!(" · all programs {w} MB"));
     }
     if !r.note.is_empty() {
         s.push_str(&format!(" · {}", r.note));
     }
-    Some(s)
+    s
+}
+
+/// What all programs together have in use on the graphics card (MB; the card with the most in use), from
+/// Windows' own counters, as Task Manager shows it. None where that can't be asked.
+#[cfg(windows)]
+fn whole_card_mb() -> Option<u64> {
+    use windows_sys::Win32::System::Performance::{
+        PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_LARGE, PDH_MORE_DATA, PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW,
+        PdhOpenQueryW,
+    };
+    let path: Vec<u16> = "\\GPU Adapter Memory(*)\\Dedicated Usage\0".encode_utf16().collect();
+    // SAFETY: the query is closed before leaving; the answer goes into a buffer of the size Windows
+    // asked for (8-byte aligned, as its items need), and only the items it says it wrote are read.
+    unsafe {
+        let mut query = std::mem::zeroed();
+        if PdhOpenQueryW(std::ptr::null(), 0, &mut query) != 0 {
+            return None;
+        }
+        let most = (|| {
+            let mut counter = std::mem::zeroed();
+            if PdhAddEnglishCounterW(query, path.as_ptr(), 0, &mut counter) != 0 || PdhCollectQueryData(query) != 0 {
+                return None;
+            }
+            let (mut bytes, mut n) = (0u32, 0u32);
+            if PdhGetFormattedCounterArrayW(counter, PDH_FMT_LARGE, &mut bytes, &mut n, std::ptr::null_mut()) != PDH_MORE_DATA {
+                return None;
+            }
+            let mut buf = vec![0u64; (bytes as usize).div_ceil(8)];
+            let items = buf.as_mut_ptr().cast::<PDH_FMT_COUNTERVALUE_ITEM_W>();
+            if PdhGetFormattedCounterArrayW(counter, PDH_FMT_LARGE, &mut bytes, &mut n, items) != 0 {
+                return None;
+            }
+            (0..n as usize).map(|i| &(*items.add(i)).FmtValue).filter(|v| v.CStatus == 0 || v.CStatus == 1).map(|v| v.Anonymous.largeValue.max(0) as u64 >> 20).max()
+        })();
+        PdhCloseQuery(query);
+        most
+    }
+}
+
+#[cfg(not(windows))]
+fn whole_card_mb() -> Option<u64> {
+    None
 }
 
 /// One line about a model in diagnostics.log (model names, sizes, times and errors only), not too many.
@@ -773,6 +1013,26 @@ pub fn say(text: &str) {
     }
 }
 
+/// Write the line about a run down. For the graphics card Windows is asked how full it is, which can take a
+/// while: on a thread of its own, as the picture on screen waits for whoever calls this. (One at a time: while
+/// Windows is still thinking about the last one, the next line goes without.)
+fn write_line(entry: Run, count: usize, around: Around) {
+    static ASKING: AtomicBool = AtomicBool::new(false);
+    if entry.device != "gpu" || ASKING.swap(true, Ordering::SeqCst) {
+        return say(&line_of(&entry, count, around));
+    }
+    let plain = line_of(&entry, count, around);
+    let asked = std::thread::Builder::new().name("card-line".into()).spawn(move || {
+        let whole_mb = whole_card_mb();
+        ASKING.store(false, Ordering::SeqCst);
+        say(&line_of(&entry, count, Around { whole_mb, ..around }));
+    });
+    if asked.is_err() {
+        ASKING.store(false, Ordering::SeqCst);
+        say(&plain);
+    }
+}
+
 /// `count`: pictures (frames) in this run.
 #[allow(clippy::too_many_arguments)]
 pub fn log(kind: Kind, model: &str, gpu: bool, wait: Duration, load_ms: f64, run: Duration, count: usize, note: &str, card: Option<(u64, u64)>) {
@@ -789,8 +1049,12 @@ pub fn log(kind: Kind, model: &str, gpu: bool, wait: Duration, load_ms: f64, run
         card_used_mb: card.map(|c| c.0 >> 20),
         card_budget_mb: card.map(|c| c.1 >> 20),
     };
-    if let Some(text) = line_of(&entry, count) {
-        say(&text);
+    if gpu && load_ms > 0.0 {
+        LOAD_MS.lock().unwrap_or_else(|e| e.into_inner()).insert(model.to_string(), load_ms);
+    }
+    if worth_a_line(&entry, count) {
+        let peak_mb = size_of(model).map(|s| s.peak_mb).filter(|p| gpu && *p > 0);
+        write_line(entry.clone(), count, Around { peak_mb, whole_mb: None, behind: RANK.get() == Rank::Behind });
     }
     let mut l = LOG.lock().unwrap_or_else(|e| e.into_inner());
     l.push_back(entry);
@@ -810,6 +1074,7 @@ pub fn reset() {
     *LAST_MODEL.lock().unwrap_or_else(|e| e.into_inner()) = [None, None, None];
     BEST_MS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     ON_CPU_SINCE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    *SQUEEZE.lock().unwrap_or_else(|e| e.into_inner()) = Squeeze::default();
 }
 
 #[cfg(test)]
@@ -934,17 +1199,33 @@ mod tests {
         let r = |load_ms: f64, run_ms: f64, note: &str| Run {
             kind: "outline", model: "m".into(), device: "gpu", wait_ms: 0.0, load_ms, run_ms, note: note.into(), at: 0, card_used_mb: Some(5), card_budget_mb: Some(9),
         };
-        assert!(line_of(&r(0.0, 700.0, ""), 1).is_none(), "an ordinary run");
-        assert!(line_of(&r(0.0, 8000.0, ""), 8).is_none(), "eight pictures of a second each");
-        assert!(line_of(&r(0.0, 8000.0, ""), 1).unwrap().contains("8000 ms per picture"));
-        assert!(line_of(&r(4200.0, 700.0, ""), 1).unwrap().contains("loaded in 4.2 s"));
-        assert!(line_of(&r(0.0, 0.0, "didn't run: no"), 1).unwrap().contains("card 5 of 9 MB · didn't run: no"));
+        assert!(!worth_a_line(&r(0.0, 700.0, ""), 1), "an ordinary run");
+        assert!(!worth_a_line(&r(0.0, 8000.0, ""), 8), "eight pictures of a second each");
+        for (x, says) in [(r(0.0, 8000.0, ""), "8000 ms per picture"), (r(4200.0, 700.0, ""), "loaded in 4.2 s"), (r(0.0, 0.0, "didn't run: no"), "card after it 5 of 9 MB · didn't run: no")] {
+            assert!(worth_a_line(&x, 1));
+            let line = line_of(&x, 1, Around::default());
+            assert!(line.contains(says) && line.contains("for the screen"), "{line}");
+        }
+        let line = line_of(&r(0.0, 8000.0, ""), 1, Around { peak_mb: Some(8057), whole_mb: Some(7900), behind: true });
+        assert!(line.contains("in the background · needs 8057 MB while it runs · card after it 5 of 9 MB · all programs 7900 MB"), "{line}");
+    }
+
+    #[test]
+    fn a_slow_run_without_a_known_reason_says_what_is_usual() {
+        let run = |ms: u64| {
+            after(&Ran { kind: Kind::Fill, model: "t-why", size_key: None, fresh: false, before: None, peak: None, took: Duration::from_millis(ms), count: 1 }).0
+        };
+        assert_eq!(run(3000), "", "nothing known yet");
+        assert_eq!(run(3100), "");
+        assert!(run(19_000).starts_with("slower than usual here (usually 3.0 s)"));
+        // (Asking Windows about the whole card never fails loudly, whatever this computer has.)
+        let _ = whole_card_mb();
     }
 
     #[test]
     fn too_big_on_its_own() {
         let gb = 1u64 << 30;
-        *LAST_BUDGET.lock().unwrap() = 7 * gb;
+        budget().note(7 * gb, Instant::now());
         note_size("t-huge", 10 * gb + gb / 2, 4 * gb);
         note_size("t-small", gb, gb / 2);
         assert!(too_big("t-huge"));
@@ -957,5 +1238,85 @@ mod tests {
         assert!(loaded_too_big(Kind::Subject) && keeps_much(Kind::Subject));
         ran(Kind::Subject, "t-small");
         assert!(!loaded_too_big(Kind::Subject) && !keeps_much(Kind::Subject));
+    }
+
+    #[test]
+    fn a_short_dip_of_the_budget_makes_no_model_too_big() {
+        let (gb, t0) = (1u64 << 30, Instant::now());
+        let at = |min: u64| t0 + Duration::from_secs(60 * min);
+        let half = Some(Size { peak_mb: 4400, held_mb: 1700, ..Default::default() });
+        let mut b = Budget { now: 0, usual: 0, top: 0, low_since: None };
+        b.note(7 * gb, at(0));
+        // A game takes most of the card.
+        b.note(3 * gb, at(1));
+        assert_eq!((b.now, b.usual), (3 * gb, 7 * gb));
+        assert!(!over(half, Some(b.usual)) && over(half, Some(b.now)), "it doesn't fit now, but it suits this card");
+        assert!(much_less(b.now, b.usual));
+        b.note(4 * gb, at(59));
+        assert_eq!(b.usual, 7 * gb);
+        // The game ended, and another began much later: counted anew.
+        b.note(7 * gb, at(60));
+        b.note(4 * gb, at(200));
+        assert_eq!(b.usual, 7 * gb);
+        // Never more than that again for an hour: that is what there is now.
+        b.note(3 * gb, at(261));
+        assert_eq!(b.usual, 4 * gb);
+        b.note(8 * gb, at(262));
+        assert_eq!(b.usual, 8 * gb, "more at once");
+        assert!(!much_less(7 * gb, 8 * gb));
+    }
+
+    #[test]
+    fn a_big_model_goes_once_the_others_lost_as_much_time_as_loading_it_takes() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        // Depth at 3 to 9 s instead of 0.35 s beside an outline model that loads in 8 s.
+        let mut q = Squeeze::default();
+        assert!(!q.ran(Kind::Depth, Some(4000.0), true, 8000.0, at(0)));
+        assert!(q.ran(Kind::Depth, Some(5000.0), true, 8000.0, at(5)), "9 s lost");
+        // Quick now: nothing more to do.
+        assert!(!q.ran(Kind::Depth, None, false, 0.0, at(6)));
+        // One very slow run alone frees nothing, nor do slow ones with room for them, nor ordinary ones between.
+        let mut q = Squeeze::default();
+        assert!(!q.ran(Kind::Depth, Some(20_000.0), true, 8000.0, at(0)));
+        assert!(!q.ran(Kind::Depth, None, true, 8000.0, at(1)));
+        assert!(!q.ran(Kind::Depth, Some(7000.0), true, 8000.0, at(2)));
+        assert!(!q.ran(Kind::Depth, Some(9000.0), false, 0.0, at(3)));
+        // Browsing: depth and outline in turns. Freeing it for each picture would load it for each picture.
+        let mut q = Squeeze::default();
+        for s in 0..50 {
+            assert!(!q.ran(Kind::Depth, Some(9000.0), true, 8000.0, at(s * 2)));
+            assert!(!q.ran(Kind::Subject, None, false, 0.0, at(s * 2 + 1)));
+        }
+    }
+
+    #[test]
+    fn freeing_it_is_not_tried_again_soon_when_it_did_not_help() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut q = Squeeze::default();
+        let mut go = |s: u64| q.ran(Kind::Depth, Some(9000.0), true, 8000.0, at(s));
+        assert!(!go(0) && go(1));
+        // As slow without it: another program has the card.
+        assert!((2..600).all(|s| !go(s)));
+        assert!(!go(700) && go(701), "ten minutes later once more");
+    }
+
+    #[test]
+    fn a_slow_spell_hardly_moves_the_usual_time() {
+        (0..5).for_each(|_| note_time("t-spell", true, 350.0));
+        (0..8).for_each(|_| note_time("t-spell", true, 4000.0));
+        assert!(size_of("t-spell").unwrap().ms < 900.0, "{:?}", size_of("t-spell"));
+    }
+
+    #[test]
+    fn a_turn_keeps_the_rank_it_was_asked_with() {
+        assert_eq!(RANK.get(), Rank::Screen);
+        ranked(Rank::Behind, || {
+            assert_eq!(RANK.get(), Rank::Behind);
+            assert_eq!(ranked(Rank::Moves, || RANK.get()), Rank::Moves);
+            assert_eq!(RANK.get(), Rank::Behind);
+        });
+        assert_eq!(RANK.get(), Rank::Screen);
     }
 }

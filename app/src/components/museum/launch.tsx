@@ -169,7 +169,7 @@ export function MuseumHost({ nav, onShowFolder, onShowPerson, onOpenPerson }: {
         <div className="museum-viewer">
           <ErrorBoundary name="the viewer" onError={() => closeViewer(null)}>
             <Viewer nav={nav} items={play} startKey={`v${s.viewing}`} title={s.title} auto={false}
-              onSeen={seen.note}
+              onSeen={seen.note} overShow
               onShowFolder={onShowFolder ? (it) => {
                 const id = it.itemId;
                 if (id == null) return;

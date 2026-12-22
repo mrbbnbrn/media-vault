@@ -25,6 +25,8 @@ export interface Message {
   text: string;
   kind: MessageKind;
   actions?: MessageAction[];
+  /** It was closed by hand (not by itself after a while). */
+  closed?: () => void;
 }
 
 let list: Message[] = [];
@@ -33,10 +35,10 @@ const subs = new Set<() => void>();
 const changed = () => subs.forEach((f) => f());
 
 /** Show a message; the same text again just moves it to the top instead of repeating it. Returns its id. */
-export function say(text: string, kind: MessageKind = 'note', action?: MessageAction | MessageAction[]): number {
+export function say(text: string, kind: MessageKind = 'note', action?: MessageAction | MessageAction[], closed?: () => void): number {
   const id = nextId++;
   const actions = action ? [action].flat() : [];
-  list = [{ id, text, kind, ...(actions.length ? { actions } : {}) }, ...list.filter((m) => m.text !== text)].slice(0, 6);
+  list = [{ id, text, kind, ...(actions.length ? { actions } : {}), ...(closed ? { closed } : {}) }, ...list.filter((m) => m.text !== text)].slice(0, 6);
   changed();
   return id;
 }

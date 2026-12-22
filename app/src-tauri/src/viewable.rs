@@ -3,8 +3,9 @@
 //! original is kept as it is, and a JPEG / MP4 copy is made next to it by the
 //! video tool (transfer/playable.rs `make_copies`).
 //!
-//! After an import the new items that need one are added to a list, and one
-//! background job makes their copies (in the jobs ring, with Stop). The list is
+//! An import puts the new items that need one on a list, each together with the
+//! item itself, and one background job makes their copies after it (in the jobs
+//! ring, with Stop). The list is
 //! kept in the library's settings table, so what a lock or a closed app cut
 //! short goes on after the next unlock. Stop empties it. "Make a viewable
 //! copy" in an item's menu adds items to the same list, and turns files stored
@@ -71,6 +72,19 @@ fn add_pending(conn: &Connection, ids: &[i64]) -> R<()> {
     let have: HashSet<i64> = all.iter().copied().collect();
     all.extend(ids.iter().copied().filter(|id| !have.contains(id)));
     set_pending(conn, &all)
+}
+
+/// An item was added, or found to be there already (import.rs): on the list
+/// with it, if the window can't show it and it has no copy.
+pub(crate) fn note(conn: &Connection, id: i64) -> R<bool> {
+    let row: Option<(String, String)> =
+        conn.query_row("SELECT ext, kind FROM media WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?))).optional().map_err(e)?;
+    let Some((ext, kind)) = row else { return Ok(false) };
+    if !playable::window_cant_show(&ext, &kind) || playable::copy_for(conn, id).map_err(e)?.is_some() {
+        return Ok(false);
+    }
+    add_pending(conn, &[id])?;
+    Ok(true)
 }
 
 // ---- the job ---------------------------------------------------------------------------------
@@ -183,14 +197,10 @@ fn start(inner: &Shared, s: &Arc<Session>) {
     });
 }
 
-/// After an import: these new items get a viewable copy (the setting "Make
+/// After an import that put something on the list ([`note`]; the setting "Make
 /// viewable copies of MOV, HEIC and similar files").
-pub(crate) fn after_import(inner: &Shared, s: &Arc<Session>, ids: &[i64]) {
-    if ids.is_empty() || s.is_closed() || !inner.config.lock().unwrap_or_else(|x| x.into_inner()).viewable_copies {
-        return;
-    }
-    if add_pending(&s.db(), ids).is_ok() {
-        s.mark_dirty_bg();
+pub(crate) fn after_import(inner: &Shared, s: &Arc<Session>) {
+    if inner.config.lock().unwrap_or_else(|x| x.into_inner()).viewable_copies {
         start(inner, s);
     }
 }
@@ -260,10 +270,11 @@ fn ask(s: &Session, ids: &[i64], tool: bool) -> R<(Asked, Vec<i64>)> {
             let db = s.db();
             db.execute(
                 "UPDATE media SET kind = ?2, taken_at = NULL, thumb_object_id = NULL, preview_object_id = NULL, tiny_object_id = NULL, sketch = NULL, \
-                 faces_state = 0, phash_state = 0, clip_state = 0 WHERE id = ?1 AND kind = 'file'",
+                 faces_state = 0, faces_model = 0, phash_state = 0, clip_state = 0 WHERE id = ?1 AND kind = 'file'",
                 params![id, k],
             )
             .map_err(e)?;
+            crate::facescan::look_again();
             if playable::window_cant_show(&ext, k) {
                 let _ = playable::mark_unshowable(&db, id);
             } else {

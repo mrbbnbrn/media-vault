@@ -23,7 +23,8 @@ pub struct StorageInfo {
     pub pack_files: usize,
     /// Unused space inside packs (deleted items), freed by "reclaim space".
     pub reclaimable_bytes: u64,
-    /// Items still stored as separate files (vaults from the first version).
+    /// Items still stored as separate files (only in vaults from the first
+    /// version: a file from the phone that waits for a pack isn't one).
     pub loose_objects: usize,
 }
 
@@ -48,13 +49,11 @@ pub fn info(s: &Session) -> Result<StorageInfo, String> {
     let (mut files, mut total_bytes) = (0, 0);
     walk(v.root(), &mut files, &mut total_bytes);
     let usage = v.pack_usage().map_err(|e| e.to_string())?;
-    let loose = v
-        .loose_objects(ObjectKind::Media)
-        .map_err(|e| e.to_string())?
-        .len()
-        + v.loose_objects(ObjectKind::Thumbnail)
-            .map_err(|e| e.to_string())?
-            .len();
+    let loose = if v.is_first_version().map_err(|e| e.to_string())? {
+        v.own_files(false).map_err(|e| e.to_string())?.len() + v.own_files(true).map_err(|e| e.to_string())?.len()
+    } else {
+        0
+    };
     Ok(StorageInfo {
         files,
         total_bytes,
@@ -260,6 +259,8 @@ pub fn delete_data(s: &Session, what: &str) -> Result<String, String> {
                  UPDATE media SET faces_state = 0, faces_model = 0; VACUUM;",
             )
             .map_err(e)?;
+            // (Nothing is scanned again by itself.)
+            crate::faces::leave_unscanned(&db, "1")?;
             drop(db);
             // Not even the look-alike graph kept in memory survives (it would be saved again).
             crate::faces::forget_cache();
@@ -315,21 +316,264 @@ pub fn smart_data_delete(s: &Session) -> Result<u64, String> {
     Ok(freed)
 }
 
-/// Move items stored as separate files into packs. Safe to interrupt: the
-/// separate files are only deleted after the packed copies are verified and
-/// the library recording them has been saved.
-pub fn convert(s: &Session, progress: &mut dyn FnMut(usize, usize), cancel: &AtomicBool) -> Result<usize, String> {
+/// What smart search left next to the app (folder "models"): exactly these files were its own.
+const OLD_MODELS: [&str; 8] = [
+    "clip-text.onnx",
+    "clip-text-dense.safetensors",
+    "clip-text-tokenizer.json",
+    "clip-text-tokenizer_config.json",
+    "clip-vision.onnx",
+    "clip-en-text.onnx",
+    "clip-en-tokenizer.json",
+    "clip-en-tokenizer_config.json",
+];
+
+/// Those of them that are there, with their sizes. (Only in a real folder, only real files: no links.)
+fn old_model_files(app: &Path) -> Vec<(std::path::PathBuf, u64)> {
+    let dir = app.join("models");
+    if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+        return Vec::new();
+    }
+    OLD_MODELS.iter().map(|n| dir.join(n)).filter_map(|p| std::fs::symlink_metadata(&p).ok().filter(|m| m.is_file()).map(|m| (p, m.len()))).collect()
+}
+
+/// Delete them, and the folder when nothing else is in it. Returns the bytes freed.
+fn delete_old_models(app: &Path) -> Result<u64, String> {
+    let mut freed = 0;
+    for (p, len) in old_model_files(app) {
+        std::fs::remove_file(&p).map_err(|e| format!("Not everything could be deleted: {e}"))?;
+        freed += len;
+    }
+    let _ = std::fs::remove_dir(app.join("models")); // (only an empty folder goes)
+    Ok(freed)
+}
+
+fn app_folder() -> Option<std::path::PathBuf> {
+    Some(std::env::current_exe().ok()?.parent()?.to_path_buf())
+}
+
+/// The size of what the removed smart search left in the app's folder.
+#[tauri::command]
+pub async fn old_models() -> Result<u64, String> {
+    crate::blocking(|| Ok(app_folder().map_or(0, |d| old_model_files(&d).iter().map(|f| f.1).sum::<u64>()))).await
+}
+
+#[tauri::command]
+pub async fn old_models_delete() -> Result<u64, String> {
+    crate::blocking(|| delete_old_models(&app_folder().ok_or("The app's folder wasn't found.")?)).await
+}
+
+/// Separate files go into packs one job at a time.
+static PACKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// What became of separate files that were to go into packs.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Packed {
+    pub packed: usize,
+    /// Of those: damaged already, carried over as they are.
+    pub damaged: usize,
+    /// Left because the drive is too full: this much has to be free for the biggest one.
+    pub no_room: u64,
+    /// Left because they couldn't be read.
+    pub failed: usize,
+    /// Left because the drive didn't give their packed copy back as it was written.
+    pub bad: usize,
+}
+
+type OwnFile = (ObjectKind, ObjectId, std::path::PathBuf);
+
+/// Copy these separate files into packs. They stay until [`drop_packed`]. The
+/// vault isn't held meanwhile: nothing waits for gigabytes to be copied.
+fn pack_files(s: &Session, files: &[OwnFile], stop: &dyn Fn() -> bool, progress: &mut dyn FnMut(usize, usize)) -> Packed {
+    let mut out = Packed::default();
+    let (packs, root) = {
+        let v = s.vault();
+        (v.packs(), v.root().to_path_buf())
+    };
+    let mut in_a_row = 0;
+    for (i, (kind, id, file)) in files.iter().enumerate() {
+        if stop() || in_a_row >= 5 {
+            break; // (That many one after another: it's the drive, not the files.)
+        }
+        let size = file.metadata().map_or(0, |m| m.len());
+        let need = size + (256 << 20);
+        if !crate::diskspace::has_room(&root, need, 0) {
+            out.no_room = out.no_room.max(need);
+            continue;
+        }
+        match packs.take_in(*kind, *id, file, stop) {
+            Ok(Some(damaged)) => {
+                in_a_row = 0;
+                out.packed += 1;
+                out.damaged += usize::from(damaged);
+                s.mark_dirty_bg();
+                progress(i + 1, files.len());
+            }
+            Ok(None) => break, // stopped
+            Err(_) if stop() => break,
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {} // deleted for good meanwhile
+            Err(Error::Io(e)) if crate::diskspace::is_full_error(&e.to_string()) => out.no_room = out.no_room.max(need),
+            // It stays as it is; "Check for damage" tells about it.
+            Err(e) => {
+                in_a_row += 1;
+                out.failed += 1;
+                if out.failed <= 5 {
+                    crate::diaglog::note(&format!("a separate file couldn't be put into a pack: {}", crate::session::log_error(&e)));
+                }
+            }
+        }
+    }
+    if out.damaged > 0 {
+        crate::diaglog::note(&format!("{} separate files were damaged already, put into a pack as they are", out.damaged));
+    }
+    out
+}
+
+/// Delete the separate files whose copy in a pack is saved and comes back
+/// whole from the drive itself. Returned are those whose copy didn't: it is
+/// forgotten, and their files stay.
+pub fn drop_packed(s: &Session, stop: &dyn Fn() -> bool) -> Result<Vec<ObjectId>, String> {
+    let (packs, files) = {
+        let v = s.vault();
+        (v.packs(), v.own_files(true).map_err(|e| e.to_string())?)
+    };
+    let done = packs.drop_files(&files, stop);
+    if !s.is_closed() {
+        s.vault().clear_own_folders();
+    }
+    if !done.bad.is_empty() {
+        s.mark_dirty_bg();
+    }
+    for n in packs.take_notes() {
+        crate::diaglog::note(&n);
+    }
+    Ok(done.bad)
+}
+
+/// Move items stored as separate files into packs ("Tidy now"). Safe to
+/// interrupt: a separate file is only deleted after the library recording its
+/// packed copy has been saved, and that copy was read back from the drive.
+pub fn convert(s: &Session, progress: &mut dyn FnMut(usize, usize), cancel: &AtomicBool) -> Result<Packed, String> {
+    let _one = PACKING.lock().unwrap_or_else(|e| e.into_inner());
     let stop = || cancel.load(Ordering::SeqCst) || s.is_closed();
-    let n = s
-        .vault()
-        .pack_loose_objects_until(progress, &stop)
-        .map_err(|e| e.to_string())?;
+    let files = s.vault().own_files(false).map_err(|e| e.to_string())?;
+    let mut done = pack_files(s, &files, &stop, progress);
     s.mark_dirty();
     s.save()?;
-    s.vault_mut()
-        .remove_packed_loose_files()
-        .map_err(|e| e.to_string())?;
-    Ok(n)
+    done.bad = drop_packed(s, &stop)?.len();
+    if done.bad > 0 {
+        s.save()?;
+    }
+    s.vault_mut().mark_packed().map_err(|e| e.to_string())?;
+    Ok(done)
+}
+
+/// What "Tidy now" says when it is done. An error: something was left.
+pub fn tidied(p: &Packed) -> Result<String, String> {
+    let mut m = format!("{} items moved into pack files.", p.packed - p.bad.min(p.packed));
+    if p.damaged > 0 {
+        m.push_str(&format!(" {} of them were damaged already and were kept as they are. Run “Check for damage”.", p.damaged));
+    }
+    let whole = m.len();
+    if p.no_room > 0 {
+        m.push_str(&format!(" The rest stay separate files: the drive is too full ({} has to be free for a moment). Free some space there and press Tidy now again.", crate::diskspace::size_text(p.no_room)));
+    }
+    if p.failed > 0 {
+        m.push_str(&format!(" {} couldn't be read and stay separate files.", p.failed));
+    }
+    if p.bad > 0 {
+        m.push_str(&format!(" For {} of them the drive gave back something else than was written to it. Nothing was lost (they stay separate files), but have a look at that drive or its cable.", p.bad));
+    }
+    if m.len() == whole { Ok(m) } else { Err(m) }
+}
+
+/// Files that came from the phone while the pack was busy (each is a file of
+/// its own, see `Vault::add_received`) go into a pack. As safe to interrupt as
+/// [`convert`]; those of a vault from the first version wait for that button.
+pub fn pack_apart(s: &Session, stop: &dyn Fn() -> bool) -> Result<Packed, String> {
+    let _one = PACKING.lock().unwrap_or_else(|e| e.into_inner());
+    // (While the encryption is changed they are changed from where they are.)
+    let stop = || stop() || s.is_closed() || s.is_converting();
+    let mut out = Packed::default();
+    // Twice: a copy that isn't good (the power went while it was made) is made again.
+    // (Not for ever: what the drive didn't keep then either waits for the next unlock.)
+    for again in [false, true] {
+        if stop() {
+            break;
+        }
+        let (files, both, not_kept) = {
+            let v = s.vault();
+            if v.is_first_version().map_err(|e| e.to_string())? {
+                break;
+            }
+            let mut files = v.own_files(false).map_err(|e| e.to_string())?;
+            files.retain(|(_, id, _)| !s.is_retired(id));
+            let all = files.len();
+            let not_kept = s.not_kept.lock().unwrap_or_else(|e| e.into_inner());
+            files.retain(|(_, id, _)| !not_kept.contains(id));
+            let left = all - files.len();
+            (files, !v.own_files(true).map_err(|e| e.to_string())?.is_empty(), left)
+        };
+        out.bad = not_kept;
+        if files.is_empty() && !both {
+            break;
+        }
+        let now = pack_files(s, &files, &stop, &mut |_, _| {});
+        out = Packed { packed: out.packed + now.packed, damaged: out.damaged + now.damaged, bad: not_kept, ..now };
+        if s.is_closed() {
+            break;
+        }
+        if s.is_dirty() {
+            s.save()?;
+        }
+        let bad = drop_packed(s, &stop)?;
+        out.bad += bad.len();
+        if bad.is_empty() {
+            break;
+        }
+        if again {
+            s.not_kept.lock().unwrap_or_else(|e| e.into_inner()).extend(bad);
+        }
+    }
+    if out.packed > 0 {
+        crate::diaglog::note(&format!("{} files from the phone that had waited beside the packs are in a pack now", out.packed));
+    }
+    if out.no_room > 0 {
+        crate::diaglog::note("files from the phone stay beside the packs: not enough free space on the vault's drive");
+    }
+    Ok(out)
+}
+
+/// The vault's encryption is about to be changed: [`pack_apart`] stops for that, and has stopped when this returns.
+pub fn packing_ends() {
+    drop(PACKING.lock().unwrap_or_else(|e| e.into_inner()));
+}
+
+/// Tests: this original is a separate file, as one from the phone that found the pack busy.
+#[cfg(test)]
+pub fn as_from_the_phone(s: &Session, id: &ObjectId) {
+    {
+        let v = s.vault();
+        let at = v.packs().location(id).unwrap();
+        let pack = std::fs::read(v.packs().path(at.kind, at.pack)).unwrap();
+        let file = v.object_path(at.kind, id);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, &pack[at.offset as usize..(at.offset + at.len) as usize]).unwrap();
+        v.packs().remove(id);
+    }
+    s.mark_dirty();
+    s.save().unwrap();
+}
+
+/// [`pack_apart`] in the background.
+pub fn pack_apart_soon(s: std::sync::Arc<Session>) {
+    let _ = std::thread::Builder::new().name("pack-apart".into()).spawn(move || {
+        if let Err(e) = pack_apart(&s, &|| false)
+            && !s.is_closed()
+        {
+            crate::diaglog::note(&format!("files from the phone couldn't be put into a pack: {e}"));
+        }
+    });
 }
 
 /// Compare the pack files with the library when they don't fit together
@@ -475,6 +719,7 @@ fn check_all_present(s: &Session) -> Result<(), String> {
     }
     let missing = missing_originals(s, &stop)?;
     if !missing.is_empty() {
+        crate::diaglog::note(&format!("reclaim: {} items miss their file, so nothing was rewritten", missing.len()));
         let names: Vec<&str> = missing.iter().take(3).map(|m| m.1.as_str()).collect();
         return Err(format!(
             "The files of {} item(s) aren't in the vault any more ({}{}), so nothing was rewritten. Run “Check for damage” to see them all; move them to the trash to go on.",
@@ -500,6 +745,10 @@ pub struct ReclaimReport {
     pub skipped_for_space: usize,
     /// Packs left as they are because a file in them can't be read.
     pub unreadable: usize,
+    /// Stored files that were damaged already (carried over as they are).
+    pub damaged: usize,
+    /// Copies the drive didn't give back as they were written (what they were made from stays).
+    pub bad_copies: usize,
 }
 
 /// Who a reclaim steps aside for.
@@ -512,6 +761,10 @@ pub struct Manners<'a> {
     waiting: Option<&'a dyn Fn() -> bool>,
     /// Wait while the window is used (the automatic reclaim).
     polite: bool,
+    /// Only packs nothing was written to for this long.
+    settled: std::time::Duration,
+    /// Go on only while this holds (nobody is at the PC).
+    only_while: Option<&'a dyn Fn() -> bool>,
 }
 
 /// Packs at least this much unused space are rewritten by the automatic
@@ -543,7 +796,7 @@ pub fn reclaim_until(s: &Session, cancel: &AtomicBool) -> Result<ReclaimReport, 
 /// Like [`reclaim_until`], letting imports go first: `gate` is only held a
 /// round at a time, and a round ends early when one is `waiting`.
 pub fn reclaim_button(s: &Session, cancel: &AtomicBool, gate: &std::sync::Mutex<()>, waiting: &dyn Fn() -> bool) -> Result<ReclaimReport, String> {
-    reclaim_over(s, 1e-9, cancel, Manners { gate: Some(gate), waiting: Some(waiting), polite: false }, "reclaim (button)")
+    reclaim_over(s, 1e-9, cancel, Manners { gate: Some(gate), waiting: Some(waiting), ..Manners::default() }, "reclaim (button)")
 }
 
 /// The automatic reclaim: packs at least `AUTO_MIN_WASTE` unused (every pack
@@ -563,9 +816,32 @@ fn reclaim_auto_with(s: &Session, all: bool, how: Manners) -> Result<ReclaimRepo
     reclaim_over(s, if all { 1e-9 } else { AUTO_MIN_WASTE }, &AtomicBool::new(false), how, "reclaim (automatic)")
 }
 
+/// While nobody is at the PC, packs with this much unused space are rewritten too…
+const AWAY_MIN_WASTE: f64 = 0.05;
+/// …but none that was written to within this time, so the same files aren't
+/// copied over and over for a little deleted every day.
+const AWAY_SETTLED: std::time::Duration = std::time::Duration::from_secs(7 * 86_400);
+
+/// The second step of giving space back, while `away` holds: see
+/// [`AWAY_MIN_WASTE`]. What is done until someone comes back counts. Imports go first.
+pub(crate) fn reclaim_away(s: &Session, gate: &std::sync::Mutex<()>, waiting: &dyn Fn() -> bool, away: &dyn Fn() -> bool) -> Result<ReclaimReport, String> {
+    if s.vault().packs().is_older() || s.vault().packs().is_pinned() {
+        return Ok(ReclaimReport::default());
+    }
+    let how = Manners { gate: Some(gate), waiting: Some(waiting), polite: true, settled: AWAY_SETTLED, only_while: Some(away) };
+    reclaim_over(s, AWAY_MIN_WASTE, &AtomicBool::new(false), how, "reclaim (nobody at the PC)")
+}
+
 /// How long after unlocking the automatic reclaim looks whether there is
 /// anything to do: by then the first pages are shown.
 pub const AFTER_UNLOCK: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// What the two settings ask for: nothing by itself (None), or whether every
+/// pack holding anything deleted is rewritten. "Remove deleted files' bytes
+/// right away" does that on its own, also with the other one off.
+fn reclaims_by_itself(auto: bool, all: bool) -> Option<bool> {
+    (auto || all).then_some(all)
+}
 
 /// With "Reclaim space automatically" on: `after` from now, packs that are
 /// mostly unused space are rewritten in the background; every pack holding
@@ -573,13 +849,13 @@ pub const AFTER_UNLOCK: std::time::Duration = std::time::Duration::from_secs(60)
 /// aside for imports and while the window is used. Asked for several times
 /// (several deletions in a row): one reclaim, at the earliest time asked for.
 pub(crate) fn reclaim_soon(inner: crate::Shared, s: std::sync::Arc<Session>, after: std::time::Duration) {
-    let (auto, all) = {
+    let all = {
         let c = inner.config.lock().unwrap_or_else(|e| e.into_inner());
-        (c.auto_reclaim, c.reclaim_all)
+        match reclaims_by_itself(c.auto_reclaim, c.reclaim_all) {
+            Some(all) => all,
+            None => return,
+        }
     };
-    if !auto {
-        return;
-    }
     {
         let at = std::time::Instant::now() + after;
         let mut due = s.reclaim_due.lock().unwrap_or_else(|e| e.into_inner());
@@ -605,10 +881,13 @@ pub(crate) fn reclaim_soon(inner: crate::Shared, s: std::sync::Arc<Session>, aft
             }
         }
         let waiting = || !inner.imports.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
-        let how = Manners { gate: Some(&inner.import_gate), waiting: Some(&waiting), polite: true };
+        let how = Manners { gate: Some(&inner.import_gate), waiting: Some(&waiting), polite: true, ..Manners::default() };
         if let Err(err) = reclaim_auto_with(&s, all, how) {
             // Also written to diagnostics.log by reclaim_over.
             eprintln!("Reclaiming space didn't finish: {err}");
+            if !s.is_closed() {
+                crate::strays::tell_missing(&s);
+            }
         }
     });
 }
@@ -625,10 +904,11 @@ pub fn reclaim_emptied(s: &Session) -> Result<ReclaimReport, String> {
 }
 
 /// Whether any pack is at least `min_waste` unused space (cheap: no reading).
-fn worth_it(s: &Session, min_waste: f64) -> Result<bool, String> {
+fn worth_it(s: &Session, min_waste: f64, settled: std::time::Duration) -> Result<bool, String> {
+    let packs = s.vault().packs();
     Ok(s.vault().pack_usage().map_err(|e| e.to_string())?.iter().any(|u| {
         let waste = u.size.saturating_sub(u.live_bytes);
-        u.size > 0 && waste > 0 && waste as f64 >= min_waste * u.size as f64
+        u.size > 0 && waste > 0 && waste as f64 >= min_waste * u.size as f64 && packs.is_settled(u.kind, u.pack, settled)
     }))
 }
 
@@ -643,7 +923,7 @@ fn gb(b: u64) -> String {
 /// copies, which the next reclaim deletes (nothing uses them).
 fn reclaim_over(s: &Session, min_waste: f64, cancel: &AtomicBool, how: Manners, what: &str) -> Result<ReclaimReport, String> {
     let mut rep = ReclaimReport::default();
-    if !worth_it(s, min_waste)? {
+    if !worth_it(s, min_waste, how.settled)? {
         return Ok(rep);
     }
     let t0 = std::time::Instant::now();
@@ -664,6 +944,12 @@ fn reclaim_over(s: &Session, min_waste: f64, cancel: &AtomicBool, how: Manners, 
     if rep.unreadable > 0 {
         line.push_str(&format!("; {} packs left as they are: a file in them can't be read", rep.unreadable));
     }
+    if rep.damaged > 0 {
+        line.push_str(&format!("; {} files were damaged already, carried over as they are", rep.damaged));
+    }
+    if rep.bad_copies > 0 {
+        line.push_str("; THE DRIVE GAVE BACK SOMETHING ELSE THAN WAS WRITTEN: stopped, the old pack stays");
+    }
     if result.is_err() {
         // (The reason may name an item: it is only shown in the window.)
         line.push_str("; stopped by an error");
@@ -676,7 +962,7 @@ fn reclaim_over(s: &Session, min_waste: f64, cancel: &AtomicBool, how: Manners, 
 }
 
 fn reclaim_rounds(s: &Session, min_waste: f64, cancel: &AtomicBool, how: Manners, rep: &mut ReclaimReport) -> Result<(), String> {
-    let stop = || cancel.load(Ordering::SeqCst) || s.is_closed();
+    let stop = || cancel.load(Ordering::SeqCst) || s.is_closed() || how.only_while.is_some_and(|w| !w());
     let waiting = || how.waiting.is_some_and(|w| w());
     // The packs themselves, not the vault: nothing else waits for a long copy.
     let packs = s.vault().packs();
@@ -708,11 +994,13 @@ fn reclaim_rounds(s: &Session, min_waste: f64, cancel: &AtomicBool, how: Manners
                 crate::userbusy::give_way(&|| stop() || waiting());
             }
         };
-        let plan = packs.compact_paced(min_waste, room, &|| stop() || waiting(), &between).map_err(|e| e.to_string())?;
+        let plan = packs.compact_settled(min_waste, how.settled, room, &|| stop() || waiting(), &between).map_err(|e| e.to_string())?;
         rep.skipped_for_space = plan.skipped;
         rep.unreadable = plan.unreadable;
+        rep.damaged += plan.damaged;
+        rep.bad_copies += plan.bad_copies;
         if plan.moved == 0 && plan.retired.is_empty() {
-            if waiting() && !stop() {
+            if waiting() && !stop() && plan.bad_copies == 0 {
                 continue; // nothing done yet: an import came first
             }
             break;
@@ -734,7 +1022,8 @@ fn reclaim_rounds(s: &Session, min_waste: f64, cancel: &AtomicBool, how: Manners
         rep.packs_left = left.len();
         // No pack deleted this round (stopped part way, or the old packs are
         // held open by another program): stop, the next reclaim goes on.
-        if removed == 0 && !waiting() {
+        // Nor on a drive that doesn't keep what is written.
+        if rep.bad_copies > 0 || (removed == 0 && !waiting()) {
             break;
         }
     }
@@ -996,6 +1285,239 @@ mod tests {
         let o = library::delete_forever(&s.db(), &[id]).unwrap();
         s.save().unwrap();
         import::remove_objects(s, &o).unwrap();
+    }
+
+    fn object_of(s: &Session, name: &str) -> ObjectId {
+        let hex: String = s.db().query_row("SELECT object_id FROM media WHERE original_name = ?", [name], |r| r.get(0)).unwrap();
+        ObjectId::from_hex(&hex).unwrap()
+    }
+
+    #[test]
+    fn a_file_from_the_phone_beside_the_packs_isnt_an_old_vault() {
+        let _turn = crate::diskspace::TEST_TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        let s = filled(t.path(), 3);
+        let id = object_of(&s, "1.bin");
+        as_from_the_phone(&s, &id);
+        assert_eq!(info(&s).unwrap().loose_objects, 0, "nothing to tidy");
+        let whole = |s: &Session| s.vault().read_object(ObjectKind::Media, &id).unwrap()[..] == [2u8; 60_000][..];
+        // Not while the drive is too full, and that is told.
+        let root = s.vault().root().to_path_buf();
+        crate::diskspace::set_test_free(&root, Some(200 << 20));
+        let full = pack_apart(&s, &|| false);
+        crate::diskspace::set_test_free(&root, None);
+        let full = full.unwrap();
+        assert!(full.packed == 0 && full.no_room > 60_000 && s.vault().is_apart(&id) && whole(&s));
+        assert_eq!(pack_apart(&s, &|| false).unwrap(), Packed { packed: 1, ..Packed::default() });
+        assert!(s.vault().is_packed(&id) && !root.join("media").exists() && whole(&s));
+
+        // The first version kept everything like that: only the button moves it.
+        let mut header: serde_json::Value = serde_json::from_slice(&std::fs::read(root.join("vault.json")).unwrap()).unwrap();
+        header["version"] = 1.into();
+        let id2 = object_of(&s, "2.bin");
+        as_from_the_phone(&s, &id2);
+        s.close();
+        s.release();
+        for name in ["vault.json", "vault.json.bak"] {
+            std::fs::write(root.join(name), serde_json::to_vec(&header).unwrap()).unwrap();
+        }
+        let s = session::unlock(root.to_str().unwrap(), "long enough pw").unwrap();
+        assert_eq!(info(&s).unwrap().loose_objects, 1);
+        assert_eq!(pack_apart(&s, &|| false).unwrap(), Packed::default());
+        let done = convert(&s, &mut |_, _| {}, &AtomicBool::new(false)).unwrap();
+        assert_eq!(tidied(&done), Ok("1 items moved into pack files.".into()));
+        assert!(info(&s).unwrap().loose_objects == 0 && s.vault().header().version == 2);
+        assert!(whole(&s) && s.vault().read_object(ObjectKind::Media, &id2).unwrap()[..] == [3u8; 60_000][..]);
+    }
+
+    /// The power went while a file was put into a pack: the entry has the
+    /// right id and length, but what belongs in it never reached the drive.
+    #[test]
+    fn a_power_cut_while_a_file_goes_into_a_pack_loses_nothing() {
+        let t = tempfile::tempdir().unwrap();
+        let s = filled(t.path(), 3);
+        let id = object_of(&s, "1.bin");
+        as_from_the_phone(&s, &id);
+        let root = s.vault().root().to_path_buf();
+        let at = {
+            let v = s.vault();
+            assert!(v.pack_loose_object(ObjectKind::Media, &id, &|| false).unwrap());
+            v.packs().location(&id).unwrap()
+        };
+        let pack = s.vault().packs().path(at.kind, at.pack);
+        s.release(); // nothing is saved
+        drop(s);
+        let mut bytes = std::fs::read(&pack).unwrap();
+        bytes[(at.offset + 4096) as usize..(at.offset + at.len) as usize].fill(0);
+        std::fs::write(&pack, bytes).unwrap();
+
+        let s = std::sync::Arc::new(session::unlock(root.to_str().unwrap(), "long enough pw").unwrap());
+        crate::strays::after_unlock(&s);
+        let whole = |s: &Session| s.vault().read_object(ObjectKind::Media, &id).unwrap()[..] == [2u8; 60_000][..];
+        assert!(s.vault().is_packed(&id), "listed, as nobody has looked into it");
+        assert!(whole(&s), "read from its own file all the same");
+        let done = pack_apart(&s, &|| false).unwrap();
+        assert_eq!((done.packed, done.bad), (1, 0), "put into a pack once more");
+        assert!(!root.join("media").exists() && whole(&s));
+        s.save().unwrap();
+        let path = s.info().path;
+        drop(s);
+        assert!(whole(&session::unlock(&path, "long enough pw").unwrap()));
+    }
+
+    /// A drive that never gives back what was written: the file is tried
+    /// twice, and then stays as it is until the vault is opened again.
+    #[test]
+    fn a_drive_that_keeps_nothing_isnt_filled_with_copies() {
+        use std::io::{Seek, SeekFrom, Write};
+        let t = tempfile::tempdir().unwrap();
+        let s = filled(t.path(), 2);
+        let bytes: Vec<u8> = (0..3_500_000u32).map(|n| (n * 7 / 5) as u8).collect();
+        import::add_bytes(&s, None, "big.mp4", &bytes).unwrap();
+        s.save().unwrap();
+        let id = object_of(&s, "big.mp4");
+        as_from_the_phone(&s, &id);
+        let packs = s.vault().packs();
+        // Its end is lost as soon as it is in a pack.
+        let loses_it = || {
+            if let Some(at) = packs.location(&id) {
+                let mut f = std::fs::OpenOptions::new().write(true).open(packs.path(at.kind, at.pack)).unwrap();
+                f.seek(SeekFrom::Start(at.offset + at.len - 5000)).unwrap();
+                f.write_all(&[0; 5000]).unwrap();
+            }
+            false
+        };
+        let first = pack_apart(&s, &loses_it).unwrap();
+        assert_eq!((first.packed, first.bad), (2, 1));
+        assert_eq!(pack_apart(&s, &|| false).unwrap(), Packed { bad: 1, ..Packed::default() }, "not again, and still told");
+        assert!(s.vault().is_apart(&id) && !s.vault().is_packed(&id));
+        assert!(s.vault().read_object(ObjectKind::Media, &id).unwrap()[..] == bytes[..]);
+        s.save().unwrap();
+        let path = s.info().path;
+        drop(s);
+        let s = session::unlock(&path, "long enough pw").unwrap();
+        assert_eq!(pack_apart(&s, &|| false).unwrap(), Packed { packed: 1, ..Packed::default() });
+        assert!(s.vault().read_object(ObjectKind::Media, &id).unwrap()[..] == bytes[..]);
+    }
+
+    /// A file goes into a pack, an import (which has the vault) waits for that
+    /// pack, and a new password waits for the vault: nobody waits for ever.
+    #[test]
+    fn packing_never_waits_for_the_vault_while_it_has_the_pack() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let t = tempfile::tempdir().unwrap();
+        let s = std::sync::Arc::new(filled(t.path(), 2));
+        let id = object_of(&s, "1.bin");
+        as_from_the_phone(&s, &id);
+        let (done, all) = mpsc::channel();
+        let (begun, has_begun) = mpsc::channel();
+        let (s1, done1) = (s.clone(), done.clone());
+        std::thread::spawn(move || {
+            // Asked the third time, it is copying: then the others get time to queue up.
+            let asked = std::cell::Cell::new(0);
+            let stop = || {
+                asked.set(asked.get() + 1);
+                if asked.get() == 3 {
+                    let _ = begun.send(());
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+                false
+            };
+            let _ = done1.send(pack_apart(&s1, &stop).unwrap().packed);
+        });
+        has_begun.recv_timeout(Duration::from_secs(60)).unwrap();
+        let (s2, done2) = (s.clone(), done.clone());
+        std::thread::spawn(move || {
+            s2.vault().add_object(ObjectKind::Media, &[9u8; 5000][..]).unwrap();
+            let _ = done2.send(1);
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        std::thread::spawn(move || {
+            drop(s.vault_mut());
+            let _ = done.send(1);
+        });
+        for _ in 0..3 {
+            assert_eq!(all.recv_timeout(Duration::from_secs(60)), Ok(1), "they wait for each other");
+        }
+    }
+
+    /// Another program has a file open that is to go: it is deleted with a
+    /// later save, and never counts as a file without an item.
+    #[test]
+    fn a_file_that_cant_be_deleted_now_goes_later() {
+        let t = tempfile::tempdir().unwrap();
+        let s = filled(t.path(), 2);
+        let id = object_of(&s, "1.bin");
+        as_from_the_phone(&s, &id);
+        // (A folder of that name can't be deleted as a file: the same on every system.)
+        let file = s.vault().object_path(ObjectKind::Media, &id);
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        delete_for_good(&s, "1.bin");
+        assert!(file.exists() && s.is_retired(&id));
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::write(&file, b"still here").unwrap();
+        assert!(!crate::strays::unused(&s).unwrap().contains(&id));
+        assert_eq!(pack_apart(&s, &|| false).unwrap().packed, 0);
+        s.save().unwrap();
+        assert!(!file.exists() && !s.is_retired(&id));
+    }
+
+    #[test]
+    fn only_the_files_of_smart_search_leave_the_models_folder() {
+        let t = tempfile::tempdir().unwrap();
+        assert_eq!((old_model_files(t.path()).len(), delete_old_models(t.path())), (0, Ok(0)));
+        let dir = t.path().join("models");
+        std::fs::create_dir_all(dir.join("clip-vision.onnx")).unwrap(); // a folder of that name
+        for n in ["clip-text.onnx", "clip-en-text.onnx", "clip-mine.onnx", "other.txt"] {
+            std::fs::write(dir.join(n), b"12345").unwrap();
+        }
+        assert_eq!(old_model_files(t.path()).iter().map(|f| f.1).sum::<u64>(), 10);
+        assert_eq!(delete_old_models(t.path()), Ok(10));
+        assert!(dir.join("clip-mine.onnx").is_file() && dir.join("other.txt").is_file() && dir.join("clip-vision.onnx").is_dir());
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("clip-vision.onnx"), b"1").unwrap();
+        assert_eq!(delete_old_models(t.path()), Ok(1));
+        assert!(!dir.exists(), "nothing else was in it");
+    }
+
+    #[test]
+    fn removing_deleted_bytes_right_away_works_on_its_own() {
+        assert_eq!(reclaims_by_itself(false, false), None);
+        assert_eq!(reclaims_by_itself(true, false), Some(false));
+        assert_eq!(reclaims_by_itself(true, true), Some(true));
+        assert_eq!(reclaims_by_itself(false, true), Some(true), "also with the other one off");
+    }
+
+    #[test]
+    fn while_nobody_is_there_little_waste_goes_too_but_not_from_packs_just_written() {
+        let t = tempfile::tempdir().unwrap();
+        let s = filled(t.path(), 12);
+        delete_for_good(&s, "0.bin"); // one of 12: under a quarter
+        assert_eq!(reclaim_auto(&s, false).unwrap(), ReclaimReport::default());
+        let gate = std::sync::Mutex::new(());
+        let away = |there: bool| reclaim_away(&s, &gate, &|| false, &|| !there).unwrap();
+        assert_eq!(away(false), ReclaimReport::default(), "written to just now");
+        let age = |days: u64| {
+            for u in s.vault().pack_usage().unwrap() {
+                let f = std::fs::OpenOptions::new().write(true).open(s.vault().packs().path(u.kind, u.pack)).unwrap();
+                f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(days * 86_400)).unwrap();
+            }
+        };
+        age(8);
+        let back = away(true);
+        assert_eq!((back.moved, back.packs_removed), (0, 0), "somebody is there");
+        let r = away(false);
+        assert!(r.reclaimed_bytes >= 60_000 && r.packs_removed == 1, "{r:?}");
+        assert_eq!(info(&s).unwrap().reclaimable_bytes, 0);
+        // The next day a little is deleted again: the pack that was just written stays as it is.
+        delete_for_good(&s, "1.bin");
+        assert_eq!(away(false), ReclaimReport::default());
+        age(8);
+        assert_eq!(away(false).packs_removed, 1);
+        check_all_present(&s).unwrap();
     }
 
     #[test]

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { bigEnough, budgetBytes, displayScale, forgetPictures, fullPicture, holdPicture, loadPicture, Lru, type Picture, type ShownBox } from './picturecache';
+import { bigEnough, budgetBytes, cachedPicture, displayScale, forgetPictures, fullPicture, holdPicture, loadPicture, Lru, preloadHovered, viewerOpened, type Picture, type ShownBox } from './picturecache';
 
 const MB = 1024 * 1024;
 
@@ -201,6 +201,39 @@ describe('sharing decoded pictures', () => {
     // Kept as it is: the next time nothing is decoded.
     expect(await loadPicture('a', 'image', { w: 3024, h: 4032 }, box)).toBe(p);
     expect(made).toHaveLength(2);
+  });
+
+  it('pictures pointed at in the grid: the last four stay, and go after a minute without a viewer', async () => {
+    vi.useFakeTimers();
+    try {
+      engine();
+      const point = async (src: string) => {
+        preloadHovered({ src, kind: 'image', size });
+        await vi.advanceTimersByTimeAsync(300);
+      };
+      const kept = () => ['v', 'a', 'b', 'c', 'd', 'e', 'f'].filter((s) => cachedPicture(s)).join('');
+      const close = viewerOpened();
+      await loadPicture('v', 'image', size, screen);
+      close();
+      for (const s of ['a', 'b', 'c', 'd', 'e']) await point(s);
+      expect(kept()).toBe('vbcde');
+      // Still pointing at others then: what the viewer left goes all the same.
+      await vi.advanceTimersByTimeAsync(50_000);
+      await point('f');
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(kept()).toBe('cdef');
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(kept()).toBe('');
+      expect(made.every((b) => b.closed === 1)).toBe(true);
+      // One that is opened stays while the viewer is.
+      await point('a');
+      const shut = viewerOpened();
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(kept()).toBe('a');
+      shut();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('the whole picture can be asked for again after it failed once', async () => {

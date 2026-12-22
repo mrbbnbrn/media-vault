@@ -6,9 +6,10 @@
 // notifications show on the lock screen).
 
 import { useSyncExternalStore } from 'react';
+import { noteBegan } from './undo';
 import {
   api, inTauri, onEvent,
-  type AnimationDone, type ConvertDone, type DamageReport, type ExportDone, type ExportProgress, type ImportProgress,
+  type AnimationDone, type ConvertDone, type CopyProgress, type DamageReport, type ExportDone, type ExportProgress, type ImportProgress,
   type ImportReport, type SecondDone, type SecondRunning, type ShareDone, type StorageDone, type StorageProgress, type VideoToolProgress, type ViewableDone, type ViewableProgress,
 } from './api';
 
@@ -273,6 +274,7 @@ const importsDone = new Set<number>();
  */
 export function importAsked(job: number) {
   const id = `import-${job}`;
+  noteBegan(id);
   if (importsDone.has(job) || jobs.some((j) => j.id === id)) return;
   const first = jobs.find((j) => !j.endedAt && (j.id === 'check' || j.id === 'storage' || j.id.startsWith('import-')));
   beginJob({
@@ -306,7 +308,7 @@ export function listenForJobs() {
     const n = r.Ok?.damaged.length ?? 0;
     endJob('check', {
       failed: !r.Ok || n > 0 || !!r.Ok.drive,
-      summary: !r.Ok ? 'The damage check stopped' : r.Ok.drive ? 'The damage check ended early: the drive stopped answering' : n ? `Damage check finished: ${many(n, 'damaged item')} found` : 'Damage check finished: no damage found',
+      summary: !r.Ok ? 'The damage check stopped' : r.Ok.drive ? 'The damage check ended early: the drive stopped answering' : r.Ok.cancelled && !n ? 'Damage check stopped: it can go on later' : n ? `Damage check finished: ${many(n, 'damaged item')} found` : 'Damage check finished: no damage found',
     });
   });
 
@@ -326,7 +328,7 @@ export function listenForJobs() {
   });
   onEvent<SecondDone>('second-done', (d) => ['second', 'second-auto'].forEach((id) => endJob(id, { failed: d.error, summary: d.text ?? undefined })));
 
-  const byBytes = (p: ExportProgress) => ({ done: p.done, total: p.total, fraction: p.totalBytes ? p.bytes / p.totalBytes : undefined });
+  const byBytes = (p: CopyProgress) => ({ done: p.done, total: p.total, fraction: p.totalBytes ? p.bytes / p.totalBytes : undefined });
   onEvent<ExportProgress>('export-progress', (p) =>
     updateJob('export', byBytes(p), { label: 'Exporting', unit: 'files', long: true, cancel: () => api.cancelTask('export').catch(() => {}), cancelLabel: 'Stop' }),
   );
@@ -381,14 +383,17 @@ export function listenForJobs() {
   onEvent<StorageProgress>('storage-progress', (p) => updateJob('storage', { done: p.done, total: p.total }, { label: storageLabel(p.task), long: true }));
   onEvent<StorageDone>('storage-done', (d) => endJob('storage', { failed: !d.ok, summary: d.ok ? `${storageLabel(d.task)}: done` : `${storageLabel(d.task)} stopped` }));
 
-  // Real copies (Ctrl+C / Ctrl+V) report [done, total] and end when they're equal.
-  let copyIdle: ReturnType<typeof setTimeout> | null = null;
-  onEvent<[number, number]>('copy-progress', ([done, total]) => {
-    updateJob('copy', { done, total }, { label: 'Copying', long: true });
-    if (copyIdle) clearTimeout(copyIdle);
-    if (done >= total) endJob('copy', { summary: `Copy finished: ${many(total, 'item')}` });
-    else copyIdle = setTimeout(() => endJob('copy'), 120_000); // never stuck if the last tick was missed
-  });
+  // "Keep in every folder, store once" (LookAlikes.tsx says how it ended).
+  onEvent<[number, number]>('once-progress', ([done, total]) =>
+    updateJob('once', { done: Math.round(done / 1e6), total: Math.max(1, Math.round(total / 1e6)), fraction: total ? done / total : undefined }, {
+      label: 'Comparing exact copies', unit: 'MB', long: true, cancel: () => api.cancelTask('once').catch(() => {}), cancelLabel: 'Stop',
+    }));
+
+  // Real copies (Ctrl+C / Ctrl+V).
+  onEvent<CopyProgress>('copy-progress', (p) =>
+    updateJob('copy', byBytes(p), { label: 'Copying', long: true, cancel: () => api.cancelTask('copy').catch(() => {}), cancelLabel: 'Stop' }),
+  );
+  onEvent<{ failed: boolean; cancelled: boolean }>('copy-done', (d) => endJob('copy', { failed: d.failed, summary: d.failed || d.cancelled ? 'Copying stopped' : 'Copy finished' }));
 }
 
 // ---- background loops (thumbnails, clips, faces, fingerprints) ----------------

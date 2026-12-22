@@ -137,4 +137,23 @@ describe('3D data that failed', () => {
     expect(put).toHaveBeenCalledTimes(1);
     expect(await plateFor('k', req)).toBe(second);
   });
+
+  it('a plate asked for ahead goes first once its picture is on screen', async () => {
+    let come: (v: never) => void = () => {};
+    vi.spyOn(inpaint, 'inpaintPack').mockReturnValueOnce(new Promise((r) => (come = r))).mockResolvedValue({ available: true, model: 'lama', inputSide: 8 } as never);
+    const pc = await import('./picturecache');
+    const pixels = async (_s: string, w: number, h: number) => ({ data: new Uint8ClampedArray(w * h * 4).fill(90), w, h });
+    vi.spyOn(pc, 'pixelsOffThread').mockImplementation(pixels);
+    setPixelReader(pixels);
+    const run = vi.spyOn(api, 'inpaintEstimate').mockResolvedValue({ w: 8, h: 8, data: new Uint8Array(8 * 8 * 4).fill(40) });
+    run.mockClear();
+    const mask = { w: 16, h: 16, data: new Uint8Array(256).fill(255, 90, 150) };
+    const req = { src: mediaUrl(8), w: 16, h: 16, mask, depth: map(100), model: 'lama' };
+    const ahead = plateFor('ahead', { ...req });
+    expect(plateFor('ahead', { ...req, urgent: true })).toBe(ahead);
+    await plateFor('other', { ...req });
+    come({ available: true, model: 'lama', inputSide: 8 } as never);
+    await ahead;
+    expect(run.mock.calls.map((c) => c[0].urgent)).toEqual([false, true]);
+  });
 });

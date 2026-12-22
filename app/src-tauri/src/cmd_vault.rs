@@ -83,20 +83,27 @@ pub(crate) async fn vault_sizes(state: State<'_, Shared>) -> Result<Vec<VaultSiz
     .await
 }
 
+/// Not on the app's main thread: it waits for the disk. (The window sends one at a time, prefs.ts.)
 #[tauri::command]
-pub(crate) fn save_config(
-    app: AppHandle,
-    state: State<'_, Shared>,
-    config: AppConfig,
-) -> Result<AppConfig, String> {
-    let mut cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
-    let mut next = config.sanitized();
-    next.vaults = cfg.vaults.clone(); // vault list is only changed through its own commands
-    next.last_vault = cfg.last_vault.clone();
-    config::save(&state.config_dir, &next).map_err(|e| format!("Couldn't save settings: {e}"))?;
+pub(crate) async fn save_config(app: AppHandle, state: State<'_, Shared>, config: AppConfig) -> Result<AppConfig, String> {
+    let inner = state.inner().clone();
+    let (next, new_key) = blocking(move || {
+        let mut cfg = inner.config.lock().unwrap_or_else(|e| e.into_inner());
+        let mut next = config.sanitized();
+        next.vaults = cfg.vaults.clone(); // vault list is only changed through its own commands
+        next.last_vault = cfg.last_vault.clone();
+        config::save(&inner.config_dir, &next).map_err(|e| format!("Couldn't save settings: {e}"))?;
+        let new_key = next.lock.panic_key != cfg.lock.panic_key;
+        *cfg = next.clone();
+        Ok((next, new_key))
+    })
+    .await?;
+    // After the settings are let go of: asking for a window may wait for the main thread, which may want them.
     nocapture::apply_all(&app, next.block_capture);
     poorfaces::set_rule(&next.poor_faces); // poor faces re-sorted at once
-    *cfg = next.clone();
+    if new_key {
+        crate::panickey::set(&app, &next.lock.panic_key);
+    }
     Ok(next)
 }
 
@@ -155,8 +162,29 @@ pub(crate) async fn create_vault(
 }
 
 /// A wrong password (or wrong recovery words) for a real vault is counted.
-fn note_failure(path: &str) {
-    access::record_failure(std::path::Path::new(path));
+/// Nothing else is: a drive with an error, or a vault that is open elsewhere.
+fn note_failure(path: &str, why: &str) {
+    if session::was_wrong_key(why) {
+        access::record_failure(std::path::Path::new(path));
+    }
+}
+
+/// Unlock this vault. When the password isn't its own but another listed
+/// vault's, that one is opened (and nothing counts as a wrong password).
+fn unlock_or_other(inner: &Inner, path: &str, password: &str) -> Result<session::Session, String> {
+    let why = match session::unlock(path, password) {
+        Err(e) if session::was_wrong_key(&e) => e,
+        r => return r,
+    };
+    let others: Vec<String> = inner.config.lock().unwrap_or_else(|e| e.into_inner()).vaults.iter().map(|v| v.path.clone()).filter(|p| !p.eq_ignore_ascii_case(path)).collect();
+    match access::fits_another(&others, password) {
+        Some(other) => session::unlock(&other, password)
+            .map_err(|e| format!("That is the password of “{}”, which can't be opened now: {e}", session::folder_name(std::path::Path::new(&other)))),
+        None => {
+            note_failure(path, &why);
+            Err(why)
+        }
+    }
 }
 
 #[tauri::command]
@@ -171,10 +199,9 @@ pub(crate) async fn unlock(
     blocking(move || {
         closing::wait_for_locked();
         let s = match take_over {
-            Some(true) => session::take_over(&path, session::Key::Password(&password)),
-            _ => session::unlock(&path, &password),
-        }
-        .inspect_err(|_| note_failure(&path))?;
+            Some(true) => session::take_over(&path, session::Key::Password(&password)).inspect_err(|e| note_failure(&path, e))?,
+            _ => unlock_or_other(&inner, &path, &password)?,
+        };
         Ok(install_session(&inner, s))
     })
     .await
@@ -195,6 +222,14 @@ pub(crate) async fn open_vault(state: State<'_, Shared>, path: String, take_over
     .await
 }
 
+/// Settings → Security: are these this vault's recovery words? Nothing changes.
+#[tauri::command]
+pub(crate) async fn check_recovery(state: State<'_, Shared>, words: String) -> Result<bool, String> {
+    let words = zeroize::Zeroizing::new(words);
+    let s = sess(state.inner())?;
+    blocking(move || Ok(s.vault().recovery_fits(&words))).await
+}
+
 #[tauri::command]
 pub(crate) async fn unlock_with_recovery(
     state: State<'_, Shared>,
@@ -209,7 +244,8 @@ pub(crate) async fn unlock_with_recovery(
             Some(true) => session::take_over(&path, session::Key::Words(&words)),
             _ => session::unlock_with_recovery(&path, &words),
         }
-        .inspect_err(|_| note_failure(&path))?;
+        .inspect_err(|e| note_failure(&path, e))
+        .map_err(|e| if e.contains("password doesn't match") { "Those words don't open this vault.".into() } else { e })?;
         Ok(install_session(&inner, s))
     })
     .await
@@ -463,7 +499,7 @@ pub(crate) fn storage_task(app: AppHandle, state: State<'_, Shared>, task: Strin
                     let _ = app.emit("storage-progress", StorageProgress { task, done, total });
                 }
             }, &cancel)
-            .map(|n| format!("{n} items moved into pack files."))
+            .and_then(|p| storage::tidied(&p))
         } else {
             let waiting = || !inner.imports.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
             storage::reclaim_button(&s, &cancel, &inner.import_gate, &waiting).map(|r| {
@@ -478,6 +514,12 @@ pub(crate) fn storage_task(app: AppHandle, state: State<'_, Shared>, task: Strin
                 }
                 if r.unreadable > 0 {
                     m.push_str(&format!(" {} pack files were left as they are: a file in them can't be read. Run “Check for damage”.", r.unreadable));
+                }
+                if r.damaged > 0 {
+                    m.push_str(&format!(" {} stored files were damaged already and were kept as they are. Run “Check for damage”.", r.damaged));
+                }
+                if r.bad_copies > 0 {
+                    m.push_str(" Then it stopped: the drive gave back something else than was written to it. Nothing was lost (the old files stay), but have a look at that drive or its cable.");
                 }
                 if r.packs_left > 0 {
                     m.push_str(&format!(" {} unused pack files couldn't be deleted yet (another program has them open, e.g. OneDrive syncing); they go next time.", r.packs_left));
@@ -506,20 +548,26 @@ struct TaskProgress {
 }
 
 /// Read every item in full to find damage. Reports "check-progress" and
-/// finally "check-done" with the report.
+/// finally "check-done" with the report. `go_on`: from where the last one
+/// stopped. Imports don't wait for it: it only reads, one file at a time.
 #[tauri::command]
-pub(crate) fn check_damage(app: AppHandle, state: State<'_, Shared>) -> Result<(), String> {
+pub(crate) fn check_damage(app: AppHandle, state: State<'_, Shared>, go_on: Option<bool>) -> Result<(), String> {
     let s = sess(&state)?;
     let inner = state.inner().clone();
     let cancel = begin_task(&inner, "check")?;
     std::thread::spawn(move || {
-        let _turn = inner.import_gate.lock().unwrap_or_else(|e| e.into_inner());
+        let _turn = integrity::turn(true);
         let mut t = throttle::Throttle::new();
-        let r = integrity::run(&s, &cancel, &mut |done, total| {
+        let r = integrity::run(&s, go_on == Some(true), &cancel, &mut |done, total| {
             if t.ready(done == total) {
                 let _ = app.emit("check-progress", TaskProgress { task: "check", done, total });
             }
         });
+        if let Ok(r) = &r
+            && !s.is_closed()
+        {
+            crate::away::seen(&s, r);
+        }
         inner.tasks.lock().unwrap_or_else(|e| e.into_inner()).remove("check");
         let _ = app.emit("check-done", r.map_err(|e| e.to_string()));
     });

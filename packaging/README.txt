@@ -10,6 +10,7 @@ passwords and no media.
 
 Shortcuts
   Ctrl + Shift + L   Panic key: lock immediately and minimise
+                     (another combination: Settings > Security)
 
 How to update
   The app never goes online and never looks for updates. Download the new

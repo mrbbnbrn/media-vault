@@ -639,6 +639,11 @@ fn export_restores_names_folders_and_handles_awkward_names() {
     // The file's own date; without one the date taken.
     conn.execute("UPDATE media SET file_mtime = 1500000000, taken_at = 1400000000 WHERE id = ?", [clip]).unwrap();
     conn.execute("UPDATE media SET file_mtime = NULL, taken_at = 1300000000 WHERE original_name = 'CON.png'", []).unwrap();
+    conn.execute("INSERT INTO folders(name, created_at) VALUES ('trash', 0)", []).unwrap();
+    for (folder, body) in [(None, &b"deleted at the top"[..]), (Some(people), b"deleted in People")] {
+        let id = add_media(&conn, &v, "clip.mp4", folder, body);
+        conn.execute("UPDATE media SET deleted_at = 5 WHERE id = ?", [id]).unwrap();
+    }
     v.save_db(&db::serialize(&conn).unwrap()).unwrap();
     drop(v);
 
@@ -649,8 +654,11 @@ fn export_restores_names_folders_and_handles_awkward_names() {
     let items = export::list_items(&conn, None).unwrap();
     let out = t.path().join("out");
     let report = export::export_items(&v, &conn, &items, &out, |_, _, _| {}).unwrap();
-    assert_eq!(report.exported, 5);
+    assert_eq!(report.exported, 7);
     assert!(report.failed.is_empty());
+    // What is in the trash comes too, not among the others; "trash" is taken by a folder.
+    assert_eq!(fs::read(out.join("Trash (2)").join("clip.mp4")).unwrap(), b"deleted at the top");
+    assert_eq!(fs::read(out.join("Trash (2)").join("People").join("clip.mp4")).unwrap(), b"deleted in People");
 
     let alex_dir = out.join("People").join("Alex_ best_worst");
     let mut got: Vec<(String, Vec<u8>)> = fs::read_dir(&alex_dir)
@@ -759,4 +767,32 @@ fn schema_v2_has_weights_and_upgrades_v1_libraries() {
     assert_eq!(w, 1.0);
     up.execute("UPDATE folders SET cover_media_id = NULL", [])
         .unwrap();
+}
+
+#[test]
+fn a_password_or_the_words_are_checked_without_touching_the_vault() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("v");
+    let (v, words) = Vault::create(&root, "the right password", KdfParams::TEST_ONLY).unwrap();
+    let files = || {
+        let mut l: Vec<_> = std::fs::read_dir(&root).unwrap().flatten().map(|e| (e.file_name(), std::fs::read(e.path()).ok())).collect();
+        l.sort();
+        l
+    };
+    let before = files();
+    let header = vault_core::read_header(&root).unwrap();
+    // (Also while the vault is open here: no lock is asked for.)
+    assert!(Vault::password_fits(&header, "the right password").unwrap());
+    assert!(!Vault::password_fits(&header, "the wrong password").unwrap());
+    assert!(v.recovery_fits(words.as_str()));
+    assert!(v.recovery_fits(&words.as_str().to_uppercase()));
+    let mut other = words.words();
+    let last = other.len() - 1;
+    other.swap(0, last);
+    assert!(!v.recovery_fits(&other.join(" ")));
+    assert!(!v.recovery_fits("hello") && !v.recovery_fits(""));
+    assert_eq!(files(), before);
+    // A vault without a password has none that fits.
+    let (open, _) = Vault::create_without_password(&t.path().join("o"), KdfParams::TEST_ONLY).unwrap();
+    assert!(!Vault::password_fits(open.header(), "").unwrap());
 }

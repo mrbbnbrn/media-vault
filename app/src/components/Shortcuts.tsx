@@ -4,6 +4,7 @@ import { useEffect } from 'react';
 import { useViewerPrefs } from '../prefs';
 import { Modal } from './Dialogs';
 import { noLayerOpen } from '../keylayers';
+import { panicKeyNow } from '../panickey';
 
 export const shortcuts = (seek: number, big: number): { group: string; keys: [string, string][] }[] => [
   {
@@ -18,12 +19,14 @@ export const shortcuts = (seek: number, big: number): { group: string; keys: [st
       ['Click', 'Select (a folder in the sidebar also opens)'],
       ['Arrow keys', 'Move the selection (Shift: extend it)'],
       ['Enter', 'Open the selected item or folder'],
+      ['In Quick sort', 'Type a folder name and press Enter; Enter alone: the same folder again; Ctrl+1 … Ctrl+9: the folder with that number'],
       ['Space', 'Quick look (Space or Esc closes, ←/→ next and previous, F favourite, T tags, Delete to the trash, Ctrl+Z undo, Ctrl+Y again)'],
       ['F', 'Favourite what is selected (again: take it out)'],
       ['T', 'Tags of what is selected: click to put one on or take it off, or type (Enter takes the marked one)'],
       ['Type letters in the folder list', 'Jump to the first folder starting with them (click the list first)'],
       ['Backspace / Alt+←', 'Back (also the mouse back button)'],
       ['Alt+→', 'Forward (also the mouse forward button)'],
+      ['Several words in the search', 'All of them must be in the name, in any order; "words in quotes" stay together'],
       ['Ctrl+F', 'Search; in a folder only inside it and its subfolders (× on “in …” searches everywhere; Esc clears, Esc again leaves the search)'],
       ['Middle-click a folder', 'Open it in a new tab (in the background)'],
       ['Shift + middle-click a folder', 'Play it as a slideshow'],
@@ -105,6 +108,14 @@ export const shortcuts = (seek: number, big: number): { group: string; keys: [st
     ],
   },
   {
+    group: 'Text and PDF',
+    keys: [
+      ['Space / Page Down', 'On by a screenful (Shift + Space or Page Up: back)'],
+      ['↑ / ↓, Home / End', 'A little up or down, the start, the end'],
+      ['Page number at the top left', 'Type a page and press Enter to go there; a PDF opens at the page you were on'],
+    ],
+  },
+  {
     group: 'Videos and GIFs',
     keys: [
       ['← / →', `Jump back / forward ${seek} s (change in Settings); at the end → goes to the next item, at the start ← to the previous`],
@@ -135,24 +146,27 @@ export const shortcuts = (seek: number, big: number): { group: string; keys: [st
       ['Mouse wheel  /  ← →', 'Slower or faster current'],
       ['Mouse at the bottom', 'Speed, flow amount and layers'],
       ['Space', 'Pause / carry on'],
-      ['Esc', 'Leave the river'],
+      ['F11', 'Clean full screen (in the museum too)'],
+      ['Esc', 'Leave full screen, then the river'],
     ],
   },
   {
     group: 'Multi-screen',
     keys: [
-      ['Space', 'Pause / play all'],
+      ['Space', 'Pause / play all (while you watch one alone: only that one)'],
       ['1 – 8', 'Choose a panel'],
       ['← / →, M, F', 'Previous / next, mute and favourite in the chosen panel'],
       ['Ctrl+Z  /  Ctrl+Y', 'Undo the last change (a favourite, a deleted layout…) / do it again'],
       ['Double-click a panel', 'Watch it alone; the others pause. Double-click or Esc to return'],
+      ['F over a wall tile', 'Favourite on/off for the one under the mouse (all six wall modes)'],
+      ['Right-click a wall tile', 'Favourite, show it in its folder; lock it (Wall and Mosaic)'],
       ['Double-click a wall tile', 'Watch it alone; the wall waits'],
       ['F11', 'Clean full screen'],
     ],
   },
   {
     group: 'Anywhere',
-    keys: [['Ctrl+Shift+L', 'Lock the vault now (panic key; a vault without a password just closes)']],
+    keys: [[panicKeyNow(), 'Lock the vault now (panic key; a vault without a password just closes)']],
   },
 ];
 

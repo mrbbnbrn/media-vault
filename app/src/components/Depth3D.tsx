@@ -52,6 +52,7 @@ import {
 import { TrackPlayer, type TrackIndex } from '../track3d';
 import { COLS, motionDamp, ROWS, tileRect, type FrameInfo, type TileName } from '../video3dmath';
 import { drawnRect, type Fit } from '../flip';
+import type { BeatLive } from '../beats';
 import {
   fadeAt, fadeDone, fadeTo, flatDepth, maskStats, newFade, subjectDepth, subjectFrame, subjectLetGo, subjectOf,
   type SubjectStats,
@@ -101,8 +102,8 @@ interface Props {
   track?: { item: number; index: TrackIndex };
   /** Videos and GIFs: a calmer camera (slower, smaller, less on fast scenes). */
   calm?: boolean;
-  /** 3D to the beat: `pulse` goes up by one on every beat; a push closer or a little bounce, this strong (1 = as designed). */
-  beat?: { pulse: number; kind: 'push' | 'bounce'; amount: number };
+  /** 3D to the beat: `live.pulse` goes up by one on every beat; a push closer or a little bounce, this strong (1 = as designed). */
+  beat?: { live: BeatLive; kind: 'push' | 'bounce'; amount: number };
   /** Subject effects (pictures; videos and GIFs whose prepared 3D has the outline): each 0 = off, else its amount (1 = as designed). */
   subject?: { lift: number };
   /** The depth map is wanted (false: the camera stays still anyway, so a flat one is used without asking). */
@@ -952,12 +953,16 @@ export function Depth3D(props: Props) {
   const subjOn = wantsOutline(props);
   // 3D to the beat: when the last beat came.
   const beatAt = useRef(-Infinity);
-  const pulse = props.beat?.pulse;
+  const beats = props.beat?.live;
   useEffect(() => {
-    if (pulse == null || pulse === 0) return;
-    beatAt.current = performance.now();
-    kick.current();
-  }, [pulse]);
+    let last = beats?.pulse;
+    return beats?.on(() => {
+      if (beats.pulse === last) return;
+      last = beats.pulse;
+      beatAt.current = performance.now();
+      kick.current();
+    });
+  }, [beats]);
   // Paused: the shared camera waits (it never jumps on afterwards).
   const clock = useRef({ halted: props.halted });
   useEffect(() => {
@@ -1283,7 +1288,7 @@ export function Depth3D(props: Props) {
           const outline = mk!.mask;
           const holeOf = mapKey(p.src, '', p.subjectModel ?? '');
           void Promise.all([
-            plateFor(layersId, { src: p.src, ...layerSize, mask: outline, depth: wantDepth, model: fillModel, save: tags && vaultId != null ? { id: vaultId, tag: tags.plate } : undefined }),
+            plateFor(layersId, { src: p.src, ...layerSize, mask: outline, depth: wantDepth, model: fillModel, urgent: true, save: tags && vaultId != null ? { id: vaultId, tag: tags.plate } : undefined }),
             holeFor(holeOf, outline),
           ]).then(([pl, hl]) => {
             if (!alive || !pl || plate?.key !== key || s.gl.isContextLost()) return;
@@ -1321,7 +1326,7 @@ export function Depth3D(props: Props) {
         if (bdw && bord?.key !== bKey) {
           const key = bKey;
           bord = { key, got: null };
-          void borderFor(layersId, { src: p.src, natural: layerSize, size: bdw.size, depth: wantDepth, model: bdw.model, save: lookId != null ? { id: lookId, tag: borderTag(depthTag(ds!), bdw.size, bdw.model) } : undefined }).then((g) => {
+          void borderFor(layersId, { src: p.src, natural: layerSize, size: bdw.size, depth: wantDepth, model: bdw.model, urgent: true, save: lookId != null ? { id: lookId, tag: borderTag(depthTag(ds!), bdw.size, bdw.model) } : undefined }).then((g) => {
             if (!alive || !g || bord?.key !== key || s.gl.isContextLost()) return;
             try {
               uploadRgba(s, s.bord, 6, g.W, g.H, g.data);
@@ -1629,12 +1634,13 @@ export function Depth3D(props: Props) {
     };
   }, [props.src, nw, nh, !!props.mouse, !!props.video, props.track?.index]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Subject effects: this picture's outline, worked out first (the neighbours' ones are worked out ahead by the viewer).
+  // Subject effects: this picture's outline (the neighbours' ones are worked out ahead by the viewer). Its depth goes
+  // first: the picture moves with that alone, and it is much quicker.
   useEffect(() => {
     if (!subjOn) return;
     let alive = true;
     const src = props.src;
-    void subjectOf(src, true).then((m) => {
+    void (props.depth === false ? Promise.resolve(null) : depthOf(src, true)).then(() => (alive ? subjectOf(src, true) : null)).then((m) => {
       if (!alive) return;
       const stats = maskStats(m);
       maskRef.current = m && stats ? { src, mask: m, stats } : null;

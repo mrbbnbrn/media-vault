@@ -84,8 +84,9 @@ export function stoppedText(left: number): string {
     : 'Face scan stopped.';
 }
 
-/** After "Scan for faces": `queued` items now wait in `what` ("“Holiday”", "12 items"); a pause that was on is over. */
-export function askedText(queued: number, what: string, wasPaused: boolean): string {
+/** After "Scan for faces": `queued` items now wait in `what` ("“Holiday”", "12 items"); a pause that was on is over. `someOff`: face search is off for some folders. */
+export function askedText(queued: number, what: string, wasPaused: boolean, someOff = false): string {
+  if (!queued && someOff) return `Nothing to scan${what ? ` in ${what}` : ''}: it was scanned already, or face search is off for its folder (right-click the folder → Faces).`;
   if (!queued) return what ? `Everything in ${what} has been scanned for faces already.` : 'Everything has been scanned for faces already.';
   return `Scanning ${plural(queued, 'item')}${what ? ` in ${what}` : ''} for faces.${wasPaused ? ' (Face scanning was paused; it is on again.)' : ''}`;
 }

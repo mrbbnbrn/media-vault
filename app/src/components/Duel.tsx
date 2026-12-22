@@ -1,6 +1,7 @@
 // Duel mode: two pictures side by side; pick the one you like more. Each pick
-// updates both ratings (Elo), and the ratings set the weights used by
-// "Weighted random", so your favourites come up more often.
+// updates both ratings (Elo), and moves how often both come up as much as
+// their rating moved, so your favourites come up more often. What was set by
+// hand stays the starting point; what never comes up isn't offered.
 //
 // Click or ← / → = pick, ↓ = skip, Ctrl+Z = undo, Esc = close with a summary.
 
@@ -8,7 +9,7 @@ import { errText } from '../text';
 import { ComesUp, howOften } from '../howoften';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, mediaUrl, thumbUrl, type DuelState, type Item } from '../api';
-import { pairKey, pickPair } from '../viewerlogic';
+import { duelPool, pairKey, pickPair } from '../viewerlogic';
 import { CloseIcon, UndoIcon } from './Icons';
 import { useLayer } from '../keylayers';
 import { Modal } from './Dialogs';
@@ -21,7 +22,7 @@ interface Done {
 }
 
 export function Duel({ items, onClose }: { items: Item[]; onClose: () => void }) {
-  const pool = useMemo(() => items.filter((i) => i.kind === 'image' || i.kind === 'gif' || i.kind === 'video'), [items]);
+  const pool = useMemo(() => duelPool(items), [items]);
   const byId = useMemo(() => new Map(pool.map((i) => [i.id, i])), [pool]);
   const [ratings, setRatings] = useState<Map<number, DuelState> | null>(null);
   const [pair, setPair] = useState<[number, number] | null>(null);

@@ -5,6 +5,7 @@
 // player doesn't re-render for it.
 
 import { useEffect, useRef } from 'react';
+import type { BeatLive } from '../beats';
 import type { RingInfo } from '../slidering';
 import './slidering.css';
 
@@ -12,11 +13,11 @@ const SIZE = 26;
 const R = 11;
 const C = 2 * Math.PI * R;
 
-export function SlideRing({ read, pulse, children }: {
+export function SlideRing({ read, beats, children }: {
   /** What to show now (null: the slide hasn't started yet, so a full ring). */
   read: () => RingInfo | null;
-  /** Counts beats heard (beat sync), for the pulse. */
-  pulse: number;
+  /** The beats heard (beat sync), for the pulse. */
+  beats: BeatLive;
   children: React.ReactNode;
 }) {
   const root = useRef<HTMLSpanElement>(null);
@@ -67,12 +68,16 @@ export function SlideRing({ read, pulse, children }: {
   }, []);
 
   // A little beat on each beat heard.
-  const firstPulse = useRef(pulse);
   useEffect(() => {
-    const el = root.current;
-    if (!el || pulse === firstPulse.current || el.dataset.mode !== 'beat' || typeof el.animate !== 'function') return;
-    el.animate([{ transform: 'scale(1.16)' }, { transform: 'scale(1)' }], { duration: 220, easing: 'cubic-bezier(0.2, 0.8, 0.3, 1)' });
-  }, [pulse]);
+    let last = beats.pulse;
+    return beats.on(() => {
+      const el = root.current;
+      const came = beats.pulse !== last;
+      last = beats.pulse;
+      if (!el || !came || el.dataset.mode !== 'beat' || typeof el.animate !== 'function') return;
+      el.animate([{ transform: 'scale(1.16)' }, { transform: 'scale(1)' }], { duration: 220, easing: 'cubic-bezier(0.2, 0.8, 0.3, 1)' });
+    });
+  }, [beats]);
 
   return (
     <span ref={root} className="slide-ring" data-mode="time">

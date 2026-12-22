@@ -63,10 +63,10 @@ export function typeLine(kind: Kind | string, ext: string | null | undefined): s
 export const IMPORT_FILTERS = [
   { name: 'All files', extensions: ['*'] },
   {
-    name: 'Pictures, videos, music, documents and .7z archives',
+    name: 'Pictures, videos, music, documents and .7z or .zip archives',
     extensions: ['jpg', 'jpeg', 'jpe', 'jfif', 'png', 'apng', 'webp', 'avif', 'bmp', 'gif', 'heic', 'heif', 'tif', 'tiff',
       'mp4', 'm4v', 'webm', 'mov', 'mkv', 'avi', 'wmv', 'flv', 'mpg', 'mpeg', '3gp', 'mts', 'm2ts', 'mp3', 'm4a', 'aac', 'flac', 'wav', 'ogg', 'oga', 'opus', 'weba',
-      'pdf', 'txt', 'md', 'log', 'csv', 'json', 'xml', 'srt', '7z', '001'],
+      'pdf', 'txt', 'md', 'log', 'csv', 'json', 'xml', 'srt', '7z', 'zip', '001'],
   },
 ];
 
@@ -77,6 +77,10 @@ export const PHONE_KINDS: readonly string[] = ['image', 'gif', 'video'];
 export function phoneSkippedText(n: number): string {
   return `${n === 1 ? '1 file was' : `${n} files were`} skipped: the phone's vault takes only pictures, GIFs and videos.`;
 }
+
+/** Pairs (a HEIC or MOV and the viewable copy made of it) go to the phone once. */
+export const doublesText = (n: number) =>
+  `${n === 1 ? '1 double was' : `${n.toLocaleString('en-US')} doubles were`} left out: a file and its viewable copy go to the phone only once.`;
 
 /** How to get the phone connected (shown while it is away). */
 export const PHONE_HINT = 'Unlock the hidden vault in Baro Alarm on your phone, on the same Wi-Fi (older Baro Alarm: open Aktarım)';

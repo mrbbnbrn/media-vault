@@ -5,7 +5,8 @@
 // - while idle: with a 3D or subject effect on and no keyboard or mouse for
 //   IDLE_MS, the pictures being viewed are worked out (and saved), a block at
 //   a time, one model after another (idlePlan), stopping as soon as there's
-//   input, and waiting while something plays or background work is paused;
+//   input, and waiting while something plays, background work is paused, or you
+//   work in another program (the backend knows: userbusy.rs `may_prepare`);
 // - while looking: the layers and the border of the next pictures
 //   (layersAhead), once the one on screen has its own;
 // - in the background, on request: the pictures missing a saved map (whole
@@ -23,20 +24,22 @@
 // are made only as the viewer draws them with the settings in use now.
 
 import { errText } from './text';
-import { api, mediaUrl, onLocked, type DepthMap, type DerivedKind, type Item, type ItemFilter, type ViewerSettings } from './api';
+import { api, mediaUrl, onLocked, vaultSession, type DepthMap, type DerivedKind, type Item, type ItemFilter, type ViewerSettings } from './api';
 import { viewerPrefs } from './prefs';
 import { beginJob, endJob, updateJob } from './jobs';
-import { notePictures, savedId } from './derived';
+import { driveFull, ensureSaved, notePictures, savedGone, savedId, saveFailures } from './derived';
 import { depthChoice, depthOf, depthPack, depthSetup, depthTag, edgesSetting, forgetDepth, knownDepth, lastSpeed, setupOf, type DepthSetup } from './depth';
 import { flatDepth, forgetSubjects, knownSubject, lastSubjectSpeed, maskStats, subjectOf, subjectPack, subjectSetup, subjectSetupOf, subjectTag, type SubjectSetup } from './subject';
-import { backgroundPaused, giveWay } from './bgpace';
+import { backgroundPaused, giveWay, unseen } from './bgpace';
+import { say } from './messages';
+import { aboutTime } from './video3d';
 import { onForget3d } from './forget3d';
 import { foreFor, forgetLayers, layerKey, layersSettled, layerTags, mapKey, plateFor, refinedDepth } from './plate';
 import { borderFor, borderTag, bordersSettled, forgetLooks } from './looklayers';
 import { edgesStrength } from './layers';
 import { inpaintChoice, inpaintPack } from './inpaint';
 import { pictureSize } from './layerpixels';
-import { knownMs, stillSpeed } from './speeds3d';
+import { knownMs, noteMs, stillSpeed } from './speeds3d';
 import { askedPictures, forgetPictures, gotOn, picturesCleared, picturesOver } from './asked3d';
 
 /** No keyboard or mouse for this long counts as idle (ms). */
@@ -99,7 +102,7 @@ export function startIdlePrepare(list: () => string[], want: { depth: boolean; s
   let last = performance.now();
   let busy = false;
   let stopped = false;
-  /** Nothing left to do: looked again after this (ms, performance.now()). */
+  /** Nothing left to do, or not now: looked again after this (ms, performance.now()). */
   let nextLook = 0;
   /** Which items have which map saved, asked once. */
   const have = new Map<string, Promise<Set<number>>>();
@@ -114,12 +117,13 @@ export function startIdlePrepare(list: () => string[], want: { depth: boolean; s
   const timer = window.setInterval(() => {
     if (busy || performance.now() < nextLook || !idle()) return;
     busy = true;
-    void idleRun(list(), want, idle, have)
-      .then((left) => {
-        if (!left) nextLook = performance.now() + 60_000;
-      })
+    void (async () => {
+      if (!(await cardFree())) nextLook = performance.now() + NOT_FREE_MS;
+      else if (!(await idleRun(list(), want, async () => idle() && (await cardFree()) && idle(), idle, have))) nextLook = performance.now() + 60_000;
+    })()
       .catch(() => {
-        /* tried again when next idle */
+        // (Something couldn't be saved, or asked: not again every second.)
+        nextLook = performance.now() + 60_000;
       })
       .finally(() => {
         busy = false;
@@ -133,8 +137,12 @@ export function startIdlePrepare(list: () => string[], want: { depth: boolean; s
   };
 }
 
-/** One idle stretch: works through the plan until there's input. Returns whether something was still to do. */
-async function idleRun(srcs: string[], want: { depth: boolean; subject: boolean }, idle: () => boolean, have: Map<string, Promise<Set<number>>>): Promise<boolean> {
+/** Somebody uses this computer, or another program needs the card: asked again after this (ms). */
+const NOT_FREE_MS = 5000;
+const cardFree = () => api.mayPrepareQuietly().catch(() => false);
+
+/** One idle stretch: works through the plan until there's input (`goOn`: asked before each step). Returns whether something was still to do. */
+async function idleRun(srcs: string[], want: { depth: boolean; subject: boolean }, goOn: () => Promise<boolean>, idle: () => boolean, have: Map<string, Promise<Set<number>>>): Promise<boolean> {
   if (want.depth && !depthSetup()) await depthPack();
   if (want.subject && !subjectSetup()) await subjectPack();
   const d = want.depth ? depthSetup() : null;
@@ -174,14 +182,24 @@ async function idleRun(srcs: string[], want: { depth: boolean; subject: boolean 
   const kinds: IdleKind[] = [...(d ? ['depth' as const] : []), ...(s ? ['outline' as const] : []), ...(layers ? ['layers' as const] : []), ...(border?.fillOk ? ['border' as const] : [])];
   const plan = idlePlan(srcs, kinds, todo);
   for (const step of plan) {
-    if (!idle()) return true;
+    if (!(await goOn())) return true;
     const x = { src: step.src, itemId: savedId(step.src) };
+    const session = vaultSession();
+    const before = saveFailures().n;
     let ok = false;
-    if (step.kind === 'depth') ok = !!(await depthOf(x.src));
-    else if (step.kind === 'outline') ok = !!(await subjectOf(x.src));
+    if (step.kind === 'depth' || step.kind === 'outline') {
+      const m = step.kind === 'depth' ? await depthOf(x.src) : await subjectOf(x.src);
+      if (m && x.itemId != null) await ensureSaved(step.kind, tagOf[step.kind], x.itemId, m, session).catch(() => {}); // (counted: see below)
+      ok = !!m;
+    }
     else if (step.kind === 'layers') ok = (await makeLayers(x, layers!, true).catch(() => 'failed')) !== 'failed';
     else ok = await makeBorder(x, border!, true).catch(() => false);
+    // (The drive is full, say: nothing is kept, so working out more would be for nothing.)
     const key = keyOf(step);
+    if (saveFailures().n !== before) {
+      if (idle()) tries.set(key, (tries.get(key) ?? 0) + 1);
+      throw new Error(saveFailures().why);
+    }
     if (ok) prepared.add(key);
     // (Input came, or the vault locked under it: that doesn't count as a failure.)
     else if (idle()) tries.set(key, (tries.get(key) ?? 0) + 1);
@@ -241,6 +259,8 @@ export interface RebuildState {
   waiting: number;
   /** What it's doing or how it ended, in a few words (null = nothing to say). */
   note: string | null;
+  /** "1,240 maps, about 75 minutes", once it has been counted (null: not yet, or nothing to do). */
+  plan?: string | null;
 }
 
 /** One request: which pictures, and whether saved ones are cleared and worked out again. */
@@ -255,11 +275,15 @@ export interface PrepareRequest {
   again?: boolean;
   /** Only the depth and outline models chosen in the 3D settings (not every installed one). */
   inUse?: boolean;
+  /** Outlines too, whatever uses them: there were some before they were all to be worked out again (kept with the request, for when it goes on later). */
+  outlines?: boolean;
 }
 
 let state: RebuildState = { running: false, done: 0, total: 0, what: null, waiting: 0, note: null };
 let stopAsked = false;
 const queue: PrepareRequest[] = [];
+/** Ended because nothing could be saved any more: still in the vault's list, so they go on after the next unlock. */
+const heldBack: PrepareRequest[] = [];
 const subs = new Set<() => void>();
 const JOB = 'prepare-3d';
 
@@ -280,6 +304,7 @@ export function onRebuild(cb: () => void): () => void {
 /** Stops the job running now (after the picture being worked on), drops the ones waiting, and doesn't go on with them later. */
 export function stopRebuild() {
   forgetPictures();
+  heldBack.length = 0;
   halt();
 }
 
@@ -323,6 +348,11 @@ export function folderFilters(fs: { id: number; person: boolean }[], people: boo
 export function prepareInBackground(r: PrepareRequest): 'started' | 'queued' | 'already' {
   if (state.what === r.what && state.running && !stopAsked && !r.again && !!running?.onlyFaces === !!r.onlyFaces && !!running?.inUse === !!r.inUse) return 'already';
   if (queue.some((q) => q.what === r.what && !!q.again === !!r.again && !!q.onlyFaces === !!r.onlyFaces && !!q.inUse === !!r.inUse)) return 'already';
+  // Asked for again after it ended early: this one takes its place.
+  for (const h of heldBack.filter((q) => q.what === r.what && !!q.onlyFaces === !!r.onlyFaces && !!q.inUse === !!r.inUse)) {
+    heldBack.splice(heldBack.indexOf(h), 1);
+    picturesOver(h);
+  }
   queue.push(r);
   askedPictures(r);
   if (state.running) {
@@ -336,8 +366,8 @@ export function prepareInBackground(r: PrepareRequest): 'started' | 'queued' | '
 async function drain() {
   while (queue.length) {
     const r = queue.shift()!;
-    await runOne(r);
-    picturesOver(r);
+    if (await runOne(r)) picturesOver(r);
+    else heldBack.push(r);
   }
 }
 
@@ -390,6 +420,40 @@ function passMs(p: Pass): { ms: number; measured: boolean } {
   return { ms: p.kind === 'depth' ? (/large|base/.test(p.setup.model) ? 550 : 220) : /lite/.test(p.setup.model) ? 700 : 1600, measured: false };
 }
 
+/** The layers and the border of one picture, while that wasn't measured here (ms). */
+const LAYERS_GUESS_MS = 1200;
+const BORDER_GUESS_MS = 900;
+const layersSpeed = (fill: string) => `still:layers:${fill || 'simple'}`;
+const borderSpeed = (fill: string) => `still:border:${fill || 'simple'}`;
+
+/** Outlines are worked out too when no effect that is on uses them (Settings, remembered on this computer; off unless ticked). */
+const OUTLINES_TOO = 'mv-prep-outlines';
+export function outlinesToo(): boolean {
+  try {
+    return localStorage.getItem(OUTLINES_TOO) === '1';
+  } catch {
+    return false;
+  }
+}
+export function setOutlinesToo(on: boolean) {
+  try {
+    localStorage.setItem(OUTLINES_TOO, on ? '1' : '0');
+  } catch { /* off then */ }
+}
+
+/** What the job running now has to do, once it has been counted: "1,240 maps, about 75 minutes"; or how it ended before that ("Nothing to do…"). */
+export function whenPlanned(): Promise<string> {
+  return new Promise((ok) => {
+    const look = () => {
+      if (state.running && !state.plan) return;
+      subs.delete(look);
+      ok(state.plan ?? state.note ?? '');
+    };
+    subs.add(look);
+    look();
+  });
+}
+
 export interface AllModelsPlan {
   models: string[];
   pictures: number;
@@ -420,15 +484,20 @@ export async function allModelsPlan(r: PrepareRequest): Promise<AllModelsPlan> {
   return out;
 }
 
-/** Only the depth and outline models chosen in the 3D settings (the ones the viewer uses). */
-async function passesInUse(): Promise<Pass[]> {
+/**
+ * Only the depth and outline models chosen in the 3D settings (the ones the viewer uses). The outlines, by far
+ * the slowest, only when an effect that is on uses them (or they are wanted anyway: outlinesToo), or when some
+ * are saved and everything is to be worked out again.
+ */
+async function passesInUse(r: PrepareRequest): Promise<Pass[]> {
   if (!depthSetup()) await depthPack().catch(() => null);
   if (!subjectSetup()) await subjectPack().catch(() => null);
   const out: Pass[] = [];
   const d = depthSetup();
   const o = subjectSetup();
   if (d) out.push({ kind: 'depth', setup: d, tag: depthTag(d), name: 'depth' });
-  if (o) out.push({ kind: 'outline', setup: o, tag: subjectTag(o), name: 'outline' });
+  if (o && r.again && !r.outlines && (await api.derivedHave('outline', subjectTag(o))).length) r.outlines = true;
+  if (o && (outlineInUse(viewerPrefs()) || outlinesToo() || r.outlines)) out.push({ kind: 'outline', setup: o, tag: subjectTag(o), name: 'outline' });
   return out;
 }
 
@@ -561,28 +630,36 @@ async function makeBorder(x: { src: string; itemId: number | null }, plan: Looks
 /** The request being worked on. */
 let running: PrepareRequest | null = null;
 
-async function runOne(r: PrepareRequest): Promise<void> {
+/** After this many saves in a row that failed (or at once when the drive is full) preparing ends: it would be for nothing. */
+const UNSAVED_MAX = 3;
+
+/** The saved 3D data of pictures was deleted: the copies in memory go too (else they'd be used without being saved again). */
+export function forgetMade() {
+  savedGone();
+  forgetDepth();
+  forgetSubjects();
+  forgetLayers();
+  forgetLooks();
+}
+
+/** True: over and done with. False: it had to end early and should go on later (nothing could be saved any more). */
+async function runOne(r: PrepareRequest): Promise<boolean> {
+  const session = vaultSession();
+  let keepIt = false;
   stopAsked = false;
   running = r;
-  set({ running: true, done: 0, total: 0, what: r.what, waiting: queue.length, note: r.again ? 'Clearing the saved ones…' : 'Finding the pictures…' });
+  set({ running: true, plan: null, done: 0, total: 0, what: r.what, waiting: queue.length, note: 'Finding the pictures…' });
   beginJob({ id: JOB, label: 'Preparing 3D data', detail: `${r.what}${r.onlyFaces ? ', pictures with faces' : ''}${r.inUse ? ', models in use' : ''}`, long: true, unit: 'maps', cancel: stopRebuild, cancelLabel: 'Stop' });
   let ok = true;
   let failedMaps = 0;
   try {
-    if (r.again) {
-      await api.derivedClear('pictures');
-      picturesCleared(r);
-      // The copies in memory would otherwise be used without being saved again.
-      forgetDepth();
-      forgetSubjects();
-      forgetLayers();
-      forgetLooks();
-    }
-    const passes = r.inUse ? await passesInUse() : await allPasses();
+    const passes = r.inUse ? await passesInUse(r) : await allPasses();
     if (!passes.length) {
-      set({ note: r.again ? 'Cleared. No depth or outline model is installed, so nothing was worked out.' : 'No depth or outline model is installed, so there is nothing to work out.' });
+      // (There may be an outline model that nothing uses now.)
+      const unused = !!r.inUse && !!subjectSetup();
+      set({ note: unused ? 'No depth model is installed, and no effect that needs outlines is on, so there is nothing to work out.' : 'No depth or outline model is installed, so there is nothing to work out.' });
       ok = false;
-      return;
+      return true;
     }
     let pics = await picturesOf(r.filters, r.ids);
     let skipped = 0;
@@ -593,74 +670,110 @@ async function runOne(r: PrepareRequest): Promise<void> {
       pics = pics.filter((p) => keep.has(p.itemId));
     }
     notePictures(pics);
+    // The 3D layers for the settings in use now, and the border fill when it is on (after the maps they are made from).
+    const plan = await layerPlan();
+    const looks = await looksPlan();
+    if (r.again && !stopAsked) {
+      // Only what is made again below: other models' maps, and layers for other settings, stay.
+      set({ note: 'Clearing the saved ones…' });
+      const which: [DerivedKind, string][] = passes.map((p) => [p.kind, p.tag]);
+      if (plan) which.push(['fore', plan.tags.fore], ...(plan.fillOk ? [['plate', plan.tags.plate] as [DerivedKind, string]] : []));
+      if (looks?.fillOk) which.push(['plate', looks.tag]);
+      await api.derivedRemove(pics.map((p) => p.itemId), which, session);
+      picturesCleared(r);
+      forgetMade();
+    }
     // For each model, the pictures that don't have its map saved yet.
     const work = await Promise.all(passes.map(async (p) => {
       const have = new Set(await api.derivedHave(p.kind, p.tag).catch(() => [] as number[]));
       return { p, todo: pics.filter((x) => !have.has(x.itemId)) };
     }));
-    // The 3D layers for the settings in use now (after the maps they are made from).
-    const plan = await layerPlan();
     let layerTodo: typeof pics = [];
     if (plan) {
       const tags: ['fore' | 'plate', string][] = [['fore', plan.tags.fore], ...(plan.fillOk ? [['plate', plan.tags.plate] as ['plate', string]] : [])];
       const sets = (await Promise.all(tags.map(([kind, tag]) => api.derivedHave(kind, tag).catch(() => [] as number[])))).map((h) => new Set(h));
       layerTodo = pics.filter((x) => !noSubject.has(`${subjectTag(plan.subject)}|${x.src}`) && sets.some((st) => !st.has(x.itemId)));
     }
-    const total = work.reduce((n, w) => n + w.todo.length, 0) + layerTodo.length;
-    const already = pics.length * passes.length - (total - layerTodo.length);
+    let borderTodo: typeof pics = [];
+    if (looks?.fillOk) {
+      const have = new Set(await api.derivedHave('plate', looks.tag).catch(() => [] as number[]));
+      borderTodo = pics.filter((x) => !have.has(x.itemId));
+    }
+    const maps = work.reduce((n, w) => n + w.todo.length, 0);
+    const total = maps + layerTodo.length + borderTodo.length;
+    const already = pics.length * passes.length - maps;
+    // How long that takes, from how long each really takes here (else a guess, put right by the time left in the ring).
+    const ms = work.reduce((n, w) => n + w.todo.length * passMs(w.p).ms, 0)
+      + layerTodo.length * (knownMs(layersSpeed(plan?.fill ?? '')) ?? LAYERS_GUESS_MS) + borderTodo.length * (knownMs(borderSpeed(looks?.fill ?? '')) ?? BORDER_GUESS_MS);
+    const todoText = total ? `${total.toLocaleString()} ${total === 1 ? 'map' : 'maps'}, ${aboutTime(ms / 1000)}` : null;
+    const noOutlines = r.inUse && subjectSetup() && !passes.some((p) => p.kind === 'outline') ? ' Outlines are left out: no effect that is on uses them.' : '';
     const left = skipped ? ` (${skipped.toLocaleString()} without faces, or not scanned for faces yet, left out)` : '';
-    set({ total, note: `${passes.length} ${passes.length === 1 ? 'model' : 'models'}, ${pics.length.toLocaleString()} ${pics.length === 1 ? 'picture' : 'pictures'}${r.onlyFaces ? ' with faces' : ''}${left}${already ? `, ${already.toLocaleString()} maps already saved` : ''}.` });
+    if (!stopAsked) set({ plan: todoText });
+    set({ total, note: `${todoText ? `${todoText[0].toUpperCase()}${todoText.slice(1)}: ` : ''}${passes.length} ${passes.length === 1 ? 'model' : 'models'}, ${pics.length.toLocaleString()} ${pics.length === 1 ? 'picture' : 'pictures'}${r.onlyFaces ? ' with faces' : ''}${left}${already ? `, ${already.toLocaleString()} maps already saved` : ''}.${noOutlines}` });
     updateJob(JOB, { total });
     let done = 0;
     /** Ones that didn't work out (a picture that can't be read, the graphics card full). */
     let missed = 0;
+    /** Nothing can be saved any more, and why. */
+    let trouble = '';
+    let unsaved = 0;
+    const over = () => stopAsked || !!trouble;
+    /** One map, layer or border, made and saved (`make`: whether it worked out). False: this ends here. */
+    const one = async (make: () => Promise<boolean>, speed = ''): Promise<boolean> => {
+      // While you use the window, preparing waits between pictures (bgpace.ts). Not in a window nobody sees: its timers hardly run.
+      if (!unseen()) await giveWay(() => stopAsked);
+      if (stopAsked) return false;
+      const before = saveFailures().n;
+      const t0 = performance.now();
+      let ok = await make().catch(() => false);
+      if (ok && speed) noteMs(speed, performance.now() - t0);
+      const f = saveFailures();
+      if (stopAsked && (!ok || f.n !== before)) return false;
+      if (f.n !== before) {
+        // Worked out, but not kept: that isn't done.
+        ok = false;
+        if (driveFull(f.why) || ++unsaved >= UNSAVED_MAX) {
+          trouble = f.why;
+          return false;
+        }
+      } else if (ok) unsaved = 0;
+      if (!ok) missed += 1;
+      done += 1;
+      gotOn();
+      set({ done });
+      updateJob(JOB, { done });
+      return true;
+    };
     for (const { p, todo } of work) {
-      if (stopAsked) break;
+      if (over()) break;
       if (todo.length) updateJob(JOB, { detail: `${r.what} · ${p.name}` });
       for (const x of todo) {
-        // While you use the window, preparing waits between pictures (bgpace.ts).
-        await giveWay(() => stopAsked);
-        if (stopAsked) break;
-        const m = p.kind === 'depth' ? await depthOf(x.src, false, p.setup) : await subjectOf(x.src, false, p.setup);
-        if (!m && !stopAsked) missed += 1;
-        done += 1;
-        gotOn();
-        set({ done });
-        updateJob(JOB, { done });
+        const go = await one(async () => {
+          const m = p.kind === 'depth' ? await depthOf(x.src, false, p.setup) : await subjectOf(x.src, false, p.setup);
+          // (One from memory may never have been saved.)
+          if (m && !stopAsked) await ensureSaved(p.kind, p.tag, x.itemId, m, session);
+          return !!m;
+        });
+        if (!go) break;
       }
     }
-    if (layerTodo.length && plan && !stopAsked) {
+    if (layerTodo.length && plan && !over()) {
       updateJob(JOB, { detail: `${r.what} · Lift-off and Layered 3D layers` });
-      for (const x of layerTodo) {
-        await giveWay(() => stopAsked);
-        if (stopAsked) break;
-        if ((await makeLayers(x, plan, true).catch(() => 'failed')) === 'failed' && !stopAsked) missed += 1;
-        done += 1;
-        gotOn();
-        set({ done });
-        updateJob(JOB, { done });
-      }
+      for (const x of layerTodo) if (!(await one(async () => (await makeLayers(x, plan, true)) !== 'failed', layersSpeed(plan.fill)))) break;
     }
-    // Border fill, when on (with the depth model).
-    const looks = await looksPlan();
-    if (looks?.fillOk && !stopAsked) {
-      const have = new Set(await api.derivedHave('plate', looks.tag).catch(() => [] as number[]));
-      const todo = pics.filter((x) => !have.has(x.itemId));
-      if (todo.length) {
-        updateJob(JOB, { detail: `${r.what} · Border fill`, total: total + todo.length });
-        set({ total: total + todo.length });
-      }
-      for (const x of todo) {
-        await giveWay(() => stopAsked);
-        if (stopAsked) break;
-        if (!(await makeBorder(x, looks, true).catch(() => false)) && !stopAsked) missed += 1;
-        done += 1;
-        gotOn();
-        set({ done });
-        updateJob(JOB, { done });
-      }
+    if (borderTodo.length && looks && !over()) {
+      updateJob(JOB, { detail: `${r.what} · Border fill` });
+      for (const x of borderTodo) if (!(await one(() => makeBorder(x, looks, true), borderSpeed(looks.fill)))) break;
     }
-    if (stopAsked) {
+    if (trouble) {
+      ok = false;
+      keepIt = true;
+      const full = driveFull(trouble);
+      const saved = done - missed;
+      const text = `Preparing 3D data (${r.what}) stopped: ${full ? "the vault's drive is full" : `nothing could be saved (${trouble.replace(/\.$/, '')})`}. ${saved.toLocaleString()} of ${total.toLocaleString()} maps are saved. ${full ? 'Free up some space there; the' : 'The'} rest goes on after the next unlock, or with “Work out the missing ones”.`;
+      set({ note: text });
+      say(text, 'problem');
+    } else if (stopAsked) {
       ok = false;
       set({ note: `Stopped after ${done.toLocaleString()} of ${total.toLocaleString()} maps (${r.what}).` });
     } else if (!total) {
@@ -678,12 +791,14 @@ async function runOne(r: PrepareRequest): Promise<void> {
   } finally {
     endJob(JOB, { failed: !ok, summary: `${(state.done - failedMaps).toLocaleString()} maps prepared for 3D${failedMaps ? `, ${failedMaps.toLocaleString()} didn't work out` : ''}` });
     running = null;
-    set({ running: false, what: null, waiting: queue.length });
+    set({ running: false, plan: null, what: null, waiting: queue.length });
   }
+  return !keepIt;
 }
 
 // Locking the vault stops it (nothing can be read or saved any more).
 void onLocked(() => {
   halt();
+  heldBack.length = 0;
   prepared.clear();
 }).catch(() => {});

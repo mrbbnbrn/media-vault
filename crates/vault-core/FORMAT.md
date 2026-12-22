@@ -33,6 +33,9 @@ packs/thumbs-NNNNNN.pack  encrypted thumbnails
 incoming/<id>.part        only while a big file arrives from the phone: the encrypted
                           object before it goes into a pack. Never needed afterwards
                           (ignore or delete leftovers)
+incoming/received.notes   only until the next save after files came from the phone: sealed
+                          notes for the app about where they belong. Not needed to read
+                          the vault
 FORMAT.md                 this file (written again when a newer version of the app opens
                           the vault)
 vault.lock                empty; prevents two programs writing at once
@@ -47,7 +50,9 @@ couldn't be read when a good copy took its place; it is never used again.
 Vaults made by the first version of the app (`"version": 1` in vault.json)
 store every object as its own file instead: `media/xx/<id>.bin` and
 `thumbs/xx/<id>.bin`, where `xx` is the first 2 hex characters of `<id>`.
-A vault being converted can contain both; check the packs first.
+A vault being converted can contain both; check the packs first. So can any vault for
+a short time: a file from the phone that arrived while the pack was being written is
+stored as `media/xx/<id>.bin` and goes into a pack a little later.
 
 `<id>` is 16 random bytes written as 32 lowercase hex characters.
 
@@ -252,6 +257,7 @@ Decrypting `meta.db.enc` gives a normal SQLite 3 database file. Save it as
   was, usually with a JPEG or MP4 copy as another item next to it (`settings` key `playable:<id>` = the copy's id).
   A non-NULL `deleted_at` (milliseconds) means the item or folder is in the app's
   trash; it is still fully stored and can be recovered like anything else.
+  (`vault-export` and `reference_decrypt.py` write such items into a folder `Trash`.)
 - `bookmarks(id, media_id, position_ms, note)` — bookmarks inside videos
 - `faces(id, media_id, frame_ms, x, y, w, h, score, descriptor, person_id, model, auto, named_at, hidden)` —
   faces found by face recognition; position as fractions of the picture. `model` 0 = the

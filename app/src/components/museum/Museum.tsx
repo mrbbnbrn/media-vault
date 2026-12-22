@@ -5,7 +5,7 @@
 // the mouse looks around, Q / E glide from picture to picture. Clicking a
 // picture glides up for a close look (arrows move along, Enter opens the full
 // viewer over the museum, Esc steps back). Esc frees the mouse; Esc again (or
-// "Leave museum") leaves.
+// "Leave museum") leaves. F11: full screen.
 
 import { errText } from '../../text';
 import { useEffect, useMemo, useRef, useState } from 'react';
@@ -13,7 +13,9 @@ import type { WebGLRenderer } from 'three';
 import { MuseumEngine, type Aim, type Pose, type Quality, type Sources } from './engine';
 import { hallAt, layoutWing, planWings, roman, wingContent, type Door, type Frame, type MuseumItem, type WingLayout } from './layout';
 import './museum.css';
-import { useLayer } from '../../keylayers';
+import { useCleanFullscreen } from '../../fullscreen';
+import { globalKey, useLayer } from '../../keylayers';
+import { FullscreenIcon } from '../Icons';
 
 export interface MuseumProps {
   title: string;
@@ -333,15 +335,26 @@ export default function Museum(props: MuseumProps) {
   };
 
   // ---- keyboard (captured so the library underneath doesn't react) ------------------------
+  // Full screen (F11). Esc and "back" leave it first, then the museum.
+  const [full, toggleFull] = useCleanFullscreen();
+  const fullRef = useRef(full);
+  fullRef.current = full;
+  const leave = () => (fullRef.current ? toggleFull() : props_.current.onClose());
   // A layer (keylayers.ts): "back" steps out of a close look, else leaves the museum.
   const stepBackRef = useRef(stepBack);
   stepBackRef.current = stepBack;
-  const layer = useLayer(true, { name: 'museum', onBack: () => (closeRef.current ? stepBackRef.current(true) : props_.current.onClose()) });
+  const layer = useLayer(true, { name: 'museum', onBack: () => (closeRef.current ? stepBackRef.current(true) : leave()) });
   useEffect(() => {
     const down = (e: KeyboardEvent) => {
       // Under the viewer (or a dialog) the keys are theirs.
       if (coveredRef.current || !layer.mine()) return;
-      if (e.ctrlKey && e.shiftKey) return; // the panic key and friends
+      if (e.key === 'F11') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!e.repeat) toggleFull();
+        return;
+      }
+      if ((e.ctrlKey && e.shiftKey) || globalKey(e)) return; // the panic key, Ctrl+S, the interface size…
       e.stopPropagation();
       const eng = engine.current;
       const close = closeRef.current;
@@ -361,7 +374,7 @@ export default function Museum(props: MuseumProps) {
         e.preventDefault();
         // The Esc that freed the mouse must not also close the museum.
         if (lockedRef.current || performance.now() - unlockedAt.current < 300) return;
-        if (userPausedRef.current || !entered_.current) props_.current.onClose();
+        if (userPausedRef.current || !entered_.current) leave();
         else setUserPaused(true);
         return;
       }
@@ -382,9 +395,9 @@ export default function Museum(props: MuseumProps) {
     };
     const up = (e: KeyboardEvent) => {
       if (coveredRef.current || !layer.mine()) return;
-      if (e.ctrlKey && e.shiftKey) return;
-      e.stopPropagation();
       if (MOVE.has(e.code)) engine.current?.setKey(e.code, false);
+      if ((e.ctrlKey && e.shiftKey) || globalKey(e)) return;
+      e.stopPropagation();
     };
     const blur = () => engine.current?.clearKeys();
     window.addEventListener('keydown', down, true);
@@ -451,6 +464,8 @@ export default function Museum(props: MuseumProps) {
                 <button type="button" className={quality === 'high' ? 'on' : ''} onClick={() => setQ('high')} title="Glow and smoother edges">High</button>
                 <button type="button" className={quality === 'fast' ? 'on' : ''} onClick={() => setQ('fast')} title="For slower computers">Fast</button>
               </div>
+              <button type="button" className="btn btn-icon btn-sm museum-leave" onClick={toggleFull} aria-pressed={full}
+                aria-label={full ? 'Leave full screen (F11)' : 'Full screen (F11)'} title={full ? 'Leave full screen (F11)' : 'Full screen (F11)'}><FullscreenIcon size={14} /></button>
               <button type="button" className="btn btn-sm museum-leave" onClick={props.onClose} title="Esc">Leave museum</button>
             </div>
           )}
@@ -481,7 +496,7 @@ export default function Museum(props: MuseumProps) {
           <h3>Paused</h3>
           <button type="button" className="btn btn-primary" onClick={lock}>Carry on walking</button>
           <button type="button" className="btn" onClick={props.onClose}>Leave museum</button>
-          <span className="museum-keys">Esc again to leave</span>
+          <span className="museum-keys">{full ? 'Esc again to leave full screen' : 'Esc again to leave'}</span>
         </div>
       )}
       {!ready && !failed && <div className="museum-loading">Polishing the marble…</div>}
@@ -499,7 +514,7 @@ export default function Museum(props: MuseumProps) {
             ? 'Drag to look · W A S D to walk · Shift to hurry · Q / E next picture · click a picture for a close look · Esc to leave'
             : relaxed
               ? 'Click to look around · W A S D to walk · Q / E from picture to picture · Esc to pause'
-              : 'W A S D to walk · Shift to hurry · Q / E from picture to picture · click a picture for a close look · M map · Esc to pause'}
+              : 'W A S D to walk · Shift to hurry · Q / E from picture to picture · click a picture for a close look · M map · F11 full screen · Esc to pause'}
         </div>
       )}
 

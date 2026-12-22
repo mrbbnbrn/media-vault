@@ -3,7 +3,7 @@ import { api, type Narrow } from './api';
 import { bare, chipsOf, dateSide, dateText, filterDates, FILTER_KINDS, onlyKindWord, pageQuery, tidy, withFilter, without } from './filter';
 import { dayGroups } from './gridlayout';
 import { playOrder, sortItems, sortsFor } from './libsort';
-import { forgetSearches, lastSearches, noteSearch, withSearch } from './searches';
+import { forgetSearches, lastSearches, nameWords, noteSearch, withSearch } from './searches';
 import { goBack, initialTabs, navigate, refine, restoreTabs, serializeTabs, type TabsState } from './tabs/tabs';
 import { forgetVault } from './vaultclosed';
 import type { LibView } from './screens/Library';
@@ -109,6 +109,14 @@ it('Recently viewed has a header per day', () => {
   expect(g.slice(0, 2).map((x) => x.label)).toEqual(['Today', 'Yesterday']);
   expect(g[3].label).toContain('2025');
   expect(dayGroups([])).toEqual([]);
+});
+
+it('a name search: every word on its own, what is in quotes together', () => {
+  expect(nameWords('  beach  2019 ')).toEqual(['beach', '2019']);
+  expect(nameWords('"new york" 2019 “old town”')).toEqual(['new york', '2019', 'old town']);
+  expect(nameWords('beach "new yo')).toEqual(['beach', 'new yo']); // (still being typed)
+  expect(nameWords('5"x7" beach beach')).toEqual(['5', 'x7', 'beach']);
+  expect([nameWords('"'), nameWords('" "'), nameWords(' ')]).toEqual([[], [], []]);
 });
 
 describe('the last searches', () => {

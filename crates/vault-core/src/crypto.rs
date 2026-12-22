@@ -130,6 +130,15 @@ pub fn derive_password_key(password: &str, salt: &[u8], p: &KdfParams) -> Result
     Ok(out)
 }
 
+/// The key for the notes about files that just came from the phone (received.rs).
+pub fn derive_notes_key(master: &[u8; KEY_LEN]) -> Key {
+    let hk = hkdf::Hkdf::<sha2::Sha256>::new(None, master);
+    let mut out = Zeroizing::new([0u8; KEY_LEN]);
+    hk.expand(b"media-vault/v1/received-notes", out.as_mut())
+        .expect("32 bytes is a valid HKDF output length");
+    out
+}
+
 /// The recovery key is already 256 random bits, so no slow hashing is
 /// needed; HKDF just turns it into a key-wrapping key.
 pub fn derive_recovery_key(recovery_entropy: &[u8; KEY_LEN], salt: &[u8]) -> Key {

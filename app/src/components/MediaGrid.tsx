@@ -6,12 +6,12 @@
 // optionally in groups with a header (the timeline's months).
 
 import { isPhoneOriginal, typeBadge } from '../phoneoriginal';
-import { preloadPictures } from '../picturecache';
+import { preloadHovered } from '../picturecache';
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { itemThumbUrl, mediaUrl, smallEnough, thumbUrl, type FaceBox, type Item } from '../api';
 import { formatBytes } from '../theme';
 import { count } from '../text';
-import { ComesUp } from '../howoften';
+import { ComesUp, shownWeight } from '../howoften';
 // ---- video previews (VideoPreview.tsx, previewplan.ts) ----
 import { preferPreviews, useMadePreviews } from '../previews';
 import { chooseLayers, type Layer, type TileWant } from '../previewplan';
@@ -487,7 +487,7 @@ export const MediaGrid = memo(function MediaGrid(props: {
     if (warmId == null) return;
     const it = props.items.find((x) => x.id === warmId);
     if (!it || (it.kind !== 'image' && it.kind !== 'gif')) return;
-    const t = setTimeout(() => preloadPictures([{ src: mediaUrl(it.id), kind: it.kind, size: it.width && it.height ? { w: it.width, h: it.height } : null }]), 250);
+    const t = setTimeout(() => preloadHovered({ src: mediaUrl(it.id), kind: it.kind, size: it.width && it.height ? { w: it.width, h: it.height } : null }), 250);
     return () => clearTimeout(t);
   }, [warmId]); // eslint-disable-line react-hooks/exhaustive-deps
   const hoverIdx = hover != null ? props.items.findIndex((x) => x.id === hover) : -1;
@@ -687,7 +687,7 @@ const Tile = memo(function Tile(p: {
       {it.linked && <span className="linked" title={it.copyOf != null ? 'A copy that takes no space (it shares the original’s stored file)' : 'Has copies that take no space'}>⧉</span>}
       {sel && <span className="tick" aria-hidden="true">✓</span>}
       {it.favourite && <span className="fav" aria-label="Favourite"><HeartIcon filled size={15} /></span>}
-      {it.weight !== 1 && <span className="wt" title={ComesUp(it.weight)}>×{it.weight}</span>}
+      {shownWeight(it.weight) !== 1 && <span className="wt" title={ComesUp(it.weight)}>×{shownWeight(it.weight)}</span>}
       {it.kind === 'video' && !phone && <span className="badge">{formatTime(it.durationMs) || 'VIDEO'}</span>}
       {watched != null && <span className="tile-progress" title={`Watched ${Math.round(watched * 100)}%`}><span style={{ width: `${watched * 100}%` }} /></span>}
       {it.kind === 'gif' && <span className="badge">GIF</span>}

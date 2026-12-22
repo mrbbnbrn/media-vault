@@ -1,6 +1,7 @@
 // "Share as encrypted .7z…": put the chosen items and folders into a
 // password-protected 7z archive that 7-Zip (and most archive tools) can open.
 
+import { infoKeptText } from '../infokept';
 import { errText } from '../text';
 import { useEffect, useState } from 'react';
 import { api, pickSave7z, type ShareDone } from '../api';
@@ -137,6 +138,7 @@ export function ShareDialog(props: { ids: number[]; folders: number[]; what: str
               <span className="muted" style={{ fontSize: 13, wordBreak: 'break-all' }}>
                 {done.parts.length === 1 ? `Saved as ${done.parts[0]}` : `Saved in ${done.parts.length} parts: ${fileName(done.parts[0])} … ${fileName(done.parts[done.parts.length - 1])}. Keep all the parts together; open the .001 file to unpack.`}
               </span>
+              {infoKeptText(done.infoKept) && <span className="muted" style={{ fontSize: 13 }}>{infoKeptText(done.infoKept)}.</span>}
               {done.failed.length > 0 && (
                 <span className="faint" style={{ fontSize: 13 }}>
                   {plural(done.failed.length, 'item')} couldn't be read and {done.failed.length === 1 ? 'was' : 'were'} left out:{' '}
@@ -241,6 +243,7 @@ export function ShareTaskCards() {
           <span style={{ fontSize: 13 }}>
             {t.shareDone.error ?? (t.shareDone.cancelled ? 'Nothing was saved.' : `${doneText(t.shareDone)} · ${fileName(t.shareDone.parts[0] ?? '')}${t.shareDone.parts.length > 1 ? ` (+${t.shareDone.parts.length - 1} more parts)` : ''}`)}
           </span>
+          {!t.shareDone.error && !t.shareDone.cancelled && infoKeptText(t.shareDone.infoKept) && <span className="muted" style={{ fontSize: 13 }}>{infoKeptText(t.shareDone.infoKept)}.</span>}
           {!t.shareDone.error && !t.shareDone.cancelled && t.shareDone.parts.length > 0 && (
             <div className="row" style={{ marginTop: 8 }}><MadeButton what="share" label="Show the file" /></div>
           )}

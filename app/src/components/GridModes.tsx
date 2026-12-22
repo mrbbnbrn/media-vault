@@ -19,9 +19,9 @@ import './grids.css';
 
 export const GRID_MODE_INFO: Record<GridModeId, { name: string; back: string; title: string; about: string }> = {
   breathing: {
-    name: 'Breathing',
+    name: 'Breathing grid',
     back: 'breathing grid',
-    title: 'A grid where the piece under the mouse slowly grows, like a lens',
+    title: 'A whole grid of pieces: the one under the mouse slowly grows, like a lens',
     about: 'A grid of pictures, GIFs and videos. The piece under the mouse slowly grows and gently pushes its neighbours smaller; leave the mouse and the lens wanders by itself.',
   },
   pulse: {

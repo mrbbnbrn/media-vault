@@ -7,7 +7,7 @@ import { useEffect, useRef, useState } from 'react';
 import { showMade } from '../arrived';
 import { api, onEvent, type ConvertDone, type ConvertTarget, type Item, type VideoToolInfo, type VideoToolProgress } from '../api';
 import { showsResult } from '../toolresults';
-import { plural } from '../undo';
+import { noteBegan, plural } from '../undo';
 import { Modal } from './Dialogs';
 
 const LABEL: Record<ConvertTarget, string> = {
@@ -85,6 +85,7 @@ export function ConvertDialog(props: {
         setDone(d);
       }),
     ]);
+    noteBegan('convert');
     try {
       await api.convertStart({ ids: fits.map((i) => i.id), target, replace });
     } catch (e) {
@@ -122,7 +123,7 @@ export function ConvertDialog(props: {
           {done.error && <div className="error">{done.error}</div>}
           <span>
             {done.converted ? `${plural(done.converted, 'new item')} saved next to the original${done.converted === 1 ? '' : 's'}.` : 'Nothing was converted.'}
-            {done.replaced > 0 && ` ${plural(done.replaced, 'original')} moved to the trash (you can restore ${done.replaced === 1 ? 'it' : 'them'} from there).`}
+            {done.replaced > 0 && ` ${plural(done.replaced, 'original')} moved to the trash (Ctrl+Z puts ${done.replaced === 1 ? 'it' : 'them'} back).`}
           </span>
           {failed.length > 0 && (
             <div className="stack" style={{ gap: 4 }}>
@@ -172,7 +173,7 @@ export function ConvertDialog(props: {
               </label>
               <label className="check">
                 <input type="radio" name="convert-replace" checked={replace} disabled={running} onChange={() => setReplace(true)} />
-                <span>Replace the original <span className="faint" style={{ fontSize: 12 }}>· it goes to the trash</span></span>
+                <span>Replace the original <span className="faint" style={{ fontSize: 12 }}>· the new one gets its heart, note, tags, bookmarks and place as a cover; the original goes to the trash</span></span>
               </label>
             </div>
           </div>

@@ -59,4 +59,10 @@ describe('the face scan in words', () => {
     expect(thumbsLeft({ left: 900, facesLeft: 860 })).toBe(40);
     expect(thumbsLeft({ left: 10, facesLeft: 12 })).toBe(0);
   });
+
+  it('nothing to scan is not called scanned where face search may be off', () => {
+    expect(askedText(0, '“X”', false)).toContain('has been scanned');
+    expect(askedText(0, '“X”', false, true)).toMatch(/^Nothing to scan in “X”: .*face search is off/);
+    expect(askedText(3, '“X”', false, true)).toContain('Scanning 3 items');
+  });
 });

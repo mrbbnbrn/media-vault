@@ -5,6 +5,7 @@
 use std::collections::{HashMap, HashSet};
 
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
 
 use super::mvtp::{Answer, AnswerOne, Mark, Offer, OfferFolder, OfferItem, ans};
 use crate::import::ext_of;
@@ -98,6 +99,8 @@ pub struct Outbox {
     pub items: Vec<Outgoing>,
     /// Items left out: the phone's vault takes only [`PHONE_KINDS`].
     pub skipped: usize,
+    /// Left out: the other half of an original and its viewable copy (`playable::doubles`).
+    pub doubles: usize,
 }
 
 /// What the phone's hidden vault takes; anything else (music, other files,
@@ -158,6 +161,8 @@ pub fn outbox(conn: &Connection, media: &[i64], folders: &[i64], first_ref: u32)
             ids.push(id);
         }
     }
+    let twice: HashSet<i64> = super::playable::doubles(conn, &ids).map_err(|e| e.to_string())?.into_iter().collect();
+    ids.retain(|id| !twice.contains(id));
     let mut out_folders: Vec<OfferFolder> = Vec::new();
     // Library folder id → offer number.
     let mut fno: HashMap<i64, i64> = HashMap::new();
@@ -168,7 +173,9 @@ pub fn outbox(conn: &Connection, media: &[i64], folders: &[i64], first_ref: u32)
         type Row = (String, Option<i64>, String, String, i64, Option<i64>, Option<i64>, Option<i64>, String, Option<i64>, bool);
         let row: Option<Row> = conn
             .query_row(
-                "SELECT object_id, folder_id, kind, original_name, size, width, height, duration_ms, sha256, taken_at, favourite \
+                // The date the app itself shows (library.rs): a screenshot or a download has none inside.
+                "SELECT object_id, folder_id, kind, original_name, size, width, height, duration_ms, sha256, \
+                 COALESCE(NULLIF(taken_at, 0), NULLIF(file_mtime, 0), imported_at), favourite \
                  FROM media WHERE id = ? AND deleted_at IS NULL",
                 [id],
                 |r| {
@@ -248,7 +255,7 @@ pub fn outbox(conn: &Connection, media: &[i64], folders: &[i64], first_ref: u32)
                 w: w.unwrap_or(0),
                 h: h.unwrap_or(0),
                 dur_ms: dur.unwrap_or(0),
-                // Seconds in the library; 0 or none = unknown.
+                // Seconds in the library.
                 taken: taken.filter(|t| *t > 0).map(|t| t * 1000),
                 fav,
                 tags: own_tags(
@@ -262,7 +269,7 @@ pub fn outbox(conn: &Connection, media: &[i64], folders: &[i64], first_ref: u32)
         });
         next_ref = super::mvtp::next_pc_ref(next_ref);
     }
-    Ok(Outbox { folders: out_folders, items, skipped })
+    Ok(Outbox { folders: out_folders, items, skipped, doubles: twice.len() })
 }
 
 // ---- receiving: answering an offer --------------------------------------------
@@ -349,6 +356,41 @@ pub fn have_in(conn: &Connection, folder: i64, sha: &str) -> bool {
     .is_some()
 }
 
+// ---- receiving: tags --------------------------------------------------------------
+
+/// A tag as the phone writes it (VaultModel.normTag there): "_" for spaces,
+/// small letters the Turkish way.
+fn phone_tag(t: &str) -> String {
+    let t = t.trim().trim_start_matches('#').split_whitespace().collect::<Vec<_>>().join("_");
+    t.trim_matches('_').replace('İ', "i").replace('I', "ı").to_lowercase()
+}
+
+/// Tags that come from the phone, spelled as here: "new_york" is this vault's
+/// "New York", when there is one and no "new_york" itself.
+fn our_tags(conn: &Connection, tags: &[String]) -> Result<Vec<String>, String> {
+    let e = |x: rusqlite::Error| x.to_string();
+    let mut all: Option<HashMap<String, String>> = None;
+    let mut out = Vec::with_capacity(tags.len());
+    for t in tags {
+        let known = conn.prepare_cached("SELECT 1 FROM tags WHERE name = ?").and_then(|mut st| st.exists([t.trim()])).map_err(e)?;
+        if known {
+            out.push(t.clone());
+            continue;
+        }
+        if all.is_none() {
+            let mut m = HashMap::new();
+            let mut st = conn.prepare_cached("SELECT name FROM tags ORDER BY id").map_err(e)?;
+            for name in st.query_map([], |r| r.get::<_, String>(0)).map_err(e)?.flatten() {
+                m.entry(phone_tag(&name)).or_insert(name);
+            }
+            all = Some(m);
+        }
+        let ours = all.as_ref().and_then(|m| m.get(&phone_tag(t)));
+        out.push(ours.unwrap_or(t).clone());
+    }
+    Ok(out)
+}
+
 // ---- receiving: the folder tree ------------------------------------------------
 
 /// Turns an offer's folder numbers into library folders under the landing
@@ -403,13 +445,73 @@ impl Tree {
             let of = &self.folders[&k];
             let id = crate::library::get_or_create_folder(conn, Some(parent), &clean_folder_name(&of.name))?;
             if !of.tags.is_empty() {
-                crate::library::tag_folder(conn, id, &of.tags)?;
+                crate::library::tag_folder(conn, id, &our_tags(conn, &of.tags)?)?;
             }
             self.made.insert(k, id);
             parent = id;
         }
         Ok(parent)
     }
+}
+
+/// What belongs to a received file, noted beside the library before the phone hears
+/// "stored" (`Vault::note_received`): enough to do `place` and `insert_received` again.
+#[derive(Serialize, Deserialize)]
+pub struct Note {
+    /// The stored file.
+    object: String,
+    /// When it arrived (seconds since 1970).
+    at: i64,
+    /// The offer's folders above it.
+    folders: Vec<OfferFolder>,
+    item: OfferItem,
+}
+
+impl Note {
+    /// The stored file, and its SHA-256.
+    pub fn about(&self) -> (&str, &str) {
+        (&self.object, &self.item.sha256)
+    }
+}
+
+impl Tree {
+    pub fn note(&self, object_id: &str, it: &OfferItem) -> Note {
+        let mut folders: Vec<OfferFolder> = Vec::new();
+        let mut cur = it.folder;
+        while let Some(f) = self.folders.get(&cur).filter(|_| folders.len() <= 64) {
+            folders.push(f.clone());
+            cur = f.parent;
+        }
+        let at = now_secs();
+        let mut item = it.clone();
+        // None = when it arrived (as in `insert_received`).
+        item.taken = it.taken.filter(|t| *t > 0).or(Some(at * 1000));
+        Note { object: object_id.into(), at, folders, item }
+    }
+}
+
+/// Notes left by a crash or a power cut: files the library doesn't know
+/// (`without_item`) get their name, folder, dates and tags. Returns the new items.
+pub fn bring_back(conn: &Connection, notes: &[Note], without_item: &mut HashSet<String>) -> Vec<i64> {
+    let mut ids = Vec::new();
+    for n in notes {
+        if !without_item.contains(&n.object) {
+            continue; // saved in time, or deleted since
+        }
+        let put = crate::util::whole(conn, |c| {
+            let mut tree = Tree::default();
+            tree.add(&n.folders);
+            let folder = tree.place(c, n.item.folder)?;
+            let id = insert_received(c, folder, &n.object, &n.item, &n.item.sha256.to_ascii_lowercase(), n.item.size)?;
+            c.execute("UPDATE media SET imported_at = ? WHERE id = ?", [n.at, id]).map_err(|e| e.to_string())?;
+            Ok(id)
+        });
+        if let Ok(id) = put {
+            without_item.remove(&n.object);
+            ids.push(id);
+        }
+    }
+    ids
 }
 
 /// Record a received, already stored item. Returns the new media id.
@@ -455,7 +557,7 @@ pub fn insert_received(
         super::playable::mark_unshowable(conn, id).map_err(|e| e.to_string())?;
     }
     if !it.tags.is_empty() {
-        crate::library::tag_items(conn, &[id], &it.tags)?;
+        crate::library::tag_items(conn, &[id], &our_tags(conn, &it.tags)?)?;
     }
     if kind == "video" {
         for m in it.marks.iter().take(500) {
@@ -675,6 +777,72 @@ mod tests {
         let there = t.place(&c, 2).unwrap();
         c.execute("UPDATE folders SET parent_id = NULL WHERE id = ?", [there]).unwrap();
         assert_eq!(t.place(&c, 2).unwrap(), there);
+    }
+
+    /// "New York" goes to the phone, comes back as "new_york", and is still one tag.
+    #[test]
+    fn a_tag_that_was_on_the_phone_is_still_the_same_one() {
+        let c = db();
+        let top = crate::library::get_or_create_folder(&c, None, "Trips").unwrap();
+        crate::library::tag_folder(&c, top, &["New York".into(), "İstanbul Işık".into(), "deniz".into()]).unwrap();
+        let mut tree = Tree::default();
+        tree.add(&[OfferFolder { f: 0, parent: -1, name: "Back".into(), tags: vec!["new_york".into()] }]);
+        let folder = tree.place(&c, 0).unwrap();
+        let mut it = item(1, &"ab".repeat(32), "image", 0);
+        it.tags = vec!["istanbul_ışık".into(), "deniz".into(), "brand_new".into()];
+        insert_received(&c, folder, "o1", &it, &it.sha256, 10).unwrap();
+        let mut all: Vec<String> = c.prepare("SELECT name FROM tags").unwrap().query_map([], |r| r.get(0)).unwrap().flatten().collect();
+        all.sort();
+        assert_eq!(all, ["New York", "brand_new", "deniz", "İstanbul Işık"]);
+        let on: i64 = c.query_row("SELECT COUNT(*) FROM folder_tags WHERE folder_id = ?", [folder], |r| r.get(0)).unwrap();
+        assert_eq!(on, 1);
+        // One that is there in the phone's spelling as well stays itself.
+        crate::library::tag_folder(&c, top, &["new_york".into()]).unwrap();
+        assert_eq!(our_tags(&c, &["new_york".into()]).unwrap(), ["new_york"]);
+    }
+
+    /// An original and its viewable copy go to the phone once.
+    #[test]
+    fn an_original_and_its_copy_go_once() {
+        let c = db();
+        let f = crate::library::get_or_create_folder(&c, None, "Camera").unwrap();
+        for (i, (name, kind)) in [("a.heic", "image"), ("a.jpg", "image"), ("b.avi", "video"), ("b.mp4", "video"), ("c.mov", "video"), ("c.mp4", "video")].iter().enumerate() {
+            c.execute(
+                "INSERT INTO media(object_id, folder_id, kind, original_name, ext, size, sha256, imported_at) VALUES (?1, ?2, ?3, ?4, ?5, 9, '', 7)",
+                params![format!("o{i}"), f, kind, name, ext_of(name)],
+            )
+            .unwrap();
+        }
+        c.execute_batch("INSERT INTO settings(key, value) VALUES ('playable:1', '2'), ('playable:3', '4'), ('playable:5', '6')").unwrap();
+        let names = |media: &[i64], folders: &[i64]| {
+            let ob = outbox(&c, media, folders, 1).unwrap();
+            (ob.items.iter().map(|o| o.item.name.clone()).collect::<Vec<_>>().join(" "), ob.doubles)
+        };
+        assert_eq!(names(&[], &[f]), ("a.heic b.mp4 c.mov".into(), 3));
+        // Only one of the two was picked, or the other is in the trash: it goes.
+        assert_eq!(names(&[2, 3], &[]), ("a.jpg b.avi".into(), 0));
+        c.execute("UPDATE media SET deleted_at = 5 WHERE id IN (1, 4)", []).unwrap();
+        assert_eq!(names(&[], &[f]), ("a.jpg b.avi c.mov".into(), 1));
+    }
+
+    /// A screenshot or a download has no date inside: the phone gets the one the app shows, not "today".
+    #[test]
+    fn an_item_without_a_camera_date_goes_with_the_date_shown() {
+        let c = db();
+        for (n, taken, mtime) in [("a", Some(0), Some(500)), ("b", None, Some(600)), ("c", None, None), ("d", Some(40), Some(600))] {
+            c.execute(
+                "INSERT INTO media(object_id, kind, original_name, ext, size, sha256, imported_at, taken_at, file_mtime) \
+                 VALUES (?1, 'image', ?1, 'png', 9, '', 7000, ?2, ?3)",
+                params![n, taken, mtime],
+            )
+            .unwrap();
+        }
+        let ob = outbox(&c, &[1, 2, 3, 4], &[], 1).unwrap();
+        let shown = crate::library::query_items(&c, &crate::library::ItemFilter::default()).unwrap();
+        for (o, want) in ob.items.iter().zip([500, 600, 7000, 40]) {
+            assert_eq!(o.item.taken, Some(want * 1000), "{}", o.item.name);
+            assert_eq!(shown.iter().find(|i| i.id == o.media_id).unwrap().taken_at, want);
+        }
     }
 
     #[test]

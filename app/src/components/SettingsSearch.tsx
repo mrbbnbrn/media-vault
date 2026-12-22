@@ -2,8 +2,9 @@
 // ↑ / ↓ and Enter, or a click, go to the setting and mark it for a moment.
 
 import { useEffect, useRef, useState } from 'react';
+import { api } from '../api';
 import type { SettingsPage } from '../settingslink';
-import { findSettings, needsRows, plainTitle, settingThere, type SettingEntry, type VaultNow } from '../settingssearch';
+import { findSettings, needsRows, needsSecond, plainTitle, settingThere, type SettingEntry, type VaultNow } from '../settingssearch';
 import { loadSizes, spaceRows } from './FreeSpace';
 import { SearchIcon } from './Icons';
 
@@ -29,7 +30,7 @@ export function SettingsSearchBox({ q, setQ, onKey }: { q: string; setQ: (q: str
 }
 
 /** What was found, and the keys for it (they come from the search box). */
-export function useSettingsSearch(q: string, setQ: (q: string) => void, pageName: (p: SettingsPage) => string, onPick: (e: SettingEntry) => void, vault: Omit<VaultNow, 'rows'>) {
+export function useSettingsSearch(q: string, setQ: (q: string) => void, pageName: (p: SettingsPage) => string, onPick: (e: SettingEntry) => void, vault: Omit<VaultNow, 'rows' | 'second'>) {
   const all = findSettings(q, pageName);
   // Which rows "Free up space" has now: looked up once, when one of them is found.
   const [rows, setRows] = useState<VaultNow['rows']>(null);
@@ -46,7 +47,18 @@ export function useSettingsSearch(q: string, setQ: (q: string) => void, pageName
       live = false;
     };
   }, [look]);
-  const hits = all.filter((e) => settingThere(e, { ...vault, rows }));
+  // And whether there is a second copy, when one of its settings is found.
+  const [second, setSecond] = useState<VaultNow['second']>(null);
+  const lookSecond = needsSecond(all);
+  useEffect(() => {
+    if (!lookSecond) return;
+    let live = true;
+    void api.secondStatus().then((s) => live && setSecond(!!s?.copy), () => {});
+    return () => {
+      live = false;
+    };
+  }, [lookSecond]);
+  const hits = all.filter((e) => settingThere(e, { ...vault, rows, second }));
   const [at, setAt] = useState(0);
   useEffect(() => setAt(0), [q]);
   const onKey = (e: React.KeyboardEvent) => {

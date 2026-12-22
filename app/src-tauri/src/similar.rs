@@ -128,26 +128,20 @@ fn fingerprints(conn: &Connection) -> R<HashMap<i64, Fp>> {
         .map_err(e)
 }
 
-/// The best picture of a group first: favourite, then clearly bigger
-/// (a resized copy loses; its compression noise can look "sharp"), then
-/// sharpest, then the most pixels, then the most viewed, then the oldest.
+/// The best picture of a group first: favourite, then the big ones (a resized
+/// copy, clearly smaller than the biggest, loses; its compression noise can
+/// look "sharp"), then sharpest, then the most pixels, then the most viewed,
+/// then the oldest.
 fn best_first(items: &mut [Item], sharp: &HashMap<i64, f64>) {
     let s = |i: &Item| sharp.get(&i.id).copied().unwrap_or(0.0);
     let px = |i: &Item| i.width.unwrap_or(0) * i.height.unwrap_or(0);
-    let clearly_bigger = |a: &Item, b: &Item| {
-        let (pa, pb) = (px(a) as f64, px(b) as f64);
-        if pa > pb * 1.15 {
-            std::cmp::Ordering::Less
-        } else if pb > pa * 1.15 {
-            std::cmp::Ordering::Greater
-        } else {
-            std::cmp::Ordering::Equal
-        }
-    };
+    let biggest = |fav: bool| items.iter().filter(|i| i.favourite == fav).map(px).max().unwrap_or(0) as f64;
+    let most = [biggest(false), biggest(true)];
+    let big = |i: &Item| px(i) as f64 * 1.15 >= most[i.favourite as usize];
     items.sort_by(|a, b| {
         b.favourite
             .cmp(&a.favourite)
-            .then(clearly_bigger(a, b))
+            .then(big(b).cmp(&big(a)))
             .then(s(b).total_cmp(&s(a)))
             .then(px(b).cmp(&px(a)))
             .then(b.views.cmp(&a.views))
@@ -241,8 +235,11 @@ pub fn load(conn: &Connection, folder: Option<i64>) -> R<Data> {
 
 /// Groups of look-alikes, biggest group first, each with its best picture first.
 ///
-/// Every pair within the limit is linked, so A~B and B~C put A, B and C
-/// together (as in Baro Alarm).
+/// Every pair within the limit is linked (A~B and B~C: A, B and C, as in Baro
+/// Alarm), but a picture only stays in a group when it is also alike to the
+/// best one, which is what is kept of the group. (Chains of pictures that look
+/// a little like the next one used to put unrelated ones together.) The others
+/// make groups of their own.
 pub fn group(data: Data, level: Level, videos: bool) -> Vec<Vec<Item>> {
     let Data { items, objects, fps } = data;
     let mut seen = std::collections::HashSet::new();
@@ -263,14 +260,23 @@ pub fn group(data: Data, level: Level, videos: bool) -> Vec<Vec<Item>> {
             }
         }
     }
+    let hash: HashMap<i64, u64> = list.iter().map(|(i, h)| (i.id, *h)).collect();
     let mut by_root: HashMap<usize, Vec<Item>> = HashMap::new();
     for (k, (item, _)) in list.into_iter().enumerate() {
         let r = find(&mut parent, k);
         by_root.entry(r).or_default().push(item);
     }
-    let mut out: Vec<Vec<Item>> = by_root.into_values().filter(|g| g.len() > 1).collect();
-    for g in &mut out {
-        best_first(g, &sharp);
+    let mut out: Vec<Vec<Item>> = Vec::new();
+    for mut rest in by_root.into_values() {
+        best_first(&mut rest, &sharp);
+        while rest.len() > 1 {
+            let best = hash[&rest[0].id];
+            let (group, others): (Vec<Item>, Vec<Item>) = rest.into_iter().partition(|i| distance(hash[&i.id], best) <= max);
+            if group.len() > 1 {
+                out.push(group);
+            }
+            rest = others;
+        }
     }
     out.sort_by(|a, b| b.len().cmp(&a.len()).then(a[0].id.cmp(&b[0].id)));
     out
@@ -355,5 +361,39 @@ mod tests {
 
         reset(&c, a).unwrap();
         assert_eq!(needed(&c, 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_picture_only_stays_with_a_best_one_it_looks_like() {
+        let c = db::create_empty().unwrap();
+        // A chain on "loose": each 12 bits from the one before, the ends far apart.
+        let ids: Vec<i64> = (0..5).map(|k| add(&c, &format!("p{k}"), 100, false)).collect();
+        for (k, id) in ids.iter().enumerate() {
+            let hash = if k == 0 { 0 } else { u64::MAX >> (64 - 12 * k) };
+            save(&c, *id, &format!("{hash:016x}"), 50.0 - k as f64).unwrap();
+        }
+        let g = groups(&c, Level::Loose, None, false).unwrap();
+        let of: Vec<Vec<i64>> = g.iter().map(|g| g.iter().map(|i| i.id).collect()).collect();
+        assert_eq!(of, vec![vec![ids[0], ids[1]], vec![ids[2], ids[3]]], "the last one is on its own");
+        // Whatever the chains are like, everything in a group is alike to its first.
+        let mut x = 88172645463325252u64;
+        for k in 0..400 {
+            let id = add(&c, &format!("r{k}"), 100 + k % 7 * 20, k % 50 == 0);
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            // A few scenes, with some of the bits changed.
+            let scene = [0x0f0f_1234_5678_9abcu64, 0x00ff_1234_5678_9abc, 0xffff_0000_aaaa_5555][k as usize % 3];
+            save(&c, id, &format!("{:016x}", scene ^ (x & x.rotate_left(17) & x.rotate_left(31))), (x % 97) as f64).unwrap();
+        }
+        let hash = |id: i64| c.query_row("SELECT phash FROM media WHERE id = ?", [id], |r| r.get::<_, i64>(0)).unwrap() as u64;
+        let g = groups(&c, Level::Loose, None, false).unwrap();
+        assert!(g.iter().any(|g| g.len() > 20));
+        assert!(g.iter().all(|g| g.iter().all(|i| distance(hash(i.id), hash(g[0].id)) <= 14)));
+        let mut all: Vec<i64> = g.iter().flatten().map(|i| i.id).collect();
+        let n = all.len();
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all.len(), n, "each picture is in one group");
     }
 }

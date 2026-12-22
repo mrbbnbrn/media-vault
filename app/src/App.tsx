@@ -9,6 +9,7 @@ import { continueIfNeeded, listenForEncryption } from './encryptionjob';
 import { api, DEFAULT_LOOK, inTauri, onLocked, type AppState, type LockReason } from './api';
 const inTauriNow = () => inTauri;
 import { applyAccent } from './theme';
+import { startPanicKey, tellPanicKey } from './panickey';
 import { requestLock, setLockAsker, startKeepOpen } from './keepopen';
 import { SaveGuard } from './components/SaveGuard';
 import { CloseWhileRunning, LockWhileRunning } from './components/RunningWork';
@@ -47,6 +48,7 @@ import { startNativeAnalyser } from './ml/native';
 import { setPreviewStopper, startPreviewMaker } from './previews';
 import { startFingerprinter } from './fingerprint';
 import { startResume3d } from './resume3d';
+import { noteCutShort, startCutShort } from './cutshort';
 import type { PlayItem } from './media';
 import type { Order } from './playlist';
 import { backTopLayer, noLayerOpen, screenStep } from './keylayers';
@@ -140,7 +142,12 @@ export function App() {
   const [perfOpen, setPerfOpen] = useState(false);
   /** Whether the open vault has a password (a vault without one is "closed", not "locked"). */
   const hadPassword = useRef(true);
-  if (app?.session) hadPassword.current = app.session.hasPassword !== false;
+  /** The vault open now, or last (for what a lock cut short). */
+  const vaultPath = useRef<string | null>(null);
+  if (app?.session) {
+    hadPassword.current = app.session.hasPassword !== false;
+    vaultPath.current = app.session.path;
+  }
   /** A new number for each viewer opened, so expanding the mini player keeps the same one. */
   const viewerIds = useRef(new WeakMap<ViewerRoute, number>());
   const nextViewerId = useRef(1);
@@ -237,6 +244,7 @@ export function App() {
       // library first), ready by the time the password is in (lazypart.tsx).
       .finally(() => setTimeout(preloadParts, 300));
     const stopTracking = startActivityTracking();
+    const stopPanicKey = startPanicKey();
     // Ctrl+S: save everything now (changes are also saved by themselves right away).
     const onSaveKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 's') {
@@ -266,6 +274,7 @@ export function App() {
     const unlisten = onLocked((reason) => {
       stopAllPlaying();
       clearUndo();
+      if (reason !== 'manual') noteCutShort(vaultPath.current);
       if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
       setScreen((cur) => (cur.name === 'player' ? cur : { name: 'start' }));
       setMini(null);
@@ -288,6 +297,7 @@ export function App() {
     });
     return () => {
       stopTracking();
+      stopPanicKey();
       window.removeEventListener('keydown', onSaveKey);
       window.removeEventListener('keydown', onPerfKey, true);
       window.removeEventListener('keydown', onAltKey);
@@ -305,6 +315,8 @@ export function App() {
   useEffect(() => {
     if (app?.session?.converting) void continueIfNeeded(app.session);
   }, [app?.session?.path, app?.session?.converting]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => (openVault == null ? undefined : void tellPanicKey()), [openVault]);
 
   // Thumbnails are made in the background while a vault is open.
   const open = !!app?.session && !app.session.needsNewPassword && !app.session.name.startsWith('SelfTest');
@@ -335,6 +347,8 @@ export function App() {
   useEffect(() => (open ? whenGridShown(startFingerprinter) : undefined), [open]);
   // 3D preparing that wasn't finished last time goes on.
   useEffect(() => (open ? whenGridShown(startResume3d) : undefined), [open]);
+  // What the last lock cut short is said, and an import offered to go on.
+  useEffect(() => (open ? whenGridShown(() => startCutShort(vaultPath.current ?? '')) : undefined), [open]);
 
 
   if (fatal) return <div className="empty"><h1>Media Vault couldn't start</h1><p className="muted">{fatal}</p></div>;
@@ -478,7 +492,11 @@ export function App() {
         </MiniFrame>
       )}
       {screen.name === 'multi' && app.session && (
-        <MultiScreen nav={nav} vault from={screen.back} onBack={() => { tabs.returnTo(viewerTab.current, screen.back); setScreen({ name: 'library' }); }} />
+        <MultiScreen nav={nav} vault from={screen.back} onShowFolder={(folder, item) => {
+          goView({ kind: 'folder', id: folder });
+          showItem(item);
+          setScreen({ name: 'library' });
+        }} onBack={() => { tabs.returnTo(viewerTab.current, screen.back); setScreen({ name: 'library' }); }} />
       )}
       {screen.name === 'player' && (
         <MultiScreen nav={nav} vault={false} onBack={() => setScreen(app.session ? { name: 'library' } : { name: 'start' })} />

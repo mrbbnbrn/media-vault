@@ -22,6 +22,11 @@ pub struct LockSettings {
     /// Lock after this many minutes without mouse/keyboard input, even while
     /// something is playing. 0 = off.
     pub safety_net_minutes: u32,
+    /// The combination that locks from anywhere (panickey.rs), like "Ctrl+Shift+L".
+    pub panic_key: String,
+    /// What counts as input for the two above: the keyboard and mouse in any
+    /// program (true), or only in Media Vault's window.
+    pub idle_whole_pc: bool,
 }
 
 impl Default for LockSettings {
@@ -31,6 +36,8 @@ impl Default for LockSettings {
             on_system_lock: true,
             on_minimize: false,
             safety_net_minutes: 0,
+            panic_key: crate::panickey::USUAL.into(),
+            idle_whole_pc: false,
         }
     }
 }
@@ -343,8 +350,10 @@ pub struct AppConfig {
     pub auto_reclaim: bool,
     /// Settings → "Remove deleted files' bytes right away": the automatic
     /// reclaim rewrites every pack holding anything deleted (off: only packs at
-    /// least a quarter unused, `storage::AUTO_MIN_WASTE`).
+    /// least a quarter unused, `storage::AUTO_MIN_WASTE`). Works on its own, also with `auto_reclaim` off.
     pub reclaim_all: bool,
+    /// While nobody is at the PC the vault is read through for damage, a few GB at a time (away.rs).
+    pub self_check: bool,
     /// Today's pick: one picture shown after unlocking, once a day.
     pub todays_pick: bool,
     /// The face scan is paused (remembered across restarts).
@@ -454,6 +463,7 @@ impl Default for AppConfig {
             poor_faces: PoorFaceSettings::default(),
             auto_reclaim: true,
             reclaim_all: false,
+            self_check: true,
             todays_pick: true,
             faces_paused: false,
             faces_away: false,
@@ -566,6 +576,9 @@ impl AppConfig {
         v.river_face_min = v.river_face_min.min(5000);
         self.lock.idle_minutes = self.lock.idle_minutes.min(24 * 60);
         self.lock.safety_net_minutes = self.lock.safety_net_minutes.min(24 * 60);
+        if !crate::panickey::valid(&self.lock.panic_key) {
+            self.lock.panic_key = crate::panickey::USUAL.into();
+        }
         let mut seen = std::collections::HashSet::new();
         self.vaults
             .retain(|v| !v.path.trim().is_empty() && seen.insert(v.path.to_lowercase()));
@@ -691,6 +704,17 @@ mod tests {
     }
 
     #[test]
+    fn the_panic_key_reads_old_files_and_refuses_nonsense() {
+        for (json, want) in [
+            (r#"{"lock":{"idleMinutes":3}}"#, "Ctrl+Shift+L"),
+            (r#"{"lock":{"panicKey":"Ctrl+F9"}}"#, "Ctrl+F9"),
+            (r#"{"lock":{"panicKey":"Ctrl+C"}}"#, "Ctrl+Shift+L"),
+        ] {
+            assert_eq!(serde_json::from_str::<AppConfig>(json).unwrap().sanitized().lock.panic_key, want);
+        }
+    }
+
+    #[test]
     fn defaults_are_teal_and_idle_15() {
         let c = AppConfig::default();
         assert_eq!(c.accent, "#2ec4b6");
@@ -698,6 +722,7 @@ mod tests {
         assert!(c.lock.on_system_lock);
         assert!(!c.lock.on_minimize);
         assert_eq!(c.lock.safety_net_minutes, 0);
+        assert!(!c.lock.idle_whole_pc, "only this app's window counts, as before");
         assert!(c.fullscreen_controls_on_mouse);
         assert!(c.block_capture);
     }
@@ -768,7 +793,7 @@ mod tests {
         let c = c.sanitized();
         assert_eq!(c.accent, DEFAULT_ACCENT);
         assert_eq!(c.lock.idle_minutes, 5);
-        assert!(c.lock.on_system_lock);
+        assert!(c.lock.on_system_lock && !c.lock.idle_whole_pc);
     }
 
     #[test]

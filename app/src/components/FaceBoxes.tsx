@@ -9,12 +9,12 @@
 import { errText } from '../text';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { api, type FaceBox, type FolderCard } from '../api';
+import { api, type FaceBox, type FacesAccepted, type FolderCard } from '../api';
 import { onFacesPutBack, sayAboutFaces, undoable } from '../facesaid';
 import { onFoldersChanged } from '../folderbus';
-import { foldName } from '../peoplelogic';
+import { CLEARLY, foldName, homeOfPeople, unsureNote, whoList } from '../peoplelogic';
 import type { Box } from '../flip';
-import { ContextMenu, PromptDialog } from './Dialogs';
+import { ConfirmDialog, ContextMenu, PromptDialog } from './Dialogs';
 import { faceKind } from '../poorfaces';
 import { knownFolders, onFolderList } from '../folderstore';
 import { onVaultClosed } from '../vaultclosed';
@@ -242,24 +242,56 @@ export function FaceLayer(props: {
   );
 }
 
-/** A new person with these faces. Undo: the faces are as before and the new folder goes to the trash. */
-export async function newPerson(name: string, faceIds: number[], before: () => Promise<unknown> = async () => {}): Promise<number> {
-  const was = await api.facesSaid(faceIds);
+/** A found group named in one go: `not` are the faces you unticked in it, `seen` the ticked ones you looked at (the app learns from those too). */
+export interface NamedGroup { faceIds: number[]; what: string; not?: number[]; seen?: number[] }
+
+/** A new person with these faces (any name they had is replaced). Undo: the faces are as before and the new folder goes to the trash. */
+export async function newPerson(name: string, faceIds: number[], group?: NamedGroup, parent: number | null = null): Promise<FacesAccepted> {
+  const not = group?.not ?? [];
+  const was = await api.facesSaid([...faceIds, ...not]);
   const made = await undoable(`Made the person “${name}”`, async () => {
-    await before();
-    return api.facesNewPerson(name, null, faceIds);
+    const m = await api.facesNewPerson(name, parent, faceIds, !!group, group?.seen);
+    if (not.length) await api.facesReject(not, m.folder);
+    return m;
   }, async (m) => {
     await api.facesPutBack(was);
     await api.deleteFolder(m.folder);
   });
-  return made.folder;
+  return made.accepted;
+}
+
+/** These faces are the person whose folder is there already (it becomes a person folder if it wasn't one). */
+export async function folderAsPerson(f: Pick<FolderCard, 'id' | 'name' | 'person'>, faceIds: number[], group?: NamedGroup): Promise<FacesAccepted> {
+  const not = group?.not ?? [];
+  const was = await api.facesSaid([...faceIds, ...not]);
+  const back = async () => {
+    await api.facesPutBack(was);
+    if (!f.person) await api.setPersonFolder(f.id, false);
+  };
+  return undoable(`Named ${group?.what ?? 'a face'} ${f.name}`, async () => {
+    if (!f.person) await api.setPersonFolder(f.id, true);
+    try {
+      const a = await api.facesAccept(faceIds, f.id, group && (group.seen ?? []));
+      if (not.length) await api.facesReject(not, f.id);
+      return a;
+    } catch (e) {
+      await back().catch(() => {});
+      throw e;
+    }
+  }, back);
+}
+
+/** The folder with this name in `parent` (null = the top level), compared as the library does (A = a, but not Ä = ä). */
+export function folderCalled<T extends Pick<FolderCard, 'name' | 'parentId'>>(folders: T[], name: string, parent: number | null = null): T | undefined {
+  const low = (x: string) => x.trim().replace(/[A-Z]/g, (c) => c.toLowerCase());
+  return folders.find((f) => (f.parentId ?? null) === parent && low(f.name) === low(name));
 }
 
 /** "Who is this?" for one face, or a group of the same face: people most like it first, a new person, or not important. */
 export function WhoIsIt(props: {
   face: FaceBox; left: number; top: number; onClose: () => void; onDone: (msg: string, failed?: boolean) => void;
   /** A whole group ("Person 3 · 312 photos"): every one of its faces is named at once; `face` is one of them. */
-  group?: { faceIds: number[]; what: string };
+  group?: NamedGroup;
   /** The face already has a name: the box offers to change or remove it. */
   current?: { id: number; name: string } | null;
   onShowPerson?: (folderId: number) => void;
@@ -270,6 +302,8 @@ export function WhoIsIt(props: {
   const [q, setQ] = useState('');
   const [busy, setBusy] = useState(false);
   const [naming, setNaming] = useState(false);
+  /** "New person" with the name of a folder that is there: use that one? */
+  const [taken, setTaken] = useState<FolderCard | null>(null);
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
     personFolders().then(setList).catch(() => setList([]));
@@ -281,18 +315,25 @@ export function WhoIsIt(props: {
   }, [props.face.id]);
   useEffect(() => {
     const close = (e: MouseEvent) => {
-      if (!naming && !ref.current?.contains(e.target as Node)) props.onClose();
+      if (!naming && !taken && !ref.current?.contains(e.target as Node)) props.onClose();
     };
     window.addEventListener('mousedown', close, true);
     return () => window.removeEventListener('mousedown', close, true);
-  }, [naming]); // eslint-disable-line react-hooks/exhaustive-deps
-  const shown = useMemo(() => {
-    const t = foldName(q);
-    // Best guesses on top (most likely first), then everyone else by name.
-    return (list ?? [])
-      .filter((f) => f.id !== props.current?.id && (!t || foldName(f.name).includes(t)))
-      .sort((a, b) => (likely.get(b.id) ?? -1) - (likely.get(a.id) ?? -1) || a.name.localeCompare(b.name));
-  }, [list, q, props.current?.id, likely]);
+  }, [naming, taken]); // eslint-disable-line react-hooks/exhaustive-deps
+  const shown = useMemo(() => whoList((list ?? []).filter((f) => f.id !== props.current?.id), q, likely), [list, q, props.current?.id, likely]);
+  // A name nobody has: "New person X" is the last row.
+  const typed = q.trim();
+  const fresh = list !== null && typed !== '' && !list.some((f) => foldName(f.name) === foldName(typed));
+  const rows = shown.length + (fresh ? 1 : 0);
+  // The highlighted row (Enter takes it): the top one. With nothing typed and nobody it clearly
+  // looks like, none is until ↓ is pressed: Enter must never name somebody at random.
+  const [moved, setMoved] = useState<number | null>(null);
+  useEffect(() => setMoved(null), [q]);
+  const top = rows > 0 && (typed !== '' || (shown.length > 0 && (likely.get(shown[0].id) ?? 0) >= CLEARLY)) ? 0 : -1;
+  const at = moved == null ? top : Math.min(moved, rows - 1);
+  useEffect(() => {
+    if (moved != null) ref.current?.querySelector('.who-row.at')?.scrollIntoView?.({ block: 'nearest' });
+  }, [moved]);
   const cur = props.current ?? null;
   const ids = props.group?.faceIds ?? [props.face.id];
   const what = props.group?.what ?? 'a face';
@@ -304,11 +345,48 @@ export function WhoIsIt(props: {
   const accept = async (f: FolderCard) => {
     setBusy(true);
     try {
-      await sayAboutFaces(ids, `Named ${what} ${f.name}`, () => api.facesAccept(ids, f.id));
-      props.onDone(props.group ? `Named ${what} as ${f.name}.` : cur ? `Changed to ${f.name}` : `Marked as ${f.name}`);
+      const not = props.group?.not ?? [];
+      const r = await sayAboutFaces([...ids, ...not], `Named ${what} ${f.name}`, async () => {
+        const a = await api.facesAccept(ids, f.id, props.group && (props.group.seen ?? []));
+        if (not.length) await api.facesReject(not, f.id);
+        return a;
+      });
+      props.onDone(props.group ? `Named ${what} as ${f.name}.${unsureNote(r?.unsure)}` : cur ? `Changed to ${f.name}` : `Marked as ${f.name}`);
     } catch (e) {
       setBusy(false);
       props.onDone(`Couldn't save that: ${errText(e)}`, true);
+    }
+  };
+
+  /** A new person with this name, where most people's folders are. */
+  const makeNew = async (name: string) => {
+    const all = await personFolders();
+    const parent = homeOfPeople(all);
+    // Somebody with that name, wherever their folder is: probably them.
+    const known = all.find((f) => foldName(f.name) === foldName(name));
+    if (known) return setTaken(known);
+    try {
+      const r = await newPerson(name, ids, props.group, parent);
+      personFolders(true).catch(() => {});
+      props.onDone(props.group ? `Made “${name}” · named ${what}.${unsureNote(r?.unsure)}` : `Made a folder for ${name}`);
+    } catch (e) {
+      // The name of a folder that is there: it can be theirs.
+      const there = folderCalled(await api.folders().catch(() => []), name, parent);
+      if (!there) throw e;
+      setTaken(there);
+    }
+  };
+  const take = async (row: number) => {
+    if (busy || row < 0) return;
+    if (row < shown.length) return accept(shown[row]);
+    if (!fresh) return;
+    setBusy(true);
+    try {
+      await makeNew(typed);
+      setBusy(false);
+    } catch (e) {
+      setBusy(false);
+      props.onDone(`Couldn't make “${typed}”: ${errText(e)}`, true);
     }
   };
 
@@ -320,7 +398,16 @@ export function WhoIsIt(props: {
         style={{ left: Math.min(props.left, window.innerWidth - 260), top: Math.min(props.top, window.innerHeight - 320) }}
         onKeyDown={(e) => {
           if (e.key === 'Escape') props.onClose();
-          if (e.key === 'Enter' && shown.length === 1) accept(shown[0]);
+          if (e.nativeEvent.isComposing) return;
+          if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+            e.preventDefault();
+            if (rows) setMoved(e.key === 'ArrowDown' ? Math.min(rows - 1, at + 1) : Math.max(0, at - 1));
+          }
+          // (On a button Enter presses that button. A key held down names nobody else.)
+          if (e.key === 'Enter' && !e.repeat && (e.target as HTMLElement).tagName === 'INPUT') {
+            e.preventDefault();
+            void take(at);
+          }
         }}>
         {cur ? (
           <>
@@ -345,14 +432,18 @@ export function WhoIsIt(props: {
         <input autoComplete="off" className="input small" autoFocus placeholder="Search people…" value={q} onChange={(e) => setQ(e.target.value)} aria-label="Search people" />
         <div className="who-list">
           {list === null && <span className="faint">Loading…</span>}
-          {list !== null && shown.length === 0 && <span className="faint">{list.length ? 'Nobody with that name.' : 'No person folders yet.'}</span>}
-          {shown.map((f) => (
-            <button key={f.id} type="button" className={`who-row${likely.has(f.id) ? ' likely' : ''}`} disabled={busy} onClick={() => accept(f)}
+          {list !== null && rows === 0 && <span className="faint">{list.length ? 'Nobody with that name.' : 'No person folders yet.'}</span>}
+          {shown.map((f, k) => (
+            <button key={f.id} type="button" className={`who-row${likely.has(f.id) ? ' likely' : ''}${k === at ? ' at' : ''}`} disabled={busy} onClick={() => accept(f)}
               title={likely.has(f.id) ? `Looks ${likely.get(f.id)}% like ${f.name}` : undefined}>
               This is <b>{f.name}</b>
               {likely.has(f.id) && <span className="who-likely">{likely.get(f.id)}%</span>}
             </button>
           ))}
+          {fresh && (
+            <button type="button" className={`who-row${at === shown.length ? ' at' : ''}`} disabled={busy} title="A person folder is made for them. Nothing is moved."
+              onClick={() => void take(shown.length)}>New person <b>“{typed}”</b></button>
+          )}
         </div>
         <div className="row" style={{ gap: 6 }}>
           <button type="button" className="btn btn-sm" style={{ flex: 1 }} disabled={busy} onClick={() => setNaming(true)}>New person…</button>
@@ -376,11 +467,19 @@ export function WhoIsIt(props: {
         <PromptDialog title="New person" label="Name" confirm="Create" initial={q.trim()}
           hint="A person folder is made for them, and every photo they are recognised in shows on their page. Nothing is moved."
           onClose={() => setNaming(false)}
-          onSubmit={async (name) => {
-            await newPerson(name.trim(), ids, unname);
+          onSubmit={(name) => makeNew(name.trim())} />
+      )}
+      {taken && (
+        <ConfirmDialog title={taken.person ? `There is already a person called “${taken.name}”` : `There is already a folder called “${taken.name}”`}
+          confirm={taken.person ? `This is ${taken.name}` : `Use the folder “${taken.name}” as this person`} cancel="Another name"
+          onCancel={() => { setTaken(null); setNaming(true); }} onClose={() => setTaken(null)}
+          onConfirm={async () => {
+            const r = await folderAsPerson(taken, ids, props.group);
             personFolders(true).catch(() => {});
-            props.onDone(props.group ? `Made “${name.trim()}” · named ${what}.` : `Made a folder for ${name.trim()}`);
-          }} />
+            props.onDone(props.group ? `Named ${what} as ${taken.name}.${unsureNote(r?.unsure)}` : `Marked as ${taken.name}`);
+          }}>
+          {taken.person ? 'Is it the same person?' : "It becomes this person's folder. Nothing in it is moved or changed."}
+        </ConfirmDialog>
       )}
     </div>,
     document.body,

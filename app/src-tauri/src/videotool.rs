@@ -33,9 +33,9 @@ use zeroize::Zeroizing;
 
 use crate::diaglog;
 use crate::import;
-use crate::library;
 use crate::mp4box;
 use crate::session::Session;
+use crate::takeplace;
 
 /// Most pictures one animation can be made from.
 pub const MAX_ANIMATION_PICTURES: usize = 300;
@@ -890,8 +890,12 @@ pub struct ConvertDone {
     pub converted: usize,
     /// The new items.
     pub created: Vec<i64>,
+    /// Those of them that are new and replaced nothing (an identical one that was there already isn't): for Ctrl+Z.
+    pub made: Vec<i64>,
     /// Originals moved to the trash.
     pub replaced: usize,
+    /// What took whose place (takeplace.rs): for Ctrl+Z.
+    pub swaps: Vec<takeplace::Swap>,
     /// (name, what went wrong)
     pub failed: Vec<(String, String)>,
     pub cancelled: bool,
@@ -1014,6 +1018,11 @@ fn is_tiled_picture(ext: &str) -> bool {
     matches!(ext, "heic" | "heif" | "hif" | "avif")
 }
 
+/// A picture's size, read from its first bytes.
+fn picture_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?.into_dimensions().ok()
+}
+
 pub(crate) fn new_name(name: &str, ext: &str) -> String {
     let stem = Path::new(name)
         .file_stem()
@@ -1030,8 +1039,11 @@ pub fn run_convert(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(&ToolProgress),
 ) -> ConvertDone {
-    let done = convert_unsaved(s, tool_path, req, cancel, progress);
-    if !s.is_closed() && s.is_dirty() {
+    let mut done = convert_unsaved(s, tool_path, req, cancel, progress);
+    if s.is_closed() {
+        // Nothing for "Show them" or Ctrl+Z: another vault may be open by now.
+        (done.created, done.made, done.swaps) = Default::default();
+    } else if s.is_dirty() {
         let _ = s.save();
     }
     done
@@ -1064,7 +1076,6 @@ pub fn convert_unsaved(
     };
     let stop = || cancel.load(Ordering::SeqCst) || s.is_closed();
     let total = req.ids.len();
-    let mut originals = Vec::new();
     for (i, &id) in req.ids.iter().enumerate() {
         if stop() {
             done.cancelled = true;
@@ -1078,7 +1089,8 @@ pub fn convert_unsaved(
             }
         };
         progress(&ToolProgress { task: "convert", done: i, total, name: row.name.clone(), fraction: i as f64 / total.max(1) as f64 });
-        let res = (|| -> Result<i64, String> {
+        type Made = (i64, bool, Option<(u32, u32)>); // (the item, new?, its size)
+        let res = (|| -> Result<Made, String> {
             let url = serve_row(&server, s, &row, i)?;
             let args = convert_args(&tool, &row, req.target, &url, false)?;
             let dur = row.duration_ms.filter(|d| *d > 0).map(|d| d as f64 / 1000.0);
@@ -1097,21 +1109,36 @@ pub fn convert_unsaved(
             };
             let name = new_name(&row.name, req.target.ext());
             let duration = (!req.target.is_picture()).then_some(row.duration_ms).flatten();
+            let before: i64 = s.db().query_row("SELECT IFNULL(MAX(id), 0) FROM media", [], |r| r.get(0)).map_err(|e| e.to_string())?;
             let new_id = save_result(s, row.folder, &name, &out, Some(row.id), None, duration)?;
             // Saved (encrypted) before anything else happens to the original.
             if req.replace {
                 s.save()?;
             }
-            Ok(new_id)
+            Ok((new_id, new_id > before, req.target.is_picture().then(|| picture_size(&out)).flatten()))
         })();
         match res {
-            Ok(new_id) => {
+            Ok((new_id, made, shape)) => {
                 done.converted += 1;
                 if !done.created.contains(&new_id) {
                     done.created.push(new_id);
                 }
-                if req.replace && new_id != row.id {
-                    originals.push(row.id);
+                // (Locked just now: both stay. The next save would come too late.)
+                if req.replace && new_id != row.id && !s.is_closed() {
+                    let taken = takeplace::take(&s.db(), row.id, new_id, made, shape);
+                    match taken {
+                        Ok(swap) => {
+                            done.replaced += 1;
+                            done.swaps.push(swap);
+                            s.mark_dirty();
+                        }
+                        Err(e) => {
+                            done.made.extend(made.then_some(new_id));
+                            done.failed.push((row.name.clone(), format!("the new one was saved, but the original couldn't be replaced ({e})")));
+                        }
+                    }
+                } else if made {
+                    done.made.push(new_id);
                 }
             }
             Err(e) if e == STOPPED => {
@@ -1123,16 +1150,6 @@ pub fn convert_unsaved(
         progress(&ToolProgress { task: "convert", done: i + 1, total, name: row.name.clone(), fraction: (i + 1) as f64 / total.max(1) as f64 });
     }
     drop(server);
-    if !originals.is_empty() && !s.is_closed() {
-        let r = library::trash_items(&s.db(), &originals);
-        match r {
-            Ok(_) => {
-                done.replaced = originals.len();
-                s.mark_dirty();
-            }
-            Err(e) => done.error = Some(format!("The new items were saved, but the originals couldn't be moved to the trash ({e}).")),
-        }
-    }
     done
 }
 
@@ -1861,7 +1878,7 @@ pub(crate) fn spawn_frames(s: &Arc<Session>, tool_path: &Path, item: i64, w: u32
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session;
+    use crate::{library, session};
 
     #[test]
     fn frames_for_prepared_3d() {
@@ -2474,10 +2491,17 @@ mod tests {
 
         // GIF → PNG (first frame), then replace: the GIF goes to the trash.
         let gif_id = again.created[0];
+        assert!(again.made.is_empty(), "it was there already: Ctrl+Z must not trash it");
+        s.db().execute("UPDATE media SET favourite = 1, note = 'pier' WHERE id = ?", [gif_id]).unwrap();
         let d = go(vec![gif_id, vid, 999_999], Target::Png, true);
         assert_eq!(d.converted, 1);
         assert_eq!(d.replaced, 1);
         assert_eq!(d.failed.len(), 2, "a video can't become a PNG; a missing item is reported: {d:?}");
+        assert_eq!((d.swaps.len(), d.swaps[0].old, d.swaps[0].new, d.swaps[0].made), (1, gif_id, d.created[0], true));
+        assert!(d.made.is_empty());
+        let (fav, note): (bool, Option<String>) =
+            s.db().query_row("SELECT favourite, note FROM media WHERE id = ?", [d.created[0]], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((fav, note.as_deref()), (true, Some("pier")));
         let (_, kind, png) = object(&s, d.created[0]);
         assert_eq!(kind, "image");
         assert_eq!(&png[..4], b"\x89PNG");

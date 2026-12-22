@@ -15,7 +15,7 @@ use tauri::{AppHandle, Emitter, State};
 use crate::session::Session;
 use crate::{Shared, begin_task, blocking, edit_db, edit_db_derived, read_db, sess};
 use crate::transfer::playable;
-use crate::{analyse, binbody, diaglog, exporter, focus, import, picture, protocol, rotate, share7z, similar, sketch, throttle, thumbpages, videotool};
+use crate::{analyse, binbody, diaglog, exporter, focus, import, picture, protocol, rotate, share7z, similar, sketch, throttle, takeplace, thumbpages, unfinished, videotool};
 
 #[derive(serde::Deserialize)]
 struct FileBytesArgs {
@@ -567,6 +567,7 @@ pub(crate) async fn check_archive_password(path: String, password: String) -> Re
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn start_import(
     app: AppHandle,
     state: State<'_, Shared>,
@@ -575,6 +576,8 @@ pub(crate) fn start_import(
     password: Option<String>,
     archive_folder: Option<bool>,
     keep_archives: Option<bool>,
+    // Goes on with one that was cut short (unfinished.rs).
+    rest: Option<i64>,
 ) -> Result<u64, String> {
     let s = sess(&state)?;
     let inner = state.inner().clone();
@@ -582,7 +585,6 @@ pub(crate) fn start_import(
     let cancel = Arc::new(AtomicBool::new(false));
     inner.imports.lock().unwrap_or_else(|e| e.into_inner()).insert(id, cancel.clone());
     std::thread::spawn(move || {
-        let _turn = inner.import_gate.lock().unwrap_or_else(|e| e.into_inner());
         let job = import::Job {
             id,
             paths,
@@ -591,14 +593,28 @@ pub(crate) fn start_import(
             archive_folder: archive_folder.unwrap_or(true),
             keep_archives: keep_archives.unwrap_or(false),
         };
-        let report = import::run(&s, &job, &cancel, &mut |p| {
+        // Noted before it waits for its turn: a lock while it waits is told too.
+        let before = rest.and_then(|id| unfinished::find(&s.db(), id));
+        let noted = unfinished::begin(&s, &job, before.as_ref()).ok();
+        let _turn = inner.import_gate.lock().unwrap_or_else(|e| e.into_inner());
+        let copies = inner.config.lock().unwrap_or_else(|e| e.into_inner()).viewable_copies;
+        let mut report = import::run_with(&s, &job, &import::Extra { copies, noted, before }, &cancel, &mut |p| {
             // import.rs already sends at most about ten a second.
             let _ = app.emit("import-progress", p);
         });
+        if let Some(n) = noted {
+            unfinished::stopped(n);
+        }
         inner.imports.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+        if s.is_closed() {
+            // Nothing for "Show them" or Ctrl+Z: another vault may be open by now.
+            (report.ids, report.new_folders, report.folder) = Default::default();
+        }
         let _ = app.emit("import-done", &report);
         // MOV, HEIC and the like: a viewable copy of each, as a job of its own.
-        crate::viewable::after_import(&inner, &s, &report.need_copy);
+        if !report.need_copy.is_empty() {
+            crate::viewable::after_import(&inner, &s);
+        }
     });
     Ok(id)
 }
@@ -608,6 +624,12 @@ pub(crate) fn cancel_import(state: State<'_, Shared>, job: u64) {
     if let Some(c) = state.imports.lock().unwrap_or_else(|e| e.into_inner()).get(&job) {
         c.store(true, Ordering::SeqCst);
     }
+}
+
+/// Ctrl+Z after an import: what it added goes to the trash, and the folders it made if nothing else is in them.
+#[tauri::command]
+pub(crate) async fn import_undo(state: State<'_, Shared>, ids: Vec<i64>, folders: Vec<i64>) -> Result<import::TakenBack, String> {
+    edit_db(state.inner(), move |c| import::take_back(c, &ids, &folders)).await
 }
 
 // ---- playing files outside the vault ------------------------------------------------------
@@ -690,12 +712,15 @@ fn video_task<D: Serialize + Clone + 'static>(
     std::thread::spawn(move || {
         let mut t = throttle::Throttle::new();
         let done = job(&s, &tool, &cancel, &mut |p| {
-            if t.ready(p.done == p.total) {
+            if t.ready(p.done == p.total) && !s.is_closed() {
                 let _ = app.emit(&format!("{task}-progress"), p);
             }
         });
         inner.tasks.lock().unwrap_or_else(|e| e.into_inner()).remove(task);
-        let _ = app.emit(&format!("{task}-done"), done);
+        // (Closed meanwhile: its window is gone, and another vault may be open by now, where these numbers mean other items.)
+        if !s.is_closed() {
+            let _ = app.emit(&format!("{task}-done"), done);
+        }
     });
     Ok(())
 }
@@ -706,6 +731,18 @@ pub(crate) fn convert_start(app: AppHandle, state: State<'_, Shared>, request: v
     video_task(app, state, "convert", move |s, tool, cancel, progress| {
         videotool::run_convert(s, tool, &request, cancel, progress)
     })
+}
+
+/// Ctrl+Z after converting (takeplace.rs).
+#[tauri::command]
+pub(crate) async fn convert_undo(state: State<'_, Shared>, swaps: Vec<takeplace::Swap>, made: Vec<i64>) -> Result<(), String> {
+    edit_db(state.inner(), move |c| takeplace::undo(c, &swaps, &made)).await
+}
+
+/// Ctrl+Y: converted again. Returns the swaps for the next Ctrl+Z.
+#[tauri::command]
+pub(crate) async fn convert_redo(state: State<'_, Shared>, swaps: Vec<takeplace::Swap>, made: Vec<i64>) -> Result<Vec<takeplace::Swap>, String> {
+    edit_db(state.inner(), move |c| takeplace::redo(c, &swaps, &made)).await
 }
 
 /// Make a GIF or MP4 from pictures. "animation-progress", then "animation-done".

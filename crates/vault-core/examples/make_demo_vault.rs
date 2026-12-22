@@ -32,6 +32,21 @@ fn main() {
             rusqlite::params![id.to_hex(), folder, name, w.plaintext_len as i64, w.sha256_hex],
         ).unwrap();
     }
+    // In the trash, two of them with the same name (one from a folder), and a name that is too long for Windows.
+    conn.execute_batch("INSERT INTO folders(name, created_at) VALUES ('trash', 0)").unwrap();
+    let long = format!("{}.jpeg", "\u{1F600}".to_string() + &"long ".repeat(60));
+    for (name, folder, body, deleted) in [
+        ("top.jpg", None, &b"deleted"[..], Some(5)),
+        ("hello.txt", Some(2), b"deleted too", Some(5)),
+        ("in a folder called trash.txt", Some(3), b"not deleted", None),
+        (long.as_str(), None, b"long", None),
+    ] {
+        let (id, w) = v.add_object(ObjectKind::Media, body).unwrap();
+        conn.execute(
+            "INSERT INTO media(object_id, folder_id, kind, original_name, ext, size, sha256, imported_at, deleted_at) VALUES (?1, ?2, 'image', ?3, 'x', ?4, ?5, 0, ?6)",
+            rusqlite::params![id.to_hex(), folder, name, w.plaintext_len as i64, w.sha256_hex, deleted],
+        ).unwrap();
+    }
     v.save_db(&db::serialize(&conn).unwrap()).unwrap();
     println!("{}", phrase.as_str());
 }

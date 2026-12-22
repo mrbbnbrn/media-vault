@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { clipBox, drawnRect, invert } from './flip';
-import { clampSpeed, facesAt, kenBurnsPath, nearestFrame, pairKey, pickPair, resumeStart, resumeValue, speedKey, volumeStep, withMade } from './viewerlogic';
+import { clampSpeed, duelPool, facesAt, kenBurnsPath, nearestFrame, pairKey, pickPair, resumeStart, resumeValue, speedKey, volumeStep, withMade } from './viewerlogic';
 import { normalize, SPEEDS, stepSpeed } from './presets';
 import { Playlist } from './playlist';
 import { frameTimes } from './previews';
@@ -73,6 +73,10 @@ describe('slow pan and zoom', () => {
 });
 
 describe('duel pairs', () => {
+  it('leaves out what never comes up, and what is no picture or video', () => {
+    const it = (id: number, kind: string, weight: number) => ({ id, kind, weight }) as never;
+    expect(duelPool([it(1, 'image', 1), it(2, 'video', 0), it(3, 'gif', 0.25), it(4, 'audio', 1), it(5, 'image', 0)]).map((i) => i.id)).toEqual([1, 3]);
+  });
   const list = [
     { id: 1, elo: 1000, duels: 0 },
     { id: 2, elo: 1010, duels: 0 },

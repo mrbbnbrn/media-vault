@@ -44,7 +44,26 @@ export interface GifOptions {
   start: number;
   end: number;
   fps: number;
+  /** The GIF's own width (of the turned picture). */
   width: number;
+  /** Turned like this in the viewer. */
+  rot?: Quarter;
+}
+
+/** What a GIF of this part gets: a long one gets fewer frames a second instead of losing its end. */
+export function gifPlan(seconds: number, fps: number): { seconds: number; frames: number; fps: number } {
+  const len = Math.min(GIF_MAX_SECONDS, Math.max(0.1, seconds));
+  const frames = Math.max(1, Math.round(len * fps));
+  return frames > GIF_MAX_FRAMES ? { seconds: len, frames: GIF_MAX_FRAMES, fps: GIF_MAX_FRAMES / len } : { seconds: len, frames, fps };
+}
+
+/**
+ * How long each frame stays (ms). A GIF counts in hundredths of a second, so at 15 frames a second
+ * they take turns (70, 60, 70…) and the whole keeps the video's pace.
+ */
+export function gifDelays(frames: number, fps: number): number[] {
+  const at = (i: number) => Math.round((i * 100) / fps);
+  return Array.from({ length: frames }, (_, i) => (at(i + 1) - at(i)) * 10);
 }
 
 function seek(v: HTMLVideoElement, t: number): Promise<void> {
@@ -81,25 +100,29 @@ export async function makeGif(src: string, o: GifOptions, onProgress: (done: num
       v.onloadeddata = () => res();
       v.onerror = () => rej(new Error('The video could not be read.'));
     });
-    const len = Math.min(GIF_MAX_SECONDS, Math.max(0.1, o.end - o.start));
-    const total = Math.min(GIF_MAX_FRAMES, Math.max(1, Math.round(len * o.fps)));
-    const w = Math.max(16, Math.min(Math.round(o.width), v.videoWidth));
-    const h = Math.max(16, Math.round((w * v.videoHeight) / v.videoWidth));
+    const { frames: total, fps } = gifPlan(o.end - o.start, o.fps);
+    const delays = gifDelays(total, fps);
+    const rot = o.rot ?? 0;
+    const turned = turnedSize({ w: v.videoWidth, h: v.videoHeight }, rot);
+    const w = Math.max(16, Math.min(Math.round(o.width), turned.w));
+    const h = Math.max(16, Math.round((w * turned.h) / turned.w));
     const c = document.createElement('canvas');
     c.width = w;
     c.height = h;
     const ctx = c.getContext('2d', { willReadFrequently: true })!;
     ctx.imageSmoothingQuality = 'high';
     const gif = GIFEncoder();
-    const delay = Math.round(1000 / o.fps);
+    // Turned as the viewer shows it: the frame is drawn at its own (unturned) size.
+    const own = turnedSize({ w, h }, rot);
+    ctx.setTransform(...turnMatrix(rot, 0, 0, w, h));
     for (let i = 0; i < total; i++) {
       if (signal.aborted) throw new DOMException('cancelled', 'AbortError');
-      await seek(v, o.start + i / o.fps);
-      ctx.drawImage(v, 0, 0, w, h);
+      await seek(v, o.start + i / fps);
+      ctx.drawImage(v, 0, 0, own.w, own.h);
       const data = ctx.getImageData(0, 0, w, h).data;
       const palette = quantize(data, 256);
       const index = applyPalette(data, palette);
-      gif.writeFrame(index, w, h, { palette, delay });
+      gif.writeFrame(index, w, h, { palette, delay: delays[i] });
       onProgress(i + 1, total);
     }
     gif.finish();

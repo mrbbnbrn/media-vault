@@ -2,11 +2,11 @@
 // for: what is saved, in which order, and what Stop, a lock or a failure leave.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { api } from './api';
+import { api, vaultSession } from './api';
 import { lockListeners } from './mockbus';
 import { resetSpeeds } from './speeds3d';
 import { cleanChoices, packIndex, parseIndex, type TrackIndex } from './trackformat';
-import { prep3dState, prepare3d, setPrepSource, stopPrepare3d, stopPrepare3dOf, type Want3d } from './video3d';
+import { endPrepare3d, endPrepare3dOf, prep3dState, prepare3d, setPrepSource, stopPrepare3d, stopPrepare3dOf, type Want3d } from './video3d';
 import { prepareInBackground, rebuildState, stopRebuild } from './prepare';
 import { leftFromBefore } from './asked3d';
 import { resumeLeft } from './resume3d';
@@ -132,6 +132,8 @@ beforeEach(() => {
     events.push(`save ${name.split('.').pop()}`);
     vault.set(`${id}|${name}`, b instanceof Uint8Array ? b : new Uint8Array(b));
   });
+  vi.spyOn(api, 'derivedPieces').mockImplementation(async (id, tag) => [...vault.keys()].filter((k) => k.startsWith(`${id}|${tag}.s`)).map((k) => Number(k.split('.s').pop())));
+  vi.spyOn(api, 'derivedDropPieces').mockImplementation(async (id, tag, ns) => ns.filter((n) => vault.delete(`${id}|${tag}.s${n}`)).length);
   vi.spyOn(api, 'derivedSummary').mockImplementation(async (ids) => [...new Set([...vault.keys()].filter((k) => ids?.includes(Number(k.split('|')[0]))).map((k) => k.split('|')[1].replace(/\.(i|s\d+)$/, '')))]
     .map((model) => ({ kind: 'track', model, count: 1, bytes: 1 }) as never));
   vi.spyOn(api, 'derivedRemove').mockImplementation(async (ids, tags) => {
@@ -190,6 +192,94 @@ describe('preparing 3D for a video', { timeout: 60_000 }, () => {
     expect(indexOf(1)!.complete).toBe(true);
     expect(vault.has('1|old.i')).toBe(false);
     expect(events.indexOf('delete old.i')).toBeGreaterThan(events.lastIndexOf('save i'));
+  });
+
+  it('deleting it meanwhile waits for the last piece, so nothing is left that says it is there', async () => {
+    source(400);
+    finishMs = 1;
+    prepare3d([video(1), video(2)], choices);
+    await until(() => (indexOf(1)?.segs.length ?? 0) >= 2);
+    const tag = indexOf(1)!.tag;
+    // Another item's, or 3D made some other way: this one goes on.
+    expect(await endPrepare3dOf([2], [tag])).toBeNull();
+    expect(await endPrepare3dOf([1], ['old'])).toBeNull();
+    expect(prep3dState().stopping).toBe(false);
+    expect(await endPrepare3dOf([1], [tag])).toBe('clip 1');
+    for (const k of [...vault.keys()]) if (k.startsWith('1|')) vault.delete(k);
+    await until(() => (indexOf(2)?.segs.length ?? 0) >= 1);
+    expect([...vault.keys()].filter((k) => k.startsWith('1|'))).toEqual([]);
+    // All of it: everything stops first.
+    await endPrepare3d();
+    expect(prep3dState().running).toBe(false);
+    vault.clear();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(vault.size).toBe(0);
+  });
+
+  it('pieces its list names but that are gone are made again', async () => {
+    source(45);
+    prepare3d([video(1)], choices);
+    await until(() => !prep3dState().running && !!indexOf(1));
+    const whole = indexOf(1)!;
+    expect(whole.complete).toBe(true);
+    vault.delete(`1|${whole.tag}.s1`);
+    vault.delete(`1|${whole.tag}.s2`);
+    events = [];
+    prepare3d([video(1)], choices);
+    await until(() => !prep3dState().running);
+    const again = indexOf(1)!;
+    expect(again.complete).toBe(true);
+    expect(again.segs.reduce((n, g) => n + g.frames, 0)).toBe(45);
+    for (const g of again.segs) expect(vault.has(`1|${again.tag}.s${g.n}`), `piece ${g.n}`).toBe(true);
+    expect(events).not.toContain('save s0');
+  });
+
+  it('made again with fewer pieces, the old ones left over go', async () => {
+    source(45);
+    prepare3d([video(1)], choices);
+    await until(() => !prep3dState().running && !!indexOf(1));
+    const tag = indexOf(1)!.tag;
+    // Its list is lost and there are more pieces than the new one gets; another video's stay.
+    vault.delete(`1|${tag}.i`);
+    for (const k of [`1|${tag}.s7`, `1|${tag}.s12`, `2|${tag}.s7`]) vault.set(k, new Uint8Array([1]));
+    prepare3d([video(1)], choices);
+    await until(() => !prep3dState().running);
+    const now = indexOf(1)!;
+    expect(now.complete).toBe(true);
+    const there = (id: number) => [...vault.keys()].filter((k) => k.startsWith(`${id}|${tag}.s`)).map((k) => Number(k.split('.s').pop())).sort((a, b) => a - b);
+    expect(there(1)).toEqual(now.segs.map((g) => g.n));
+    expect(there(2)).toEqual([7]);
+  });
+
+  it('nothing worked out for one vault is saved in the next', async () => {
+    // Vault A is open; the models are at a block when it is locked and B is opened.
+    vi.spyOn(api, 'openVault').mockRestore();
+    await api.openVault('D:\\Vaults\\Archive');
+    const a = vaultSession();
+    const inB: string[] = [];
+    let open = a;
+    vi.spyOn(api, 'derivedPut').mockImplementation(async (id, _k, name, b, session) => {
+      // (As the backend answers: derived.rs.)
+      if (session != null && session !== open) throw new Error('The vault was closed meanwhile.');
+      if (open !== a) inB.push(`${id}|${name}`);
+      else vault.set(`${id}|${name}`, b);
+    });
+    let release: () => void = () => {};
+    let calls = 0;
+    vi.spyOn(api, 'depthEstimateMany').mockImplementation(async (_r, sq) => {
+      if (++calls === 5) await new Promise<void>((r) => (release = r));
+      return sq.map(() => ({ w: 1, h: 1, data: new Uint8Array([100]) }));
+    });
+    source(200);
+    prepare3d([video(1)], choices);
+    await until(() => calls === 5);
+    lockListeners.forEach((f) => f('button' as never));
+    await api.openVault('D:\\Vaults\\Archive');
+    open = vaultSession();
+    expect(open).not.toBe(a);
+    release();
+    await until(() => !prep3dState().running);
+    expect(inB).toEqual([]);
   });
 
   it('Stop keeps what is done and the old 3D, and the next time carries on', async () => {
@@ -347,7 +437,8 @@ describe('3D preparing goes on after the vault was closed', { timeout: 60_000 },
     expect(ids()).toEqual([1, 3]);
     await resumeLeft();
     expect(prep3dState().running).toBe(true);
-    act(said()!);
+    expect(said()!.actions!.map((a) => a.label)).toEqual(["Keep going until it's done", "Don't"]);
+    act(said()!, said()!.actions![1]);
     await until(() => !prep3dState().running);
     await written();
     expect(list()).toBeNull();
@@ -393,6 +484,21 @@ describe('3D preparing goes on after the vault was closed', { timeout: 60_000 },
     expect(kept).toBeNull();
   });
 
+  it('a full drive ends it at once, and it goes on after the next unlock', async () => {
+    source(60);
+    vi.mocked(api.derivedPut).mockRejectedValue(new Error('There is not enough space on the disk. (os error 112)'));
+    vi.mocked(api.derivedPut).mockClear();
+    prepare3d([video(1), video(2), video(3)], choices);
+    await until(() => !prep3dState().running);
+    expect(prep3dState().lastError).toBe("the vault's drive is full");
+    expect(api.derivedPut).toHaveBeenCalledTimes(1);
+    const m = messagesNow().find((x) => x.text.includes('drive is full'))!;
+    expect(m.kind).toBe('problem');
+    dismiss(m.id);
+    await written();
+    expect(ids()).toEqual([1, 2, 3]);
+  });
+
   it('after three starts that got nowhere it only offers to go on', async () => {
     kept = JSON.stringify({ videos: [{ c: choices, ids: [1] }], pictures: [] });
     longVideos();
@@ -436,17 +542,21 @@ describe('3D preparing goes on after the vault was closed', { timeout: 60_000 },
   });
 
   it('pictures: the request goes on, and never clears again what was made since', async () => {
-    vi.spyOn(api, 'derivedClear').mockResolvedValue(0);
-    let found: (i: never[]) => void = () => {};
-    vi.spyOn(api, 'queryItems').mockImplementation(() => new Promise((ok) => (found = ok)));
+    vi.spyOn(api, 'depthInfo').mockResolvedValue({ available: true, model: 'v2-small', inputSide: 518 } as never);
+    vi.spyOn(api, 'subjectInfo').mockResolvedValue({ available: false } as never);
+    vi.spyOn(api, 'queryItems').mockResolvedValue([{ id: 1, kind: 'image', deletedAt: null }] as never);
+    const clear = vi.spyOn(api, 'derivedRemove').mockResolvedValue(1);
+    let have: (i: number[]) => void = () => {};
+    vi.spyOn(api, 'derivedHave').mockImplementation(() => new Promise((ok) => (have = ok)));
     prepareInBackground({ what: 'the whole vault', filters: [{ kinds: ['image'] }], again: true, inUse: true });
+    await until(() => clear.mock.calls.length > 0);
     await written();
     expect(list()!.pictures).toEqual([{ what: 'the whole vault', filters: [{ kinds: ['image'] }], again: false, inUse: true }]);
     lock();
-    found([]);
+    have([]);
     await until(() => !rebuildState().running);
-    const clear = vi.spyOn(api, 'derivedClear').mockClear();
-    vi.spyOn(api, 'queryItems').mockResolvedValue([]);
+    clear.mockClear();
+    vi.spyOn(api, 'derivedHave').mockResolvedValue([1]);
     await resumeLeft();
     expect(said()!.text).toContain('the pictures of the whole vault');
     await until(() => !rebuildState().running);

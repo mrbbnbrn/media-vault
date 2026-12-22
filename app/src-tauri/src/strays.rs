@@ -25,8 +25,14 @@ use crate::{Shared, blocking, diaglog, import, library, rotate, sess, storage};
 const FOLDER: &str = "Recovered";
 /// How many there were when "Leave them" was pressed (told again when there are more).
 const LEFT_KEY: &str = "strays:left";
+/// How many items without their file were told about.
+const TOLD_KEY: &str = "strays:missing_told";
 /// Until when the trash isn't emptied by itself (seconds since 1970).
 const HOLD_KEY: &str = "trash:hold_until";
+/// The time the trash goes by (seconds since 1970), see [`note_clock`].
+const CLOCK_KEY: &str = "trash:clock";
+/// How far that time follows the clock from one unlock to the next.
+const CLOCK_STEP: i64 = 10 * 86_400;
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -107,6 +113,53 @@ pub fn trash_is_held(conn: &Connection) -> bool {
     setting(conn, HOLD_KEY).is_some_and(|until| library::now_secs() < until)
 }
 
+/// The PC's clock may have jumped far ahead since the vault was last open (a
+/// wrong date after its battery died, another system on the same PC): the
+/// trash must not be emptied for that. So the time it goes by only moves on
+/// by [`CLOCK_STEP`] at each unlock. When the vault wasn't open for weeks,
+/// its trash just stays a little longer. Called before anything is saved.
+fn note_clock(s: &Session) {
+    let now = library::now_secs();
+    let file = s.vault().root().join(vault_core::vault::DB_FILE);
+    let db = s.db();
+    let last = setting(&db, CLOCK_KEY).or_else(|| {
+        // Not noted yet: when the library was last saved.
+        let t = std::fs::metadata(file).ok()?.modified().ok()?;
+        Some(t.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64)
+    });
+    let time = now.min(last.unwrap_or(now).saturating_add(CLOCK_STEP));
+    let mut noted = false;
+    // (Once a day is enough.)
+    if setting(&db, CLOCK_KEY).is_none_or(|t| (time - t).abs() >= 86_400) {
+        crate::util::quietly(&db, |c| set_number(c, CLOCK_KEY, time));
+        noted = true;
+    }
+    // Held by a clock that was ahead: not for longer than it is meant to be.
+    let longest = now + library::TRASH_DAYS * 86_400;
+    if setting(&db, HOLD_KEY).is_some_and(|until| until > longest + 86_400) {
+        crate::util::quietly(&db, |c| set_number(c, HOLD_KEY, longest));
+        noted = true;
+    }
+    drop(db);
+    if noted {
+        s.mark_dirty_soft();
+    }
+}
+
+/// What was put in the trash before this (ms) goes for good: as
+/// `library::purge_cutoff`, by the time from [`note_clock`].
+pub fn purge_cutoff(conn: &Connection) -> i64 {
+    let cutoff = library::purge_cutoff();
+    setting(conn, CLOCK_KEY).map_or(cutoff, |t| cutoff.min((t + 86_400 - library::TRASH_DAYS * 86_400) * 1000))
+}
+
+fn set_number(conn: &Connection, key: &str, value: i64) {
+    let _ = conn.execute(
+        "INSERT INTO settings(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value.to_string()],
+    );
+}
+
 fn setting(conn: &Connection, key: &str) -> Option<i64> {
     let v: Option<String> = conn.query_row("SELECT value FROM settings WHERE key = ?", [key], |r| r.get(0)).optional().ok().flatten();
     v?.parse().ok()
@@ -161,6 +214,7 @@ pub fn look(s: &Session) -> Result<Strays, String> {
 /// don't fit together, they are compared, and what was found is told.
 /// Until this is done no space can be reclaimed.
 pub fn after_unlock(s: &Arc<Session>) {
+    note_clock(s);
     let older = s.index.older || s.restored_from_backup.is_some();
     if older {
         hold_trash(&s.db());
@@ -173,6 +227,8 @@ pub fn after_unlock(s: &Arc<Session>) {
     }
     match storage::mend(s) {
         Ok(m) => {
+            // What came from the phone just before a crash gets its place back by itself.
+            crate::transfer::bring_back(s);
             let strangers = m.is_some_and(|m| m.strangers > 0);
             if strangers && !older {
                 // A crash, or an older library nothing else gives away: to be on
@@ -192,6 +248,9 @@ pub fn after_unlock(s: &Arc<Session>) {
 /// Look, and tell the window when there is something to tell.
 pub fn tell(s: &Session) {
     s.tell_strays.store(true, Ordering::SeqCst);
+    if let Err(x) = crate::once::mend(s) {
+        diaglog::note(&format!("items whose file is gone couldn't be helped: {x}"));
+    }
     match look(s) {
         Ok(found) => {
             if found.count > 0 || found.missing > 0 {
@@ -201,6 +260,10 @@ pub fn tell(s: &Session) {
                     diaglog::mb(found.bytes),
                     found.missing
                 ));
+            }
+            if found.missing > 0 {
+                set_number(&s.db(), TOLD_KEY, found.missing as i64); // (see `tell_missing`)
+                s.mark_dirty_soft();
             }
             if found.tell {
                 crate::closing::tell("strays-found", found);
@@ -254,11 +317,26 @@ fn sniff(head: &[u8]) -> &'static str {
     }
 }
 
+/// Giving space back by itself stops as long as items miss their file: said
+/// once in the window (with the button that helps), again only when there are more.
+pub fn tell_missing(s: &Session) {
+    let Ok(missing) = storage::missing_originals(s, &|| s.is_closed()) else { return };
+    let missing = missing.len() as i64;
+    let told = setting(&s.db(), TOLD_KEY).unwrap_or(0);
+    if missing != told {
+        set_number(&s.db(), TOLD_KEY, missing);
+        s.mark_dirty_soft();
+    }
+    if missing > told {
+        tell(s);
+    }
+}
+
 /// Enough of a file to tell its type and the date in a picture.
 const HEAD: usize = 256 * 1024;
 
 /// Put every original no item points to in the folder "Recovered", with its
-/// old name where one is known. Every byte is read once (so a damaged one
+/// old name where one is known, and there in a folder named like its old one. Every byte is read once (so a damaged one
 /// isn't offered as fine). Returns how many came back, and how many are damaged.
 pub fn recover(s: &Session, cancel: &AtomicBool, progress: &mut dyn FnMut(usize, usize)) -> Result<(usize, usize), String> {
     put_in_folder(s, unused(s)?, cancel, progress)
@@ -319,16 +397,17 @@ fn put_in_folder(s: &Session, ids: Vec<ObjectId>, cancel: &AtomicBool, progress:
 }
 
 /// Size, SHA-256 and the first bytes. None: stopped.
-fn read_whole(s: &Session, id: &ObjectId, stop: &dyn Fn() -> bool) -> vault_core::Result<Option<(u64, String, Vec<u8>)>> {
+pub(crate) fn read_whole(s: &Session, id: &ObjectId, stop: &dyn Fn() -> bool) -> vault_core::Result<Option<(u64, String, Vec<u8>)>> {
     let mut r = s.vault().open_object(ObjectKind::Media, id)?;
-    r.verify_until(stop)?;
+    r.check_length()?;
     let (mut sha, mut head, mut size) = (Sha256::new(), Vec::new(), 0u64);
     let mut buf = vec![0u8; 1 << 20];
     loop {
         if stop() {
             return Ok(None);
         }
-        let n = r.read(&mut buf)?;
+        // (Its seals are checked as it is read.)
+        let n = r.read(&mut buf).map_err(vault_core::stream::damaged_or_unreadable)?;
         if n == 0 {
             return Ok(Some((size, hex::encode(sha.finalize()), head)));
         }
@@ -339,19 +418,25 @@ fn read_whole(s: &Session, id: &ObjectId, stop: &dyn Fn() -> bool) -> vault_core
 }
 
 fn add_row(s: &Session, folder: i64, id: &ObjectId, size: u64, sha: &str, head: &[u8], n: usize) -> Result<(), String> {
-    type Known = (String, String, Option<i64>, Option<i64>);
+    type Known = (String, String, Option<i64>, Option<i64>, Option<String>);
     let db = s.db();
     let object = id.to_hex();
     let known: Option<Known> = db
-        .query_row("SELECT name, kind, taken_at, file_mtime FROM stray_files WHERE object_id = ?", [&object], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .query_row("SELECT name, kind, taken_at, file_mtime, folder FROM stray_files WHERE object_id = ?", [&object], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
         .optional()
         .map_err(e)?;
-    let (name, kind, taken, mtime) = known.unwrap_or_else(|| {
+    let (name, kind, taken, mtime, was_in) = known.map(|(name, kind, taken, mtime, was_in)| {
+        // (An older library may have noted the camera's clock for it; without a file date it came from the phone.)
+        let taken = taken.map(|t| if mtime.is_some() { crate::meta::noted_date(&import::ext_of(&name), head, t) } else { t });
+        (name, kind, taken, mtime, was_in)
+    }).unwrap_or_else(|| {
         let name = format!("Recovered {n:04}.{}", sniff(head));
         let kind = if sniff(head) == "webp" && import::is_animated_webp(head) { "gif" } else { import::stored_kind(&name) };
         let taken = crate::meta::media_date::<std::io::Cursor<&[u8]>>(&import::ext_of(&name), head, None);
-        (name, kind.to_string(), taken, None)
+        (name, kind.to_string(), taken, None, None)
     });
+    // (A name no folder can have any more: then not in one.)
+    let folder = was_in.and_then(|f| library::get_or_create_folder(&db, Some(folder), &f).ok()).unwrap_or(folder);
     db.execute(
         "INSERT INTO media(object_id, folder_id, kind, original_name, ext, size, sha256, imported_at, taken_at, file_mtime, thumb_object_id) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
@@ -452,6 +537,59 @@ mod tests {
         assert!(!s.index.needs_mending, "{:?}", s.index);
     }
 
+    #[test]
+    fn recovered_files_are_in_folders_named_like_their_old_ones_and_damaged_ones_are_told_apart() {
+        let t = tempfile::tempdir().unwrap();
+        let (s, _) = session::create(t.path().to_str().unwrap(), "V", "long enough pw", KdfParams::TEST_ONLY).unwrap();
+        s.save().unwrap();
+        let before = vault_core::db::deserialize(&vault_core::db::serialize(&s.db()).unwrap()).unwrap();
+        let trip = library::create_folder(&s.db(), None, "Trip").unwrap();
+        for (i, folder) in [Some(trip), Some(trip), None, Some(trip)].into_iter().enumerate() {
+            import::add_bytes(&s, folder, &format!("{i}.jpg"), &vec![i as u8 + 1; 9000]).unwrap();
+        }
+        keep_names(&s.db(), &before).unwrap();
+        let ids = s.vault().list_objects(ObjectKind::Media).unwrap();
+        let bad: String = s.db().query_row("SELECT object_id FROM media WHERE original_name = '3.jpg'", [], |r| r.get(0)).unwrap();
+        let (path, at, len) = s.vault().object_location(ObjectKind::Media, &ObjectId::from_hex(&bad).unwrap()).unwrap();
+        let mut raw = std::fs::read(&path).unwrap();
+        raw[(at + len / 2) as usize] ^= 1;
+        std::fs::write(&path, raw).unwrap();
+        // The library from before is used again: it knows the files' names, not the files.
+        keep_names(&before, &s.db()).unwrap();
+        s.db().execute_batch("DELETE FROM media; DELETE FROM folders;").unwrap();
+        assert_eq!(put_in_folder(&s, ids, &AtomicBool::new(false), &mut |_, _| {}).unwrap(), (3, 1), "the damaged one is damage, not a drive that is gone");
+        assert_eq!(names(&s, "Trip"), ["0.jpg", "1.jpg"]);
+        assert_eq!(names(&s, FOLDER), ["2.jpg"]);
+        let top: i64 = s.db().query_row("SELECT COUNT(*) FROM folders WHERE parent_id IS NULL", [], |r| r.get(0)).unwrap();
+        assert_eq!(top, 1, "Trip is inside Recovered");
+    }
+
+    #[test]
+    fn missing_files_are_told_once_and_again_when_there_are_more() {
+        let t = tempfile::tempdir().unwrap();
+        let (s, _) = session::create(t.path().to_str().unwrap(), "V", "long enough pw", KdfParams::TEST_ONLY).unwrap();
+        for i in 0..3u8 {
+            import::add_bytes(&s, None, &format!("{i}.jpg"), &[i + 1; 9000]).unwrap();
+        }
+        let told = || s.tell_strays.swap(false, Ordering::SeqCst);
+        tell_missing(&s);
+        assert!(!told());
+        let lose = |name: &str| s.db().execute("UPDATE media SET object_id = lower(hex(randomblob(16))) WHERE original_name = ?", [name]).unwrap();
+        lose("0.jpg");
+        tell_missing(&s);
+        assert!(told());
+        tell_missing(&s);
+        assert!(!told(), "once");
+        lose("1.jpg");
+        tell_missing(&s);
+        assert!(told());
+        missing_to_trash(&s).unwrap();
+        tell_missing(&s);
+        lose("2.jpg");
+        tell_missing(&s);
+        assert!(told(), "after it was settled, a new one is news");
+    }
+
     fn open(root: &std::path::Path) -> Arc<Session> {
         let s = Arc::new(session::unlock(root.to_str().unwrap(), "long enough pw").unwrap());
         after_unlock(&s);
@@ -549,6 +687,47 @@ mod tests {
         assert!(!s.index.older);
         assert!(!crate::cmd_library::purge_old_trash(&s).unwrap());
         assert_eq!(s.vault().list_objects(ObjectKind::Media).unwrap().len(), 2);
+    }
+
+    /// The clock jumps ahead by a year (seen from the vault: it was last open a year ago).
+    #[test]
+    fn a_clock_that_jumped_ahead_does_not_empty_the_trash() {
+        const DAY: i64 = 86_400;
+        let t = tempfile::tempdir().unwrap();
+        let (s, _) = session::create(t.path().to_str().unwrap(), "V", "long enough pw", KdfParams::TEST_ONLY).unwrap();
+        let s = Arc::new(s);
+        let now = library::now_secs();
+        let id = import::add_bytes(&s, None, "a.jpg", &[1; 9000]).unwrap();
+        library::trash_items(&s.db(), &[id]).unwrap();
+        let trashed = |days: i64| s.db().execute("UPDATE media SET deleted_at = ?", [(now - days * DAY) * 1000]).unwrap();
+        // Put there the day before the vault was last open.
+        trashed(366);
+        set_number(&s.db(), CLOCK_KEY, now - 365 * DAY);
+        after_unlock(&s);
+        assert!(!crate::cmd_library::purge_old_trash(&s).unwrap(), "one day old, not a year");
+        assert_eq!(setting(&s.db(), CLOCK_KEY), Some(now - 355 * DAY));
+        // The clock is right again: it goes by that at once.
+        set_number(&s.db(), CLOCK_KEY, now + 365 * DAY);
+        set_number(&s.db(), HOLD_KEY, now + 395 * DAY);
+        trashed(29);
+        note_clock(&s);
+        assert!((now..=now + 60).contains(&setting(&s.db(), CLOCK_KEY).unwrap()));
+        assert!(setting(&s.db(), HOLD_KEY).unwrap() <= now + 60 + library::TRASH_DAYS * DAY, "nor held for a year");
+        s.db().execute("DELETE FROM settings WHERE key = ?", [HOLD_KEY]).unwrap();
+        assert!(!crate::cmd_library::purge_old_trash(&s).unwrap());
+        // Day by day it goes when its time has come.
+        set_number(&s.db(), CLOCK_KEY, now - 3 * DAY);
+        trashed(31);
+        note_clock(&s);
+        assert!(crate::cmd_library::purge_old_trash(&s).unwrap());
+        // Nothing noted yet: when the library was saved last counts.
+        s.save().unwrap();
+        s.db().execute("DELETE FROM settings WHERE key = ?", [CLOCK_KEY]).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(s.vault().root().join("meta.db.enc")).unwrap();
+        file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(100 * 86_400)).unwrap();
+        note_clock(&s);
+        let noted = setting(&s.db(), CLOCK_KEY).unwrap();
+        assert!((noted - (now - 90 * DAY)).abs() < 120, "{}", noted - now);
     }
 
     #[test]
