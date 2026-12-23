@@ -1,4 +1,4 @@
-// The 3D settings window (the viewer's 3D ▾ menu, and Settings → AI & 3D):
+// The 3D settings window (Settings → AI & 3D; the viewer has the same in its 3D menu, Panel3D.tsx):
 // every 3D choice with its amounts. The motion (the shape the camera follows, how
 // far and how fast, the mouse, GIFs and videos, the beat), the subject, the 3D
 // looks (Focus, Border fill, Wiggle), and which models work it all out, on tabs;
@@ -9,7 +9,9 @@
 import { createContext, useContext, useEffect, useRef, useState, type ChangeEvent, type KeyboardEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import type { ViewerSettings } from '../api';
-import { autoSoft, depthPack, depthSetup, edgesSetting, MOTION_LABELS, MOTION_SHAPES, motionChoice, NO_DEPTH_PACK, shapeOutline, type MotionChoice } from '../depth';
+import { autoSoft, depthPack, depthSetup, edgesSetting, motionChoice, NO_DEPTH_PACK, type MotionChoice } from '../depth';
+import { motionWords } from '../motions';
+import { MotionPicker } from './MotionPicker';
 import { saveViewerPrefs } from '../prefs';
 import { DepthModelChoice } from './DepthModels';
 import { SubjectModelChoice } from './SubjectModels';
@@ -22,43 +24,6 @@ import { edgesStrength } from '../layers';
 import { openSettings } from '../settingslink';
 import type { SettingEntry, Tab3d } from '../settingssearch';
 import { WORDS_3D as W, type Words } from '../threedwords';
-
-const CHOICES: MotionChoice[] = ['random', ...MOTION_SHAPES];
-const MOTION_ABOUT: Record<MotionChoice, string> = {
-  random: 'Wanders about smoothly, like moving the mouse at random.',
-  circle: 'Round and round at an even pace.',
-  infinity: 'Along a lying eight.',
-  side: 'From side to side.',
-  updown: 'Up and down.',
-  diagonal: 'From corner to corner.',
-  zoom: 'Towards the picture and back, resting at the still picture in between.',
-  drift: 'In and out without ever stopping, with a slow sway.',
-  spiral: 'Round and round, the circle slowly widening (coming closer) and narrowing.',
-  pendulum: 'Swings along an arc.',
-};
-
-/** A tiny drawing of the shape, so the choice is easy to see. */
-function ShapeIcon({ shape }: { shape: MotionChoice }) {
-  const W = 34;
-  const H = 22;
-  const line = { fill: 'none', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round' } as const;
-  if (shape === 'zoom') {
-    // Nearer and back: a frame growing out of a smaller one.
-    return (
-      <svg width={W} height={H} viewBox={`0 0 ${W} ${H}`} aria-hidden="true">
-        <rect x={13} y={8} width={8} height={6} rx={1} {...line} />
-        <rect x={6} y={3} width={22} height={16} rx={2} {...line} opacity={0.55} />
-      </svg>
-    );
-  }
-  const pts = shapeOutline(shape, W, H);
-  const d = pts.map((p, i) => `${i ? 'L' : 'M'}${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join(' ');
-  return (
-    <svg width={W} height={H} viewBox={`0 0 ${W} ${H}`} aria-hidden="true">
-      <path d={d} {...line} strokeWidth={shape === 'random' || shape === 'spiral' ? 1.1 : 1.6} />
-    </svg>
-  );
-}
 
 /**
  * A slider whose value is used once you let go of it (the mouse button or the key): these values are part of
@@ -147,7 +112,7 @@ function Check(props: { checked: boolean; label: string; note: string; onChange:
   );
 }
 
-/** One of the 3D choices of the 3D ▾ menu, in the same words. */
+/** One of the 3D choices, in the same words as everywhere. */
 const Choice = (props: { of: Words; on: boolean | undefined; onChange: (on: boolean) => void }) => (
   <Check checked={!!props.on} label={props.of.name} note={props.of.text} onChange={props.onChange} />
 );
@@ -228,7 +193,7 @@ function WiggleSettings({ prefs }: { prefs: ViewerSettings }) {
         note="A short glide into each view instead of a hard jump." />
       <Seg label="GIF width" value={prefs.depthWiggleGifWidth === 480 || prefs.depthWiggleGifWidth === 800 ? prefs.depthWiggleGifWidth : 640}
         onChange={(v) => set({ depthWiggleGifWidth: v })} options={[[480, '480 px'], [640, '640 px'], [800, '800 px']]}
-        note="The saved GIF's width. Bigger = sharper and a larger file (the 3D ▾ entry shows about how big)." />
+        note="The saved GIF's width. Bigger = sharper and a larger file (the 3D menu shows about how big)." />
       </Amounts>
     </>
   );
@@ -282,7 +247,7 @@ export function DepthSettingsDialog({ prefs, onClose, find }: { prefs: ViewerSet
   return createPortal(
     <Modal title="3D settings" onClose={onClose} wide>
       <div className="muted" style={{ fontSize: 13, lineHeight: 1.6 }}>
-        {noDepth ?? 'The switches are also in the viewer’s 3D ▾ menu. Everything is worked out offline, once per picture, and saved in the vault (encrypted).'}
+        {noDepth ?? 'The viewer’s 3D menu has all of this beside the picture. Everything is worked out offline, once per picture, and saved in the vault (encrypted).'}
       </div>
       <div role="tablist" aria-label="3D settings" className="seg tabs3d" onKeyDown={tabKeys}>
         {TABS.map((t) => (
@@ -298,15 +263,8 @@ export function DepthSettingsDialog({ prefs, onClose, find }: { prefs: ViewerSet
         <Choice of={W.motion} on={prefs.depthAuto} onChange={(v) => set({ depthAuto: v })} />
         {/* (Wiggle uses the amount too.) */}
         <Amounts on={prefs.depthAuto || prefs.depthWiggle}>
-        <Row label="Motion shape" top note={MOTION_ABOUT[shape]}>
-          <div role="radiogroup" aria-label="Motion shape" className="shape-pick">
-            {CHOICES.map((c) => (
-              <button key={c} type="button" role="radio" aria-checked={shape === c} className={shape === c ? 'on' : ''} title={MOTION_ABOUT[c]} onClick={() => set({ depthShape: c })}>
-                <ShapeIcon shape={c} />
-                <span>{MOTION_LABELS[c]}</span>
-              </button>
-            ))}
-          </div>
+        <Row label="Camera motion" top note={motionWords(shape).text}>
+          <MotionPicker value={shape} skip={['smart']} onPick={(c) => set({ depthShape: c as MotionChoice })} />
         </Row>
         <Choice of={W.smart} on={prefs.depthSmart} onChange={(v) => set({ depthSmart: v })} />
         <Slider id="dp-motion" label="Motion amount" note="How far the pictures move." min={0.3} max={4} step={0.1}

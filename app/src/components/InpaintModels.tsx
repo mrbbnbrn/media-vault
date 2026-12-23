@@ -1,5 +1,5 @@
-// Layered 3D's "Background fill" chooser (the viewer's 3D ▾ → "3D
-// settings…", and Settings → AI & 3D): Simple (no download),
+// Layered 3D's "Background fill" chooser (the viewer's 3D menu →
+// Models…, and Settings → AI & 3D): Simple (no download),
 // MI-GAN or LaMa (optional downloads; the ones not installed are greyed with
 // the download they come in), and in Settings a speed test per model.
 

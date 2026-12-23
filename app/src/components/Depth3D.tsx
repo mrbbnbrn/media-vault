@@ -51,7 +51,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { inTauri, onLocked, type DepthInfo, type DepthMap, type ViewerSettings } from '../api';
 import {
-  cameraAt, depthChoice, depthSetup, depthTag, depthLetGo, depthOf, depthPack, DOLLY, easeToward, framePose, mouseLean, mousePose,
+  atRest, cameraAt, depthChoice, depthSetup, depthTag, depthLetGo, depthOf, depthPack, DOLLY, easeToward, framePose, nearPivot, newPath, pathFor, mouseLean, mousePose,
   NO_DEPTH_PACK, pivotOf, scalePose, sharedCamera, SHIFT, type CameraPath,
   type FrameFeed, type MotionChoice, type Pose,
 } from '../depth';
@@ -95,7 +95,7 @@ interface Props {
   sharpen: boolean;
   /** Told once the moving picture is showing (true) or given up (false). */
   onLive?: (live: boolean) => void;
-  /** How strong the depth is (1 = as designed; 3D ▾ → 3D settings → 3D depth). */
+  /** How strong the depth is (1 = as designed; the 3D menu → Depth). */
   amount?: number;
   /** Follow the mouse instead of moving on its own; `react` = how strongly (1 = the edge of the picture leans all the way). */
   mouse?: { react: number };
@@ -224,6 +224,7 @@ uniform vec2 uShift;
 uniform float uDolly;
 uniform float uScale;
 uniform float uPivot;
+uniform vec2 uRoll; // cos, sin of the tilt (clockwise)
 uniform vec2 uFocus;
 uniform vec2 uPx;
 uniform float uSharp;
@@ -436,7 +437,8 @@ float softMask(vec2 s, float r) {
   return min(1.0, sh);
 }
 void main() {
-  vec2 p = 0.5 + (vUv - 0.5) / uScale;
+  vec2 p = (vUv - 0.5) * vec2(uAsp, 1.0);
+  p = 0.5 + vec2(uRoll.x * p.x + uRoll.y * p.y, uRoll.x * p.y - uRoll.y * p.x) / vec2(uAsp, 1.0) / uScale;
   vec2 k = uShift + (p - uFocus) * uDolly;
   // The background's camera (still with 3D only on the subject).
   vec2 kb = k * (1.0 - uBgStill);
@@ -574,7 +576,7 @@ interface Scene {
   bord: WebGLTexture | null;
   /** Crisp edges' texture (the same). */
   behind: WebGLTexture | null;
-  u: Record<'shift' | 'dolly' | 'scale' | 'pivot' | 'focus' | 'img' | 'depth' | 'px' | 'sharp' | 'mask' | 'subj' | 'asp' | 'cen' | 'lift'
+  u: Record<'shift' | 'dolly' | 'roll' | 'scale' | 'pivot' | 'focus' | 'img' | 'depth' | 'px' | 'sharp' | 'mask' | 'subj' | 'asp' | 'cen' | 'lift'
     | 'grow' | 'shadow' | 'shOff' | 'shBlur' | 'zSubj'
     | 'bgStill' | 'plate' | 'layer' | 'fore' | 'foreOn'
     | 'trk' | 'track' | 'tDepth' | 'tMask' | 'tPlate' | 'tPlateD' | 'tFore' | 'tForeD' | 'tIn' | 'holeR'
@@ -877,6 +879,7 @@ function makeScene(canvas: HTMLCanvasElement): Scene | null {
   const behind = roomy ? texture(gl) : null;
   const u = {
     shift: gl.getUniformLocation(prog, 'uShift'),
+    roll: gl.getUniformLocation(prog, 'uRoll'),
     dolly: gl.getUniformLocation(prog, 'uDolly'),
     scale: gl.getUniformLocation(prog, 'uScale'),
     pivot: gl.getUniformLocation(prog, 'uPivot'),
@@ -987,12 +990,12 @@ export function DepthSection(props: { viewer: ViewerSettings; setViewer: (patch:
       <h2>3D</h2>
       <p className="muted" style={{ margin: 0, lineHeight: 1.6 }}>
         Pictures, GIFs and videos can move in depth, as if the camera drifted a little or followed your mouse. All of it is switched on and off in
-        the viewer's <b>3D ▾</b> menu. The depth of each picture is worked out offline and saved in the vault (encrypted), so it is only worked out once.
+        the viewer's <b>3D</b> menu. The depth of each picture is worked out offline and saved in the vault (encrypted), so it is only worked out once.
       </p>
       <div className="setting">
         <div className="text">
           <span className="title">3D settings</span>
-          <span className="desc">Every 3D choice with its amounts: the motion, the mouse, the beat, {W3.lift.name}, {W3.focus.name}, {W3.layered.name}, {W3.border.name}, {W3.wiggle.name}. The same window as 3D ▾ → 3D settings in the viewer.</span>
+          <span className="desc">Every 3D choice with its amounts: the motion, the mouse, the beat, {W3.lift.name}, {W3.focus.name}, {W3.layered.name}, {W3.border.name}, {W3.wiggle.name}. The viewer's 3D menu has the same, beside the picture.</span>
         </div>
         <button type="button" className="btn" onClick={() => setOpen(true)}>Open…</button>
       </div>
@@ -1257,6 +1260,10 @@ export function Depth3D(props: Props) {
       // Subject effects: the outline shown, the subject's own depth and how far each effect is on (eased).
       let shownMask: { src: string; mask: DepthMap; stats: SubjectStats } | null = null;
       let zSubj = pivot;
+      /** This picture's own path (depth.ts), and the depth Orbit and Vertigo hold still (eased: the outline comes a moment later). */
+      const route = newPath();
+      let zHold = -1;
+      let nearZ: number | null = null;
       // Picture layers: the background's depth by the subject, the depth map shown (sharper edges or not),
       // Layered 3D's plate (made once, in the background) and how far the light is on.
       let zBg = pivot;
@@ -1482,7 +1489,8 @@ export function Depth3D(props: Props) {
         const clean = tr ? foreOn : layered && foreOn;
         // 3D only on the subject: the background stays still and the subject moves against the background's depth.
         const bgStill = tr ? foreOn && !!tSt && !!tLay?.subjectOnly : !!mk && !!lay?.subjectOnly;
-        const pv = bgStill ? zBg : pivot;
+        const holdZ = shownMask || tSt ? zSubj : (nearZ ??= nearPivot(map));
+        zHold = zHold < 0 ? holdZ : easeToward(zHold, holdZ, Math.min(50, Math.max(0, t - lastT)) / 2);
         if (byMouse) {
           // (After a still moment the first step is one frame, not the whole pause.)
           const dt = Math.min(t - lastT, 34);
@@ -1501,15 +1509,17 @@ export function Depth3D(props: Props) {
         const motionAmount = amount * Math.max(0, p.motion?.amount ?? 1);
         // Smart camera: this picture's own way of moving (the shared camera blends into it).
         const smart = p.looks?.smart && !tr ? smartFor : null;
-        const path: CameraPath = smart?.shape ?? p.motion?.shape ?? 'random';
+        const path: CameraPath = smart?.shape ?? pathFor(p.motion?.shape ?? 'random', p.src);
         const base = wig ? wigglePose(wiggleClock.ms, wig, motionAmount) : byMouse ? mousePose(lean, amount)
-          : scalePose(cameraAt(sharedCamera, path, (p.motion?.speed ?? 1) * (calmCam ? 0.6 : 1) * (smart?.speed ?? 1), now(), !halted), amount * (smart?.amount ?? 1) * Math.max(0, p.motion?.amount ?? 1));
+          : scalePose(cameraAt(sharedCamera, path, (p.motion?.speed ?? 1) * (calmCam ? 0.6 : 1) * (smart?.speed ?? 1), now(), !halted, route), amount * (smart?.amount ?? 1) * Math.max(0, p.motion?.amount ?? 1));
         // 3D to the beat: a push closer or a little bounce on each beat.
         const b = p.beat;
         const env = b ? beatEnvelope(t - beatAt.current) : 0;
         const pose = b ? withBeat(base, b.kind, b.amount * Math.max(0.3, amount), env) : base;
         // Held within what can be shown without the picture's edges (with Border fill: its painted edges).
         const room = bOn && bord?.got ? { x: bord.got.b / bord.got.w, y: bord.got.b / bord.got.h, use: lk!.border!.use } : null;
+        // (3D only on the subject: the background is what stays still.)
+        const pv = bgStill ? zBg : pivot + (zHold - pivot) * (pose.hold ?? 0);
         const f = framePose(pose, d.width, d.height, pv, room);
         gl.clear(gl.COLOR_BUFFER_BIT);
         gl.uniform1f(s.u.track, tr && ti ? 1 : 0);
@@ -1521,6 +1531,7 @@ export function Depth3D(props: Props) {
         gl.uniform2f(s.u.shift, f.shift.x, f.shift.y);
         gl.uniform1f(s.u.dolly, f.dolly);
         gl.uniform1f(s.u.scale, f.scale);
+        gl.uniform2f(s.u.roll, Math.cos(f.roll), Math.sin(f.roll));
         gl.uniform1f(s.u.pivot, pv);
         gl.uniform2f(s.u.focus, 0.5, 0.5);
         gl.uniform2f(s.u.px, 1 / Math.max(1, vw), 1 / Math.max(1, vh));
@@ -1663,6 +1674,7 @@ export function Depth3D(props: Props) {
               gl.uniform2f(s.u.shift, fv.shift.x, fv.shift.y);
               gl.uniform1f(s.u.dolly, fv.dolly);
               gl.uniform1f(s.u.scale, fv.scale);
+              gl.uniform2f(s.u.roll, 1, 0);
               gl.bindFramebuffer(gl.FRAMEBUFFER, out.fb);
               gl.clear(gl.COLOR_BUFFER_BIT);
               draw(out, [0, 0, cw, chh], 'cap-pass');
@@ -1687,7 +1699,7 @@ export function Depth3D(props: Props) {
         }
         // Still (paused, done moving, or the camera has caught up with the mouse): no need to keep drawing.
         const looksBusy = !fadeDone(focusF, t) || lookIn < 1 || (isCrisp && (!!behind?.ready || !!behind?.failed) && crispIn < 1) || (focusV > 0 && focusBusy);
-        const still = (byMouse && !wig ? Math.abs(lean.x - want.x) + Math.abs(lean.y - want.y) <= 0.0005 : halted) && !looksBusy;
+        const still = (byMouse && !wig ? Math.abs(lean.x - want.x) + Math.abs(lean.y - want.y) <= 0.0005 : halted || (!wig && atRest(sharedCamera, route))) && !looksBusy;
         // (Videos and GIFs: also while their 3D eases in or out.)
         const fading = !!tr && trkFade !== (trkOn() ? 1 : 0);
         if (!still || env > 0 || subjBusy || fading) raf = requestAnimationFrame(frame);

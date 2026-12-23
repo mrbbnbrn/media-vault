@@ -27,7 +27,7 @@ import { anythingPlaying, setPlaying as reportPlaying } from '../activity';
 import { copyName, isPhoneOriginal, typeBadge } from '../phoneoriginal';
 import { extOfName, savedVolume, saveVolume, storedOnly } from '../kinds';
 import { AudioView, FileView } from './StoredItems';
-import { api, previewUrl, type Bookmark, type FaceBox, type SavedCopy, type ViewerSettings } from '../api';
+import { api, previewUrl, type Bookmark, type FaceBox, type SavedCopy, } from '../api';
 import { beatStatusText, useBeatSync, type BeatLive } from '../beats';
 import { clampZoom, isZoomed, MAX_ZOOM, NO_ZOOM, realScale, zoomBy, zoomPercent, zoomTo, zoomToRect } from '../viewerzoom';
 import { clipBox, cssFit, type Box } from '../flip';
@@ -48,7 +48,7 @@ import { ORDERS, Playlist, type Order, type Repeat } from '../playlist';
 import { gifShowMs, SPEEDS, stayMs, stepSpeed, type PlaybackSettings } from '../presets';
 import { beatFilled, clockFrac, gifSegments, newClock, remainingWait, videoFrac, type RingInfo } from '../slidering';
 import { SlideRing } from './SlideRing';
-import { rememberSound, saveViewerPrefs, setFaceBoxes, unmuteVolume, useViewerPrefs } from '../prefs';
+import { rememberSound, saveViewerPrefs, setFaceBoxes, unmuteVolume, useViewerPrefs, viewerPrefs } from '../prefs';
 import { ConfirmDialog, ContextMenu, Dropdown, type MenuItem } from './Dialogs';
 import { FaceLayer } from './FaceBoxes';
 import { visibleFaces } from '../poorfaces';
@@ -57,8 +57,8 @@ import { ImageStage, type ImageInfo, type ImageStageHandle } from './ImageStage'
 import { preloadPictures, viewerOpened, warmVideos } from '../picturecache';
 import { useFaceAlign } from './FaceAlign';
 // 3D photos (begin)
-import { depthAhead, depthPack, depthSetup, frameFeed, knownDepth, motionChoice, NO_DEPTH_PACK, pickAhead } from '../depth';
-import { effectAmount, NEED_OUTLINE, NO_SUBJECT_PACK, subjectAhead, subjectOf, subjectPack } from '../subject';
+import { depthAhead, depthPack, depthSetup, frameFeed, knownDepth, motionChoice, NO_DEPTH_PACK, pathFor, pickAhead } from '../depth';
+import { effectAmount, NEED_OUTLINE, subjectAhead, subjectOf, subjectPack } from '../subject';
 import { aheadCount, edgesStrength } from '../layers';
 import { notePictures } from '../derived';
 import { layersAhead, startIdlePrepare } from '../prepare';
@@ -83,14 +83,14 @@ import {
   BookmarkIcon, BrokenIcon, CameraIcon, CloseIcon, ExpandIcon, FrameBackIcon, FrameNextIcon, FullscreenIcon, GifIcon, HeartIcon, HelpIcon, LoopIcon,
   InfoIcon, MiniPlayerIcon, MuteIcon, NextIcon,
   PauseIcon, PlayIcon, PrevIcon, RepeatIcon, RotateIcon, ShuffleIcon, SoundIcon,
-  OrbitIcon,
-  SubjectPngIcon,
   SideChevronIcon, EditPictureIcon, Mp4Icon,
 } from './Icons';
 import { BestFramesDialog, BestFramesIcon } from './BestFrames';
 import { ShortcutsDialog } from './Shortcuts';
-import { DepthSettingsDialog } from './DepthSettings';
-import { SETTINGS_3D, WORDS_3D as W, type Words } from '../threedwords';
+import { WORDS_3D as W } from '../threedwords';
+import { any3d, lookNow, MOVES, on3d, shown3d, type Set3d } from '../looks3d';
+import { type CameraChoice } from '../motions';
+import { Panel3D } from './Panel3D';
 import { InfoPanel, infoPanelWasOpen, rememberInfoPanel } from './InfoPanel';
 import { TagWindow } from './TagWindow';
 import { ComesUp, HOW_OFTEN, howOften } from '../howoften';
@@ -236,7 +236,11 @@ function BeatMeter({ live }: { live: BeatLive }) {
 
 export function Player(props: PlayerProps) {
   const { settings: s, onSettings } = props;
-  const prefs = useViewerPrefs();
+  const saved3d = useViewerPrefs();
+  /** A camera motion pointed at in the 3D menu's chooser: the picture shows it until the mouse leaves it. */
+  const [trying, setTrying] = useState<CameraChoice | null>(null);
+  /** The settings as this viewer draws: with 3D switched off for now nothing in 3D is on (`saved3d` has what is chosen). */
+  const prefs = useMemo(() => shown3d(saved3d, trying), [saved3d, trying]);
   const listRef = useRef<Playlist<PlayItem> | null>(null);
   const [cur, setCur] = useState<PlayItem | null>(null);
   const [again, setAgain] = useState(0); // bumps when the same item stays for another turn (its time starts over)
@@ -1321,7 +1325,7 @@ export function Player(props: PlayerProps) {
   const upLayer = useRef<HTMLDivElement>(null);
 
   // ---- 3D photos (begin): gentle depth parallax for still pictures ----------------------------
-  // On (3D ▾ → Gentle 3D motion) it moves pictures in slideshows, fitted to each picture's time, and
+  // On (the 3D menu: By itself) it moves pictures in slideshows, fitted to each picture's time, and
   // over and over while a picture is simply open. It works inside the same layer as slow pan and
   // zoom and Line up faces, so those still apply; pictures without a depth map (or without the
   // pack) simply show as usual.
@@ -1511,7 +1515,7 @@ export function Player(props: PlayerProps) {
   useEffect(() => {
     if (!unprepared || !item || toldUnprepared.current === item.key) return;
     toldUnprepared.current = item.key;
-    setFlash(prepHere != null ? '3D: being prepared (it shows once ready)' : `3D: this ${isVideo3d ? 'video' : 'GIF'} isn't prepared yet · 3D ▾ → Prepare 3D`);
+    setFlash(prepHere != null ? '3D: being prepared (it shows once ready)' : `3D: this ${isVideo3d ? 'video' : 'GIF'} isn't prepared yet · the 3D menu prepares it`);
   }, [unprepared, item?.key]); // eslint-disable-line react-hooks/exhaustive-deps
   // Looks (MediaLooks.tsx): Mirror world on anything shown; Echo trail only on media that moves.
   const lookOk = !mini && !zoomed && !failed && !depth3d && !up.src && !!item && (isPicture || isVideo);
@@ -1560,47 +1564,54 @@ export function Player(props: PlayerProps) {
     };
     return startIdlePrepare(list, { depth: idleDepth, subject: idleSubject }, anythingPlaying);
   }, [idleOn, idleDepth, idleSubject, props.items]); // eslint-disable-line react-hooks/exhaustive-deps
-  /** Turns Lift-off on or off (checks for the subject pack first). */
-  const toggleSubject = async (patch: Partial<ViewerSettings>, on: boolean, text: string) => {
-    if (on) {
-      const info = await subjectPack(true);
-      if (!info?.available) {
-        setFlash(packText(info?.problem, NO_SUBJECT_PACK));
-        return;
-      }
-      setSubjectPackOk(true);
-      setSubjectModelKey(`${info.model ?? ''}@${info.inputSide ?? ''}`);
-    }
-    saveViewerPrefs(patch);
-    setFlash(text);
-  };
   /**
-   * Turns one of the picture layers on or off: they need the subject outline (and the depth pack for the
-   * ones that only change the 3D); Layered 3D also says when the chosen background fill isn't installed.
+   * Changes 3D settings from the 3D menu. What needs a model that is not installed is left out, and said:
+   * the depth pack (all that moves, Focus, Crisp edges, Border fill), the outline (Lift-off, Subject only,
+   * Outline edges, filling in), SHARP. False: nothing was changed.
    */
-  const toggleLayer = async (patch: Partial<ViewerSettings>, on: boolean, text: string, needs: { depth?: boolean; fill?: boolean } = {}) => {
-    if (on) {
-      const info = await subjectPack(true);
-      if (!info?.available) {
-        setFlash(packText(info?.problem, NEED_OUTLINE));
-        return;
-      }
-      setSubjectPackOk(true);
-      setSubjectModelKey(`${info.model ?? ''}@${info.inputSide ?? ''}`);
-      if (needs.depth) {
-        const d = await depthPack(true);
-        if (d?.available) setDepthPackOk(true);
-        else text = `${text} · ${packText(d?.problem, NO_DEPTH_PACK)}`;
-      }
-      const fill = inpaintChoice(prefs);
-      if (needs.fill && fill) {
-        const fi = await inpaintPack(fill, true);
-        if (!fi?.available) text = packText(fi?.problem, noFillText(fill));
-      }
+  const apply3d = useCallback(async (patch: Set3d): Promise<boolean> => {
+    const p: Set3d = { ...patch };
+    const has = viewerPrefs();
+    /** Switched on by this change. */
+    const on = (...keys: (keyof Set3d)[]) => keys.filter((k) => p[k] === true && has[k] !== true);
+    const said: string[] = [];
+    const drop = (keys: (keyof Set3d)[], why: string) => {
+      for (const k of keys) delete p[k];
+      said.push(why);
+    };
+    const outline = on('depthLift', 'depthSubjectOnly', 'depthEdges3d', 'depthLayered');
+    if (outline.length) {
+      const i = await subjectPack(true);
+      if (i?.available) {
+        setSubjectPackOk(true);
+        setSubjectModelKey(`${i.model ?? ''}@${i.inputSide ?? ''}`);
+      } else drop(outline, packText(i?.problem, NEED_OUTLINE));
     }
-    saveViewerPrefs(patch);
-    setFlash(text);
-  };
+    const sharp = on('depthSharp');
+    if (sharp.length) {
+      const i = await sharpPack(true);
+      if (!i?.available) return setFlash(i?.installed ? i.problem ?? NO_SHARP : NO_SHARP), false;
+    }
+    const depth = on('depthAuto', 'depthMouse', 'depthWiggle', 'depthMoving', 'depthBeat', 'depthFocus', 'depthBorder', 'depthCrisp', 'depthSubjectOnly', 'depthEdges3d', 'depthLayered', 'depthSharp');
+    if (depth.length) {
+      const i = await depthPack(true);
+      if (i?.available) setDepthPackOk(true);
+      else drop(depth, packText(i?.problem, NO_DEPTH_PACK));
+    }
+    // (The fill only stands in with Simple: said, not refused.)
+    const fm = inpaintChoice(has);
+    if (fm && on('depthLayered', 'depthCrisp', 'depthBorder', 'depthFillSharp').length) {
+      const i = await inpaintPack(fm, true);
+      if (!i?.available) said.push(packText(i?.problem, noFillText(fm)));
+    }
+    if (said.length) setFlash(said[0]);
+    // Nothing of it is left but the switch itself, or the look's name: not a change.
+    const left = (Object.keys(p) as (keyof Set3d)[]).filter((k) => p[k] !== has[k]);
+    if (!left.length || (outline.length + depth.length && said.length && left.every((k) => k === 'depthOff' || k === 'depthLook'))) return false;
+    void saveViewerPrefs(p);
+    return true;
+  }, []);
+  const restore3d = useCallback((patch: Set3d) => void saveViewerPrefs(patch), []);
   /** Something made from this item was saved next to it: the folder shows it later, and Ctrl+Z right here takes it away again. */
   const saved = (r: SavedCopy, name: string, where: string) => {
     savedNextTo(r.reused ? [] : [r.id], `“${name}”`);
@@ -1663,135 +1674,53 @@ export function Player(props: PlayerProps) {
       setSavingWiggle(false);
     }
   };
-  /** Turns one of the 3D switches on or off (checks for the depth pack first). */
-  const toggleDepth = async (patch: Partial<ViewerSettings>, on: boolean, text: string) => {
-    if (on) {
-      const info = await depthPack(true);
-      if (!info?.available) {
-        setFlash(packText(info?.problem, NO_DEPTH_PACK));
-        return;
-      }
-      setDepthPackOk(true);
-    }
-    saveViewerPrefs(patch);
-    setFlash(text);
-  };
-  const toggleDepthMouse = async () => {
-    const on = !prefs.depthMouse;
-    if (on) {
-      const info = await depthPack(true);
-      if (!info?.available) {
-        setFlash(packText(info?.problem, NO_DEPTH_PACK));
-        return;
-      }
-      setDepthPackOk(true);
-    }
-    saveViewerPrefs({ depthMouse: on });
-    setFlash(on ? `3D with the mouse on · move the mouse over the picture · strength in ${SETTINGS_3D}` : '3D with the mouse off');
-  };
-  const toggleSharp = async () => {
-    if (prefs.depthSharp) return void toggleDepth({ depthSharp: false }, false, `${W.sharp.name} off`);
-    const i = await sharpPack(true);
-    if (!i?.available) return setFlash(i?.installed ? i.problem ?? NO_SHARP : NO_SHARP);
-    await toggleDepth({ depthSharp: true }, true, depthAuto || prefs.depthMouse ? `${W.sharp.name} on` : `${W.sharp.name} on · turn on ${W.motion.name} or ${W.mouse.name} to see it`);
-  };
-  const toggleMotion = () => toggleDepth({ depthAuto: !depthAuto }, !depthAuto, `${W.motion.name} ${depthAuto ? 'off' : 'on'}`);
-  /** The 3D settings window (shape, amount, speed…), from the 3D ▾ menu. */
-  const [depthSettings, setDepthSettings] = useState(false);
-  // Pictures only: a video's or GIF's effects are ticked in its own Prepare 3D window.
-  const stillOnly = isVideo3d || animated ? 'pictures · this one: Prepare 3D' : item?.kind === 'image' || item?.kind === 'gif' ? undefined : 'pictures';
+  /** The 3D menu (Panel3D.tsx), open beside the picture. */
+  const [panel3d, setPanel3d] = useState(false);
   /** The Prepare 3D window for the video or GIF on screen (with its own choices when it has 3D). */
   const [prepAsk, setPrepAsk] = useState<{ initial: Video3dChoices | null; name: string; items: ComponentProps<typeof Prepare3DDialog>['items'] } | null>(null);
-  const prepEntry = (): MenuItem[] => {
-    if (!item || item.itemId == null || !(isVideo3d || item.kind === 'gif')) return [];
+  /** What the 3D menu offers for the video or GIF on screen: preparing it, stopping that, changing what it has. */
+  const prepEntry = (): { label: string; hint?: string; disabled?: boolean; onSelect: () => void } | null => {
+    if (!item || item.itemId == null || !(isVideo3d || item.kind === 'gif')) return null;
     const id = item.itemId;
     const thing = isVideo3d ? 'video' : 'GIF';
     if (prepHere != null) {
       const now = prep.current?.id === id ? prep.current : null;
-      if (now && prep.stopping) return [{ label: 'Stopping 3D preparing…', disabled: true, sepBefore: true, onSelect: () => {} }];
-      return [{ label: prepHere > 0 ? `Preparing 3D… ${Math.round(prepHere * 100)} %` : 'Waiting to prepare 3D…', hint: now?.left != null ? `${aboutTime(now.left)} left · stop` : 'stop', sepBefore: true, onSelect: () => stopPrepare3dOf(id) }];
+      if (now && prep.stopping) return { label: 'Stopping…', disabled: true, onSelect: () => {} };
+      return { label: prepHere > 0 ? `Preparing… ${Math.round(prepHere * 100)} % · stop` : 'Waiting to be prepared · stop', hint: now?.left != null ? `${aboutTime(now.left)} left` : undefined, onSelect: () => stopPrepare3dOf(id) };
     }
     const idx = trackHere;
     const ask = () => setPrepAsk({ initial: idx?.choices ?? null, name: item.name, items: [{
       id, kind: isVideo3d ? 'video' : 'gif', name: item.name, width: depthNatural?.w ?? item.width, height: depthNatural?.h ?? item.height,
       durationMs: item.durationMs ?? (videoRef.current && Number.isFinite(videoRef.current.duration) ? videoRef.current.duration * 1000 : null) }] });
-    if (idx && allPrepared(idx)) {
-      return [{ label: `3D prepared · change what this ${thing} has…`, hint: 'its Prepare 3D', sepBefore: true, onSelect: ask }];
-    }
-    const label = idx ? `Finish preparing 3D for this ${thing}…` : `Prepare 3D for this ${thing}…`;
-    return [{ label, hint: 'pick what it gets', sepBefore: true, onSelect: ask }];
+    if (idx && allPrepared(idx)) return { label: `Change what this ${thing} has…`, onSelect: ask };
+    return { label: idx ? `Finish preparing this ${thing}…` : `Prepare this ${thing}…`, onSelect: ask };
   };
-  const moving = depthAuto || !!prefs.depthMouse || depthWiggle;
-  const seeIt = (text: string) => (moving ? text : `${text} · turn on ${W.motion.name}, ${W.mouse.name} or ${W.wiggle.name} to see it`);
-  const toggleLook = async (patch: Partial<ViewerSettings>, on: boolean, text: string, fillHint = false) => {
-    if (on && fillHint) {
-      const fm = inpaintChoice(prefs);
-      if (fm) {
-        const fi = await inpaintPack(fm, true);
-        if (!fi?.available) text = `${text} · ${noFillText(fm)}`;
-      }
-    }
-    await toggleDepth(patch, on, text);
+  /** What a prepared video or GIF has, in words. */
+  const prepHas = () => {
+    if (!trackHere) return null;
+    const l = trackLook(trackHere);
+    const has = [l.lift > 0 && W.lift.name, l.subjectOnly && W.subjectOnly.name, l.layered && W.layered.name].filter(Boolean);
+    return `${allPrepared(trackHere) ? 'Prepared' : 'Partly prepared'}: 3D${has.length ? ` with ${has.join(', ')}` : ''}.`;
   };
-  /** A 3D choice in the menu: its name, a few words, and the whole explanation when you point at it. */
-  const entry = (w: Words, hint?: string) => ({ label: w.name, hint: hint ?? w.hint, title: w.text });
-  /** The 3D ▾ menu: every 3D choice (the gentle motion and the mouse have a button beside it too), in groups. */
-  const depthMenu = (): MenuItem[] => [
-    // Motion.
-    { ...entry(W.motion), checked: depthAuto, onSelect: () => void toggleMotion() },
-    { ...entry(W.mouse), checked: !!prefs.depthMouse, onSelect: () => void toggleDepthMouse() },
-    { ...entry(W.moving), checked: depthMoving,
-      onSelect: () => void toggleDepth({ depthMoving: !depthMoving }, !depthMoving, depthMoving ? `${W.moving.name} off` : (depthAuto || prefs.depthMouse) ? `${W.moving.name} on` : `${W.moving.name} on · turn on ${W.motion.name} or ${W.mouse.name} to see it`) },
-    { ...entry(W.beat, prefs.depthBeat && beat3d.bpm ? `${Math.round(beat3d.bpm)} BPM` : undefined), checked: !!prefs.depthBeat,
-      onSelect: () => void toggleDepth({ depthBeat: !prefs.depthBeat }, !prefs.depthBeat, prefs.depthBeat ? `${W.beat.name} off` : `${W.beat.name} on · play some music (the 3D needs to be on too)`) },
-    { ...entry(W.wiggle, stillOnly), checked: depthWiggle, disabled: !!stillOnly,
-      onSelect: () => void toggleDepth({ depthWiggle: !depthWiggle }, !depthWiggle, depthWiggle ? `${W.wiggle.name} off` : `${W.wiggle.name} on · views and speed in ${SETTINGS_3D}`) },
-    { ...entry(W.sharp, stillOnly), checked: !!prefs.depthSharp, disabled: !!stillOnly,
-      onSelect: () => void toggleSharp() },
-    { ...entry(W.smart, stillOnly), checked: !!prefs.depthSmart, disabled: !!stillOnly,
-      onSelect: () => void toggleDepth({ depthSmart: !prefs.depthSmart }, !prefs.depthSmart, prefs.depthSmart ? `${W.smart.name} off` : depthAuto ? `${W.smart.name} on` : `${W.smart.name} on · turn on ${W.motion.name} to see it`) },
-    { ...entry(W.auto, stillOnly), checked: !!prefs.depthAutoAmount, disabled: !!stillOnly,
-      onSelect: () => void toggleDepth({ depthAutoAmount: !prefs.depthAutoAmount }, !prefs.depthAutoAmount, prefs.depthAutoAmount ? `${W.auto.name} off` : seeIt(`${W.auto.name} on`)) },
-    // Subject.
-    { ...entry(W.lift, stillOnly), checked: depthLift, disabled: !!stillOnly, sepBefore: true,
-      onSelect: () => void toggleSubject({ depthLift: !depthLift }, !depthLift, depthLift ? `${W.lift.name} is off` : `${W.lift.name} is on · amount in ${SETTINGS_3D}`) },
-    ...(depthLift && inVault && item?.kind === 'image' ? [{ label: savingSubject ? 'Saving the subject…' : 'Save subject as PNG', hint: 'next to the original', disabled: savingSubject, onSelect: () => void saveSubject() }] : []),
-    { ...entry(W.subjectOnly, stillOnly), checked: depthSubjectOnly, disabled: !!stillOnly,
-      onSelect: () => void toggleLayer({ depthSubjectOnly: !depthSubjectOnly }, !depthSubjectOnly, depthSubjectOnly ? '3D on the whole picture again' : seeIt(W.subjectOnly.name), { depth: true }) },
-    // Looks.
-    { ...entry(W.focus, stillOnly), checked: depthFocus, disabled: !!stillOnly, sepBefore: true,
-      onSelect: () => void toggleDepth({ depthFocus: !depthFocus }, !depthFocus, depthFocus ? `${W.focus.name} off` : `${W.focus.name} on · what stays sharp and the focus pull in ${SETTINGS_3D}`) },
-    // Edges and layers.
-    { ...entry(W.crisp, stillOnly), checked: depthCrisp, disabled: !!stillOnly, sepBefore: true,
-      onSelect: () => void toggleLook({ depthCrisp: !depthCrisp }, !depthCrisp, depthCrisp ? `${W.crisp.name} off` : seeIt(`${W.crisp.name} on`), true) },
-    { ...entry(W.edges, stillOnly ?? (depthCrisp ? 'Crisp edges does it' : undefined)), checked: depthEdges3d, disabled: !!stillOnly || depthCrisp,
-      onSelect: () => void toggleLayer({ depthEdges3d: !depthEdges3d }, !depthEdges3d, `${W.edges.name} ${depthEdges3d ? 'off' : 'on'}`, { depth: true }) },
-    { ...entry(W.layered, stillOnly), checked: depthLayered, disabled: !!stillOnly,
-      onSelect: () => void toggleLayer({ depthLayered: !depthLayered }, !depthLayered, depthLayered ? `${W.layered.name} off` : seeIt(`${W.layered.name} on`), { depth: true, fill: true }) },
-    { ...entry(W.fillSharp, stillOnly ?? (fill ? undefined : 'needs MI-GAN or LaMa')), checked: !!prefs.depthFillSharp, disabled: !!stillOnly || !fill,
-      onSelect: () => void toggleLook({ depthFillSharp: !prefs.depthFillSharp }, !prefs.depthFillSharp, prefs.depthFillSharp ? `${W.fillSharp.name} off` : depthCrisp || depthLayered ? `${W.fillSharp.name} on` : `${W.fillSharp.name} on · for ${W.layered.name} and ${W.crisp.name}`, true) },
-    { ...entry(W.border, stillOnly), checked: depthBorder, disabled: !!stillOnly,
-      onSelect: () => void toggleLook({ depthBorder: !depthBorder }, !depthBorder, depthBorder ? `${W.border.name} off` : seeIt(`${W.border.name} on · ${prefs.depthBorderUse === 'moves' ? 'bigger moves' : 'less zoom'}`), true) },
-    ...(depthBorder && !stillOnly ? [{
-      label: prefs.depthBorderUse === 'moves' ? 'Border: bigger moves' : 'Border: less zoom', hint: 'click to switch',
-      onSelect: () => {
-        const use = prefs.depthBorderUse === 'moves' ? 'zoom' : 'moves';
-        saveViewerPrefs({ depthBorderUse: use });
-        setFlash(use === 'moves' ? 'Border fill: bigger moves (the camera goes further)' : 'Border fill: less zoom (your framing is kept)');
-      },
-    }] : []),
-    // Save.
-    ...(depthWiggle && inVault && stillHere && item?.itemId != null ? [{
-      label: savingWiggle ? 'Saving the wiggle…' : 'Save wiggle as GIF', sepBefore: true, disabled: savingWiggle || !depth3d,
-      hint: depth3d ? `same folder · about ${wiggleMb()} MB` : 'needs the 3D on this picture',
-      onSelect: () => void saveWiggle(),
-    }] : []),
-    ...prepEntry(),
-    { label: '3D settings…', hint: 'shape, amounts, speed, models', sepBefore: true, onSelect: () => setDepthSettings(true) },
-  ];
-  /** Something in the 3D ▾ menu is on (the button shows it). */
-  const depthMenuOn = depthAuto || !!prefs.depthMouse || depthMoving || !!prefs.depthBeat || depthLift || depthEdges3d || depthSubjectOnly || depthLayered
-    || depthFocus || depthBorder || depthWiggle || depthCrisp;
+  /** The 3D menu fits what is open: pictures, GIFs and videos in this viewer. */
+  const can3d = (isPicture || isVideo3d) && !failed && !props.compact && !mini;
+  const moving3d = isVideo3d || animated;
+  const is3dOn = on3d(saved3d, moving3d);
+  const look3d = lookNow(saved3d, !!fill);
+  /** The 3D button: on or off, with everything as it is set. */
+  const switch3d = async () => {
+    if (is3dOn) {
+      await apply3d(moving3d ? { depthMoving: false } : { depthOff: true });
+      setFlash(moving3d ? '3D for videos and GIFs off' : '3D off');
+      return;
+    }
+    const move: Set3d = moving3d ? (saved3d.depthAuto || saved3d.depthMouse ? {} : MOVES.self) : any3d(saved3d) ? {} : MOVES.self;
+    if (await apply3d({ ...move, depthOff: false, ...(moving3d ? { depthMoving: true } : {}) })) setFlash(`3D on${look3d && !moving3d ? ` · ${look3d.name}` : ''}`);
+  };
+  const close3d = useCallback(() => setPanel3d(false), []);
+  useEffect(() => {
+    if (!can3d) setTrying(null);
+  }, [can3d]);
   // ---- 3D photos (end) ------------------------------------------------------------------------
 
   // ---- video and GIF tools ------------------------------------------------------------------
@@ -2108,6 +2037,8 @@ export function Player(props: PlayerProps) {
     const onKey = (e: KeyboardEvent) => {
       // The play bar and volume sliders don't keep the keys: Space, arrows etc. work after clicking them.
       const tgt = e.target as HTMLElement;
+      // (In the 3D menu a slider reached with Tab keeps the arrows; one just dragged gives them back to the pictures.)
+      if (tgt instanceof HTMLInputElement && tgt.type === 'range' && tgt.closest('.panel-3d') && tgt.matches(':focus-visible') && /^(Arrow|Home|End|Page)/.test(e.key)) return;
       if (tgt instanceof HTMLInputElement && tgt.type === 'range' && tgt.closest('.player') && !tgt.closest('[role=dialog], .modal, .popover')) {
         if (!['Tab'].includes(e.key)) tgt.blur();
       } else if (tgt.closest('input, textarea, select, [role=dialog]')) return;
@@ -2226,6 +2157,7 @@ export function Player(props: PlayerProps) {
         if (left) deleteCurrent(left);
         else if (itemShown) deleteCurrent();
       } else if (k === 'escape' && bmOpen) setBmOpen(false);
+      else if (k === 'escape' && shows3d) setPanel3d(false);
       else if (k === 'escape' && (rect || zoomed)) {
         setRect(null);
         setZoom(NO_ZOOM);
@@ -2241,7 +2173,8 @@ export function Player(props: PlayerProps) {
   const total = props.items.length + madeHere.current.length - goneCount;
   const orderLabel = ORDERS.find((o) => o.id === s.order)?.label ?? '';
   const orderItems = ORDERS.map((o) => ({ label: o.label, hint: o.hint, checked: o.id === s.order, onSelect: () => set({ order: o.id as Order }) }));
-  const showUi = controls && allowControls;
+  const shows3d = panel3d && can3d && !props.bare && allowControls;
+  const showUi = (controls || shows3d) && allowControls;
   const anim = s.transition === 'fade' ? 'fade-in' : undefined;
   const pixelVideo = !prefs.smoothZoom && zoomedIn;
   // Shows the playable copy here when it is in the list being viewed; otherwise says where it is.
@@ -2472,7 +2405,7 @@ export function Player(props: PlayerProps) {
   );
 
   return (
-    <div ref={rootRef} className={`player${props.compact ? ' compact' : ''}${showUi && !mini ? '' : ' idle'}${mini ? ' mini' : ''}${ambient ? ' ambient' : ''}${blurOn ? ' blurbg' : ''}`}
+    <div ref={rootRef} className={`player${props.compact ? ' compact' : ''}${showUi && !mini ? '' : ' idle'}${mini ? ' mini' : ''}${ambient ? ' ambient' : ''}${blurOn ? ' blurbg' : ''}${shows3d ? ' with-3d' : ''}`}
       style={{ ['--fade-ms' as string]: `${fadeMs}ms` }}
       onMouseMove={poke} onMouseDown={poke}>
       {ambient && item?.thumb && <div key={item.key} className="ambient-glow" style={{ backgroundImage: `url("${item.thumb}")` }} aria-hidden="true" />}
@@ -2522,7 +2455,7 @@ export function Player(props: PlayerProps) {
                 <Splat3D key={`splat:${item.key}`} scene={splatHere} natural={depthNatural} fit={s.fit} halted={(slideshow ? halted : !!props.hold) || !depthMotion}
                   amount={(prefs.depthAmount ?? 1) * (prefs.depthAutoAmount && map ? autoStrength(map, true) : 1)}
                   mouse={depthByMouse ? { react: prefs.depthReact ?? 1 } : undefined}
-                  motion={{ shape: smart?.shape ?? motionChoice(prefs.depthShape), amount: (prefs.depthMotion ?? 1) * (smart?.amount ?? 1), speed: (prefs.depthSpeed ?? 1) * (smart?.speed ?? 1) }}
+                  motion={{ shape: smart?.shape ?? pathFor(motionChoice(prefs.depthShape), item.src), amount: (prefs.depthMotion ?? 1) * (smart?.amount ?? 1), speed: (prefs.depthSpeed ?? 1) * (smart?.speed ?? 1) }}
                   onLive={(ok) => setSplatLive(ok ? item.key : '')} />
               );
             })()}
@@ -2599,6 +2532,12 @@ export function Player(props: PlayerProps) {
             }}>{flash.made.ids.length === 1 ? 'Open it' : 'Open the first'}</button>
           )}
         </div>
+      )}
+      {shows3d && item && (
+        <Panel3D key={moving3d ? 'moving' : 'still'} prefs={saved3d} apply={apply3d} restore={restore3d} onTry={setTrying} onClose={close3d} say={setFlash} bpm={beat3d.bpm}
+          moving={moving3d ? { thing: isVideo3d ? 'video' : 'GIF', prepare: prepEntry(), has: prepHas() } : null}
+          saveSubject={inVault && item.kind === 'image' ? { busy: savingSubject, run: () => void saveSubject() } : undefined}
+          saveWiggle={inVault && stillHere && item.itemId != null ? { busy: savingWiggle, ready: depth3d, mb: wiggleMb(), run: () => void saveWiggle() } : undefined} />
       )}
       {infoOpen && infoAllowed && item && (
         <InfoPanel item={item} natural={natural} playedSeconds={isVideo ? time.dur : 0} folder={props.folderOf?.(item)}
@@ -2771,27 +2710,13 @@ export function Player(props: PlayerProps) {
                 </div>
               )}
               {up.button}
-              {(isPicture || isVideo3d) && !failed && !props.compact && (
-                <div className="depth-btns" role="group" aria-label="3D">
-                  <button type="button" className={`pbtn lg${depthAuto ? ' on' : ''}`} aria-pressed={depthAuto} aria-label={W.motion.name}
-                    title={depthAuto ? `${W.motion.name} is on (shape, amount and speed in ${SETTINGS_3D}) · click to turn off` : `${W.motion.name}: ${W.motion.hint}`}
-                    onClick={() => void toggleMotion()}>
-                    <OrbitIcon size={18} />
+              {can3d && (
+                <div className={`btn-3d${is3dOn ? ' on' : ''}`} role="group" aria-label="3D">
+                  <button type="button" className="pbtn lg" aria-pressed={is3dOn} title={is3dOn ? '3D off for now (it stays as it is set)' : '3D on, as you last had it'} onClick={() => void switch3d()}>3D</button>
+                  <button type="button" className="pbtn lg" aria-expanded={panel3d} aria-label="3D menu" title="Looks, movement, effects and edges" onClick={() => setPanel3d((o) => !o)}>
+                    <span className="ellipsis">{!is3dOn ? 'Off' : moving3d ? 'On' : look3d ? look3d.name : 'Yours'}</span>
+                    <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d={panel3d ? 'm2 4 4 4 4-4' : 'm2 8 4-4 4 4'} fill="none" stroke="currentColor" strokeWidth="1.6" /></svg>
                   </button>
-                  <button type="button" className={`pbtn lg depth-btn${prefs.depthMouse ? ' on' : ''}`} aria-pressed={!!prefs.depthMouse}
-                    aria-label={W.mouse.name} title={prefs.depthMouse ? `${W.mouse.name} is on (strength in ${SETTINGS_3D}) · click to turn off` : `${W.mouse.name}: ${W.mouse.hint}`}
-                    onClick={toggleDepthMouse}>
-                    3D
-                  </button>
-                  {/* Every 3D choice, in one menu. */}
-                  <Dropdown up className={`pbtn lg wide${depthMenuOn ? ' on' : ''}`} label="3D ▾" title="Everything in 3D: motion, the subject, looks, GIFs and videos" items={depthMenu} />
-                  {depthLift && inVault && item?.kind === 'image' && (
-                    <button type="button" className="pbtn" aria-label="Save subject as PNG" disabled={savingSubject}
-                      title="Save the subject cut out (a PNG with a transparent background) next to the original · Ctrl+Z undoes it"
-                      onClick={() => void saveSubject()}>
-                      <SubjectPngIcon size={16} />
-                    </button>
-                  )}
                 </div>
               )}
               <ScalingMenu prefs={prefs} up className="pbtn lg wide" first={viewMenu} />
@@ -2835,7 +2760,6 @@ export function Player(props: PlayerProps) {
         <BestFramesDialog item={bestFrames.item} rot={bestFrames.rot} onClose={() => setBestFrames(null)} onMessage={flashMade} onSaved={() => { lastTurn.current = peekUndo(); }} />
       )}
       {help && <ShortcutsDialog onClose={() => setHelp(false)} />}
-      {depthSettings && <DepthSettingsDialog prefs={prefs} onClose={() => setDepthSettings(false)} />}
       {prepAsk && (
         <Prepare3DDialog what={`“${prepAsk.name}”`} initial={prepAsk.initial} items={prepAsk.items}
           onClose={() => setPrepAsk(null)} onStarted={setFlash} />

@@ -1,5 +1,5 @@
-// The 3D choices in words: one name, one short line (menus) and one explanation
-// each, so the viewer's 3D ▾ menu, the 3D settings window, Settings → AI & 3D and
+// The 3D choices in words: one name, one short line and one explanation
+// each, so the viewer's 3D menu (Panel3D.tsx), the 3D settings window, Settings → AI & 3D and
 // the Prepare 3D window all say the same thing. (What a place adds about itself,
 // like "needs preparing again", it adds after the explanation.)
 
@@ -10,9 +10,6 @@ export interface Words {
   /** The explanation, next to the setting (and when you point at the menu entry). */
   text: string;
 }
-
-/** Where everything else about 3D is (amounts, shapes, models), from anywhere in the viewer. */
-export const SETTINGS_3D = '3D ▾ → 3D settings';
 
 export const WORDS_3D = {
   motion: {
@@ -25,7 +22,7 @@ export const WORDS_3D = {
   },
   moving: {
     name: '3D for GIFs and videos', hint: 'once they are prepared',
-    text: 'Lets the gentle motion, the mouse and the beat work on GIFs and videos too. Each one has to be prepared once: 3D ▾ → Prepare 3D, or right-click it or its folder.',
+    text: 'Lets the gentle motion, the mouse and the beat work on GIFs and videos too. Each one has to be prepared once: the 3D menu on it, or right-click it or its folder.',
   },
   beat: {
     name: '3D to the beat', hint: 'pulses with music',
@@ -33,7 +30,7 @@ export const WORDS_3D = {
   },
   wiggle: {
     name: 'Wiggle', hint: 'jumps between viewpoints',
-    text: 'The camera jumps between a few viewpoints instead of gliding, the look of old 3D film cameras. While it is on, it replaces the gentle motion and the mouse on pictures. 3D ▾ → Save wiggle as GIF saves it.',
+    text: 'The camera jumps between a few viewpoints instead of gliding, the look of old 3D film cameras. While it is on, it replaces the gentle motion and the mouse on pictures. The 3D menu of the viewer saves it as a GIF.',
   },
   lift: {
     name: 'Lift-off', hint: 'the subject comes forward',
@@ -65,7 +62,7 @@ export const WORDS_3D = {
   },
   smart: {
     name: 'Smart camera', hint: 'a movement that suits each picture',
-    text: 'Picks the movement by what is in the picture: a slow arc round a person, a push into a landscape, along a panorama. Takes over from Motion shape while the gentle motion is on.',
+    text: 'Picks the movement by what is in the picture: a slow arc round a person, a push into a landscape, along a panorama. Takes over from the chosen camera motion while the gentle motion is on.',
   },
   sharp: {
     name: 'Real 3D (SHARP)', hint: 'an experiment',

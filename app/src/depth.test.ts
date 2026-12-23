@@ -1,15 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import { parseDepth } from './api';
 import {
-  cameraAt, DOLLY, LOOP_MS, MOTION_LABELS, MOTION_SHAPES, SHAPE_REACH, SHIFT, cropScale, easeToward, framePose, loopMs, motionChoice, motionPose,
-  mouseLean, mousePose, newCamera, pivotOf, scalePose, shapeOutline, shiftUv, type MotionChoice, type Pose,
+  atRest, cameraAt, DOLLY, DOLLY_REACH, LOOP_MS, MOTION_SHAPES, newPath, nearPivot, pathFor, SHAPE_REACH, SHIFT, cropScale, easeToward, framePose, loopMs, motionChoice, motionPose,
+  mouseLean, mousePose, newCamera, pivotOf, scalePose, shapeOutline, shiftUv, type CameraPath, type Pose,
 } from './depth';
+import { MOTION_GROUPS, motionWords } from './motions';
 import { depthToCarryOver, normalize } from './presets';
 
-const CHOICES: MotionChoice[] = ['random', ...MOTION_SHAPES];
+const CHOICES = ['random' as const, ...MOTION_SHAPES];
 const dist = (a: Pose, b: Pose) => Math.hypot(a.x - b.x, a.y - b.y) + Math.abs(a.dolly - b.dolly);
 /** Poses along a few times round each shape. */
-const poses = (c: MotionChoice, turns = 4, n = 600) => Array.from({ length: n + 1 }, (_, i) => motionPose(c, (i / n) * turns));
+const poses = (c: CameraPath, turns = 4, n = 600) => Array.from({ length: n + 1 }, (_, i) => motionPose(c, (i / n) * turns));
 
 describe('3D photos: motion shapes', () => {
   it('stays within the amount, never jerks, and really moves', () => {
@@ -18,10 +19,12 @@ describe('3D photos: motion shapes', () => {
       let most = 0;
       for (let i = 0; i < ps.length; i++) {
         const q = ps[i];
-        most = Math.max(most, Math.hypot(q.x, q.y) + q.dolly);
+        most = Math.max(most, Math.hypot(q.x, q.y) + q.dolly + (q.close ?? 0));
+        expect(Math.abs(q.roll ?? 0)).toBeLessThanOrEqual((q.rollMost ?? 0) + 1e-12);
+        expect(q.close ?? 0).toBeLessThanOrEqual((q.closeMost ?? 0) + 1e-12);
         expect(Math.hypot(q.x, q.y)).toBeLessThanOrEqual(SHIFT * SHAPE_REACH + 1e-12);
         expect(q.dolly).toBeGreaterThanOrEqual(-1e-12);
-        expect(q.dolly).toBeLessThanOrEqual(DOLLY + 1e-12);
+        expect(q.dolly).toBeLessThanOrEqual(DOLLY * DOLLY_REACH + 1e-12);
         if (i) expect(dist(q, ps[i - 1])).toBeLessThan(SHIFT * 0.08);
         // Smooth: the step changes only a little from one step to the next (no sudden turn).
         if (i > 1) {
@@ -80,7 +83,12 @@ describe('3D photos: motion shapes', () => {
     expect(motionChoice('wobble')).toBe('random');
     expect(motionChoice(undefined)).toBe('random');
     expect(motionPose('circle', NaN)).toEqual(motionPose('circle', 0));
-    for (const c of CHOICES) expect(MOTION_LABELS[c]).toBeTruthy();
+    expect(motionChoice('shuffle')).toBe('shuffle');
+    // The chooser has every one, once, each with its own words.
+    const offered = MOTION_GROUPS.flatMap((g) => g.motions);
+    expect(offered.map((m) => m.id).sort()).toEqual([...CHOICES, 'shuffle', 'smart'].sort());
+    expect(new Set(offered.map((m) => m.name)).size).toBe(offered.length);
+    for (const c of CHOICES) expect(motionWords(c).id).toBe(c);
   });
 
   it('draws each shape small for the chooser, inside its box', () => {
@@ -93,6 +101,104 @@ describe('3D photos: motion shapes', () => {
         expect(p.y).toBeLessThanOrEqual(22);
       }
     }
+  });
+});
+
+describe('3D photos: the film camera', () => {
+  it('Settle glides in once and then rests; Push in, Pull back and Vertigo begin anew with every picture', () => {
+    const cam = newCamera();
+    cam.phase = 7.3; // it has been going for a while
+    let t = 0;
+    const run = (path: ReturnType<typeof newPath>, choice: CameraPath, ms: number) => {
+      let q = cameraAt(cam, choice, 1, t, true, path);
+      for (const end = t + ms; t < end; ) q = cameraAt(cam, choice, 1, (t += 16), true, path);
+      return q;
+    };
+    const one = newPath();
+    expect(cameraAt(cam, 'settle', 1, t, true, one).dolly).toBeCloseTo(DOLLY * 0.9);
+    expect(atRest(cam, one)).toBe(false);
+    expect(run(one, 'settle', LOOP_MS)).toMatchObject({ dolly: 0 });
+    expect(atRest(cam, one)).toBe(true);
+    expect(run(one, 'settle', LOOP_MS * 3).dolly).toBe(0);
+    // The next picture settles too, while this one stays at rest.
+    const two = newPath();
+    expect(cameraAt(cam, 'settle', 1, t, true, two).dolly).toBeCloseTo(DOLLY * 0.9);
+    expect(cameraAt(cam, 'settle', 1, t, true, one).dolly).toBe(0);
+    expect(cameraAt(cam, 'pushin', 1, t, true, newPath()).dolly).toBe(0);
+    expect(cameraAt(cam, 'pullback', 1, t, true, newPath()).dolly).toBeCloseTo(DOLLY * 1.25);
+    expect(cameraAt(cam, 'vertigo', 1, t, true, newPath()).close).toBeCloseTo(0);
+  });
+
+  it('two pictures crossfading each keep their own way, and a new way chosen blends in without a jump', () => {
+    const cam = newCamera();
+    const [a, b] = [newPath(), newPath()];
+    let prev = cameraAt(cam, 'side', 1, 0, true, a);
+    for (let t = 16; t < 20000; t += 16) {
+      const q = cameraAt(cam, t < 9000 ? 'side' : 'swoop', 1, t, true, a);
+      const other = cameraAt(cam, 'updown', 1, t, true, b);
+      expect(other.x).toBe(0);
+      expect(dist(q, prev)).toBeLessThan(SHIFT * 0.25);
+      expect(Math.abs((q.roll ?? 0) - (prev.roll ?? 0))).toBeLessThan(0.002);
+      expect(Math.abs((q.rollMost ?? 0) - (prev.rollMost ?? 0))).toBeLessThan(0.002);
+      prev = q;
+    }
+  });
+
+  it('Vertigo keeps the subject exactly its size while the background grows; Orbit keeps it in its place', () => {
+    const pivot = 0.8;
+    const at = (z: number, uv: number, f: ReturnType<typeof framePose>) => {
+      const p = 0.5 + (uv - 0.5) / f.scale;
+      return p - (f.shift.x + (p - 0.5) * f.dolly) * (z - pivot);
+    };
+    const size = (z: number, v: number) => {
+      const f = framePose(motionPose('vertigo', v), 1600, 900, pivot);
+      return 1 / (at(z, 0.6, f) - at(z, 0.4, f));
+    };
+    expect(size(pivot, 0.7)).toBeCloseTo(size(pivot, 0), 9);
+    expect(size(0, 0.7) / size(0, 0)).toBeGreaterThan(1.1);
+    expect(motionPose('orbit', 0.2).hold).toBe(1);
+    const [o1, o2] = [0.25, 0.75].map((v) => framePose(motionPose('orbit', v), 1600, 900, pivot));
+    expect(at(pivot, 0.5, o1)).toBeCloseTo(at(pivot, 0.5, o2), 9);
+    expect(Math.abs(at(0, 0.5, o1) - at(0, 0.5, o2))).toBeGreaterThan(0.01);
+  });
+
+  it('a tilted picture never shows its corners, and does not change size while it rocks', () => {
+    for (const c of ['float', 'handheld', 'swoop'] as const) for (const [w, h] of [[1600, 900], [900, 1600], [1000, 1000], [3000, 500]]) for (const k of [1, 12]) {
+      for (let v = 0; v < 6; v += 0.05) {
+        const f = framePose(scalePose(motionPose(c, v), k), w, h, 0.5);
+        // The shader's sampling (Depth3D.tsx): the screen's corners, turned back and looked up in the picture.
+        for (const [sx, sy] of [[-0.5, -0.5], [0.5, -0.5], [-0.5, 0.5], [0.5, 0.5]]) for (const z of [0, 1]) {
+          const asp = w / h;
+          const [cs, sn] = [Math.cos(f.roll), Math.sin(f.roll)];
+          const px = 0.5 + (cs * sx * asp + sn * sy) / asp / f.scale;
+          const py = 0.5 + (cs * sy - sn * sx * asp) / f.scale;
+          const x = px - (f.shift.x + (px - 0.5) * f.dolly) * (z - 0.5);
+          const y = py - (f.shift.y + (py - 0.5) * f.dolly) * (z - 0.5);
+          for (const q of [x, y]) {
+            expect(q, `${c} ${v}`).toBeGreaterThanOrEqual(-1e-6);
+            expect(q, `${c} ${v}`).toBeLessThanOrEqual(1 + 1e-6);
+          }
+        }
+      }
+    }
+    const still = (roll: number) => framePose({ x: 0, y: 0, dolly: 0, roll, rollMost: 0.02 }, 1600, 900, 0.5).scale;
+    expect(still(0)).toBe(still(0.02));
+  });
+
+  it('Shuffle gives every picture its own way, keeps it, and never the same one twice in a row', () => {
+    const got = Array.from({ length: 60 }, (_, i) => pathFor('shuffle', `p${i}`));
+    for (let i = 1; i < got.length; i++) expect(got[i]).not.toBe(got[i - 1]);
+    expect(new Set(got).size).toBeGreaterThanOrEqual(8);
+    got.forEach((g, i) => expect(pathFor('shuffle', `p${i}`)).toBe(g));
+    expect(pathFor('circle', 'p1')).toBe('circle');
+  });
+
+  it('without an outline, the subject is what is near in the middle', () => {
+    const [w, h] = [64, 64];
+    const data = new Uint8Array(w * h).fill(40);
+    for (let y = 16; y < 64; y++) for (let x = 24; x < 42; x++) data[y * w + x] = 220;
+    expect(nearPivot({ w, h, data } as never)).toBeCloseTo(220 / 255, 2);
+    expect(nearPivot({ w: 0, h: 0, data: new Uint8Array() } as never)).toBe(0.5);
   });
 });
 
@@ -109,7 +215,7 @@ describe('3D photos: one camera for every picture', () => {
     const cam = newCamera();
     let t = 1000;
     let prev = cameraAt(cam, 'circle', 1, t, true);
-    const choices: MotionChoice[] = ['circle', 'circle', 'random', 'spiral', 'zoom', 'pendulum', 'drift', 'infinity'];
+    const choices: CameraPath[] = ['circle', 'circle', 'random', 'spiral', 'zoom', 'pendulum', 'drift', 'infinity'];
     for (let f = 0; f < 4000; f++) {
       t += 16.7;
       const choice = choices[Math.floor(f / 500)];
@@ -169,7 +275,7 @@ describe('3D photos: the picture fills its frame', () => {
       }
       expect(lo).toBeGreaterThanOrEqual(-1e-9);
       expect(hi).toBeLessThanOrEqual(1 + 1e-9);
-      expect(biggest).toBeLessThanOrEqual(2.5 + 1e-9);
+      expect(biggest).toBeLessThanOrEqual((['float', 'handheld', 'swoop'].includes(c) ? 2.75 : 2.5) + 1e-9); // (a tilted one a little more)
     }
   });
 
@@ -178,7 +284,7 @@ describe('3D photos: the picture fills its frame', () => {
     expect(framePose({ x: 0, y: 0, dolly: 0 }, 1600, 900, 0.5).scale).toBe(1);
     for (const c of CHOICES) {
       const f = framePose(motionPose(c, 0.5), 1600, 900, 0.5);
-      expect(f.scale).toBeLessThan(1.06);
+      expect(f.scale, c).toBeLessThan(c === 'pushin' || c === 'pullback' || c === 'swoop' || c === 'vertigo' ? 1.12 : 1.06);
       // Within the limit the pose is used as it is.
       expect(f.shift).toEqual(shiftUv(motionPose(c, 0.5), 1600, 900));
     }

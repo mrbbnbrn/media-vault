@@ -1,4 +1,4 @@
-// Save wiggle as GIF (still pictures, 3D ▾ while Wiggle is on): the views the
+// Save wiggle as GIF (still pictures, the 3D menu while Wiggle is on): the views the
 // 3D picture drew (Depth3D.tsx captureWiggle) written as one looping GIF, in
 // the same order and at the same speed as in the viewer. One palette made
 // from all views together, so the colours don't flicker between frames.

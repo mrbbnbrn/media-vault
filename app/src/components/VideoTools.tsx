@@ -333,7 +333,7 @@ export function Mp4CutDialog(props: {
 
 /**
  * The viewer's View ▾ menu (in the bar at the bottom): `first` comes at the top (fit or fill,
- * the glow, face boxes), then how pictures are drawn. Everything about 3D is in 3D ▾.
+ * the glow, face boxes), then how pictures are drawn. Everything about 3D is in its own menu.
  */
 export function ScalingMenu({ prefs, first = [], up, className }: { prefs: ViewerSettings; first?: MenuItem[]; up?: boolean; className?: string }) {
   return (

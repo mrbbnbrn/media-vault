@@ -94,7 +94,7 @@ export function Prepare3DDialog(props: { what: string; items: Want3d[]; initial?
   // Prepared 3D only shows with "3D for GIFs and videos" and a 3D motion on: offered here while one of them is off.
   const [offNow] = useState(() => {
     const p = viewerPrefs();
-    return { moving: !p.depthMoving, motion: !p.depthAuto && !p.depthMouse };
+    return { moving: !p.depthMoving || !!p.depthOff, motion: !p.depthAuto && !p.depthMouse };
   });
   const [play, setPlay] = useState(true);
   const n = props.items.length;
@@ -141,7 +141,7 @@ export function Prepare3DDialog(props: { what: string; items: Want3d[]; initial?
   const go = () => {
     rememberChoices(c);
     prepare3d(props.items, c);
-    if (play && (offNow.moving || offNow.motion)) void saveViewerPrefs({ depthMoving: true, ...(offNow.motion ? { depthAuto: true } : {}) });
+    if (play && (offNow.moving || offNow.motion)) void saveViewerPrefs({ depthMoving: true, depthOff: false, ...(offNow.motion ? { depthAuto: true } : {}) });
     props.onStarted?.(nothing ? `3D: the new choices are saved for ${thing}` : `Preparing 3D for ${thing} in the background (see the activity ring).`);
     props.onClose();
   };
@@ -206,7 +206,7 @@ export function Prepare3DDialog(props: { what: string; items: Want3d[]; initial?
           </label>
           <span className="faint" style={{ fontSize: 12, display: 'block' }}>
             Videos and GIFs only move in 3D while {offNow.moving && offNow.motion ? <><b>{W.moving.name}</b> and <b>{W.motion.name}</b> are</> : offNow.moving ? <><b>{W.moving.name}</b> is</> : <><b>{W.motion.name}</b> is</>} on.
-            This turns {offNow.moving && offNow.motion ? 'both' : 'it'} on now{offNow.motion ? ' (still pictures then move gently in 3D too)' : ''}. Unticked: nothing changes; you find {offNow.moving && offNow.motion ? 'them' : 'it'} in the viewer under 3D ▾.
+            This turns {offNow.moving && offNow.motion ? 'both' : 'it'} on now{offNow.motion ? ' (still pictures then move gently in 3D too)' : ''}. Unticked: nothing changes; you find {offNow.moving && offNow.motion ? 'them' : 'it'} in the viewer's 3D menu.
           </span>
         </div>
       )}
@@ -274,9 +274,9 @@ export function Video3DSection() {
     <>
       <h3 style={{ margin: '18px 0 4px', fontSize: 14 }}>Videos and GIFs</h3>
       <p className="muted" style={{ margin: '0 0 8px', lineHeight: 1.6 }}>
-        Videos and GIFs get 3D once they are <b>prepared</b>: right-click one (or a folder, or a selection), or the viewer's <b>3D ▾</b> menu →
+        Videos and GIFs get 3D once they are <b>prepared</b>: right-click one (or a folder, or a selection), or the viewer's <b>3D</b> menu →
         Prepare 3D. A window opens where you tick what each should have, and with which models; they play with only that. Preparing one
-        again replaces what it had, once the new one is ready. To see it, turn on <b>{W.moving.name}</b> and <b>{W.motion.name}</b> in 3D ▾.
+        again replaces what it had, once the new one is ready. To see it, turn on <b>{W.moving.name}</b> and <b>{W.motion.name}</b> in the viewer's 3D menu.
       </p>
       <div className="info" style={{ marginTop: 8 }}>
         {prep.running && prep.current

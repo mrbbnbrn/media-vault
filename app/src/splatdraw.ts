@@ -10,6 +10,8 @@ export interface SplatPose {
   shift: { x: number; y: number };
   dolly: number;
   scale: number;
+  /** Tilt (radians, clockwise). */
+  roll?: number;
 }
 
 const VERT = `#version 300 es
@@ -26,6 +28,7 @@ uniform vec2 uShift;   // in -1..1 units
 uniform float uDolly;
 uniform float uScale;
 uniform vec2 uHalf;    // half the picture in pixels
+uniform vec2 uRoll;    // cos, sin of the tilt
 out vec2 vAt;
 out vec4 vCol;
 void main() {
@@ -64,7 +67,8 @@ void main() {
   vec2 off = (v1 * min(sqrt(l1), 400.0) * aCorner.x + v2 * min(sqrt(l2), 400.0) * aCorner.y) * REACH;
   vAt = aCorner * REACH;
   vCol = aCol;
-  vec2 p = at + off / uHalf;
+  vec2 p = at * uHalf + off;
+  p = vec2(uRoll.x * p.x - uRoll.y * p.y, uRoll.x * p.y + uRoll.y * p.x) / uHalf;
   gl_Position = vec4(p.x, -p.y, 0.0, 1.0);
 }`;
 
@@ -110,7 +114,7 @@ export function splatDrawer(canvas: HTMLCanvasElement): SplatDrawer | null {
     return null;
   }
   const U = (n: string) => gl.getUniformLocation(prog, n);
-  const u = { z: U('uZ'), d: U('uD'), pivot: U('uPivot'), shift: U('uShift'), dolly: U('uDolly'), scale: U('uScale'), half: U('uHalf') };
+  const u = { z: U('uZ'), d: U('uD'), pivot: U('uPivot'), shift: U('uShift'), dolly: U('uDolly'), scale: U('uScale'), half: U('uHalf'), roll: U('uRoll') };
   const vao = gl.createVertexArray();
   gl.bindVertexArray(vao);
   const corners = gl.createBuffer();
@@ -156,6 +160,7 @@ export function splatDrawer(canvas: HTMLCanvasElement): SplatDrawer | null {
       gl.uniform1f(u.dolly, p.dolly);
       gl.uniform1f(u.scale, p.scale);
       gl.uniform2f(u.half, box.w / 2, box.h / 2);
+      gl.uniform2f(u.roll, Math.cos(p.roll ?? 0), Math.sin(p.roll ?? 0));
       gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, count);
       gl.disable(gl.SCISSOR_TEST);
     },

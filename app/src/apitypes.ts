@@ -2,6 +2,7 @@
 // faces, jobs…), and the default settings. api.ts re-exports all of it, so
 // `import { type Item } from './api'` keeps working.
 
+import type { MotionChoice } from './depth';
 import type { CoverPos } from './coverframe';
 
 export interface LockSettings {
@@ -52,12 +53,12 @@ export interface ViewerSettings {
   depthAmount?: number;
   /** 3D photos with the mouse: how strongly it reacts (1 = the picture's edge leans all the way). */
   depthReact?: number;
-  /** 3D photos (3D ▾ → Gentle 3D motion): still pictures move gently in depth, in slideshows and while just open. */
+  /** 3D photos (the 3D menu → Movement → By itself): still pictures move gently in depth, in slideshows and while just open. */
   depthAuto?: boolean;
   /** …how far they move (1 = as designed; 0.3–4), how fast (1 = as designed; 0.25–4) and along which shape. */
   depthMotion?: number;
   depthSpeed?: number;
-  depthShape?: 'random' | 'circle' | 'infinity' | 'side' | 'updown' | 'diagonal' | 'zoom' | 'drift' | 'spiral' | 'pendulum';
+  depthShape?: MotionChoice;
   /** 3D photos: how much the depth map's edges are softened (0.25 sharp – 2 soft; absent = automatic: Best 0.5, Fast 1). */
   depthEdges?: number; // 0 = automatic
   /** 3D for moving pictures (GIFs, animated WebP/PNG; videos too): its own switch and amount (1 = as designed). */
@@ -113,6 +114,12 @@ export interface ViewerSettings {
   /** Real 3D (SHARP), an experiment: the picture as a scene of 3D blobs (splat.ts). */
   depthSharp?: boolean;
   depthEdgesStrength?: number;
+  /** The 3D menu's switch: off for now, with everything kept as it is set. */
+  depthOff?: boolean;
+  /** The look last picked in the 3D menu (looks3d.ts: a built-in one's id, or the name of one of your own with "my:" before it; '' = none yet). */
+  depthLook?: string;
+  /** Your own looks: a name, and the 3D settings it stands for. */
+  depthLooks?: { name: string; set: Partial<ViewerSettings> }[];
   /** 3D only on the subject: the background stays still, only the subject moves in 3D. */
   depthSubjectOnly?: boolean;
   /** Layered 3D: a filled-in background behind the subject; how it's filled ('' = Simple, 'migan' MI-GAN, 'lama' LaMa). */
@@ -178,7 +185,7 @@ export const DEFAULT_VIEWER: ViewerSettings = {
   depthAuto: false, depthMotion: 1, depthSpeed: 1, depthShape: 'random', depthEdges: 0, depthMoving: false, depthMovingAmount: 0.6, depthBeat: false, depthBeatKind: 'push', depthBeatAmount: 1, video3dSize: 768, video3dEvery: 1, video3dCalm: true, video3dLift: false, video3dLiftAmount: 1, video3dSubjectOnly: false, video3dEdges: false, video3dEdgesAmount: 0.7, video3dLayered: false, video3dFillEvery: 1, video3dDepthModel: '', video3dSubjectModel: '', video3dFillModel: '', depthAutoMigrated: false,
   depthModel: '', depthDetail: 'standard',
   subjectModel: '', depthLift: false, depthLiftAmount: 1,
-  depthEdges3d: false, depthCrisp: false, depthFillSharp: false, depthAutoAmount: false, depthSmart: false, depthSharp: false, depthEdgesStrength: 0.7, depthSubjectOnly: false,
+  depthEdges3d: false, depthCrisp: false, depthFillSharp: false, depthAutoAmount: false, depthSmart: false, depthSharp: false, depthEdgesStrength: 0.7, depthOff: false, depthLook: '', depthLooks: [], depthSubjectOnly: false,
   depthLayered: false, inpaintModel: '', depthIdlePrepare: true,
   depthFocus: false, depthFocusOn: 'subject', depthFocusPull: 'off', depthFocusPullSec: 1.5, depthFocusBlur: 0.4, depthFocusRange: 0.3, depthFocusRound: false, depthFocusMini: false,
   depthBorder: false, depthBorderSize: 0.08, depthBorderUse: 'zoom',

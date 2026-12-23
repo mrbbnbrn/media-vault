@@ -43,6 +43,14 @@ impl Default for LockSettings {
     }
 }
 
+/// One of your own looks in the 3D menu: the viewer's 3D settings (`depth…`) by their names in the config file.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SavedLook {
+    pub name: String,
+    pub set: serde_json::Map<String, serde_json::Value>,
+}
+
 /// How pictures are scaled and how far the arrow keys jump in videos.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
@@ -144,6 +152,11 @@ pub struct ViewerSettings {
     /// Real 3D (SHARP), an experiment.
     pub depth_sharp: bool,
     pub depth_edges_strength: f64,
+    /// The 3D menu's switch: off for now, with everything kept as it is set.
+    pub depth_off: bool,
+    /// The look last picked in the 3D menu, and your own looks (a name and the 3D settings it stands for).
+    pub depth_look: String,
+    pub depth_looks: Vec<SavedLook>,
     /// 3D only on the subject (the background stays still).
     pub depth_subject_only: bool,
     /// Layered 3D (the subject and a filled-in background as separate layers).
@@ -269,6 +282,9 @@ impl Default for ViewerSettings {
             depth_smart: false,
             depth_sharp: false,
             depth_edges_strength: 0.7,
+            depth_off: false,
+            depth_look: String::new(),
+            depth_looks: Vec::new(),
             depth_subject_only: false,
             depth_layered: false,
             depth_idle_prepare: true,
@@ -546,6 +562,20 @@ impl AppConfig {
         }
         v.depth_lift_amount = clamp(v.depth_lift_amount, 0.3, 3.0, 1.0);
         v.depth_edges_strength = clamp(v.depth_edges_strength, 0.2, 1.0, 0.7);
+        // Your own looks: a short name each, only plain 3D settings in them, and not more than the menu can show.
+        v.depth_look = v.depth_look.chars().take(60).collect();
+        for l in &mut v.depth_looks {
+            l.name = l.name.trim().chars().take(24).collect();
+            l.set.retain(|k, x| {
+                k.starts_with("depth") && k.len() < 40 && (x.is_boolean() || x.is_number() || x.as_str().is_some_and(|s| s.len() < 40))
+            });
+            while l.set.len() > 60 {
+                let Some(k) = l.set.keys().next_back().cloned() else { break };
+                l.set.remove(&k);
+            }
+        }
+        v.depth_looks.retain(|l| !l.name.is_empty());
+        v.depth_looks.truncate(12);
         // 3D looks: anything unknown or out of range goes back to its default.
         fn pick(x: &mut String, ok: &[&str], d: &str) {
             if !ok.contains(&x.as_str()) {
@@ -913,6 +943,30 @@ mod tests {
         let mut c = AppConfig::default();
         c.viewer.depth_lift_amount = 0.0;
         assert_eq!(c.sanitized().viewer.depth_lift_amount, 0.3);
+    }
+
+    #[test]
+    fn your_own_3d_looks_are_kept_and_sanitised() {
+        let v: ViewerSettings = serde_json::from_str(r#"{"depthAmount":2}"#).unwrap();
+        assert!(!v.depth_off && v.depth_look.is_empty() && v.depth_looks.is_empty(), "nothing of it in older config files");
+        let v: ViewerSettings = serde_json::from_str(
+            r#"{"depthOff":true,"depthLook":"my:Evening","depthLooks":[{"name":" Evening ","set":{"depthShape":"orbit","depthAmount":1.5,"depthLift":true,"depthModel":{"a":1},"panicKey":"x"}},{"name":"  "}]}"#,
+        )
+        .unwrap();
+        let back: ViewerSettings = serde_json::from_str(&serde_json::to_string(&v).unwrap()).unwrap();
+        assert_eq!(back, v);
+        let s = AppConfig { viewer: v, ..AppConfig::default() }.sanitized().viewer;
+        assert!(s.depth_off);
+        assert_eq!(s.depth_look, "my:Evening");
+        assert_eq!(s.depth_looks.len(), 1, "one without a name is dropped");
+        assert_eq!(s.depth_looks[0].name, "Evening");
+        let mut kept: Vec<&str> = s.depth_looks[0].set.keys().map(String::as_str).collect();
+        kept.sort_unstable();
+        assert_eq!(kept, ["depthAmount", "depthLift", "depthShape"]);
+        let mut c = AppConfig::default();
+        c.viewer.depth_looks = vec![SavedLook { name: "x".repeat(99), ..SavedLook::default() }; 40];
+        let s = c.sanitized().viewer;
+        assert_eq!((s.depth_looks.len(), s.depth_looks[0].name.len()), (12, 24));
     }
 
     #[test]

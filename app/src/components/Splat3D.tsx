@@ -3,7 +3,7 @@
 // It lies over the plain picture; where the scene has a gap, the picture shows.
 
 import { useEffect, useRef, useState } from 'react';
-import { cameraAt, easeToward, framePose, mouseLean, mousePose, scalePose, sharedCamera, type CameraPath, type MotionChoice } from '../depth';
+import { atRest, cameraAt, easeToward, framePose, mouseLean, mousePose, newPath, scalePose, sharedCamera, type CameraPath } from '../depth';
 import { drawnRect, type Fit } from '../flip';
 import { splatDrawer } from '../splatdraw';
 
@@ -14,7 +14,7 @@ interface Props {
   halted: boolean;
   amount: number;
   mouse?: { react: number };
-  motion: { shape: MotionChoice | CameraPath; amount: number; speed: number };
+  motion: { shape: CameraPath; amount: number; speed: number };
   /** It is on screen (true), or can't be drawn here (false). */
   onLive: (ok: boolean) => void;
 }
@@ -43,6 +43,7 @@ export function Splat3D(props: Props) {
     let last = performance.now();
     const lean = { x: 0, y: 0 };
     const want = { x: 0, y: 0 };
+    const route = newPath();
     const frame = () => {
       raf = 0;
       const p = now.current;
@@ -60,13 +61,13 @@ export function Splat3D(props: Props) {
       last = t;
       lean.x = easeToward(lean.x, want.x, dt);
       lean.y = easeToward(lean.y, want.y, dt);
-      const pose = p.mouse ? mousePose(lean, p.amount) : scalePose(cameraAt(sharedCamera, p.motion.shape, p.motion.speed, t, !p.halted), p.amount * p.motion.amount);
+      const pose = p.mouse ? mousePose(lean, p.amount) : scalePose(cameraAt(sharedCamera, p.motion.shape, p.motion.speed, t, !p.halted, route), p.amount * p.motion.amount);
       const box = drawnRect(cw, ch, p.natural.w, p.natural.h, p.fit);
       const f = framePose(pose, box.width, box.height, d.pivot);
       const w = Math.round(box.width * r);
       const h = Math.round(box.height * r);
       d.draw(f, { x: Math.round(box.left * r), y: bh - Math.round(box.top * r) - h, w, h });
-      const still = p.mouse ? Math.abs(lean.x - want.x) + Math.abs(lean.y - want.y) <= 0.0005 : p.halted;
+      const still = p.mouse ? Math.abs(lean.x - want.x) + Math.abs(lean.y - want.y) <= 0.0005 : p.halted || atRest(sharedCamera, route);
       if (!still) raf = requestAnimationFrame(frame);
     };
     kick.current = () => {

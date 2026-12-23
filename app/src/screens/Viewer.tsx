@@ -542,7 +542,7 @@ function PlaybackDialog({ s, set, onClose, place }: { s: PlaybackSettings; set: 
           </span>
 
           <span />
-          <span className="faint" style={{ fontSize: 12 }}>Moving in 3D: in the viewer's <b>3D ▾</b> menu.</span>
+          <span className="faint" style={{ fontSize: 12 }}>Moving in 3D: in the viewer's <b>3D</b> menu.</span>
 
           <span>Faces</span>
           <span className="row" style={{ flexWrap: 'wrap', gap: 4 }}>

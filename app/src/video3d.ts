@@ -1,5 +1,5 @@
 // Prepared 3D for videos and GIFs (docs/video-3d-plan.md): every frame's 3D
-// worked out once, in the background, when asked (viewer 3D ▾ menu, a
+// worked out once, in the background, when asked (the viewer's 3D menu, a
 // video's or folder's right-click menu), then saved in the vault so the video
 // plays with 3D smoothly, frame by frame (track3d.ts, Depth3D.tsx).
 //
