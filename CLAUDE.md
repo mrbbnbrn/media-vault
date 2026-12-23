@@ -387,6 +387,13 @@ How to record changes:
   build only after "go" (small bug fixes right away); ask questions directly; push once per finished batch.
 
 ### Recent changes
+- 2026-12-23 (Claude Code on the user's PC; sketched first, then "I like the design, add good camera motions", "Go, build it"): **the 3D menu is a panel
+  beside the picture** (`components/Panel3D.tsx`, `styles/panel3d.css`) and one split button "3D | <look> ▾" (the three old ones and the long menu are gone;
+  wherever these notes say "3D ▾", it is this menu now). Looks (`looks3d.ts`: six built-in, your own), Movement / Effects / Edges on tabs, Undo, "Hold: before",
+  models on a page of its own; videos and GIFs get Movement and their own Prepare. **24 camera motions, 13 new** (`motions.ts` words, `depth.ts motionPose`,
+  `MotionPicker.tsx`): pointing at one tries it on the picture. New settings `depthOff` (switched off for now, everything kept), `depthLook`, `depthLooks`
+  (config.rs `SavedLook`). The 3D settings window in Settings stays, with the same chooser. No schema, vault format or wire change. How it works: end of
+  `docs/picture-3d-looks-plan.md`. Tried in the browser demo; one independent review, its 13 findings fixed; **not tried in the real app.**
 - 2026-12-22 (Claude Code on the user's PC; asked by the user after a review of the 3D photos): **3D options to compare, all off by default, still pictures
   only:** Crisp edges, Sharper fill, Auto strength, Smart camera (3D ▾ and 3D settings), Real 3D (SHARP) as an experiment, and the depth
   model "Crisp" (MoGe-2), only used when chosen. BiRefNet HR matting (hair) was tried and left out: it made the user's graphics card hang (`subject.rs HANGS`). How and why, tags, measurements: end of

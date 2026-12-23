@@ -93,6 +93,23 @@ export const MOVES: Record<Move3d, Set3d> = {
   wiggle: { depthWiggle: true, depthMouse: false },
 };
 
+/** The same on a video or GIF, which has neither Wiggle nor Smart camera: the pictures' choice of those stays. (And 3D is on there then.) */
+export const forMoving = (s: Set3d): Set3d => {
+  const { depthWiggle: _w, depthSmart: _s, ...rest } = s;
+  return { ...rest, depthMoving: true };
+};
+
+/** Changes one after another, each from what the last one left (a look may first ask which models are there). At once when nothing is under way. */
+let busy: Promise<unknown> | null = null;
+export function inTurn<T>(change: () => Promise<T>): Promise<T> {
+  const p = busy ? busy.then(change, change) : change();
+  const mine: Promise<unknown> = p.catch(() => {}).then(() => {
+    if (busy === mine) busy = null;
+  });
+  busy = mine;
+  return p;
+}
+
 export const cameraOf = (p: ViewerSettings, moving = false): CameraChoice => (p.depthSmart && !moving ? 'smart' : motionChoice(p.depthShape));
 export const cameraSet = (c: CameraChoice): Set3d => (c === 'smart' ? { depthSmart: true } : { depthSmart: false, depthShape: c });
 

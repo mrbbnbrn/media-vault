@@ -379,3 +379,18 @@ Asked for by the user as **options to compare** (all off by default, still pictu
   reset it three times (2026-12-22 19:21). `subject.rs HANGS` refuses the pack. Its zips are still in the release subject-models-2026-12-22.
 - Tried: the window tests, and the drawing in Chromium with the user's installed models on Windows' wallpapers and one public photo, side by side with the old
   drawing. **Not tried in the real app, nor on the user's own photos.**
+
+### 2026-12-23: the 3D menu as a panel, looks, camera motions
+
+- **Panel3D.tsx** lies beside the picture (`.player.with-3d .stage` makes room; under 960 px wide it lies over it) and stays while you go through pictures.
+  It shows the saved settings; the viewer draws with `shown3d(...)` of them (`depthOff` masks everything, a motion pointed at is put in). A change goes through
+  `apply3d` (Player.tsx): what needs a model that is not installed is left out and said. Changes, undo and "before" run one after another (`inTurn`), because asking
+  for models takes a moment. "Before" really saves the old settings while it is held (the depth's softness is decided in the backend) and puts yours back however it ends.
+- **A look** is a set of 3D settings (`PLAIN` + its own); the finer amounts are only touched by "Reset this look" and by your own looks. The first look ever picked keeps what
+  was set by hand as "My settings". "Changed by you" compares with the look. Sharper fill is left out of a look while no fill model is chosen.
+- **On videos and GIFs** a choice switches 3D on for them (`depthMoving`) and leaves the pictures' Wiggle and Smart camera alone (`forMoving`). Beat and movement only; the rest is in Prepare 3D.
+- **Motions:** a pose has, besides x, y and dolly, optionally `roll` (tilt; `rollMost`: enlarged for the most it ever tilts, so its size doesn't pulse; panoramas tilt less),
+  `hold` (the subject's depth stays still, from its outline, else `nearPivot`) and `close` (Vertigo: far things grow, enlarged for `closeMost` all along). Every picture has its own path
+  (`takeRoute`), so two crossfading pictures may move differently; Settle, Push in, Pull back and Vertigo begin anew with each picture, the others carry on. A change half-way through
+  another one blends from where the picture is. Settle stops the drawing when it has come to rest. Shuffle deals each picture one of ten and remembers it.
+- Keys: a slider that was dragged gives the arrows back to the pictures; reached with Tab, controls keep Space and arrows, and Delete / Backspace never act on the picture from there. A slideshow waits while a look is named.

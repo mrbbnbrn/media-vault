@@ -684,6 +684,27 @@ export function cameraAt(c: Camera, choice: CameraPath, speed: number, t: number
   return (path.at = mixPose(path.fromPose ?? at(path.from, path.fromStart), to, k));
 }
 
+/** The paths of the pictures drawn now, or a moment ago: a picture drawn anew (another model, Real 3D taking over) goes on where it was. */
+const routes = new Map<string, { path: PicturePath; users: number; left: number }>();
+const COMES_BACK_MS = 1500;
+export function takeRoute(picture: string, t: number): PicturePath {
+  let r = routes.get(picture);
+  if (!r || (!r.users && t - r.left > COMES_BACK_MS)) routes.set(picture, (r = { path: newPath(), users: 0, left: t }));
+  r.users++;
+  for (const [k, x] of routes) if (!x.users && t - x.left > COMES_BACK_MS) routes.delete(k);
+  return r.path;
+}
+export function leaveRoute(picture: string, t: number) {
+  const r = routes.get(picture);
+  if (!r) return;
+  r.users = Math.max(0, r.users - 1);
+  r.left = t;
+}
+/** Not moving yet (what the picture needs is still being made): its path begins when it does. */
+export function waitRoute(path: PicturePath) {
+  Object.assign(path, newPath());
+}
+
 /** This picture's path has come to rest (Settle, once it is in place): nothing to draw until something changes. */
 export function atRest(c: Camera, path: PicturePath): boolean {
   return path.choice === 'settle' && path.from === null && c.phase - path.start >= SETTLE;

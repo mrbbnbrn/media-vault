@@ -3,12 +3,14 @@
 // It lies over the plain picture; where the scene has a gap, the picture shows.
 
 import { useEffect, useRef, useState } from 'react';
-import { atRest, cameraAt, easeToward, framePose, mouseLean, mousePose, newPath, scalePose, sharedCamera, type CameraPath } from '../depth';
+import { atRest, cameraAt, easeToward, framePose, leaveRoute, mouseLean, mousePose, scalePose, takeRoute, sharedCamera, type CameraPath } from '../depth';
 import { drawnRect, type Fit } from '../flip';
 import { splatDrawer } from '../splatdraw';
 
 interface Props {
   scene: Uint8Array;
+  /** Its address: the picture's own path (depth.ts takeRoute). */
+  picture: string;
   natural: { w: number; h: number };
   fit: Fit;
   halted: boolean;
@@ -43,7 +45,8 @@ export function Splat3D(props: Props) {
     let last = performance.now();
     const lean = { x: 0, y: 0 };
     const want = { x: 0, y: 0 };
-    const route = newPath();
+    const picture = now.current.picture;
+    const route = takeRoute(picture, performance.now());
     const frame = () => {
       raf = 0;
       const p = now.current;
@@ -100,6 +103,7 @@ export function Splat3D(props: Props) {
     const shown = setTimeout(() => now.current.onLive(true), 420);
     return () => {
       clearTimeout(shown);
+      leaveRoute(picture, performance.now());
       cancelAnimationFrame(raf);
       kick.current = () => {};
       window.removeEventListener('pointermove', onMove);

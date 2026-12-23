@@ -51,7 +51,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { inTauri, onLocked, type DepthInfo, type DepthMap, type ViewerSettings } from '../api';
 import {
-  atRest, cameraAt, depthChoice, depthSetup, depthTag, depthLetGo, depthOf, depthPack, DOLLY, easeToward, framePose, nearPivot, newPath, pathFor, mouseLean, mousePose,
+  atRest, cameraAt, depthChoice, depthSetup, depthTag, depthLetGo, depthOf, depthPack, DOLLY, easeToward, framePose, nearPivot, leaveRoute, pathFor, takeRoute, waitRoute, mouseLean, mousePose,
   NO_DEPTH_PACK, pivotOf, scalePose, sharedCamera, SHIFT, type CameraPath,
   type FrameFeed, type MotionChoice, type Pose,
 } from '../depth';
@@ -1077,6 +1077,7 @@ export function Depth3D(props: Props) {
     let taken: ReturnType<typeof takeSurface> = null;
     let raf = 0;
     let picture: ImageBitmap | null = null;
+    let leave = () => {};
     let stopMouse = () => {};
     let stopLost = () => {};
     let stopFrames = () => {};
@@ -1261,7 +1262,9 @@ export function Depth3D(props: Props) {
       let shownMask: { src: string; mask: DepthMap; stats: SubjectStats } | null = null;
       let zSubj = pivot;
       /** This picture's own path (depth.ts), and the depth Orbit and Vertigo hold still (eased: the outline comes a moment later). */
-      const route = newPath();
+      const routeSrc = propsRef.current.src;
+      const route = takeRoute(routeSrc, performance.now());
+      leave = () => leaveRoute(routeSrc, performance.now());
       let zHold = -1;
       let nearZ: number | null = null;
       // Picture layers: the background's depth by the subject, the depth map shown (sharper edges or not),
@@ -1326,6 +1329,7 @@ export function Depth3D(props: Props) {
         const calmCam = !!tr && !!p.calm;
         const auto = p.looks?.auto && autoFor && !tr ? (isCrisp || p.layers?.layered ? autoFor.filled : autoFor.plain) : 1;
         if (isCrisp) crispIn = Math.min(1, Math.max(0, crispIn + (behind?.ready || behind?.failed ? Math.min(t - lastT, 50) / 600 : -1)));
+        if (isCrisp && crispIn === 0) waitRoute(route);
         const eased = isCrisp ? crispIn * crispIn * (3 - 2 * crispIn) : 1;
         const amount = eased * auto * Math.max(0, p.amount ?? 1) * (tr ? trkFade * motionDamp(ti?.mo ?? 0, calmCam) * (calmCam ? 0.75 : 1) : 1);
         const { gl } = s;
@@ -1489,7 +1493,7 @@ export function Depth3D(props: Props) {
         const clean = tr ? foreOn : layered && foreOn;
         // 3D only on the subject: the background stays still and the subject moves against the background's depth.
         const bgStill = tr ? foreOn && !!tSt && !!tLay?.subjectOnly : !!mk && !!lay?.subjectOnly;
-        const holdZ = shownMask || tSt ? zSubj : (nearZ ??= nearPivot(map));
+        const holdZ = tr ? ti?.z ?? pivot : shownMask ? zSubj : (nearZ ??= nearPivot(map));
         zHold = zHold < 0 ? holdZ : easeToward(zHold, holdZ, Math.min(50, Math.max(0, t - lastT)) / 2);
         if (byMouse) {
           // (After a still moment the first step is one frame, not the whole pause.)
@@ -1778,6 +1782,7 @@ export function Depth3D(props: Props) {
       cancelAnimationFrame(raf);
       kick.current = () => {};
       stopMouse();
+      leave();
       picture?.close();
       stopLost();
       if (taken) giveBack(taken);

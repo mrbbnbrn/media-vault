@@ -11,7 +11,7 @@ import { autoSoft, depthPack, depthSetup, edgesSetting, NO_DEPTH_PACK } from '..
 import { inpaintChoice } from '../inpaint';
 import { edgesStrength } from '../layers';
 import {
-  behindOf, BEHIND, cameraOf, cameraSet, edgesOf, EDGES, LOOK_NAME, lookNow, lookReset, LOOKS_3D, lookSet, MOST_LOOKS, moveOf, MOVES, myLook, any3d, on3d, set3d,
+  behindOf, BEHIND, cameraOf, cameraSet, edgesOf, EDGES, forMoving, inTurn, LOOK_NAME, lookNow, lookReset, LOOKS_3D, lookSet, MOST_LOOKS, moveOf, MOVES, myLook, any3d, on3d, set3d,
   type Behind3d, type Edges3d, type LookId, type Move3d, type Set3d,
 } from '../looks3d';
 import { motionWords, type CameraChoice } from '../motions';
@@ -143,6 +143,7 @@ const LookArt = ({ of }: { of: keyof typeof LOOK_ART }) => <svg viewBox="0 0 64 
 /** Everything "Undo" and "Before" put back. */
 const snap = (p: ViewerSettings): Set3d => ({
   ...set3d(p), depthOff: p.depthOff, depthLook: p.depthLook, depthLooks: p.depthLooks, depthMoving: p.depthMoving, depthMovingAmount: p.depthMovingAmount,
+  depthWiggleGifWidth: p.depthWiggleGifWidth,
 });
 const alike = (a: Set3d, b: Set3d) => JSON.stringify(a) === JSON.stringify(b);
 
@@ -158,6 +159,8 @@ export interface Panel3DProps {
   onTry: (c: CameraChoice | null) => void;
   onClose: () => void;
   say: (text: string) => void;
+  /** A look's name is being typed (a slideshow waits meanwhile). */
+  onNaming: (on: boolean) => void;
   bpm?: number | null;
   saveSubject?: { busy: boolean; run: () => void };
   saveWiggle?: { busy: boolean; ready: boolean; mb: string; run: () => void };
@@ -204,7 +207,7 @@ export function Panel3D(props: Panel3DProps) {
   const [steps, setSteps] = useState(0);
   const lastTag = useRef({ tag: '', at: 0 });
   /** `tag`: a slider being moved is one step to undo, not a hundred. */
-  const change = useCallback(async (patch: Set3d, tag = '') => {
+  const change = useCallback((patch: Set3d, tag = '') => inTurn(async () => {
     const was = snap(viewerPrefs());
     const now = performance.now();
     const same = !!tag && lastTag.current.tag === tag && now - lastTag.current.at < 1500;
@@ -219,8 +222,8 @@ export function Panel3D(props: Panel3DProps) {
       setSteps(past.current.length);
     }
     return done;
-  }, [props.apply]);
-  const undo = () => {
+  }), [props.apply]);
+  const undo = () => inTurn(async () => {
     lastTag.current = { tag: '', at: 0 };
     // (A step that changed nothing you can see is passed over.)
     const now = snap(viewerPrefs());
@@ -228,26 +231,35 @@ export function Panel3D(props: Panel3DProps) {
     while (back && alike(back, now)) back = past.current.pop();
     setSteps(past.current.length);
     if (back) props.restore(back);
-  };
+  });
   const [opened] = useState(() => snap(viewerPrefs()));
   const held = useRef<Set3d | null>(null);
+  const down = useRef(false);
   const [holding, setHolding] = useState(false);
   const restore = useRef(props.restore);
   restore.current = props.restore;
   const hold = () => {
-    if (held.current) return;
-    const now = snap(viewerPrefs());
-    if (alike(now, opened)) return props.say('Nothing was changed since you opened the 3D menu');
-    held.current = now;
-    setHolding(true);
-    restore.current(opened);
+    if (down.current) return;
+    down.current = true;
+    void inTurn(async () => {
+      if (!down.current || held.current) return; // (let go again before a change under way was done)
+      const now = snap(viewerPrefs());
+      if (alike(now, opened)) return props.say('Nothing was changed since you opened the 3D menu');
+      held.current = now;
+      setHolding(true);
+      restore.current(opened);
+    });
   };
   const letGo = useRef(() => {
-    if (!held.current) return;
-    const back = held.current;
-    held.current = null;
-    setHolding(false);
-    restore.current(back);
+    if (!down.current) return;
+    down.current = false;
+    void inTurn(async () => {
+      const back = held.current;
+      if (!back) return;
+      held.current = null;
+      setHolding(false);
+      restore.current(back);
+    });
   }).current;
   useEffect(() => {
     // However it ends (the window left, the vault locked, the panel closed), the settings go back to what you made.
@@ -279,9 +291,17 @@ export function Panel3D(props: Panel3DProps) {
   const on = on3d(p, !!moving);
   const switch3d = () => {
     if (on) return void change(moving ? { depthMoving: false } : { depthOff: true });
-    const move: Set3d = moving ? (p.depthAuto || p.depthMouse ? {} : MOVES.self) : any3d(p) ? {} : MOVES.self;
+    const move: Set3d = moving ? (p.depthAuto || p.depthMouse ? {} : forMoving(MOVES.self)) : any3d(p) ? {} : MOVES.self;
     void change({ ...move, depthOff: false, ...(moving ? { depthMoving: true } : {}) });
   };
+
+  const { onNaming } = props;
+  const isNaming = naming != null;
+  useEffect(() => {
+    if (!isNaming) return;
+    onNaming(true);
+    return () => onNaming(false);
+  }, [isNaming, onNaming]);
 
   // ---- looks ----
   const now = lookNow(p, fill);
@@ -315,13 +335,12 @@ export function Panel3D(props: Panel3DProps) {
     }
   };
   const lookText = (id: string | null) => LOOKS_3D.find((l) => l.id === id)?.text ?? (id ? 'Your own look, with all its amounts.' : 'One click sets everything below.');
-  const lookTiles = LOOKS_3D.filter((l) => !moving || (l.id !== 'wiggle' && l.id !== 'real'));
 
   const looksPart = (
     <section>
       <h3>Look {now?.changed && <small>{now.name}, changed by you</small>}</h3>
       <div className="looks3">
-        {lookTiles.map((l) => (
+        {LOOKS_3D.map((l) => (
           <button key={l.id} type="button" className={`look3${now?.id === l.id ? ' on' : ''}`} aria-pressed={now?.id === l.id} title={l.text} data-look={l.id}
             onPointerEnter={() => setOverLook(l.id)} onPointerLeave={() => setOverLook(null)} onClick={() => void pickLook(l.id)}>
             <LookArt of={l.id} /><span>{l.name}</span>
@@ -356,9 +375,15 @@ export function Panel3D(props: Panel3DProps) {
   // ---- movement ----
   const move = moveOf(p, !!moving);
   const cam = cameraOf(p, !!moving);
-  const setMove = (m: Move3d) => void change({ ...MOVES[m], depthOff: false, ...(moving ? { depthMoving: true } : {}) });
+  /** On a video or GIF: 3D is on there then, and the pictures' Wiggle and Smart camera stay as they are. */
+  const here = (s: Set3d): Set3d => ({ ...(moving ? forMoving(s) : s), depthOff: false });
+  const setMove = (m: Move3d) => void change(here(MOVES[m]));
   const amount = (key: 'depthAmount' | 'depthMotion' | 'depthSpeed' | 'depthReact' | 'depthMovingAmount' | 'depthLiftAmount' | 'depthFocusBlur' | 'depthFocusRange' | 'depthFocusPullSec'
     | 'depthBeatAmount' | 'depthWiggleSpeed' | 'depthBorderSize' | 'depthEdgesStrength' | 'depthEdges') => (v: number) => void change({ [key]: v }, key);
+  const autoSwitch = <Switch on={!!p.depthAutoAmount} name={W.auto.name} hint="busy pictures move less" title={W.auto.text} onChange={(v) => void change({ depthAutoAmount: v })} />;
+  /** The camera stands still: these only show when it moves. */
+  const unseen = !moving && move === 'still' && [p.depthSubjectOnly && 'Subject only', p.depthBorder && W.border.name, p.depthBeat && 'Beat', p.depthCrisp && 'Crisp edges', p.depthEdges3d && 'Outline edges',
+    p.depthLayered && 'Fill in'].filter(Boolean).join(', ');
   const movePart = (
     <section>
       <Seg label="How it moves" value={move} onChange={setMove} say={MOVE_SAYS[move]}
@@ -373,6 +398,7 @@ export function Panel3D(props: Panel3DProps) {
           <Slider id="panel3-wspeed" name="Jumps" hint="per second" min={3} max={8} step={0.5} value={p.depthWiggleSpeed ?? 5} onChange={amount('depthWiggleSpeed')} fmt={(v) => `${v} / s`} />
           <Slider id="panel3-depth" name="Depth" hint="near things against far ones" min={0.3} max={3} step={0.1} value={p.depthAmount ?? 1} onChange={amount('depthAmount')} />
           <Slider id="panel3-motion" name="Distance" hint="how far apart the views are" min={0.3} max={4} step={0.1} value={p.depthMotion ?? 1} onChange={amount('depthMotion')} />
+          {autoSwitch}
           {props.saveWiggle && (
             <button type="button" className="btn btn-sm" disabled={props.saveWiggle.busy || !props.saveWiggle.ready} onClick={props.saveWiggle.run}
               title={props.saveWiggle.ready ? 'Saves this wiggle as a looping GIF in the same folder' : 'Needs the 3D on this picture'}>
@@ -396,7 +422,7 @@ export function Panel3D(props: Panel3DProps) {
           {move === 'self' && <Slider id="panel3-motion" name="Distance" hint="how far the camera goes" min={0.3} max={4} step={0.1} value={p.depthMotion ?? 1} onChange={amount('depthMotion')} />}
           {move === 'self' && <Slider id="panel3-speed" name="Speed" hint="of the camera" min={0.25} max={20} step={0.05} value={p.depthSpeed ?? 1} onChange={amount('depthSpeed')} />}
           {move === 'mouse' && <Slider id="panel3-react" name="Reaction" hint="higher: you move the mouse less" min={0.3} max={3} step={0.1} value={p.depthReact ?? 1} onChange={amount('depthReact')} />}
-          {!moving && <Switch on={!!p.depthAutoAmount} name={W.auto.name} hint="busy pictures move less" title={W.auto.text} onChange={(v) => void change({ depthAutoAmount: v })} />}
+          {!moving && autoSwitch}
         </>
       )}
     </section>
@@ -448,7 +474,7 @@ export function Panel3D(props: Panel3DProps) {
       <div key={e.id} className={`fx3${isOpen ? ' open' : ''}`} data-effect={e.id}>
         <Switch on={isOn} name={e.name} hint={e.id === 'beat' && isOn && props.bpm ? `${Math.round(props.bpm)} beats a minute` : e.hint} title={e.text}
           onChange={(v) => {
-            void change({ [e.key]: v, ...(v ? { depthOff: false } : {}) });
+            void change(v ? here({ [e.key]: v }) : { [e.key]: v });
             setOpen(v ? e.id : isOpen ? null : open);
           }}>
           <button type="button" className="chev3" aria-expanded={isOpen} aria-label={`${e.name}: its settings`} onClick={() => setOpen(isOpen ? null : e.id)}>
@@ -511,14 +537,14 @@ export function Panel3D(props: Panel3DProps) {
   const showCam = tried ?? cam;
 
   return (
-    <aside ref={box} className={`panel-3d${on ? '' : ' off'}`} aria-label="3D" style={{ '--foot': `${foot}px` } as CSSProperties}
+    <aside ref={box} className={`panel-3d${on || moving ? '' : ' off'}`} aria-label="3D" style={{ '--foot': `${foot}px` } as CSSProperties}
       onPointerDown={(e) => e.stopPropagation()} onDoubleClick={(e) => e.stopPropagation()} onContextMenu={(e) => e.stopPropagation()}>
       <header>
         <b>3D</b>
         <button type="button" role="switch" aria-checked={on} aria-label="3D" className="sw3 big" onClick={switch3d}
           title={on ? `3D off for now (everything stays as it is set)` : moving ? 'Lets videos and GIFs move in 3D' : '3D on, as you last had it'} />
         <span className="grow" />
-        <button type="button" className="btn btn-sm glass" disabled={!steps} onClick={undo} title="Takes back your last change here">Undo</button>
+        <button type="button" className="btn btn-sm glass" disabled={!steps} onClick={() => void undo()} title="Takes back your last change here">Undo</button>
         <button type="button" className={`btn btn-sm glass${holding ? ' accent' : ''}`} title="Hold it down: the picture as it was when you opened this menu" data-hold=""
           onPointerDown={(e) => { if (e.button === 0) hold(); }}
           onKeyDown={(e) => { if ((e.key === ' ' || e.key === 'Enter') && !e.repeat) { e.preventDefault(); e.stopPropagation(); hold(); } }}
@@ -528,7 +554,7 @@ export function Panel3D(props: Panel3DProps) {
       {noDepth && page !== 'models' && <p className="need3">{noDepth}</p>}
       <div className="body3">
         {page === 'motions' ? (
-          <section><MotionPicker value={cam} onTry={(c) => tryIt(c, c != null)} skip={moving ? ['smart'] : undefined} onPick={(c) => void change({ ...MOVES.self, ...cameraSet(c), depthOff: false })} /></section>
+          <section><MotionPicker value={cam} onTry={(c) => tryIt(c, c != null)} skip={moving ? ['smart'] : undefined} onPick={(c) => void change(here({ ...MOVES.self, ...cameraSet(c) }))} /></section>
         ) : page === 'models' ? (
           <section className="models3">
             <h3>Depth</h3><p className="say">How near or far each part of the picture is. Everything in 3D uses it.</p><DepthModelChoice />
@@ -538,7 +564,8 @@ export function Panel3D(props: Panel3DProps) {
           </section>
         ) : (
           <>
-            {looksPart}
+            {/* (The looks are for pictures: what a video has is picked when it is prepared.) */}
+            {!moving && looksPart}
             {real ? <>{realPart}{movePart}</> : (
               <>
                 <div className="tabs3" role="tablist">
@@ -546,7 +573,7 @@ export function Panel3D(props: Panel3DProps) {
                     <button key={id} type="button" role="tab" aria-selected={shownTab === id} data-tab3={id} className={shownTab === id ? 'on' : ''} onClick={() => setTab(id)}>{name}{n ? <i>{n}</i> : null}</button>
                   ))}
                 </div>
-                <div className="fix3">{shownTab === 'move' ? movePart : shownTab === 'effects' ? effectsPart : shownTab === 'edges' ? edgesPart : videoPart}</div>
+                <div className="fix3">{unseen && <p className="need3">You see {unseen} once the picture moves: <button type="button" className="link" onClick={() => setMove('self')}>let it move</button></p>}{shownTab === 'move' ? movePart : shownTab === 'effects' ? effectsPart : shownTab === 'edges' ? edgesPart : videoPart}</div>
               </>
             )}
           </>
@@ -558,7 +585,7 @@ export function Panel3D(props: Panel3DProps) {
           : <button type="button" className="btn btn-sm glass" title="Which models work out the depth, the outline and the fill" onClick={() => go('models')}>Models…</button>}
         <span className="grow" />
         {page === 'motions' ? <span className="faint">Point to try, click to keep</span>
-          : !page && now && <button type="button" className="btn btn-sm glass" title={`Everything back to how “${now.name}” is`} onClick={() => {
+          : !page && now && !moving && <button type="button" className="btn btn-sm glass" title={`Everything back to how “${now.name}” is`} onClick={() => {
             const set = lookReset(p, now.id, fill);
             if (set) void change({ ...set, depthOff: false });
           }}>Reset this look</button>}

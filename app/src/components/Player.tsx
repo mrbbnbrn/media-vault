@@ -88,7 +88,7 @@ import {
 import { BestFramesDialog, BestFramesIcon } from './BestFrames';
 import { ShortcutsDialog } from './Shortcuts';
 import { WORDS_3D as W } from '../threedwords';
-import { any3d, lookNow, MOVES, on3d, shown3d, type Set3d } from '../looks3d';
+import { any3d, forMoving, inTurn, lookNow, MOVES, on3d, shown3d, type Set3d } from '../looks3d';
 import { type CameraChoice } from '../motions';
 import { Panel3D } from './Panel3D';
 import { InfoPanel, infoPanelWasOpen, rememberInfoPanel } from './InfoPanel';
@@ -307,13 +307,15 @@ export function Player(props: PlayerProps) {
   const hidden = useHidden();
   /** Typing in the info panel: the slideshow waits. */
   const [typing, setTyping] = useState(false);
+  /** A name for a look is being typed in the 3D menu. */
+  const [naming3d, setNaming3d] = useState(false);
   /** The tag window (T), for this item (the slideshow waits here too). */
   const [tagging, setTagging] = useState<{ ids: number[]; name: string } | null>(null);
   // While you're saying who a face is, the shown faces stay.
   const [faceAsking, setFaceAsking] = useState(false);
   // A question, a window or a menu is about the item it was opened for: the slideshow waits for it.
   const asked = useSyncExternalStore(onLayersChange, askedOver) && !!props.keys && !props.mini;
-  const halted = paused || !!props.hold || (slideshow && (typing || !!tagging || faceAsking || bmOpen || asked)) || (hidden && !!cur && cur.kind !== 'video' && cur.kind !== 'audio');
+  const halted = paused || !!props.hold || (slideshow && (typing || naming3d || !!tagging || faceAsking || bmOpen || asked)) || (hidden && !!cur && cur.kind !== 'video' && cur.kind !== 'audio');
   const mini = !!props.mini;
   const [vidSize, setVidSize] = useState<{ w: number; h: number } | null>(null);
   const [stageWH, setStageWH] = useState({ w: 0, h: 0 });
@@ -1334,7 +1336,7 @@ export function Player(props: PlayerProps) {
   // (Asked again when another depth model or detail is chosen: maps from the old one are forgotten.)
   const depthMoving = !!prefs.depthMoving;
   useEffect(() => {
-    if (!depthAuto && !prefs.depthMouse && !depthMoving) return;
+    if (!depthAuto && !prefs.depthMouse && !depthMoving && !prefs.depthWiggle && !prefs.depthFocus) return;
     let alive = true;
     depthPack().then((i) => {
       if (!alive) return;
@@ -1344,7 +1346,7 @@ export function Player(props: PlayerProps) {
     return () => {
       alive = false;
     };
-  }, [depthAuto, depthMoving, prefs.depthMouse, prefs.depthModel, prefs.depthDetail, prefs.depthEdges, prefs.depthCrisp]);
+  }, [depthAuto, depthMoving, prefs.depthMouse, prefs.depthWiggle, prefs.depthFocus, prefs.depthModel, prefs.depthDetail, prefs.depthEdges, prefs.depthCrisp]);
   /** The model and size in use: the picture starts again with the new model's depth when it changes. */
   const [depthModelKey, setDepthModelKey] = useState('');
   // Just viewing (no slideshow), the movement goes on for as long as the picture is open; only
@@ -1708,15 +1710,15 @@ export function Player(props: PlayerProps) {
   const is3dOn = on3d(saved3d, moving3d);
   const look3d = lookNow(saved3d, !!fill);
   /** The 3D button: on or off, with everything as it is set. */
-  const switch3d = async () => {
+  const switch3d = () => inTurn(async () => {
     if (is3dOn) {
       await apply3d(moving3d ? { depthMoving: false } : { depthOff: true });
       setFlash(moving3d ? '3D for videos and GIFs off' : '3D off');
       return;
     }
-    const move: Set3d = moving3d ? (saved3d.depthAuto || saved3d.depthMouse ? {} : MOVES.self) : any3d(saved3d) ? {} : MOVES.self;
+    const move: Set3d = moving3d ? (saved3d.depthAuto || saved3d.depthMouse ? {} : forMoving(MOVES.self)) : any3d(saved3d) ? {} : MOVES.self;
     if (await apply3d({ ...move, depthOff: false, ...(moving3d ? { depthMoving: true } : {}) })) setFlash(`3D on${look3d && !moving3d ? ` · ${look3d.name}` : ''}`);
-  };
+  });
   const close3d = useCallback(() => setPanel3d(false), []);
   useEffect(() => {
     if (!can3d) setTrying(null);
@@ -2037,6 +2039,8 @@ export function Player(props: PlayerProps) {
     const onKey = (e: KeyboardEvent) => {
       // The play bar and volume sliders don't keep the keys: Space, arrows etc. work after clicking them.
       const tgt = e.target as HTMLElement;
+      // In the 3D menu, reached with Tab: Space presses what has the focus, and Delete or Backspace never act on the picture.
+      if ((e.key === ' ' || e.key === 'Delete' || e.key === 'Backspace') && tgt.closest('.panel-3d') && tgt.matches(':focus-visible')) return;
       // (In the 3D menu a slider reached with Tab keeps the arrows; one just dragged gives them back to the pictures.)
       if (tgt instanceof HTMLInputElement && tgt.type === 'range' && tgt.closest('.panel-3d') && tgt.matches(':focus-visible') && /^(Arrow|Home|End|Page)/.test(e.key)) return;
       if (tgt instanceof HTMLInputElement && tgt.type === 'range' && tgt.closest('.player') && !tgt.closest('[role=dialog], .modal, .popover')) {
@@ -2452,7 +2456,7 @@ export function Player(props: PlayerProps) {
               const map = knownDepth(item.src);
               const smart = prefs.depthSmart && map ? smartMove(map, depthNatural.w, depthNatural.h) : null;
               return (
-                <Splat3D key={`splat:${item.key}`} scene={splatHere} natural={depthNatural} fit={s.fit} halted={(slideshow ? halted : !!props.hold) || !depthMotion}
+                <Splat3D key={`splat:${item.key}`} picture={item.src} scene={splatHere} natural={depthNatural} fit={s.fit} halted={(slideshow ? halted : !!props.hold) || !depthMotion}
                   amount={(prefs.depthAmount ?? 1) * (prefs.depthAutoAmount && map ? autoStrength(map, true) : 1)}
                   mouse={depthByMouse ? { react: prefs.depthReact ?? 1 } : undefined}
                   motion={{ shape: smart?.shape ?? pathFor(motionChoice(prefs.depthShape), item.src), amount: (prefs.depthMotion ?? 1) * (smart?.amount ?? 1), speed: (prefs.depthSpeed ?? 1) * (smart?.speed ?? 1) }}
@@ -2534,7 +2538,7 @@ export function Player(props: PlayerProps) {
         </div>
       )}
       {shows3d && item && (
-        <Panel3D key={moving3d ? 'moving' : 'still'} prefs={saved3d} apply={apply3d} restore={restore3d} onTry={setTrying} onClose={close3d} say={setFlash} bpm={beat3d.bpm}
+        <Panel3D onNaming={setNaming3d} prefs={saved3d} apply={apply3d} restore={restore3d} onTry={setTrying} onClose={close3d} say={setFlash} bpm={beat3d.bpm}
           moving={moving3d ? { thing: isVideo3d ? 'video' : 'GIF', prepare: prepEntry(), has: prepHas() } : null}
           saveSubject={inVault && item.kind === 'image' ? { busy: savingSubject, run: () => void saveSubject() } : undefined}
           saveWiggle={inVault && stillHere && item.itemId != null ? { busy: savingWiggle, ready: depth3d, mb: wiggleMb(), run: () => void saveWiggle() } : undefined} />

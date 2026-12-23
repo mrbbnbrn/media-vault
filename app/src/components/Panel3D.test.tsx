@@ -33,9 +33,13 @@ const press = async (type: string) => {
 let root: any = null;
 const tried: unknown[] = [];
 const said: string[] = [];
+const naming: boolean[] = [];
 /** Leaves out what the test says is not installed, like the viewer. */
 let refuse: (keyof Set3d)[] = [];
+/** How long asking for a model takes. */
+let slow = 0;
 const apply = async (patch: Set3d) => {
+  if (patch.depthLift) await sleep(slow);
   const p = Object.fromEntries(Object.entries(patch).filter(([k]) => !refuse.includes(k as keyof Set3d))) as Set3d;
   if (!Object.keys(p).length) return false;
   void saveViewerPrefs(p);
@@ -46,7 +50,7 @@ const onTry = (c: unknown) => tried.push(c);
 function Host({ video }: { video?: boolean }) {
   const prefs = useViewerPrefs();
   return (
-    <Panel3D prefs={prefs} apply={apply} restore={restore} onTry={onTry} onClose={() => {}} say={(t) => said.push(t)}
+    <Panel3D prefs={prefs} apply={apply} restore={restore} onTry={onTry} onClose={() => {}} onNaming={(on) => naming.push(on)} say={(t) => said.push(t)}
       moving={video ? { thing: 'video', has: null, prepare: { label: 'Prepare this video…', onSelect: () => said.push('prepare') } } : null} />
   );
 }
@@ -62,7 +66,8 @@ afterEach(async () => {
   root?.unmount();
   root = null;
   refuse = [];
-  tried.length = said.length = 0;
+  tried.length = said.length = naming.length = 0;
+  slow = 0;
   page.doc.body.removeChild(at);
   await sleep(10);
 });
@@ -143,8 +148,10 @@ describe('the 3D menu', () => {
   it('your own looks: saved, deleted and brought back', async () => {
     await open({ depthAuto: true, depthSpeed: 3 });
     await click(button('Save mine'));
+    expect(naming).toEqual([true]);
     $('.name3').dispatchEvent(event('submit'));
     await sleep(25);
+    expect(naming).toEqual([true, false]);
     expect(viewerPrefs().depthLooks?.map((l) => [l.name, l.set.depthSpeed])).toEqual([['My look', 3]]);
     expect(viewerPrefs().depthLook).toBe('my:My look');
     await click($('.drop3'));
@@ -181,9 +188,61 @@ describe('the 3D menu', () => {
     expect(button('Undo').disabled).toBe(true);
   });
 
+  it('quick clicks take effect in order, also when the first one has to ask for models', async () => {
+    slow = 120;
+    await open({ depthAuto: true });
+    void click($('[data-look="portrait"]'));
+    await sleep(10);
+    await click($('[data-look="calm"]'));
+    await sleep(200);
+    expect(viewerPrefs()).toMatchObject({ depthLook: 'calm', depthLift: false });
+    void click($('[data-look="portrait"]'));
+    await sleep(10);
+    await press('pointerdown');
+    await press('pointerup');
+    await sleep(200);
+    expect(viewerPrefs()).toMatchObject({ depthLook: 'portrait', depthLift: true });
+    void click($('[data-look="calm"]'));
+    await sleep(10);
+    void click($('[data-look="popout"]'));
+    await click(button('Undo'));
+    await sleep(250);
+    expect(viewerPrefs().depthLook).toBe('calm');
+  });
+
+  it('the GIF width can be taken back too, and what can not be seen on a still camera is said', async () => {
+    await open({ depthWiggle: true });
+    await click($('[data-tab3="move"]'));
+    expect($$('.panel-3d .w3').some((x) => x.textContent.includes('Auto strength'))).toBe(true);
+    await click(button('More'));
+    await click(button('800 px'));
+    expect(viewerPrefs().depthWiggleGifWidth).toBe(800);
+    await click(button('Undo'));
+    expect(viewerPrefs()).toMatchObject({ depthWiggleGifWidth: 640, depthWiggle: true });
+    await click(button('Still'));
+    expect($('.need3')).toBeFalsy();
+    await click($('[data-tab3="edges"]'));
+    await click(button('Crisp'));
+    expect($('.need3').textContent).toContain('Crisp edges');
+    await click(button('let it move'));
+    expect(viewerPrefs().depthAuto).toBe(true);
+    expect($('.need3')).toBeFalsy();
+  });
+
+  it('what is chosen on a video leaves the pictures their Wiggle and Smart camera, and switches 3D on there', async () => {
+    await open({ depthAuto: true, depthWiggle: true, depthSmart: true, depthShape: 'circle' }, true);
+    await click($('[data-tab3="move"]'));
+    await click(button('With mouse'));
+    expect(viewerPrefs()).toMatchObject({ depthMouse: true, depthWiggle: true, depthMoving: true });
+    await click(button('By itself'));
+    await click($('.cam3'));
+    await click($('[data-motion="slide"]'));
+    expect(viewerPrefs()).toMatchObject({ depthShape: 'slide', depthSmart: true, depthWiggle: true, depthMoving: true });
+  });
+
   it('a video has its movement and its own preparing, and no looks that need a still picture', async () => {
     await open({ depthAuto: true }, true);
-    expect($('[data-look="wiggle"]')).toBeFalsy();
+    expect($('[data-look]')).toBeFalsy();
     expect($$('.tabs3 button').map((b) => b.textContent)).toEqual(['Movement', 'This video']);
     expect($('.sw3.big').getAttribute('aria-checked')).toBe('false');
     await click($('.sw3.big'));

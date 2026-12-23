@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { parseDepth } from './api';
 import {
-  atRest, cameraAt, DOLLY, DOLLY_REACH, LOOP_MS, MOTION_SHAPES, newPath, nearPivot, pathFor, SHAPE_REACH, SHIFT, cropScale, easeToward, framePose, loopMs, motionChoice, motionPose,
-  mouseLean, mousePose, newCamera, pivotOf, scalePose, shapeOutline, shiftUv, type CameraPath, type Pose,
+  atRest, cameraAt, DOLLY, DOLLY_REACH, LOOP_MS, MOTION_SHAPES, newPath, nearPivot, pathFor, SHAPE_REACH, SHIFT, cropScale, easeToward, framePose, leaveRoute, loopMs, motionChoice, motionPose,
+  mouseLean, mousePose, newCamera, pivotOf, scalePose, shapeOutline, shiftUv, takeRoute, type CameraPath, type Pose,
 } from './depth';
 import { MOTION_GROUPS, motionWords } from './motions';
 import { depthToCarryOver, normalize } from './presets';
@@ -142,6 +142,16 @@ describe('3D photos: the film camera', () => {
       expect(Math.abs((q.rollMost ?? 0) - (prev.rollMost ?? 0))).toBeLessThan(0.002);
       prev = q;
     }
+  });
+
+  it('a picture drawn anew goes on where it was; opened again later it begins anew', () => {
+    const a = takeRoute('pic', 1000);
+    expect(takeRoute('pic', 9000)).toBe(a); // (Real 3D fading in over it)
+    leaveRoute('pic', 9400);
+    leaveRoute('pic', 9500);
+    expect(takeRoute('pic', 9600)).toBe(a);
+    leaveRoute('pic', 9700);
+    expect(takeRoute('pic', 20000)).not.toBe(a);
   });
 
   it('never jumps when the mouse runs over the motions in the chooser', () => {
