@@ -624,9 +624,13 @@ export interface PicturePath {
   start: number;
   from: CameraPath | null;
   fromStart: number;
+  /** Changed again before the last change had blended in: from this place instead. */
+  fromPose: Pose | null;
   blendStart: number;
+  /** Where it was last. */
+  at: Pose | null;
 }
-export const newPath = (): PicturePath => ({ choice: null, start: 0, from: null, fromStart: 0, blendStart: 0 });
+export const newPath = (): PicturePath => ({ choice: null, start: 0, from: null, fromStart: 0, fromPose: null, blendStart: 0, at: null });
 
 /** The one camera all pictures share: how far it has moved on (and the path of whoever asks without one of its own). */
 export interface Camera extends PicturePath {
@@ -660,6 +664,7 @@ export function cameraAt(c: Camera, choice: CameraPath, speed: number, t: number
   c.last = t;
   if (path.choice !== choice) {
     if (path.choice !== null) {
+      path.fromPose = path.from !== null ? path.at : null;
       path.from = path.choice;
       path.fromStart = path.start;
       path.blendStart = t;
@@ -669,13 +674,14 @@ export function cameraAt(c: Camera, choice: CameraPath, speed: number, t: number
   }
   const at = (s: CameraPath, start: number) => motionPose(s, FROM_THE_START.has(s) ? c.phase - start : c.phase);
   const to = at(choice, path.start);
-  if (path.from === null) return to;
+  if (path.from === null) return (path.at = to);
   const k = ease((t - path.blendStart) / BLEND_MS);
   if (k >= 1) {
     path.from = null;
-    return to;
+    path.fromPose = null;
+    return (path.at = to);
   }
-  return mixPose(at(path.from, path.fromStart), to, k);
+  return (path.at = mixPose(path.fromPose ?? at(path.from, path.fromStart), to, k));
 }
 
 /** This picture's path has come to rest (Settle, once it is in place): nothing to draw until something changes. */

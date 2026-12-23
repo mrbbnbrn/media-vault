@@ -144,6 +144,20 @@ describe('3D photos: the film camera', () => {
     }
   });
 
+  it('never jumps when the mouse runs over the motions in the chooser', () => {
+    const cam = newCamera();
+    const path = newPath();
+    let prev = cameraAt(cam, 'orbit', 1, 0, true, path);
+    let n = 0;
+    for (let t = 16; t < 24000; t += 16) {
+      if (t % 304 === 0) n++;
+      const q = cameraAt(cam, MOTION_SHAPES[n % MOTION_SHAPES.length], 1, t, true, path);
+      expect(dist(q, prev)).toBeLessThan(DOLLY * 0.12);
+      expect(Math.abs((q.close ?? 0) - (prev.close ?? 0)) + Math.abs((q.hold ?? 0) - (prev.hold ?? 0)) / 10).toBeLessThan(0.02);
+      prev = q;
+    }
+  });
+
   it('Vertigo keeps the subject exactly its size while the background grows; Orbit keeps it in its place', () => {
     const pivot = 0.8;
     const at = (z: number, uv: number, f: ReturnType<typeof framePose>) => {

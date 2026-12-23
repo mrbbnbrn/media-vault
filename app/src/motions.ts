@@ -14,12 +14,12 @@ export interface MotionWords {
 
 export const MOTION_GROUPS: { name: string; motions: MotionWords[] }[] = [
   { name: 'Automatic and calm', motions: [
-    { id: 'smart', name: 'Smart', text: 'Picks the movement that suits each picture: a slow arc round a person, a push into a landscape, along a panorama.' },
+    { id: 'smart', name: 'Smart', text: 'Picks the movement that suits each picture.' },
     { id: 'shuffle', name: 'Shuffle', text: 'A different movement for every picture.' },
     { id: 'breathe', name: 'Breathe', text: 'Barely there: a little closer and back, like breathing.' },
     { id: 'float', name: 'Float', text: 'Rocks softly, like lying in a boat.' },
     { id: 'drift', name: 'Drift', text: 'In and out with a slow sway, never quite still.' },
-    { id: 'random', name: 'Wander', text: 'Roams about slowly and never repeats, like moving the mouse at random.' },
+    { id: 'random', name: 'Wander', text: 'Roams about slowly and never repeats, like a slow walk.' },
     { id: 'handheld', name: 'Handheld', text: 'Small, natural unrest, as if someone holds the camera.' },
     { id: 'settle', name: 'Settle', text: 'Glides into place once, then rests on the still picture.' },
   ] },

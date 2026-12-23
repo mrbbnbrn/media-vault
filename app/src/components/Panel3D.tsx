@@ -259,11 +259,17 @@ export function Panel3D(props: Panel3DProps) {
   }, [letGo]);
 
   // ---- a motion pointed at shows on the picture ----
-  const tryIt = (c: CameraChoice | null) => {
+  const leaving = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const tryIt = (c: CameraChoice | null, now = true) => {
+    clearTimeout(leaving.current);
+    if (!now) return void (leaving.current = setTimeout(() => tryIt(null), 150));
     setTried(c);
     onTry(c);
   };
-  useEffect(() => () => onTry(null), [onTry]);
+  useEffect(() => () => {
+    clearTimeout(leaving.current);
+    onTry(null);
+  }, [onTry]);
   const go = (to: '' | 'motions' | 'models') => {
     tryIt(null);
     setPage(to);
@@ -338,7 +344,7 @@ export function Panel3D(props: Panel3DProps) {
       </div>
       {naming != null ? (
         <form className="name3" onSubmit={(e) => { e.preventDefault(); saveLook(); }}>
-          <input type="text" value={naming} maxLength={LOOK_NAME} aria-label="Name of the look" autoFocus onFocus={(e) => e.currentTarget.select()} onChange={(e) => setNaming(e.target.value)}
+          <input type="text" autoComplete="off" spellCheck={false} value={naming} maxLength={LOOK_NAME} aria-label="Name of the look" autoFocus onFocus={(e) => e.currentTarget.select()} onChange={(e) => setNaming(e.target.value)}
             onKeyDown={(e) => { if (e.key === 'Escape') { e.stopPropagation(); setNaming(null); } }} />
           <button type="submit" className="btn btn-sm btn-primary" disabled={!naming.trim()}>{looks.some((l) => l.name === naming.trim()) ? 'Replace' : 'Save'}</button>
           <button type="button" className="btn btn-sm" onClick={() => setNaming(null)}>Cancel</button>
@@ -522,7 +528,7 @@ export function Panel3D(props: Panel3DProps) {
       {noDepth && page !== 'models' && <p className="need3">{noDepth}</p>}
       <div className="body3">
         {page === 'motions' ? (
-          <section><MotionPicker value={cam} onTry={tryIt} skip={moving ? ['smart'] : undefined} onPick={(c) => void change({ ...MOVES.self, ...cameraSet(c), depthOff: false })} /></section>
+          <section><MotionPicker value={cam} onTry={(c) => tryIt(c, c != null)} skip={moving ? ['smart'] : undefined} onPick={(c) => void change({ ...MOVES.self, ...cameraSet(c), depthOff: false })} /></section>
         ) : page === 'models' ? (
           <section className="models3">
             <h3>Depth</h3><p className="say">How near or far each part of the picture is. Everything in 3D uses it.</p><DepthModelChoice />

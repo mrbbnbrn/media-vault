@@ -32,13 +32,13 @@ export const KEYS_3D = [...PLAIN_KEYS, ...Object.keys(FINER)] as Key3d[];
 export type LookId = 'calm' | 'clean' | 'portrait' | 'popout' | 'wiggle' | 'real';
 const CUT: Set3d = { depthCrisp: true, depthLayered: true, depthFillSharp: true };
 export const LOOKS_3D: { id: LookId; name: string; text: string; set: Set3d }[] = [
-  { id: 'calm', name: 'Calm', text: 'Rocks softly, a little less deep, with soft edges.', set: { depthShape: 'float', depthMotion: 0.7, depthSpeed: 0.7 } },
-  { id: 'clean', name: 'Clean', text: 'Crisp edges, the background filled in, and a movement that suits each picture.', set: { ...CUT, depthSmart: true } },
-  { id: 'portrait', name: 'Portrait', text: 'Circles the subject, which comes forward before a soft background.', set: { ...CUT, depthShape: 'orbit', depthLift: true, depthFocus: true } },
-  { id: 'popout', name: 'Pop-out', text: 'Only the subject moves, deep and lifted off a still background.',
+  { id: 'calm', name: 'Calm', text: 'Rocks softly and slowly, with soft edges.', set: { depthShape: 'float', depthMotion: 0.7, depthSpeed: 0.7 } },
+  { id: 'clean', name: 'Clean', text: 'Crisp edges, and the background filled in.', set: { ...CUT, depthSmart: true } },
+  { id: 'portrait', name: 'Portrait', text: 'Circles the subject before a soft background.', set: { ...CUT, depthShape: 'orbit', depthLift: true, depthFocus: true } },
+  { id: 'popout', name: 'Pop-out', text: 'The subject moves off a still background.',
     set: { depthShape: 'slide', depthAmount: 1.5, depthEdges3d: true, depthLayered: true, depthSubjectOnly: true, depthLift: true } },
-  { id: 'wiggle', name: 'Wiggle', text: 'Jumps between a few viewpoints, the look of old 3D film cameras.', set: { depthWiggle: true, depthCrisp: true, depthLayered: true } },
-  { id: 'real', name: 'Real 3D', text: "Apple's SHARP makes a real 3D scene of the picture. 10 to 20 seconds the first time.", set: { depthSharp: true, depthSmart: true } },
+  { id: 'wiggle', name: 'Wiggle', text: 'Jumps between viewpoints, like old 3D cameras.', set: { depthWiggle: true, depthCrisp: true, depthLayered: true } },
+  { id: 'real', name: 'Real 3D', text: "A real 3D scene, made by Apple's SHARP.", set: { depthSharp: true, depthSmart: true } },
 ];
 /** Your own looks are called this in the settings: "my:" and the name. */
 export const myLook = (name: string) => `my:${name}`;
