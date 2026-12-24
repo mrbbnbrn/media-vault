@@ -54,15 +54,24 @@
 .rv-l4 .rv-card { box-shadow: 0 34px 60px -22px rgba(0, 0, 0, 0.9), 0 0 0 1px rgba(255, 255, 255, 0.07); }
 .rv-item .rv-card { transition: filter 0.9s ease, opacity 0.7s ease; }
 .rv-lifted .rv-card { filter: none !important; transition-duration: 0.45s; }
+/* A card that plays: no filter and no live reflection over the video (engine.ts); the same dimming as a black cover, and its still picture as the reflection. */
+.rv-card::before { content: ''; position: absolute; inset: 0; z-index: 1; background: #000; opacity: 0; pointer-events: none; transition: opacity 0.9s ease; }
+.rv-plays .rv-card { isolation: isolate; filter: none !important; -webkit-box-reflect: unset !important; }
+.rv-plays .rv-card::before { opacity: var(--dim, 0); }
+.rv-plays.rv-lifted .rv-card::before { opacity: 0; transition-duration: 0.45s; }
+.rv-mirror { display: none; position: absolute; left: 0; right: 0; top: calc(100% + 7px); height: 36%; overflow: hidden; pointer-events: none;
+  -webkit-mask-image: linear-gradient(rgba(255, 255, 255, 0.16), transparent); mask-image: linear-gradient(rgba(255, 255, 255, 0.16), transparent); }
+.rv-plays .rv-mirror { display: block; }
+.rv-mirror img { position: absolute; left: 0; top: 0; width: 100%; height: 277.78%; object-fit: cover; transform: scaleY(-1); border-radius: 10px; }
 
 .rv-glow { position: absolute; inset: -1px; border-radius: 12px; opacity: 0; pointer-events: none;
   box-shadow: 0 0 0 1px rgba(157, 226, 218, 0.55), 0 0 26px 2px color-mix(in srgb, var(--accent) 34%, transparent), 0 0 90px 14px color-mix(in srgb, var(--accent) 14%, transparent); }
 .rv-name { position: absolute; left: 50%; top: 100%; transform: translate(-50%, 14px); max-width: max(160%, 220px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; opacity: 0;
   padding: 5px 13px; border-radius: 999px; background: rgba(5, 14, 16, 0.72); border: 1px solid rgba(157, 226, 218, 0.22); backdrop-filter: blur(8px);
   font-size: var(--fs-md); font-weight: 500; letter-spacing: 0.01em; color: #e9fbf8; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45); }
-/* Videos: a small play mark. */
-.rv-video .rv-card::after { content: ''; position: absolute; left: 9px; bottom: 9px; width: 0; height: 0; border-style: solid; border-width: 5px 0 5px 8px;
-  border-color: transparent transparent transparent rgba(255, 255, 255, 0.85); filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.6)); }
+/* Videos: a small play mark (its shadow is part of the picture: no filter over a playing video). */
+.rv-video .rv-card::after { content: ''; position: absolute; left: 1px; bottom: 1px; z-index: 2; width: 24px; height: 26px; pointer-events: none;
+  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='-8 -8 24 26'%3E%3Cfilter id='b' x='-2' y='-2' width='5' height='5'%3E%3CfeGaussianBlur stdDeviation='2'/%3E%3C/filter%3E%3Cpath transform='translate(0 1)' filter='url(%23b)' opacity='.51' d='M0 0L8 5L0 10z'/%3E%3Cpath d='M0 0L8 5L0 10z' fill='%23fff' fill-opacity='.85'/%3E%3C/svg%3E"); }
 .rv-l0.rv-video .rv-card::after, .rv-l1.rv-video .rv-card::after, .rv-l2.rv-video .rv-card::after { display: none; }
 
 .rv-mist { position: absolute; inset: 0; z-index: 50; pointer-events: none;
@@ -137,7 +146,7 @@ body:has(.river) .flip-ghost { display: none !important; }
 
 @media (prefers-reduced-motion: reduce) {
   .rv-sheen, .rv-grain { animation: none; }
-  .rv-item .rv-card, .rv-clip { transition: none; }
+  .rv-item .rv-card, .rv-card::before, .rv-clip { transition: none; }
   .rv-note { animation-duration: 2s; }
 }
 @media (max-width: 640px) { .rv-hint { display: none; } }

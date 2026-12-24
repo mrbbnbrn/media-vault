@@ -1,6 +1,9 @@
 // Breathing grid: a grid of media where the piece under the mouse slowly grows
 // and pushes its neighbours smaller, like a magnifying lens moving over it.
 // Rows and columns resize smoothly and always fill the screen (breathing.ts).
+// Every piece is laid out once at the biggest size it can get and then only
+// moved and scaled, its picture scaled back so it is cropped, not squeezed:
+// nothing is laid out or painted again while the lens moves.
 // With no mouse for a few seconds the lens wanders slowly by itself. Pieces
 // change now and then (never the one you point at). Only a few videos play
 // (the ones nearest the lens). Double-click a piece to watch it alone.
@@ -8,10 +11,12 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { PlayItem } from '../media';
 import { pickWeighted, swapKey } from './Wall';
-import { approach, BREATH_SPEEDS, BREATH_STRENGTHS, lensShares, trackAt, wanderAt, type BreathingSettings } from '../breathing';
-import { GRID_MAX_VIDEOS, GridMedia, useBad, useHidden, usePauseVideos, usePointed } from './gridmedia';
+import { approach, BREATH_SPEEDS, BREATH_STRENGTHS, coverSize, lensShares, mostShare, squeeze, trackAt, trackSpans, wanderAt, type BreathingSettings } from '../breathing';
+import { aspectOf, GRID_GAP, GRID_MAX_VIDEOS, GridMedia, useBad, useHidden, useInner, usePauseVideos, usePointed } from './gridmedia';
 
 interface Tile { item: PlayItem; gen: number }
+
+const fitStyle = (s: { w: number; h: number }) => ({ width: s.w, height: s.h });
 
 /** The mouse stops steering the lens after this long without moving (ms). */
 const IDLE_MS = 3500;
@@ -20,6 +25,13 @@ export function BreathingGrid(props: { items: PlayItem[]; settings: BreathingSet
   const n = props.settings.size;
   const gain = BREATH_STRENGTHS.find((s) => s.id === props.settings.strength)?.gain ?? 1.1;
   const ref = useRef<HTMLDivElement>(null);
+  const inner = useInner(ref);
+  /** What every piece is laid out at: the biggest it can get. */
+  const base = useMemo(() => {
+    const most = mostShare(n, gain);
+    const of = (px: number) => Math.max(1, Math.ceil((px - GRID_GAP * (n - 1)) * most));
+    return { w: of(inner.w), h: of(inner.h) };
+  }, [inner, n, gain]);
   const hidden = useHidden();
   const stopped = props.paused || hidden;
   const [tiles, setTiles] = useState<Tile[]>([]);
@@ -65,21 +77,50 @@ export function BreathingGrid(props: { items: PlayItem[]; settings: BreathingSet
   const mouse = useRef<{ x: number; y: number; t: number } | null>(null);
   const lens = useRef({ x: 0.5, y: 0.5 });
   const clock = useRef(Math.random() * 100);
-  const shares = useRef({ cols: '', rows: '' });
-  const apply = (el: HTMLDivElement) => {
+  const tileEls = useRef<(HTMLElement | null)[]>([]);
+  const fitEls = useRef<(HTMLElement | null)[]>([]);
+  /** Shapes the files turned out to have (by the piece's number). */
+  const shapes = useRef(new Map<number, number>());
+  const [, setLearnt] = useState(0);
+  const shapeOf = (t: Tile) => shapes.current.get(t.gen) ?? aspectOf(t.item);
+  const drawn = useRef('');
+  const apply = () => {
     const cols = lensShares(n, lens.current.x, gain);
     const rows = lensShares(n, lens.current.y, gain);
-    const c = cols.map((x) => `${x.toFixed(4)}fr`).join(' ');
-    const r = rows.map((x) => `${x.toFixed(4)}fr`).join(' ');
-    if (c !== shares.current.cols) el.style.gridTemplateColumns = shares.current.cols = c;
-    if (r !== shares.current.rows) el.style.gridTemplateRows = shares.current.rows = r;
     const cell = trackAt(rows, lens.current.y) * n + trackAt(cols, lens.current.x);
     setFocus((f) => (f === cell ? f : cell));
+    const xs = trackSpans(cols, inner.w, GRID_GAP);
+    const ys = trackSpans(rows, inner.h, GRID_GAP);
+    const key = [...xs, ...ys].map((t) => t.size.toFixed(2)).join();
+    if (key === drawn.current || !inner.w) return;
+    drawn.current = key;
+    tiles.forEach((t, i) => {
+      const x = xs[i % n];
+      const y = ys[Math.floor(i / n)];
+      const el = tileEls.current[i];
+      const fit = fitEls.current[i];
+      if (!el || !fit || !y) return;
+      const q = squeeze(x.size, y.size, base, shapeOf(t));
+      el.style.transform = `translate3d(${x.at.toFixed(2)}px, ${y.at.toFixed(2)}px, 0) scale(${q.sx.toFixed(5)}, ${q.sy.toFixed(5)})`;
+      fit.style.transform = `translate(${q.x.toFixed(2)}px, ${q.y.toFixed(2)}px) scale(${q.ix.toFixed(5)}, ${q.iy.toFixed(5)})`;
+    });
   };
+  const applyRef = useRef(apply);
+  applyRef.current = apply;
+  // After every render (another picture, another size): in place before it is painted.
   useLayoutEffect(() => {
-    shares.current = { cols: '', rows: '' };
-    if (ref.current) apply(ref.current);
-  }, [n, gain, tiles.length > 0]); // eslint-disable-line react-hooks/exhaustive-deps
+    drawn.current = '';
+    applyRef.current();
+  });
+  const learn = (t: Tile) => (w: number, h: number) => {
+    if (!w || !h || Math.abs(w / h / shapeOf(t) - 1) < 0.01) return;
+    shapes.current.set(t.gen, w / h);
+    setLearnt((x) => x + 1);
+  };
+  useEffect(() => {
+    const here = new Set(tiles.map((t) => t.gen));
+    for (const g of shapes.current.keys()) if (!here.has(g)) shapes.current.delete(g);
+  }, [tiles]);
   useEffect(() => {
     if (stopped) return;
     let raf = 0;
@@ -93,12 +134,12 @@ export function BreathingGrid(props: { items: PlayItem[]; settings: BreathingSet
       const target = steering ? m : wanderAt(clock.current);
       const tau = steering ? 0.55 : 1.8;
       lens.current = { x: approach(lens.current.x, target.x, dt, tau), y: approach(lens.current.y, target.y, dt, tau) };
-      if (ref.current) apply(ref.current);
+      applyRef.current();
       raf = requestAnimationFrame(frame);
     };
     raf = requestAnimationFrame(frame);
     return () => cancelAnimationFrame(raf);
-  }, [stopped, n, gain]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [stopped]);
 
   // The videos nearest the lens play; the rest show a still.
   const playing = useMemo(() => {
@@ -123,11 +164,14 @@ export function BreathingGrid(props: { items: PlayItem[]; settings: BreathingSet
 
   return (
     <div ref={ref} className="breathing" onPointerMove={onMove} onPointerLeave={() => { mouse.current = null; pointed.over(null); }}>
-      {tiles.map((t, i) => (
+      {inner.w > 0 && tiles.map((t, i) => (
         <button key={i} type="button" data-item={t.item.key} className={`grid-tile${focus === i ? ' lens' : ''}`} title={`${t.item.name} — double-click to watch it alone`}
+          ref={(el) => { tileEls.current[i] = el; }} style={{ width: base.w, height: base.h }}
           onPointerEnter={() => pointed.over(i)} onDoubleClick={() => props.onOpen(t.item)}>
-          <div key={t.gen} className="grid-media">
-            <GridMedia item={t.item} onError={bad(t.item)} play={playing.has(i)} stopped={stopped} big={n <= 4 || focus === i} />
+          <div className="breath-fit" ref={(el) => { fitEls.current[i] = el; }} style={fitStyle(coverSize(base, shapeOf(t)))}>
+            <div key={t.gen} className="grid-media">
+              <GridMedia item={t.item} onError={bad(t.item)} play={playing.has(i)} stopped={stopped} box={base} onShape={learn(t)} />
+            </div>
           </div>
         </button>
       ))}

@@ -10,6 +10,11 @@
 // rest while the viewer covers the river or the window is hidden. In the faces
 // river, cards are round bubbles cut out of the picture on screen (nothing is
 // stored).
+//
+// A card that holds still keeps the soft, dim look of its depth as a filter: it
+// is drawn once and then only moved. Over a video the filter (and the reflection)
+// would be worked out again for every frame of it, so a card that plays is dimmed
+// by a see-through black cover and reflects its still picture instead (rv-plays).
 
 import {
   cardSize, Deck, fill, flowText, unit, hitTest, LAYERS, MAX_FLOW, MIN_FLOW, Momentum, NEAREST, placed, riverSize, screenAspect, setDensity, setLayerCount, step, stepFlow, toRiver, wheelFlow,
@@ -81,6 +86,10 @@ interface Card {
   loading: boolean;
   /** The sharper picture, drawn over the thumbnail at the size it's shown (made when first needed, kept with the card). */
   sharp: HTMLCanvasElement | null;
+  /** What a playing card reflects: its still picture upside down (made when first needed, kept with the card). */
+  mirror: HTMLDivElement | null;
+  /** The address of its still picture ('' = it has none). */
+  still: string;
   /** What this video card shows now (riverplay.ts). */
   want: Layer;
   /** The flip-book (made when first needed, kept with the card). */
@@ -99,6 +108,8 @@ const PLAN_EVERY = 0.5;
 const BUDGET_EVERY = 2000;
 /** A player that was replaced fades out this long before it is handed back. */
 const FADE_MS = 650;
+/** Less blur than this (px) can't be seen. */
+const LEAST_BLUR = 0.3;
 
 export class RiverEngine {
   private readonly view: View;
@@ -620,7 +631,8 @@ export class RiverEngine {
       if (c.key === d.key && !c.full) this.upgrade(c, d.key, it);
     } : null;
     const pic = picOf(it);
-    c.img.src = it.thumb ? this.src.thumb(pic) : this.src.full(pic);
+    c.still = it.thumb ? this.src.thumb(pic) : '';
+    c.img.src = c.still || this.src.full(pic);
     if (!it.thumb) c.full = true;
     // Already there (the same picture again): no load event may come.
     if (c.img.complete && c.img.naturalWidth) c.img.onload?.(new Event('load'));
@@ -718,6 +730,8 @@ export class RiverEngine {
       c.img.onerror = null;
       c.img.src = full.src;
       c.full = true;
+      // (One far away that moves because you pointed at it keeps its blur.)
+      if (it.kind === 'gif' && c.layer >= NEAREST - 1) this.setPlays(c, true);
       c.loading = false;
       c.el.classList.remove('rv-wait');
       // The whole picture has the thumbnail's shape, so a face cut-out stays where it was.
@@ -734,9 +748,32 @@ export class RiverEngine {
     const n = LAYERS.length;
     // The style sheet knows five depth bands (reflections, shadows): far … near.
     const band = n <= 1 ? 4 : Math.round(4 - (4 * (n - 1 - layer)) / Math.max(4, n - 1));
-    c.el.className = `rv-item rv-l${Math.max(0, Math.min(4, band))}${isVideo(it) ? ' rv-video' : ''}${it?.face ? ' rv-face' : ''}`;
-    c.card.style.filter = L.blur > 0 || L.bright < 1 ? `blur(${L.blur}px) brightness(${L.bright}) saturate(${(0.6 + 0.4 * L.bright).toFixed(2)})` : '';
+    const plays = c.el.classList.contains('rv-plays');
+    c.el.className = `rv-item rv-l${Math.max(0, Math.min(4, band))}${isVideo(it) ? ' rv-video' : ''}${it?.face ? ' rv-face' : ''}${plays ? ' rv-plays' : ''}`;
+    const blur = L.blur < LEAST_BLUR ? '' : `blur(${L.blur}px) `;
+    c.card.style.setProperty('--dim', (1 - L.bright).toFixed(3));
+    c.card.style.filter = blur || L.bright < 1 ? `${blur}brightness(${L.bright}) saturate(${(0.6 + 0.4 * L.bright).toFixed(2)})` : '';
     c.card.style.borderRadius = it?.face ? '50%' : `${Math.round(4 + (L.size / 0.31) * 8)}px`;
+  }
+
+  /** This card shows something moving now, or holds still again (see the top of this file). */
+  private setPlays(c: Card, on: boolean) {
+    if (on && !c.mirror) {
+      c.mirror = document.createElement('div');
+      c.mirror.className = 'rv-mirror';
+      const img = document.createElement('img');
+      img.alt = '';
+      img.draggable = false;
+      img.decoding = 'async';
+      c.mirror.appendChild(img);
+      c.glow.after(c.mirror);
+    }
+    const still = c.mirror?.firstElementChild as HTMLImageElement | undefined;
+    if (on && still) {
+      if (c.still) still.src = c.still;
+      else still.removeAttribute('src');
+    }
+    c.el.classList.toggle('rv-plays', on);
   }
 
   private makeCard(layer: number): Card {
@@ -755,7 +792,7 @@ export class RiverEngine {
     const name = document.createElement('div');
     name.className = 'rv-name';
     el.append(glow, card, name);
-    return { el, card, img, glow, name, layer, key: 0, shownOpacity: 0, lift: 0, full: false, loading: false, sharp: null, want: 'thumb', flip: null, player: null, next: null };
+    return { el, card, img, glow, name, layer, key: 0, shownOpacity: 0, lift: 0, full: false, loading: false, sharp: null, mirror: null, still: '', want: 'thumb', flip: null, player: null, next: null };
   }
 
   private detach(d: Drifter) {
@@ -892,6 +929,7 @@ export class RiverEngine {
       v.classList.add('on');
       const old = c.player;
       c.player = v;
+      this.setPlays(c, true);
       if (old) this.fadeOut(old);
     };
     if (typeof v.requestVideoFrameCallback === 'function') v.requestVideoFrameCallback(() => ready());
@@ -926,6 +964,7 @@ export class RiverEngine {
     });
     c.next = null;
     c.player = null;
+    this.setPlays(c, false);
   }
 
   private setFlip(c: Card, d: Drifter, it: RiverItem | null) {

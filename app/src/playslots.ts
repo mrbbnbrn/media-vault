@@ -4,6 +4,10 @@
 // scrolls away, the next one that waits gets it.
 
 import { useEffect, useSyncExternalStore } from 'react';
+import { onPreviewsPaused, previewsPaused } from './previewgate';
+
+/** Previews rest (previewgate.ts): for what isn't a player and can't be paused, a GIF. */
+export const usePreviewsPaused = () => useSyncExternalStore(onPreviewsPaused, previewsPaused);
 
 export class PlaySlots {
   /** On screen and wanting to play, in the order they came. */

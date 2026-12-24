@@ -33,9 +33,10 @@
 .fcard { display: flex; flex-direction: column; gap: 8px; padding: 8px; border-radius: 14px; background: #131519; border: 1px solid var(--line); }
 .fcard.drop-over { outline: 2px solid var(--accent); }
 .fcover { position: relative; aspect-ratio: 1 / 1; border-radius: 10px; overflow: hidden; border: none; padding: 0; background: #1d2026; color: var(--faint); cursor: pointer; display: flex; align-items: center; justify-content: center; }
-/* Cards far off screen aren't laid out or painted (their size never depends on the picture). Not the stacked ones that fan out on hover: those reach out of their box. */
-.fcover:not(:has(> .fstack)) { content-visibility: auto; }
+/* Cards far off screen aren't laid out or painted (their size never depends on the picture). Not the stacked ones while they fan out on hover: those reach out of their box. */
+.fcover:not(:has(> .fstack)), :root[data-fan="off"] .fcover { content-visibility: auto; }
 .fcover img { width: 100%; height: 100%; object-fit: cover; }
+.fcover img.gif-cover { position: absolute; inset: 0; }
 .fcover .drop-label { display: none; }
 .fcard.drop-over .fcover .drop-label { display: flex; position: absolute; inset: 0; align-items: center; justify-content: center; background: var(--accent-ring); color: var(--on-accent); font-weight: 600; }
 .fmeta { display: flex; align-items: center; gap: 6px; padding: 0 4px 2px; }
@@ -51,7 +52,9 @@
 .tile img.thumb.in { opacity: 1; }
 .tile.sel { outline: 2px solid var(--accent); }
 .tile .tick { position: absolute; top: 8px; left: 8px; width: 20px; height: 20px; border-radius: 5px; background: var(--accent); color: var(--on-accent); font-size: var(--fs-md); font-weight: 700; display: flex; align-items: center; justify-content: center; }
-.tile .fav { position: absolute; top: 7px; right: 8px; color: var(--accent); filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.7)); }
+.tile .fav { position: absolute; top: 7px; right: 8px; color: var(--accent); }
+/* Its shadow is a picture behind it (the same heart, blurred): a drop-shadow filter would be worked out again for every frame of a video playing under it. */
+.tile .fav svg { box-sizing: content-box; padding: 8px; margin: -8px; background: center / 31px 31px no-repeat url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='-12.8 -12.8 49.6 49.6'%3E%3Cfilter id='b' x='-1' y='-1' width='3' height='3'%3E%3CfeGaussianBlur stdDeviation='3.2'/%3E%3C/filter%3E%3Cpath transform='translate(0 1.6)' filter='url(%23b)' opacity='.7' stroke='%23000' stroke-width='2' stroke-linejoin='round' d='M12 21s-7.5-4.6-9.5-9.2C1.2 8.6 3.4 5 6.9 5c2 0 3.6 1.1 5.1 3 1.5-1.9 3.1-3 5.1-3 3.5 0 5.7 3.6 4.4 6.8C19.5 16.4 12 21 12 21z'/%3E%3C/svg%3E"); }
 .tile .badge, .tile .wt { position: absolute; bottom: 8px; padding: 2px 6px; border-radius: 4px; background: rgba(0, 0, 0, 0.72); color: #f0eee9; font-family: var(--mono); font-size: var(--fs-xs); }
 .tile .badge { right: 8px; }
 .tile .wt { left: 8px; color: var(--accent-text); }

@@ -48,6 +48,37 @@ it('a GIF stands still while the wall is paused, and is a plain picture while it
   expect([page.doc.querySelector('canvas'), img.style.visibility]).toEqual([null, '']);
 });
 
+it('a small piece plays the preview clip, a big one, one with sound or one whose clip is too small the video itself', async () => {
+  const { WallVideo, GridMedia } = await import('./gridmedia');
+  const film = { ...pic(1), kind: 'video', thumb: 't/1', src: 'm/1', tiny: 'tiny/1', width: 3840, height: 2160 };
+  const at = page.doc.body.appendChild(page.doc.createElement('div'));
+  const show = async (el: any) => {
+    root?.unmount();
+    root = createRoot(at);
+    root.render(el);
+    await sleep(40);
+    return page.doc.querySelector('video');
+  };
+  expect((await show(<WallVideo item={film} box={{ w: 640, h: 360 }} stopped />)).src).toBe('tiny/1');
+  expect((await show(<WallVideo item={film} box={{ w: 640, h: 360 }} stopped clip={false} />)).src).toBe('m/1');
+  expect((await show(<WallVideo item={film} box={{ w: 1600, h: 900 }} stopped />)).src).toBe('m/1');
+  // An old, small clip: found out once it is loaded.
+  const v = await show(<WallVideo item={film} box={{ w: 640, h: 360 }} stopped />);
+  Object.assign(v, { videoWidth: 426, videoHeight: 240, duration: 6 });
+  v.dispatchEvent(event('loadedmetadata', { bubbles: false }));
+  await sleep(40);
+  expect(page.doc.querySelector('video').src).toBe('m/1');
+  // A clip that is gone.
+  (await show(<WallVideo item={film} box={{ w: 640, h: 360 }} stopped />)).dispatchEvent(event('error', { bubbles: false }));
+  await sleep(40);
+  expect(page.doc.querySelector('video').src).toBe('m/1');
+  // GIFs: the clip where there is one, else the GIF.
+  const gif = { ...film, kind: 'gif' };
+  expect((await show(<GridMedia item={gif} box={{ w: 300, h: 300 }} play={false} stopped={false} />)).src).toBe('tiny/1');
+  expect(await show(<GridMedia item={{ ...gif, tiny: null }} box={{ w: 300, h: 300 }} play={false} stopped={false} />)).toBeNull();
+  expect(page.doc.querySelector('img').src).toBe('m/1');
+});
+
 it.each([
   ['wall', 14, (items: any[]) => <Wall items={items} count={12} speed="calm" paused onOpen={() => {}} />],
   ['breathing grid', 18, (items: any[]) => <BreathingGrid items={items} settings={DEFAULT_GRID_MODES.breathing} paused onOpen={() => {}} />],

@@ -9,7 +9,7 @@ import type { PlayItem } from '../media';
 import { pickWeighted, swapKey } from './Wall';
 import { beatStatusText, useBeatLive, useBeatSync } from '../beats';
 import { CALM_WAVE_MS, PULSE_SIZES, SWEEP_MS, swapOnWave, tileToSwap, waveDelays, waveLook, type PulseSettings } from '../pulse';
-import { GRID_MAX_VIDEOS, GridMedia, useBad, useHidden, usePauseVideos, usePointed } from './gridmedia';
+import { evenPiece, GRID_MAX_VIDEOS, GridMedia, useBad, useHidden, useInner, usePauseVideos, usePointed } from './gridmedia';
 
 interface Tile { item: PlayItem; gen: number }
 
@@ -22,6 +22,8 @@ export function PulseGrid(props: { items: PlayItem[]; settings: PulseSettings; p
   const { cols, rows } = size;
   const n = cols * rows;
   const ref = useRef<HTMLDivElement>(null);
+  const inner = useInner(ref);
+  const box = useMemo(() => evenPiece(inner, cols, rows), [inner, cols, rows]);
   const hidden = useHidden();
   const stopped = props.paused || hidden;
   const [tiles, setTiles] = useState<Tile[]>([]);
@@ -106,7 +108,7 @@ export function PulseGrid(props: { items: PlayItem[]; settings: PulseSettings; p
         <button key={i} type="button" className="grid-tile" data-item={t.item.key} title={`${t.item.name} — double-click to watch it alone`}
           onPointerEnter={() => pointed.over(i)} onDoubleClick={() => props.onOpen(t.item)}>
           <div key={t.gen} className="grid-media">
-            <GridMedia item={t.item} onError={bad(t.item)} play={playing.has(i)} stopped={stopped} big={n <= 12} />
+            {box.w > 0 && <GridMedia item={t.item} onError={bad(t.item)} play={playing.has(i)} stopped={stopped} box={box} />}
           </div>
           <span className="pulse-glow" aria-hidden="true" />
         </button>

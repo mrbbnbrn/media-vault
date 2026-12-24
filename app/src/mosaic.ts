@@ -294,3 +294,19 @@ export function polish<T>(listIn: T[], c: Chooser<T>, W: number, H: number, rows
   }
   return list;
 }
+
+/** Pieces whose shape changes more than this on the way keep their shape and only move and grow. */
+const SQUEEZE = 0.05;
+
+/**
+ * A piece that is laid out at `to` already and should still look like it is at `from`: the transform (from its top left
+ * corner) to start at, gliding to none. The two are nearly always the same shape (a piece keeps its own); where they
+ * aren't, it starts from the same middle and the same area, so the picture is never visibly squeezed.
+ */
+export function glideFrom(from: Box, to: Box): { x: number; y: number; sx: number; sy: number } {
+  const sx = to.w > 0 ? from.w / to.w : 1;
+  const sy = to.h > 0 ? from.h / to.h : 1;
+  if (Math.abs(Math.log(sx / sy)) <= SQUEEZE) return { x: from.x, y: from.y, sx, sy };
+  const k = Math.sqrt(sx * sy);
+  return { x: from.x + (from.w - to.w * k) / 2, y: from.y + (from.h - to.h * k) / 2, sx: k, sy: k };
+}

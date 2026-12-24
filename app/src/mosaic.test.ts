@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { mosaicPace, chooseMosaic, colourTarget, MAX_CROP, MOSAIC_GAP, normalizeMosaic, orderByColour, packMosaic, polish, swapPiece, type Box, type Chooser } from './mosaic';
+import { mosaicPace, chooseMosaic, colourTarget, glideFrom, MAX_CROP, MOSAIC_GAP, normalizeMosaic, orderByColour, packMosaic, polish, swapPiece, type Box, type Chooser } from './mosaic';
 
 /** Small seeded random, so the tests are the same every run. */
 function seeded(seed: number) {
@@ -200,5 +200,22 @@ describe('mosaic colour flow', () => {
     }
     expect(missColour).toBeLessThan(missPlain * 0.6);
     expect(worst).toBeLessThan(MAX_CROP);
+  });
+});
+
+describe('gliding to a new place', () => {
+  it('starts exactly where the piece was', () => {
+    const from = { x: 100, y: 50, w: 400, h: 200 };
+    const to = { x: 700, y: 300, w: 600, h: 303 };
+    const g = glideFrom(from, to);
+    expect([g.x, g.y, to.w * g.sx, to.h * g.sy].map((v) => +v.toFixed(6))).toEqual([100, 50, 400, 200]);
+  });
+  it('a piece that changes shape isn’t squeezed: same middle, same area', () => {
+    const from = { x: 0, y: 0, w: 400, h: 100 };
+    const to = { x: 500, y: 0, w: 200, h: 200 };
+    const g = glideFrom(from, to);
+    expect(g.sx).toBe(g.sy);
+    expect([g.x + (to.w * g.sx) / 2, g.y + (to.h * g.sy) / 2]).toEqual([200, 50]);
+    expect(to.w * g.sx * to.h * g.sy).toBeCloseTo(400 * 100, 6);
   });
 });
