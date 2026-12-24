@@ -104,8 +104,8 @@ export async function makeScene(src: string, left: AbortSignal, starting: () => 
   running = new Promise<void>((r) => (done = r));
   try {
     await before;
-    const again = scenes.get(src);
-    if (again || gone()) return again ?? null;
+    const again = await savedScene(src);
+    if (again || gone()) return again;
     const session = vaultSession();
     const id = savedId(src);
     const side = (await sharpPack())?.side ?? 1536;

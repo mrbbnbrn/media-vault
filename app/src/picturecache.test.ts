@@ -186,7 +186,11 @@ describe('sharing decoded pictures', () => {
     let fetched = 0;
     vi.stubGlobal('fetch', async () => ((fetched += 1), { ok: true, arrayBuffer: async () => new ArrayBuffer(8) }));
     const done = holdPicture('a');
-    const pic = (await loadPicture('a', 'image', size, screen)) as Picture; // a copy of 2000 px, the file beside it
+    // (Asked for while the picture itself is still on its way: it waits for that.)
+    const coming = loadPicture('a', 'image', size, screen);
+    const early = pixelsOffThread('a', 518, 518, true);
+    const pic = (await coming) as Picture; // a copy of 2000 px, the file beside it
+    expect((await early)?.w).toBeGreaterThan(0);
     expect([pic.bmp.width, pic.full, fetched]).toEqual([2000, false, 1]);
     await pixelsOffThread('a', 518, 518, true);
     await bitmapOffThread('a', 1600, 1200);

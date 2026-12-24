@@ -306,6 +306,9 @@ const COPY_BYTES = 32 * MB;
 /** A decoded picture up to this many pixels is copied to the worker (that part is done by the window's thread). */
 const COPY_PIXELS = 6_000_000;
 
+/** On its way for the screen right now: its file and its copy are there in a moment (they are decoded one after the other anyway). */
+const underWay = async (src: string) => void (await inflight.get(src)?.catch(() => null));
+
 /** The decrypted file: a copy of the one kept with the picture on screen, else fetched. */
 async function bytesOf(src: string): Promise<Uint8Array<ArrayBuffer>> {
   const v = cache.get(src);
@@ -349,6 +352,7 @@ async function fromDecoded(bmp: ImageBitmap, w: number, h: number, pixels: boole
  * `input`: for a model (it may be made from the copy on screen; the layers need the file's own pixels).
  */
 export async function pixelsOffThread(src: string, w: number, h: number, input = false): Promise<{ data: Uint8ClampedArray; w: number; h: number } | null> {
+  await underWay(src);
   const here = decodedFor(src, w, h, input);
   const made = here && (await fromDecoded(here, w, h, true));
   if (made?.data) return { data: new Uint8ClampedArray(made.data), w: made.w!, h: made.h! };
@@ -386,6 +390,7 @@ export async function pixelsOffThread(src: string, w: number, h: number, input =
 
 /** A picture decoded and resized to `w` × `h` in the worker (for drawing it, e.g. as a 3D texture). */
 export async function bitmapOffThread(src: string, w: number, h: number): Promise<ImageBitmap | null> {
+  await underWay(src);
   const here = decodedFor(src, w, h, false);
   const made = here && (await fromDecoded(here, w, h, false));
   if (made?.bmp) return made.bmp;
