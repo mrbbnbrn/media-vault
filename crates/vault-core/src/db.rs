@@ -757,8 +757,10 @@ fn migrate(conn: &Connection) -> Result<()> {
     if has_table(conn, "faces")? {
         // The named faces without their fingerprints (half a KB each): what the
         // person folders' covers depend on is added up from this alone.
+        // And the faces not measured yet (poorfaces.rs), asked for all the time.
         conn.execute_batch(
-            "CREATE INDEX IF NOT EXISTS faces_named ON faces(person_id, auto, hidden, media_id) WHERE person_id IS NOT NULL;",
+            "CREATE INDEX IF NOT EXISTS faces_named ON faces(person_id, auto, hidden, media_id) WHERE person_id IS NOT NULL; \
+             CREATE INDEX IF NOT EXISTS faces_unmeasured ON faces(media_id) WHERE sharp IS NULL AND frame_ms = 0;",
         )?;
     }
     // ---- speed indexes (end) ----
@@ -1497,7 +1499,7 @@ mod tests {
         c.execute("INSERT INTO faces(media_id, x, y, w, h, score, descriptor) VALUES (1, 0, 0, 0.1, 0.05, 1, x'00')", []).unwrap();
         c.execute("INSERT INTO faces(media_id, x, y, w, h, score, descriptor) VALUES (2, 0, 0, 0.1, 0.5, 1, x'00')", []).unwrap();
         // Back to how a v15 library looked (no v16 either), then upgrade.
-        c.execute_batch("ALTER TABLE faces DROP COLUMN px; ALTER TABLE faces DROP COLUMN sharp; ALTER TABLE faces DROP COLUMN turn; PRAGMA user_version = 15;").unwrap();
+        c.execute_batch("DROP INDEX faces_unmeasured; ALTER TABLE faces DROP COLUMN px; ALTER TABLE faces DROP COLUMN sharp; ALTER TABLE faces DROP COLUMN turn; PRAGMA user_version = 15;").unwrap();
         migrate(&c).unwrap();
         let v: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
         assert_eq!(v, SCHEMA_VERSION);
@@ -1782,6 +1784,7 @@ mod tests {
         // An item's free copies and the named faces are looked up too.
         uses("SELECT id FROM media m WHERE EXISTS(SELECT 1 FROM media c WHERE c.copy_of = m.id AND c.deleted_at IS NULL)", "media_copy_of");
         uses("SELECT COUNT(*), SUM(auto), SUM(hidden) FROM faces WHERE person_id IS NOT NULL", "COVERING INDEX faces_named");
+        uses("SELECT media_id FROM faces WHERE sharp IS NULL AND frame_ms = 0", "INDEX faces_unmeasured");
     }
 
     #[test]

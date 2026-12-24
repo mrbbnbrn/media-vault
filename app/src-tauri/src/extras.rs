@@ -114,7 +114,7 @@ pub fn stats(conn: &Connection) -> R<Stats> {
         .map_err(e)?;
 
     // Sum each folder's own items, then roll them up to the top-level folder.
-    let folders = library::all_folders(conn)?;
+    let folders = library::kept_folders(conn)?;
     let mut own: std::collections::HashMap<Option<i64>, (i64, i64)> = Default::default();
     {
         let mut st = conn

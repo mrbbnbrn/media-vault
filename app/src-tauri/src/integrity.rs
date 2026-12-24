@@ -12,7 +12,7 @@
 //! kept in the library, and the next check can go on from there.
 
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -244,6 +244,81 @@ impl Checker<'_> {
 /// An item: id, object, thumbnail, name, folder, size, in trash
 type Row = (i64, String, Option<String>, String, Option<i64>, i64, bool);
 
+/// So many items are read from the library at a time: it is let go in between.
+/// (Tests: a few, so that they turn pages too.)
+const PAGE: i64 = if cfg!(test) { 3 } else { 5_000 };
+
+/// The next page of items after `after`, up to `last`.
+fn items_page(s: &Session, after: i64, last: i64) -> Result<Vec<Row>, String> {
+    let e = |x: rusqlite::Error| x.to_string();
+    let db = s.db();
+    let mut st = db
+        .prepare_cached(
+            "SELECT id, object_id, thumb_object_id, original_name, folder_id, size, deleted_at IS NOT NULL FROM media \
+             WHERE id > ?1 AND id <= ?2 ORDER BY id LIMIT ?3",
+        )
+        .map_err(e)?;
+    st.query_map([after, last, PAGE], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))
+        .map_err(e)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(e)
+}
+
+/// What there is to check, looked up before anything is read.
+#[derive(Default)]
+struct Todo {
+    /// How many items, and the newest one's id (what is added later isn't looked at).
+    items: usize,
+    last: i64,
+    /// Preview clips, tiny clips and prepared 3D files (a thumbnail page is one of these too).
+    made: BTreeSet<String>,
+}
+
+/// Go through the library a page at a time. `each` gets every item's id,
+/// original and size. None: stopped.
+fn look_up(s: &Session, stop: &dyn Fn() -> bool, each: &mut dyn FnMut(i64, String, i64)) -> Result<Option<Todo>, String> {
+    let e = |x: rusqlite::Error| x.to_string();
+    let mut todo = Todo::default();
+    type Row = (i64, String, i64, Option<String>, Option<String>);
+    loop {
+        if stop() {
+            return Ok(None);
+        }
+        let page: Vec<Row> = {
+            let db = s.db();
+            let mut st = db
+                .prepare_cached("SELECT id, object_id, size, preview_object_id, tiny_object_id FROM media WHERE id > ?1 ORDER BY id LIMIT ?2")
+                .map_err(e)?;
+            st.query_map([todo.last, PAGE], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+                .map_err(e)?
+                .collect::<rusqlite::Result<_>>()
+                .map_err(e)?
+        };
+        let Some(end) = page.last().map(|r| r.0) else { break };
+        todo.last = end;
+        todo.items += page.len();
+        for (id, object, size, preview, tiny) in page {
+            todo.made.extend(preview.into_iter().chain(tiny).filter(|o| !o.is_empty()));
+            each(id, object, size);
+        }
+    }
+    let mut after = String::new();
+    loop {
+        if stop() {
+            return Ok(None);
+        }
+        let page: Vec<String> = {
+            let db = s.db();
+            let mut st = db.prepare_cached("SELECT object_id FROM derived WHERE object_id > ?1 ORDER BY object_id LIMIT ?2").map_err(e)?;
+            st.query_map(rusqlite::params![after, PAGE], |r| r.get(0)).map_err(e)?.collect::<rusqlite::Result<_>>().map_err(e)?
+        };
+        let Some(end) = page.last() else { break };
+        after = end.clone();
+        todo.made.extend(page);
+    }
+    Ok(Some(todo))
+}
+
 const WAITS: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(4)];
 
 /// What is wrong with an original, in plain words.
@@ -357,29 +432,8 @@ fn run_with(s: &Session, go_on: bool, cancel: &AtomicBool, waits: &[Duration], p
 fn run_limited(s: &Session, go_on: bool, cancel: &AtomicBool, waits: &[Duration], limits: Option<&Limits>, progress: &mut dyn FnMut(usize, usize)) -> Result<Report, String> {
     let e = |x: rusqlite::Error| x.to_string();
     let started = std::time::Instant::now();
-    let rows: Vec<Row> = {
-        let db = s.db();
-        let mut st = db
-            .prepare("SELECT id, object_id, thumb_object_id, original_name, folder_id, size, deleted_at IS NOT NULL FROM media ORDER BY id")
-            .map_err(e)?;
-        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))
-            .map_err(e)?
-            .collect::<rusqlite::Result<_>>()
-            .map_err(e)?
-    };
-    // Preview clips, tiny clips and prepared 3D files (a thumbnail page is one of these too).
-    let made: Vec<String> = {
-        let db = s.db();
-        let mut st = db
-            .prepare(
-                "SELECT preview_object_id FROM media WHERE IFNULL(preview_object_id, '') <> '' UNION \
-                 SELECT tiny_object_id FROM media WHERE IFNULL(tiny_object_id, '') <> '' UNION \
-                 SELECT object_id FROM derived ORDER BY 1",
-            )
-            .map_err(e)?;
-        st.query_map([], |r| r.get(0)).map_err(e)?.collect::<rusqlite::Result<_>>().map_err(e)?
-    };
-    let paths = vault_core::db::folder_paths(&s.db()).map_err(|e| e.to_string())?;
+    let folder_paths = || vault_core::db::folder_paths(&s.db()).map_err(|e| e.to_string());
+    let mut paths = folder_paths()?;
     let before = if go_on { Place::load(&s.db()).unwrap_or_default() } else { Place::default() };
     // Read for the first time in this part: the limit. (Not what was damaged before,
     // or a part could be used up by that every time and never get further.)
@@ -397,25 +451,48 @@ fn run_limited(s: &Session, go_on: bool, cancel: &AtomicBool, waits: &[Duration]
     };
     let mut check = Checker { s, stop: &stop, waits, silent: 0 };
     let mut report = Report::default();
-    let total = rows.len() + made.len();
     // Free copies share their files: each is read once.
     let mut originals: HashMap<String, Option<&'static str>> = HashMap::new();
     let mut redo: HashSet<String> = HashSet::new();
     let mut thumbs_seen: HashSet<String> = HashSet::new();
     let mut done = 0;
-    let mut place = Place { total, ..before.clone() };
     let mut noted = Instant::now();
     // What was looked at before: counted, not read again.
     let looked_at = |id: i64| id <= before.item && !before.bad.contains(&id);
-    for (_, obj, _, _, _, size, _) in rows.iter().filter(|r| looked_at(r.0)) {
-        if originals.insert(obj.clone(), None).is_none() {
-            report.bytes_checked += (*size).max(0) as u64;
+    let listed = look_up(s, &stop, &mut |id, obj, size| {
+        if !looked_at(id) {
+            return;
+        }
+        if originals.insert(obj, None).is_none() {
+            report.bytes_checked += size.max(0) as u64;
         }
         report.items_checked += 1;
         done += 1;
-    }
+    })?;
+    // (Stopped before it began: the place noted before stays.)
+    let Some(Todo { items, last, made }) = listed else { return Ok(Report { cancelled: true, ..Report::default() }) };
+    let mut total = items + made.len();
+    let mut place = Place { total, ..before.clone() };
+    // The end was reached. (Not told from the numbers: items may go while it runs.)
+    let mut ended = false;
     'all: {
-        for (id, obj, thumb, name, folder, size, in_trash) in rows {
+        let mut page = Vec::new().into_iter();
+        let mut at = if before.bad.is_empty() { before.item } else { 0 };
+        loop {
+            let (id, obj, thumb, name, folder, size, in_trash): Row = match page.next() {
+                Some(row) => row,
+                None => {
+                    if stop() {
+                        break 'all;
+                    }
+                    page = items_page(s, at, last)?.into_iter();
+                    match page.next() {
+                        Some(row) => row,
+                        None => break,
+                    }
+                }
+            };
+            at = id;
             if looked_at(id) {
                 continue;
             }
@@ -451,6 +528,9 @@ fn run_limited(s: &Session, go_on: bool, cancel: &AtomicBool, waits: &[Duration]
             place.bad.retain(|b| *b != id);
             if let Some(problem) = problem {
                 place.bad.push(id);
+                if folder.is_some_and(|f| !paths.contains_key(&f)) {
+                    paths = folder_paths()?; // (a folder made since)
+                }
                 report.damaged.push(Damaged { id, name, location: location(&paths, folder), in_trash, problem: problem.into() });
             }
             if let Some(t) = thumb.filter(|t| !t.is_empty())
@@ -478,6 +558,9 @@ fn run_limited(s: &Session, go_on: bool, cancel: &AtomicBool, waits: &[Duration]
                 note_place(s, &mut place, &mut redo, &mut report)?;
             }
         }
+        // (Items that went since they were counted don't count.)
+        total = done + made.len();
+        place.total = total;
         for o in made {
             if !before.made.is_empty() && o <= before.made {
                 done += 1;
@@ -509,8 +592,9 @@ fn run_limited(s: &Session, go_on: bool, cancel: &AtomicBool, waits: &[Duration]
                 note_place(s, &mut place, &mut redo, &mut report)?;
             }
         }
+        ended = true;
     }
-    report.cancelled = report.drive.is_none() && (over() || done < total && enough());
+    report.cancelled = report.drive.is_none() && (over() || !ended);
     note_place(s, &mut place, &mut redo, &mut report)?;
     if report.drive.is_none() && !report.cancelled {
         check_vault_files(s, &mut report)?;
@@ -767,6 +851,55 @@ mod tests {
         })
         .unwrap();
         assert!(r.damaged.is_empty() && r.drive.is_none(), "{r:?}");
+    }
+
+    #[test]
+    fn items_that_come_and_go_while_it_runs_are_neither_damage_nor_missed() {
+        let t = tempfile::tempdir().unwrap();
+        let s = vault(t.path(), 10);
+        let id = |name: &str| s.db().query_row("SELECT id FROM media WHERE original_name = ?", [name], |r| r.get::<_, i64>(0)).unwrap();
+        let delete = |name: &str| {
+            let one = id(name);
+            crate::library::trash_items(&s.db(), &[one]).unwrap();
+            let o = crate::library::delete_forever(&s.db(), &[one]).unwrap();
+            import::remove_objects(&s, &o).unwrap();
+        };
+        damage(&s, "9.jpg");
+        // While the first page is read, items of this page and of later ones go, one is moved to a new folder, and new ones come.
+        let mut seen = Vec::new();
+        let r = run(&s, false, &AtomicBool::new(false), &mut |done, total| {
+            if done == 1 {
+                for gone in ["1.jpg", "4.jpg", "5.jpg", "6.jpg"] {
+                    delete(gone);
+                }
+                let new = crate::library::create_folder(&s.db(), None, "New").unwrap();
+                let moved = id("9.jpg");
+                s.db().execute("UPDATE media SET folder_id = ?1 WHERE id = ?2", [new, moved]).unwrap();
+                import::add_bytes(&s, None, "new.jpg", &[77; 9000]).unwrap();
+            }
+            seen.push((done, total));
+        })
+        .unwrap();
+        assert_eq!(r.damaged.iter().map(|d| (d.name.as_str(), d.location.as_str())).collect::<Vec<_>>(), [("9.jpg", "New")]);
+        assert!(!r.cancelled && r.drive.is_none(), "it got to the end: {r:?}");
+        assert_eq!(r.items_checked, 6, "0, 2, 3, 7, 8 and 9");
+        assert!(seen.iter().all(|(done, total)| done <= total), "{seen:?}");
+        assert_eq!(Place::load(&s.db()), None);
+        assert!(load_last(&s.db()).unwrap().whole);
+        // The next check finds the new one too.
+        assert_eq!(run(&s, false, &AtomicBool::new(false), &mut |_, _| {}).unwrap().items_checked, 7);
+    }
+
+    #[test]
+    fn stopped_before_it_begins_it_keeps_the_place() {
+        let t = tempfile::tempdir().unwrap();
+        let s = vault(t.path(), 5);
+        let cancel = AtomicBool::new(false);
+        run(&s, false, &cancel, &mut |done, _| cancel.store(done == 4, Ordering::SeqCst)).unwrap();
+        let place = Place::load(&s.db()).unwrap();
+        assert_eq!((place.item > 0, place.done), (true, 4));
+        assert!(run(&s, true, &cancel, &mut |_, _| {}).unwrap().cancelled);
+        assert_eq!(Place::load(&s.db()).unwrap(), place);
     }
 
     /// The vault's folder goes away in the middle: that isn't damage.

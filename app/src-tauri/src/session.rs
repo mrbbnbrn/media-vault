@@ -85,6 +85,8 @@ pub struct Session {
     save_lock: Mutex<()>,
     /// Counts changes (so work that follows changes can tell when there were none).
     changes: std::sync::atomic::AtomicU64,
+    /// That count after the last change that wasn't only background work (see [`Session::last_real_change`]).
+    real_change: std::sync::atomic::AtomicU64,
     /// Stored files that go with the next save (deleted for good, or replaced
     /// by new ones), unless something uses them by then. A crash or a failed
     /// save before that leaves library and files as they were.
@@ -415,6 +417,7 @@ fn open_session(mut vault: Vault, needs_new_password: bool) -> Result<Session, S
         save_lock: Mutex::new(()),
         retired: Mutex::new(Vec::new()),
         replaced: Default::default(),
+        real_change: Default::default(),
         // Starts somewhere new for every opening (work that remembers a count from another vault never matches).
         changes: std::sync::atomic::AtomicU64::new(
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1) | 1,
@@ -505,7 +508,8 @@ impl Session {
 
     /// Record that the library changed; it is saved shortly afterwards.
     pub fn mark_dirty(&self) {
-        self.changes.fetch_add(1, Ordering::SeqCst);
+        let count = self.changes.fetch_add(1, Ordering::SeqCst) + 1;
+        self.real_change.fetch_max(count, Ordering::SeqCst);
         let now = Instant::now();
         *self.last_change.lock().unwrap_or_else(|e| e.into_inner()) = now;
         self.first_unsaved.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(now);
@@ -632,6 +636,18 @@ impl Session {
         self.changes.load(Ordering::SeqCst)
     }
 
+    /// What `changes` was after the last change that background work didn't
+    /// make by itself (a picture turned, say). Since then only things that can
+    /// be made again came or went: thumbnails, fingerprints, faces.
+    pub fn last_real_change(&self) -> u64 {
+        self.real_change.load(Ordering::SeqCst)
+    }
+
+    /// Which opening of a vault this is (never the same twice while the app runs).
+    pub fn serial(&self) -> u64 {
+        self.serial
+    }
+
     /// Anything unsaved at all (your edits, background work, what was looked
     /// at, files that go with the next save, what is being written right now).
     pub fn is_dirty(&self) -> bool {
@@ -653,6 +669,8 @@ impl Session {
 
     /// Encrypt and save the library database now.
     pub fn save(&self) -> Result<(), String> {
+        // (Also when background work saves: your own changes, and locking, wait for it.)
+        let _fast = crate::analyse::full_speed();
         let _one_at_a_time = self.hold_saves();
         self.save_in_turn()
     }
@@ -660,6 +678,7 @@ impl Session {
     /// Like [`Session::save`], unless the save this waited for (or one before
     /// it) left nothing unsaved.
     fn save_unsaved(&self) -> Result<(), String> {
+        let _fast = crate::analyse::full_speed();
         let _one_at_a_time = self.hold_saves();
         if self.is_dirty() { self.save_in_turn() } else { Ok(()) }
     }
@@ -735,7 +754,8 @@ impl Session {
         let gone: Vec<Stored> = ids(ObjectKind::Media, unused.media).chain(ids(ObjectKind::Thumbnail, unused.thumbs)).collect();
         let packs = self.vault().packs();
         let back = gone.iter().filter_map(|(_, id)| packs.location(id).map(|l| IndexChange::Put(*id, l))).collect();
-        db::apply_index_changes(db, &gone.iter().map(|(_, id)| IndexChange::Remove(*id)).collect::<Vec<_>>())?;
+        let removed: Vec<_> = gone.iter().map(|(_, id)| IndexChange::Remove(*id)).collect();
+        crate::util::quietly(db, |c| db::apply_index_changes(c, &removed))?;
         Ok((gone, back))
     }
 
@@ -798,7 +818,8 @@ impl Session {
         // background work carry on meanwhile.
         let (bytes, gone, back, held) = {
             let db = self.db();
-            if let Err(e) = db::apply_index_changes(&db, &changes) {
+            // (Where files are in the packs: nothing shown depends on it.)
+            if let Err(e) = crate::util::quietly(&db, |c| db::apply_index_changes(c, &changes)) {
                 self.vault().restore_index_changes(changes);
                 restore_first();
                 return Err(SaveError::new(e));

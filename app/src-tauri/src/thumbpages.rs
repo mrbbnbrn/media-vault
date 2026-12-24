@@ -40,13 +40,14 @@
 //! ```
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use vault_core::{ObjectId, ObjectKind};
 use zeroize::Zeroizing;
 
+use crate::analyse::{FullSpeed, full_speed};
 use crate::session::Session;
 
 /// Thumbnails per page (at most).
@@ -182,15 +183,36 @@ pub struct Stats {
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 static WAKE: crate::util::Wake = crate::util::Wake::new();
 
-fn state<'a>(g: &'a mut std::sync::MutexGuard<'static, Option<State>>, vault: &str) -> &'a mut State {
+/// What is in memory, while it is held. The page maker is a polite thread, and
+/// every small thumbnail asks here: whoever has it runs at the ordinary priority.
+struct Held {
+    state: MutexGuard<'static, Option<State>>,
+    _speed: FullSpeed,
+}
+
+impl std::ops::Deref for Held {
+    type Target = Option<State>;
+    fn deref(&self) -> &Option<State> {
+        &self.state
+    }
+}
+
+impl std::ops::DerefMut for Held {
+    fn deref_mut(&mut self) -> &mut Option<State> {
+        &mut self.state
+    }
+}
+
+fn state<'a>(g: &'a mut Held, vault: &str) -> &'a mut State {
     if g.as_ref().is_none_or(|st| st.vault != vault) {
         **g = Some(State { vault: vault.to_string(), ..Default::default() });
     }
     g.as_mut().unwrap()
 }
 
-fn lock() -> std::sync::MutexGuard<'static, Option<State>> {
-    STATE.lock().unwrap_or_else(|e| e.into_inner())
+fn lock() -> Held {
+    let _speed = full_speed();
+    Held { state: STATE.lock().unwrap_or_else(|e| e.into_inner()), _speed }
 }
 
 fn vault_id(s: &Session) -> String {
@@ -399,14 +421,19 @@ fn write_pages(s: &Session, folder: Option<i64>, size: Size, thumbs: &[ObjectId]
         }
         let entries: Vec<(ObjectId, &[u8])> = pics.iter().map(|(id, b)| (*id, &b[..])).collect();
         let page = build_page(size, &entries);
+        // (At the ordinary priority: the window's thumbnails go into the same pack file, one after another.)
+        let fast = full_speed();
         let (pid, _) = s.vault().add_object(ObjectKind::Thumbnail, &page[..]).map_err(|e| e.to_string())?;
+        drop(fast);
         let members: Vec<u8> = pics.iter().flat_map(|(id, _)| id.0).collect();
-        s.db()
-            .execute(
+        // (No folder card shows a page: the cards kept in memory stay good.)
+        quietly(&s.db(), |c| {
+            c.execute(
                 "INSERT INTO thumb_bundles(object_id, folder_id, size, items, bytes, members, made_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![pid.to_hex(), folder, size as i64, pics.len() as i64, page.len() as i64, members, now()],
             )
-            .map_err(|e| e.to_string())?;
+        })
+        .map_err(|e| e.to_string())?;
         made.push((pid, pics.iter().map(|(id, _)| *id).collect()));
         pics.clear();
         Ok(())
@@ -430,11 +457,11 @@ fn write_pages(s: &Session, folder: Option<i64>, size: Size, thumbs: &[ObjectId]
     Ok(made)
 }
 
-use crate::util::now_secs as now;
+use crate::util::{now_secs as now, quietly};
 
 fn drop_pages(s: &Session, pages: &[ObjectId]) {
     for p in pages {
-        let _ = s.db().execute("DELETE FROM thumb_bundles WHERE object_id = ?", [p.to_hex()]);
+        let _ = quietly(&s.db(), |c| c.execute("DELETE FROM thumb_bundles WHERE object_id = ?", [p.to_hex()]));
         let _ = s.vault().delete_object(ObjectKind::Thumbnail, p);
     }
 }

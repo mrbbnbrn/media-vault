@@ -1,6 +1,10 @@
 //! The open library, behind one lock, and who holds it: a hold (or a wait)
 //! that takes long is written to diagnostics.log with the place in the code,
 //! so "the window froze for a second" can be traced to what did it.
+//!
+//! Whoever holds it (or waits for it) runs at the ordinary priority: a polite
+//! background thread (analyse.rs) hardly gets the processor while that is busy,
+//! and everything else would wait for the library until it does.
 
 use std::ops::{Deref, DerefMut};
 use std::panic::Location;
@@ -9,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use vault_core::db::Connection;
 
+use crate::analyse::{FullSpeed, full_speed};
 use crate::diaglog::{self, Few};
 
 /// Holding the library (or waiting for it) longer than this is noted.
@@ -33,6 +38,7 @@ impl Library {
     #[track_caller]
     pub fn lock(&self) -> DbGuard<'_> {
         let at = Location::caller();
+        let speed = full_speed();
         let t0 = Instant::now();
         let (guard, blocked_by) = match self.db.try_lock() {
             Ok(g) => (g, None),
@@ -50,13 +56,14 @@ impl Library {
             let by = blocked_by.map(|(p, _)| place(p)).unwrap_or_else(|| "someone".into());
             format!("library: {} waited {} ms for it (first behind {by})", place(at), waited.as_millis())
         });
-        DbGuard { guard: Some(guard), watched: Some((&self.holder, at, since)), wait }
+        DbGuard { guard: Some(guard), watched: Some((&self.holder, at, since)), wait, _speed: Some(speed) }
     }
 
     /// The library if nothing else holds it right now.
     #[track_caller]
     pub fn try_lock(&self) -> Option<DbGuard<'_>> {
         let at = Location::caller();
+        let speed = full_speed();
         let guard = match self.db.try_lock() {
             Ok(g) => g,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
@@ -64,7 +71,7 @@ impl Library {
         };
         let since = Instant::now();
         *self.holder.lock().unwrap_or_else(|e| e.into_inner()) = Some((at, since));
-        Some(DbGuard { guard: Some(guard), watched: Some((&self.holder, at, since)), wait: None })
+        Some(DbGuard { guard: Some(guard), watched: Some((&self.holder, at, since)), wait: None, _speed: Some(speed) })
     }
 }
 
@@ -81,6 +88,8 @@ pub struct DbGuard<'a> {
     watched: Option<(&'a Holder, Place, Instant)>,
     /// The line about waiting long for it.
     wait: Option<String>,
+    /// Last: a polite thread is only slow again once the library is let go.
+    _speed: Option<FullSpeed>,
 }
 
 impl DbGuard<'_> {
@@ -102,7 +111,7 @@ impl DbGuard<'_> {
 impl<'a> From<MutexGuard<'a, Connection>> for DbGuard<'a> {
     /// A bare library (tests): nothing is watched.
     fn from(guard: MutexGuard<'a, Connection>) -> Self {
-        Self { guard: Some(guard), watched: None, wait: None }
+        Self { guard: Some(guard), watched: None, wait: None, _speed: None }
     }
 }
 
@@ -148,6 +157,45 @@ mod tests {
         assert!(g.release().is_empty(), "said once");
         drop(g);
         assert!(lib.lock().release().is_empty(), "an ordinary hold: nothing to say");
+    }
+
+    #[test]
+    fn a_polite_thread_holds_the_library_at_the_ordinary_priority() {
+        std::thread::spawn(|| {
+            let slow = || crate::analyse::BACKGROUND.get();
+            let lib = Library::new(Connection::open_in_memory().unwrap());
+            crate::analyse::polite_thread();
+            assert!(slow());
+            // Made in one place, let go in another.
+            let g = {
+                let g = lib.lock();
+                assert!(!slow());
+                g
+            };
+            assert!(!slow());
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    crate::analyse::polite_thread();
+                    assert!(lib.try_lock().is_none());
+                    assert!(slow(), "it didn't get it: polite again");
+                });
+            });
+            // The first one kept while something else wants the ordinary priority as well.
+            let fast = crate::analyse::full_speed();
+            drop(g);
+            assert!(!slow());
+            drop(fast);
+            assert!(slow());
+            drop(lib.try_lock().unwrap());
+            assert!(slow());
+            let mut g = lib.lock();
+            g.release();
+            assert!(!slow(), "only after the library is let go");
+            drop(g);
+            assert!(slow());
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

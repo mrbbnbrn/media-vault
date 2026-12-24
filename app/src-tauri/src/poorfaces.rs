@@ -19,7 +19,7 @@
 use std::cell::Cell;
 use std::sync::RwLock;
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use zeroize::Zeroizing;
 
 use crate::config::PoorFaceSettings;
@@ -220,33 +220,72 @@ pub fn store_measures(conn: &Connection, media: i64, pic: Option<(&[u8], usize, 
 }
 
 /// Pictures (that the analysis pass can decode itself: `here` is its SQL
-/// for that) with faces not measured yet.
+/// for that) with faces not measured yet (those only: index faces_unmeasured).
 pub fn measure_needed(conn: &Connection, here: &str, limit: i64) -> R<Vec<(i64, String)>> {
-    conn.prepare(&format!(
+    conn.prepare(&needed_sql(here))
+        .map_err(e)?
+        .query_map([limit], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(e)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(e)
+}
+
+fn needed_sql(here: &str) -> String {
+    format!(
         "SELECT id, object_id FROM media WHERE deleted_at IS NULL AND faces_state = 1 AND {here} \
          AND id IN (SELECT media_id FROM faces WHERE sharp IS NULL AND frame_ms = 0) ORDER BY id DESC LIMIT ?"
-    ))
-    .map_err(e)?
-    .query_map([limit], |r| Ok((r.get(0)?, r.get(1)?)))
-    .map_err(e)?
-    .collect::<rusqlite::Result<_>>()
-    .map_err(e)
+    )
 }
+
+/// The stored file of this picture, if its faces still wait to be measured
+/// (it was looked up a while ago: it may be gone, turned, or done since).
+fn still_needed(conn: &Connection, here: &str, id: i64) -> R<Option<String>> {
+    conn.query_row(&still_needed_sql(here), [id], |r| r.get(0)).optional().map_err(e)
+}
+
+fn still_needed_sql(here: &str) -> String {
+    format!(
+        "SELECT object_id FROM media WHERE id = ? AND deleted_at IS NULL AND faces_state = 1 AND {here} \
+         AND EXISTS(SELECT 1 FROM faces f WHERE f.media_id = media.id AND f.sharp IS NULL AND f.frame_ms = 0)"
+    )
+}
+
+/// Pictures looked up at a time, and done in one round.
+const LOOK_UP: i64 = 64;
+const ROUND: usize = 4;
 
 /// One small round of the background job (when the analysis pass has
 /// nothing else to do and the faces pack works): a few pictures decoded,
-/// their faces measured. Returns how many pictures were done (0 = none left).
-pub fn measure_round(s: &crate::session::Session, here: &str) -> usize {
+/// their faces measured. `todo`: those looked up and not done yet, kept
+/// from round to round. Returns how many pictures were done (0 = none left).
+pub fn measure_round(s: &crate::session::Session, here: &str, todo: &mut Vec<i64>) -> usize {
     use vault_core::{ObjectId, ObjectKind};
-    let todo = measure_needed(&s.db(), here, 4).unwrap_or_default();
     let mut done = 0;
-    for (id, object) in todo {
+    for _ in 0..ROUND {
+        if todo.is_empty() {
+            if done > 0 {
+                break; // (one that couldn't be stored isn't tried again in the same round)
+            }
+            *todo = measure_needed(&s.db(), here, LOOK_UP).unwrap_or_default().into_iter().map(|x| x.0).collect();
+            todo.reverse(); // taken from the end: the newest first
+        }
+        let Some(id) = todo.pop() else { break };
         // While you are using the window, or a video plays: not now (userbusy.rs).
         let shown = crate::focus::changes();
         crate::userbusy::give_way(&|| s.is_closed() || crate::focus::changes() != shown);
         if s.is_closed() || crate::userbusy::now().paused {
+            todo.push(id);
             break;
         }
+        let object = match still_needed(&s.db(), here, id) {
+            Ok(Some(o)) => o,
+            // (Nothing to do for it any more: counted, there may be others.)
+            Ok(None) => {
+                done += 1;
+                continue;
+            }
+            Err(_) => continue,
+        };
         let measured = guarded(s, id, || {
             let pic = ObjectId::from_hex(&object)
                 .map_err(|x| x.to_string())
@@ -360,6 +399,55 @@ mod tests {
         });
         assert!(matches!(r, Some(Ok(1))));
         assert_eq!(todo(), vec![1], "the next one comes");
+    }
+
+    #[test]
+    fn pictures_to_measure_are_looked_up_many_at_a_time() {
+        let _turn = crate::facescan::TEST_TURN.lock().unwrap_or_else(|x| x.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        let s = crate::session::create(t.path().to_str().unwrap(), "V", "long enough pw", vault_core::KdfParams::TEST_ONLY).unwrap().0;
+        let add = |id: i64| {
+            let c = s.db();
+            c.execute(
+                "INSERT INTO media(id, object_id, kind, original_name, ext, size, sha256, imported_at, faces_state) VALUES (?1, 'no file ' || ?1, 'image', 'p', 'jpg', 1, 'h', 0, 1)",
+                [id],
+            )
+            .unwrap();
+            c.execute("INSERT INTO faces(media_id, frame_ms, x, y, w, h, score, descriptor, model) VALUES (?, 0, 0.1, 0.1, 0.2, 0.2, 0.9, x'00', 1)", [id]).unwrap();
+        };
+        (1..=10).for_each(add);
+        let mut todo = Vec::new();
+        assert_eq!(measure_round(&s, "1", &mut todo), ROUND);
+        assert_eq!(todo, [1, 2, 3, 4, 5, 6], "the newest first, the rest kept for the next round");
+        // Meanwhile one goes to the trash, one was scanned again, and a new one came.
+        s.db().execute_batch("UPDATE media SET deleted_at = 1 WHERE id = 6; UPDATE faces SET sharp = 9 WHERE media_id = 5;").unwrap();
+        add(11);
+        assert_eq!(measure_round(&s, "1", &mut todo), ROUND);
+        assert_eq!(todo, [1, 2]);
+        let sharp = |id: i64| s.db().query_row("SELECT sharp FROM faces WHERE media_id = ?", [id], |r| r.get::<_, Option<f64>>(0)).unwrap();
+        assert_eq!((sharp(6), sharp(5), sharp(4)), (None, Some(9.0), Some(-1.0)), "only what still waits is touched");
+        assert_eq!(measure_round(&s, "1", &mut todo), 2);
+        assert_eq!((measure_round(&s, "1", &mut todo), sharp(11)), (1, Some(-1.0)));
+        assert_eq!((measure_round(&s, "1", &mut todo), todo.len()), (0, 0));
+        // Locked: nothing more is begun.
+        add(12);
+        s.close();
+        assert_eq!((measure_round(&s, "1", &mut todo), todo), (0, vec![12]));
+    }
+
+    #[test]
+    fn looking_for_faces_to_measure_reads_only_those() {
+        let c = vault_core::db::create_empty().unwrap();
+        let plan = |sql: &str| {
+            let mut st = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let rows = st.query_map([], |r| r.get::<_, String>(3)).unwrap();
+            rows.collect::<rusqlite::Result<Vec<_>>>().unwrap().join(" | ")
+        };
+        let here = "(kind IN ('image', 'gif') AND lower(IFNULL(ext, '')) IN ('jpg') AND id NOT IN (1, 2))";
+        let many = plan(&needed_sql(here).replace('?', "64"));
+        assert!(many.contains("faces_unmeasured") && !many.contains("SCAN media"), "{many}");
+        let one = plan(&still_needed_sql(here).replace('?', "3"));
+        assert!(one.contains("faces_unmeasured (media_id=?)") && !one.contains("SCAN"), "{one}");
     }
 
     #[test]
