@@ -172,12 +172,12 @@ export function placeOf(p: Drifter<unknown>, s: Screen): { x: number; y: number;
   return s.dir === 'up' ? { x: pos, y: a, w: p.thick, h: p.len } : { x: a, y: pos, w: p.len, h: p.thick };
 }
 
-/** Which pieces may play their video: the front ones first, those most on screen, at most `max`. */
+/** Which pieces may play their video: none far behind (small, dark and out of focus), then the front ones first, those most on screen, at most `max`. */
 export function chooseVideos(list: Drifter<{ kind: string }>[], s: Screen, max: number): Set<number> {
   const L = along(s);
   return new Set(
     list
-      .filter((p) => p.item.kind === 'video' && p.lead > 0 && p.lead - p.len < L)
+      .filter((p) => p.item.kind === 'video' && LAYERS[p.layer].id !== 'far' && p.lead > 0 && p.lead - p.len < L)
       .sort((a, b) => b.layer - a.layer || Math.abs(a.lead - a.len / 2 - L / 2) - Math.abs(b.lead - b.len / 2 - L / 2))
       .slice(0, max)
       .map((p) => p.uid),

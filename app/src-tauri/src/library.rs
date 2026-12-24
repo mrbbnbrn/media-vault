@@ -3,6 +3,7 @@
 //! so they are easy to test.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value};
 use serde::{Deserialize, Serialize};
@@ -96,8 +97,33 @@ impl Serialize for Rows {
 /// Does another item share this one's stored file?
 const LINKED: &str = "EXISTS(SELECT 1 FROM media x WHERE x.object_id = m.object_id AND x.id <> m.id AND x.deleted_at IS NULL)";
 
-/// The items for which that is so, from the few that have copies. (Of the items
-/// sharing a file, all but one say whose copy they are.)
+/// Say so on each of these items. Copies are few, so mostly this is told
+/// without asking for every item. (Of the items sharing a file, all but one
+/// say whose copy they are: without any there is nothing shared.)
+fn mark_linked(conn: &Connection, items: &mut [Item]) -> R<()> {
+    let copies: i64 = conn
+        .prepare_cached("SELECT COUNT(*) FROM media WHERE copy_of IS NOT NULL")
+        .and_then(|mut st| st.query_row([], |r| r.get(0)))
+        .map_err(e)?;
+    if copies == 0 {
+        return Ok(());
+    }
+    if copies as usize <= items.len() {
+        let linked = linked_items(conn)?;
+        for i in items {
+            i.linked = linked.contains(&i.id);
+        }
+    } else {
+        // A small folder in a library with many copies: only its own items.
+        let mut st = conn.prepare_cached(&format!("SELECT {LINKED} FROM media m WHERE m.id = ?")).map_err(e)?;
+        for i in items {
+            i.linked = st.query_row([i.id], |r| r.get(0)).map_err(e)?;
+        }
+    }
+    Ok(())
+}
+
+/// The items for which that is so, from the few that have copies.
 fn linked_items(conn: &Connection) -> R<HashSet<i64>> {
     conn.prepare_cached(&format!("SELECT m.id FROM media m WHERE m.object_id IN (SELECT object_id FROM media WHERE copy_of IS NOT NULL) AND {LINKED}"))
         .map_err(e)?
@@ -236,7 +262,7 @@ struct FolderRow {
 /// The folder cards last worked out, for which state of the library
 /// (util::conn_state). Every page shows them, so while nothing changes they
 /// are not worked out again on every click.
-type KeptCards = Option<((u64, u64), Vec<FolderCard>)>;
+type KeptCards = Option<((u64, u64), Arc<Vec<FolderCard>>)>;
 static CARDS: std::sync::Mutex<KeptCards> = std::sync::Mutex::new(None);
 
 /// Which face each person folder shows on its card, and the faces it was
@@ -248,13 +274,19 @@ static PERSON_COVERS: std::sync::Mutex<KeptCovers> = std::sync::Mutex::new(None)
 pub fn forget_cache() {
     *CARDS.lock().unwrap_or_else(|x| x.into_inner()) = None;
     *PERSON_COVERS.lock().unwrap_or_else(|x| x.into_inner()) = None;
+    crate::growth::forget();
 }
 
-/// Every folder card, in tree order. Kept until the library changes.
+/// Every folder card, in tree order.
 pub fn all_folders(conn: &Connection) -> R<Vec<FolderCard>> {
+    kept_folders(conn).map(Arc::unwrap_or_clone)
+}
+
+/// The same, as they are kept until the library changes (nothing is copied).
+pub fn kept_folders(conn: &Connection) -> R<Arc<Vec<FolderCard>>> {
     // Inside a transaction nothing is kept: it might still be undone.
     if !conn.is_autocommit() {
-        return make_all_folders(conn);
+        return make_all_folders(conn).map(Arc::new);
     }
     let state = crate::util::conn_state(conn);
     if let Some((k, cards)) = CARDS.lock().unwrap_or_else(|x| x.into_inner()).as_ref()
@@ -262,7 +294,7 @@ pub fn all_folders(conn: &Connection) -> R<Vec<FolderCard>> {
     {
         return Ok(cards.clone());
     }
-    let cards = make_all_folders(conn)?;
+    let cards = Arc::new(make_all_folders(conn)?);
     *CARDS.lock().unwrap_or_else(|x| x.into_inner()) = Some((state, cards.clone()));
     Ok(cards)
 }
@@ -616,7 +648,7 @@ pub struct FolderView {
 }
 
 pub fn folder_view(conn: &Connection, folder: Option<i64>) -> R<FolderView> {
-    let all = all_folders(conn)?;
+    let all = kept_folders(conn)?;
     let this = match folder {
         Some(id) => Some(
             all.iter()
@@ -626,7 +658,7 @@ pub fn folder_view(conn: &Connection, folder: Option<i64>) -> R<FolderView> {
         ),
         None => None,
     };
-    let subfolders = all.into_iter().filter(|f| f.parent_id == folder).collect();
+    let subfolders = all.iter().filter(|f| f.parent_id == folder).cloned().collect();
     let items = query_items(
         conn,
         &ItemFilter {
@@ -818,9 +850,8 @@ pub fn query_items(conn: &Connection, f: &ItemFilter) -> R<Vec<Item>> {
     } else {
         "m.imported_at DESC, m.id DESC".into()
     };
-    // The whole library or a wide search: asking for each item whether it is shared would take a third of the time.
-    let linked = if f.folder.is_none() && f.folders.is_empty() && f.ids.is_none() { Some(linked_items(conn)?) } else { None };
-    let cols = if linked.is_some() { ITEM_COLS.replace(LINKED, "0") } else { ITEM_COLS.to_string() };
+    // (Asking for each item whether its file is shared would take a third of the time: `mark_linked`, below.)
+    let cols = ITEM_COLS.replace(LINKED, "0");
     let sql = format!("SELECT {cols} FROM media m WHERE {wh} ORDER BY {order}");
     let mut st = conn.prepare(&sql).map_err(e)?;
     let mut items = st
@@ -828,11 +859,6 @@ pub fn query_items(conn: &Connection, f: &ItemFilter) -> R<Vec<Item>> {
         .map_err(e)?
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(e)?;
-    if let Some(l) = linked.filter(|l| !l.is_empty()) {
-        for i in &mut items {
-            i.linked = l.contains(&i.id);
-        }
-    }
     // Name search is done here rather than in SQL so that Turkish letters
     // match regardless of case (SQLite only folds A–Z).
     let names: Vec<String> = f
@@ -844,6 +870,7 @@ pub fn query_items(conn: &Connection, f: &ItemFilter) -> R<Vec<Item>> {
     if !names.is_empty() {
         items.retain(|i| names_match(i, &names));
     }
+    mark_linked(conn, &mut items)?;
     Ok(items)
 }
 
@@ -2492,6 +2519,35 @@ mod tests {
             let back: serde_json::Map<String, serde_json::Value> = fields.zip(row.as_array().unwrap().iter().cloned()).collect();
             assert_eq!(serde_json::Value::Object(back), serde_json::to_value(i).unwrap());
         }
+    }
+
+    #[test]
+    fn a_folder_page_says_which_files_are_shared() {
+        let c = db::create_empty().unwrap();
+        let (small, big) = (create_folder(&c, None, "Small").unwrap(), create_folder(&c, None, "Big").unwrap());
+        let page = |f: i64| {
+            let mut v: Vec<(i64, bool)> = query_items(&c, &ItemFilter { folder: Some(Some(f)), ..Default::default() }).unwrap().iter().map(|i| (i.id, i.linked)).collect();
+            v.sort_unstable();
+            v
+        };
+        let a = add(&c, "a", Some(small), "image");
+        assert_eq!(page(small), [(a, false)], "no copies at all");
+        let copy = |of: i64| {
+            c.execute(
+                "INSERT INTO media(object_id, copy_of, folder_id, kind, original_name, ext, size, sha256, imported_at) \
+                 SELECT object_id, id, ?1, kind, original_name, ext, size, sha256, imported_at FROM media WHERE id = ?2",
+                [big, of],
+            )
+            .unwrap();
+            c.last_insert_rowid()
+        };
+        // More copies than the small folder has items, fewer than the big one has.
+        let b = add(&c, "b", Some(big), "image");
+        let (one, two) = (copy(a), copy(a));
+        assert_eq!(page(small), [(a, true)]);
+        assert_eq!(page(big), [(b, false), (one, true), (two, true)]);
+        trash_items(&c, &[one, two]).unwrap();
+        assert_eq!(page(small), [(a, false)], "nobody else has it now");
     }
 
     #[test]

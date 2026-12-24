@@ -13,6 +13,8 @@ import { useMemo, useRef } from 'react';
 export const QUIET_MS = 1500;
 
 let lastInput = -Infinity;
+/** The same, but the mouse leaving the window doesn't forget it (sinceInput). */
+let lastTouch = -Infinity;
 let pressed = 0;
 const holds = new Set<string>();
 const queued = new Map<string, () => void>();
@@ -46,7 +48,7 @@ export function onBusyChange(cb: () => void): () => void {
 }
 
 function onInput() {
-  lastInput = now();
+  lastInput = lastTouch = now();
   if (!wasBusy) checkBusy();
 }
 
@@ -82,6 +84,12 @@ function start() {
 export function userBusy(): boolean {
   start();
   return pressed > 0 || holds.size > 0 || now() - lastInput < QUIET_MS;
+}
+
+/** How long ago the window was last touched (ms; Infinity: never). */
+export function sinceInput(): number {
+  start();
+  return now() - lastTouch;
 }
 
 /** How long until the window counts as calm (0 = now). */
@@ -145,7 +153,7 @@ export function resetCalm() {
   wasBusy = false;
   if (busyTimer) clearTimeout(busyTimer);
   busyTimer = null;
-  lastInput = -Infinity;
+  lastInput = lastTouch = -Infinity;
   pressed = 0;
   holds.clear();
   queued.clear();
@@ -155,7 +163,7 @@ export function resetCalm() {
 
 /** Tests: pretend there was input just now. */
 export function noteInputForTest() {
-  lastInput = now();
+  lastInput = lastTouch = now();
 }
 
 // ---- keeping things where they are --------------------------------------------------------------

@@ -394,3 +394,20 @@ Asked for by the user as **options to compare** (all off by default, still pictu
   (`takeRoute`), so two crossfading pictures may move differently; Settle, Push in, Pull back and Vertigo begin anew with each picture, the others carry on. A change half-way through
   another one blends from where the picture is. Settle stops the drawing when it has come to rest. Shuffle deals each picture one of ten and remembers it.
 - Keys: a slider that was dragged gives the arrows back to the pictures; reached with Tab, controls keep Space and arrows, and Delete / Backspace never act on the picture from there. A slideshow waits while a look is named.
+
+### 2026-12-24: 3D and everything else that plays
+
+- **Real 3D (SHARP)** starts by itself only after 5 s on a picture (`splat.ts whenStayed`), with nothing playing and no other 3D left to do; it has the last rank on the
+  card (`cardturn.rs Rank::Last`). A saved scene shows at once, and then that picture gets no outline, layers, border or fill (`Depth3D bare`). Leaving the picture calls it off
+  (`sharp_cancel`): not started, or ONNX Runtime's `RunOptions::terminate`, which is looked at between two steps of the model. Loading the file (some seconds) is never cut
+  short, and how soon a run on DirectML really ends was **not measured**. A run that came to its end all the same is kept. Failures are in diagnostics.log.
+- **Ahead lists** belong to the viewer that asked and go with it (`prepare.ts stopAhead`). While a video or GIF is on screen only saved maps are fetched. In a slideshow, outlines and layers
+  that take longer than a picture stays are only used when saved.
+- **Work nobody waits for** (idle preparing, Prepare 3D data, 3D for videos, what goes on after an unlock) waits while something that moves is watched (`quietwork.ts`), and says so.
+  A slideshow, a GIF and a camera moving by itself count as that (`showing.ts`, `movingshown.ts`; the last two for half an hour without input). The picture on screen never waits for it.
+  So with the automatic movement on, preparing while idle only runs once the picture stands still.
+- **The card:** after the last viewer closed every model goes 8 s after its last run. One too big for the card (BiRefNet) goes before any run for the screen and 4 s after its own last one.
+  After a driver reset (887A0005 / 6) SHARP and BiRefNet full stay off the card until the app is started again.
+- **Drawing Real 3D:** 0.7 of the pixels each way while it moves, all of them 180 ms after it rests; one shared surface (`Splat3D.tsx`). Blobs nobody could see are left out when packed (new scenes only).
+- **Reading:** the 3D texture and the model inputs use the file kept with the picture on screen instead of fetching and decrypting it again. The texture is never made from the
+  screen-sized copy: resized twice it comes out softer (measured, 16 % on fine noise); depth inputs may be (at least twice as big).

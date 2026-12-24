@@ -4,6 +4,8 @@
 // The banner and where it looks (drag it up or down) are kept in the vault.
 
 import { gateVideo } from '../previewgate';
+import { usePreviewsPaused } from '../playslots';
+import { emptyWhenGone } from '../videopool';
 import { errText } from '../text';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, mediaUrl, thumbUrl, type FolderBanner, type FolderCard, type Item } from '../api';
@@ -92,7 +94,37 @@ export function FolderBannerView({ banner, title, note, preview, scroller, editi
     };
   }, [scroller]);
 
+  // Scrolled out of sight (or covered by the viewer, or the window hidden: previewgate.ts) it rests: the video
+  // pauses where it is, a GIF makes way for its still.
+  const [away, setAway] = useState(false);
+  const covered = usePreviewsPaused();
+  useEffect(() => {
+    const me = root.current;
+    if (!me || banner.kind === 'image' || typeof IntersectionObserver === 'undefined') return;
+    const io = new IntersectionObserver((l) => setAway(!l[l.length - 1].isIntersecting));
+    io.observe(me);
+    return () => io.disconnect();
+  }, [banner.kind]);
+  const resting = away || covered;
+  const video = useRef<HTMLVideoElement>(null);
+  const videoRef = useCallback((v: HTMLVideoElement | null) => {
+    video.current = v;
+    gateVideo(v);
+    const empty = emptyWhenGone(v);
+    return () => {
+      video.current = null;
+      empty?.();
+    };
+  }, []);
+
   const playing = banner.kind !== 'image' && (preview === 'all' || (preview === 'hover' && hover)) && !editing;
+  // (The gate starts it again by itself when the library shows; not while it is out of sight.)
+  useEffect(() => {
+    const v = video.current;
+    if (!playing || !v) return;
+    if (resting) v.pause();
+    else if (v.paused) v.play().catch(() => {});
+  }, [playing, resting, banner.media]);
 
   // Dragging while choosing what shows.
   const onPointerDown = (e: React.PointerEvent) => {
@@ -152,11 +184,12 @@ export function FolderBannerView({ banner, title, note, preview, scroller, editi
               setFull(true);
             }} />
         )}
-        {banner.kind === 'gif' && playing && (
+        {banner.kind === 'gif' && playing && !resting && (
           <img className="fbanner-full" src={mediaUrl(banner.media)} alt="" draggable={false} style={{ objectPosition: pos }} onLoad={() => setFull(true)} />
         )}
         {banner.kind === 'video' && playing && (
-          <video ref={gateVideo} className="fbanner-full" src={mediaUrl(banner.media)} muted loop autoPlay playsInline disablePictureInPicture style={{ objectPosition: pos }}
+          <video ref={videoRef} className="fbanner-full" src={mediaUrl(banner.media)} muted loop autoPlay playsInline disablePictureInPicture style={{ objectPosition: pos }}
+            onPlay={(e) => away && e.currentTarget.pause() /* (started by the gate while it is out of sight) */}
             onPlaying={() => setFull(true)} onLoadedMetadata={(e) => learn(e.currentTarget.videoWidth, e.currentTarget.videoHeight)} />
         )}
       </div>

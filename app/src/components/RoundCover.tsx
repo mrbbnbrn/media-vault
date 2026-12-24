@@ -11,10 +11,11 @@
 // using the shared video players, so nothing new is decoded.
 
 import { useState } from 'react';
-import { mediaUrl, thumbUrl, type FolderCard } from '../api';
+import { thumbUrl, type FolderCard } from '../api';
 import { coverFit } from '../facealign';
 import { placement } from '../coverframe';
 import { CoverVideo } from './VideoPreview';
+import { GifCover } from './GifCover';
 import { useThumbVersion } from '../thumbver';
 
 export function RoundCover(props: {
@@ -57,8 +58,8 @@ export function RoundCover(props: {
           if (im.naturalWidth && im.naturalHeight) setAspect(im.naturalWidth / im.naturalHeight);
         }} />
       {/* The moving cover sits exactly over its still (same size and place). */}
-      {playing && coverKind === 'gif' && <img className="pround-anim" src={mediaUrl(cover)} alt="" draggable={false} style={at!} />}
-      {playing && coverKind === 'video' && <span className="pround-vid" style={at!}><CoverVideo id={cover} light={props.light} /></span>}
+      {playing && coverKind === 'gif' && <GifCover id={cover} className="pround-anim" style={at!} />}
+      {playing && coverKind === 'video' && <span className="pround-vid" style={at!}><CoverVideo id={cover} light={props.light} now={props.open} /></span>}
       {props.before != null && <img key={`b${props.before}`} className="pround-cycle still" src={thumbUrl(props.before)} alt="" draggable={false} />}
       {props.cycle != null && <img key={props.cycle} className="pround-cycle" src={thumbUrl(props.cycle)} alt="" draggable={false} />}
     </span>

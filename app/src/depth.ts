@@ -16,7 +16,8 @@
 
 import { api, type DepthDetail, type DepthInfo, type DepthMap, type ViewerSettings } from './api';
 import { viewerPrefs } from './prefs';
-import { savedId, savedOr } from './derived';
+import { loadSaved, savedId, savedOr } from './derived';
+import { using } from './bgpace';
 import { Failures } from './failures';
 import { onForget3d } from './forget3d';
 import { pixelsOffThread } from './picturecache';
@@ -144,6 +145,10 @@ interface Waiting {
   src: string;
   setup: DepthSetup;
   urgent: boolean;
+  /** Asked for on its own too (preparing), not only wanted ahead or by a picture on screen. */
+  kept?: boolean;
+  /** Only wanted ahead, and nothing new is worked out now: the saved one or none. */
+  look?: boolean;
   /** When asked (newest urgent first). */
   seq: number;
   resolve: ((m: DepthMap | null) => void)[];
@@ -201,10 +206,11 @@ export function knownDepth(src: string): DepthMap | null | undefined {
  * puts it ahead of the pictures worked out in advance; `use` works it out
  * with another setup than the viewer's.
  */
-export function depthOf(src: string, urgent = false, use?: DepthSetup): Promise<DepthMap | null> {
+export function depthOf(src: string, urgent = false, use?: DepthSetup, ahead = false): Promise<DepthMap | null> {
+  // `ahead`: only for a picture that may come next (prepare.ts layersAhead): dropped with the others wanted ahead.
   // `use`: another model than the viewer's (preparing in the background for every installed model).
   const s = use ?? setup;
-  if (!s) return depthPack().then(() => (setup ? depthOf(src, urgent) : null));
+  if (!s) return depthPack().then(() => (setup ? depthOf(src, urgent, undefined, ahead) : null));
   const key = depthKey(src, s);
   if (known(key)) {
     const m = cache.get(key)!;
@@ -216,10 +222,17 @@ export function depthOf(src: string, urgent = false, use?: DepthSetup): Promise<
     if (w) {
       if (urgent && !w.urgent) w.seq = ++seq;
       w.urgent ||= urgent;
+      w.kept ||= !urgent && !ahead;
       w.resolve.push(resolve);
-    } else waiting.set(key, { src, setup: s, urgent, seq: ++seq, resolve: [resolve] });
+    } else waiting.set(key, { src, setup: s, urgent, kept: !urgent && !ahead, seq: ++seq, resolve: [resolve] });
     void pump();
   });
+}
+
+/** The viewer wants a depth map that isn't there yet (the one on screen, or one ahead). */
+export function depthWanted(): boolean {
+  for (const w of waiting.values()) if (w.urgent || !w.kept) return true;
+  return false;
 }
 
 /**
@@ -256,15 +269,15 @@ export function pickAhead<T extends { kind: string; src: string }>(next: T[], pr
  * Work out the depth of these pictures in the background, most wanted first.
  * Each call replaces the last one's list: pictures asked for earlier that
  * haven't started yet are dropped, so flicking quickly through the viewer
- * never builds up a queue.
+ * never builds up a queue. `look`: something plays, so only saved ones are
+ * fetched and nothing new is worked out.
  */
-export function depthAhead(srcs: string[], max = AHEAD_MAX) {
+export function depthAhead(srcs: string[], max = AHEAD_MAX, look = false) {
   const s = setup;
   if (!s) return;
   const keys = srcs.slice(0, max).map((src) => depthKey(src, s));
-  for (const k of aheadKeys) {
-    const w = waiting.get(k);
-    if (w && !keys.includes(k) && !w.urgent && k !== running) {
+  for (const [k, w] of [...waiting]) {
+    if (!keys.includes(k) && !w.urgent && !w.kept && k !== running) {
       waiting.delete(k);
       w.resolve.forEach((r) => r(null));
     }
@@ -272,7 +285,9 @@ export function depthAhead(srcs: string[], max = AHEAD_MAX) {
   aheadKeys = keys;
   for (const src of srcs.slice(0, max)) {
     const k = depthKey(src, s);
-    if (!known(k) && !waiting.has(k)) waiting.set(k, { src, setup: s, urgent: false, seq: ++seq, resolve: [] });
+    const w = waiting.get(k);
+    if (w) w.look = look;
+    else if (!known(k)) waiting.set(k, { src, setup: s, urgent: false, look, seq: ++seq, resolve: [] });
   }
   void pump();
 }
@@ -315,16 +330,28 @@ async function pump() {
       running = key;
       let m: DepthMap | null = null;
       let broke = false;
+      const id = savedId(job.src);
+      /** Only wanted ahead while a video plays: the saved one, or none. */
+      const look = () => !job.urgent && !job.kept && (!!job.look || using().video);
+      const looked = look();
       try {
         // A still picture in the vault: its saved depth map if there is one (and a new one is saved).
         const work = () => compute(job.src, job.setup, job.urgent);
-        m = savedId(job.src) == null ? await work() : await savedOr('depth', depthTag(job.setup), job.src, work);
+        if (looked) m = id == null ? null : await loadSaved('depth', depthTag(job.setup), id);
+        else m = id == null ? await work() : await savedOr('depth', depthTag(job.setup), job.src, work);
       } catch {
         broke = true;
       } finally {
         running = null;
       }
       if (gen !== generation) continue; // forgotten meanwhile (locked, or another model chosen)
+      if (looked && !m) {
+        // Not saved. Asked for in earnest meanwhile: worked out after all.
+        if (!look()) continue;
+        waiting.delete(key);
+        job.resolve.forEach((r) => r(null));
+        continue;
+      }
       const w = waiting.get(key);
       waiting.delete(key);
       if (broke) failed.note(key);
@@ -346,7 +373,7 @@ async function computeReal(src: string, s: DepthSetup, urgent: boolean): Promise
   const t0 = performance.now();
   // Straight to the model's size (square; the map is stretched back over the picture),
   // decoded and resized in the worker (picturecache.ts): the window doesn't freeze.
-  const got = await pixelsOffThread(src, side, side);
+  const got = await pixelsOffThread(src, side, side, true);
   if (!got) throw new Error("the picture couldn't be read");
   const px = got.data;
   const m = await api.depthEstimate({ width: side, height: side, model: s.model, detail: s.detail, soft: s.soft ?? 1, urgent }, new Uint8Array(px.buffer, px.byteOffset, px.byteLength));

@@ -7,17 +7,19 @@
 
 import { isPhoneOriginal, typeBadge } from '../phoneoriginal';
 import { preloadHovered } from '../picturecache';
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { itemThumbUrl, mediaUrl, smallEnough, thumbUrl, type FaceBox, type Item } from '../api';
 import { formatBytes } from '../theme';
 import { count } from '../text';
 import { ComesUp, shownWeight } from '../howoften';
 // ---- video previews (VideoPreview.tsx, previewplan.ts) ----
-import { preferPreviews, useMadePreviews } from '../previews';
-import { chooseLayers, type Layer, type TileWant } from '../previewplan';
-import { reportPlan, useRealBudget, VideoPreview } from './VideoPreview';
+import { clipVersion, preferPreviews, useMadePreviews } from '../previews';
+import { gridLayers, HOVER_SETTLE_MS, KEEP_PX, lightGif, type GridWant, type Layer } from '../previewplan';
+import { onPreviewsPaused, previewsPaused } from '../previewgate';
+import { setPreviewsPlaying } from '../bgpace';
+import { VideoPreview } from './VideoPreview';
 // ---- end video previews ----
-import { layoutGrid, visibleRange, type Group, HEADER_H, GAP } from '../gridlayout';
+import { drawnKey, drawnRange, headerDrawn, layoutGrid, nearScreen, type GridView, type Group, HEADER_H, GAP } from '../gridlayout';
 import { startMoveDrag } from '../dragmove';
 import { formatTime } from '../media';
 import { BrokenIcon, HeartIcon } from './Icons';
@@ -29,7 +31,7 @@ import { wantsMinimap, watchedShare } from '../tilemaths';
 import { resumeOf, useResumeChanges } from '../resumebus';
 import { clickPick, MemberStore, moveFrom, movePick, useMember } from '../selection';
 import { useGridReveal } from '../viewerflip';
-import { lookAhead, ON_SCREEN, thumbQueue, tilePriority } from '../loadqueue';
+import { FAR_PX, lookAheadStep, ON_SCREEN, thumbQueue, tilePriority } from '../loadqueue';
 import * as thumbCache from '../thumbcache';
 import { sketchUrl } from '../sketch';
 import { thumbVersion, useThumbVersion } from '../thumbver';
@@ -40,6 +42,9 @@ function live(it: Item, mode: 'all' | 'hover' | 'off', hover: number | null): bo
   if (mode === 'off' || it.thumb === 'failed' || (it.kind !== 'video' && it.kind !== 'gif')) return false;
   return mode === 'all' || hover === it.id;
 }
+
+/** A scroll faster than this (px per ms) is a fling: nothing new starts to play or load. It ends below two thirds of it. */
+const FLING_SPEED = 3;
 
 /** Memoised: it draws again only when one of its props changes (the library keeps them steady). */
 export const MediaGrid = memo(function MediaGrid(props: {
@@ -57,7 +62,7 @@ export const MediaGrid = memo(function MediaGrid(props: {
   preview: 'all' | 'hover' | 'off';
   /** The hovered video/GIF shows uncropped (grid mode only). */
   wholeOnHover?: boolean;
-  /** Videos: tiny clips first and the real video when the PC keeps up, or tiny clips only. */
+  /** Tiles play their clip; 'auto': the video itself under the mouse, 'tiny': the clip there too. */
   previewQuality?: 'auto' | 'tiny';
   layout?: 'grid' | 'shape';
   groups?: Group[];
@@ -98,8 +103,14 @@ export const MediaGrid = memo(function MediaGrid(props: {
   const [hover, setHover] = useState<number | null>(null);
   const ref = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(800);
-  // dir: which way the scroll last went (+1 down, −1 up); ahead: how far past the view to draw tiles that way.
-  const [view, setView] = useState({ top: 0, bottom: 1200, dir: 1, ahead: 600 });
+  // What the grid is drawn for. It isn't set for every step of a scroll, only when something would be drawn
+  // differently (gridlayout.ts drawnKey); `viewNow` is always where the scroll really is.
+  const [view, setView] = useState<GridView>({ top: 0, bottom: 1200, dir: 1, ahead: 600, fling: false });
+  const viewNow = useRef(view);
+  /** From the last drawing: tiles still wait for their thumbnail (their turn depends on how far away they are)… */
+  const waiting = useRef(false);
+  /** …and the uncropped picture is up (it is kept inside the view). */
+  const popUp = useRef(false);
   // Thumbnails made (again) while this grid shows: how many times, so a remade one (e.g. after a saved rotation) loads afresh.
   const mode = props.layout ?? 'grid';
   useResumeChanges();
@@ -133,11 +144,19 @@ export const MediaGrid = memo(function MediaGrid(props: {
   // A thumbnail made while the grid shows: only its own tile draws again (thumbver.ts).
   // ---- video previews ----
   const made = useMadePreviews();
-  const realBudget = useRealBudget();
-  /** Tiles playing the real video last time: they keep it (no swapping back and forth while scrolling). */
-  const wasReal = useRef<Set<number>>(new Set());
-  /** Tiles playing a preview at the last draw. */
-  const playingNow = useRef<Set<number>>(new Set());
+  const paused = useSyncExternalStore(onPreviewsPaused, previewsPaused);
+  /** Tiles playing at the last draw, and what each showed: they go on with it (no swapping back and forth while scrolling). */
+  const playingNow = useRef<ReadonlyMap<number, Layer>>(new Map());
+  /** The tile the mouse has rested on for a moment. */
+  const [rested, setRested] = useState<number | null>(null);
+  useEffect(() => {
+    if (hover == null) return;
+    const t = setTimeout(() => setRested(hover), HOVER_SETTLE_MS);
+    return () => {
+      clearTimeout(t);
+      setRested(null);
+    };
+  }, [hover]);
   // ---- end video previews ----
 
   useLayoutEffect(() => {
@@ -163,7 +182,16 @@ export const MediaGrid = memo(function MediaGrid(props: {
     let lastY = sc.scrollTop;
     let speed = 0;
     let dir = 1;
+    let ahead = 600;
+    let fling = false;
     let idle: ReturnType<typeof setTimeout> | null = null;
+    let drawn = '';
+    let drawnTop = 0;
+    const draw = (v: GridView) => {
+      drawn = drawnKey(layout, v, KEEP_PX);
+      drawnTop = v.top;
+      setView(v);
+    };
     const update = () => {
       const now = performance.now();
       const y = sc.scrollTop;
@@ -174,11 +202,20 @@ export const MediaGrid = memo(function MediaGrid(props: {
       lastY = y;
       const top = el.getBoundingClientRect().top - sc.getBoundingClientRect().top + sc.scrollTop;
       const t = sc.scrollTop - top;
-      setView({ top: t, bottom: t + sc.clientHeight, dir, ahead: lookAhead(speed) });
+      // Further ahead as it gets faster; back to normal once it rests.
+      ahead = Math.max(ahead, lookAheadStep(speed));
+      fling = Math.abs(speed) > (fling ? (FLING_SPEED * 2) / 3 : FLING_SPEED);
+      const v = { top: t, bottom: t + sc.clientHeight, dir, ahead, fling };
+      viewNow.current = v;
+      if (popUp.current || (waiting.current && Math.abs(t - drawnTop) > FAR_PX / 2) || drawnKey(layout, v, KEEP_PX) !== drawn) draw(v);
       if (idle) clearTimeout(idle);
       idle = setTimeout(() => {
         speed = 0;
-        setView((v) => (v.ahead === 600 ? v : { ...v, ahead: 600 }));
+        ahead = 600;
+        fling = false;
+        const at = { ...viewNow.current, ahead, fling };
+        viewNow.current = at;
+        if (at.top !== drawnTop || drawnKey(layout, at, KEEP_PX) !== drawn) draw(at);
       }, 300);
     };
     // At most once per frame (scroll events can come faster than the screen draws).
@@ -374,34 +411,54 @@ export const MediaGrid = memo(function MediaGrid(props: {
     return () => window.removeEventListener('keydown', onKey);
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const [from, to] = visibleRange(layout.boxes, view.top - (view.dir < 0 ? view.ahead : 600), view.bottom + (view.dir > 0 ? view.ahead : 600));
-  // Only tiles really on screen play; the rest just show their thumbnail.
-  const onScreen = (i: number) => {
-    const b = layout.boxes[i];
-    return b.y + b.h > view.top && b.y < view.bottom;
-  };
-  // ---- video previews: what each playing video tile shows (previewplan.ts) ----
+  const [from, to] = drawnRange(layout.boxes, view);
+  // ---- video previews: what each playing tile shows (previewplan.ts) ----
+  const quality = props.previewQuality ?? 'auto';
   const hasStrip = (it: Item) => it.preview || !!made.get(it.id)?.has('strip');
   const hasTiny = (it: Item) => !!it.tiny || !!made.get(it.id)?.has('tiny');
-  const wants: TileWant[] = [];
+  // Files this PC can't play (found out by trying): they don't keep the few places from others.
+  const [broken, setBroken] = useState<ReadonlySet<number>>(() => new Set());
+  const cantPlay = useCallback((id: number) => setBroken((b) => (b.has(id) ? b : new Set(b).add(id))), []);
+  // Only tiles on screen start to play; those playing go on until they are well out of it, also
+  // while scrolling fast, when no new ones start.
+  const plays = (it: Item, i: number) => {
+    if (!live(it, props.preview, hover)) return false;
+    const near = nearScreen(layout.boxes[i], view, KEEP_PX);
+    return playingNow.current.has(it.id) ? near > 0 : near === 2 && !view.fling;
+  };
+  const wants: GridWant[] = [];
   const mid = (view.top + view.bottom) / 2;
   for (let i = from; i < to; i++) {
     const it = props.items[i];
-    if (it.kind !== 'video' || !onScreen(i) || !live(it, props.preview, hover)) continue;
+    if ((it.kind !== 'video' && it.kind !== 'gif') || !plays(it, i)) continue;
     const b = layout.boxes[i];
-    wants.push({ id: it.id, hasTiny: hasTiny(it), hasStrip: hasStrip(it), hovered: hover === it.id, rank: Math.abs(b.y + b.h / 2 - mid) - (wasReal.current.has(it.id) ? 100_000 : 0) });
+    wants.push({
+      id: it.id, kind: it.kind, hasTiny: hasTiny(it), hasStrip: hasStrip(it), light: it.kind === 'gif' && lightGif(it),
+      hovered: rested === it.id, rank: Math.abs(b.y + b.h / 2 - mid),
+      onScreen: nearScreen(b, view, 0) === 2, cantPlay: broken.has(it.id),
+    });
   }
-  const layers = chooseLayers(wants, realBudget, props.previewQuality ?? 'auto');
-  const realCount = [...layers.values()].filter((l) => l === 'real').length;
-  wasReal.current = new Set([...layers].filter(([, l]) => l === 'real').map(([id]) => id));
+  // One item per row (scroll mode): its tile is as big as the viewer, so the one in the middle plays the video itself.
+  if (props.columns === 1 && wants.length && !wants.some((x) => x.hovered)) wants.reduce((a, b) => (b.rank < a.rank ? b : a)).hovered = true;
+  const layers = gridLayers(wants, playingNow.current, quality);
+  // (GIFs playing as they are can't be paused: they go while nobody sees them.)
+  if (paused) for (const [id, l] of layers) if (l === 'gif') layers.set(id, 'thumb');
+  useLayoutEffect(() => {
+    playingNow.current = layers;
+  });
   const wantKey = wants.map((x) => `${x.id}${x.hasTiny ? 't' : ''}${x.hasStrip ? 's' : ''}`).join(',');
   useEffect(() => {
-    reportPlan(wants.length, realCount);
-    // Make the missing stand-ins of the videos on screen first.
-    preferPreviews(wants.filter((x) => !x.hasTiny || !x.hasStrip).map((x) => x.id));
-  }, [wantKey, realCount]); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => () => reportPlan(0, 0), []);
-  const layerOf = (id: number): Layer => layers.get(id) ?? 'thumb';
+    // What these still need is made first.
+    const near = [...wants].sort((a, b) => a.rank - b.rank);
+    preferPreviews(near.map((x) => x.id), near.filter((x) => !x.hasTiny && !x.light).map((x) => x.id));
+  }, [wantKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  // Background work goes easier while something plays (said a moment later: the mouse passing over a tile isn't watching).
+  const moving = !paused && [...layers.values()].some((l) => l === 'tiny' || l === 'gif' || l === 'real');
+  useEffect(() => {
+    const t = setTimeout(() => setPreviewsPlaying(moving), moving ? 300 : 1000);
+    return () => clearTimeout(t);
+  }, [moving]);
+  useEffect(() => () => setPreviewsPlaying(false), []);
   // ---- end video previews ----
 
   // ---- tile events: one set of handlers on the grid, not five per tile ----
@@ -493,7 +550,7 @@ export const MediaGrid = memo(function MediaGrid(props: {
   const hoverIdx = hover != null ? props.items.findIndex((x) => x.id === hover) : -1;
   const hovered = hoverIdx >= 0 ? props.items[hoverIdx] : null;
   let pop: { left: number; top: number; w: number; h: number; item: Item } | null = null;
-  if (props.wholeOnHover && mode === 'grid' && hovered && live(hovered, props.preview, hover) && hovered.width && hovered.height) {
+  if (props.wholeOnHover && mode === 'grid' && hovered && rested === hover && live(hovered, props.preview, hover) && hovered.width && hovered.height) {
     const b = layout.boxes[hoverIdx];
     const s = Math.max(b.w / hovered.width, b.h / hovered.height);
     const w = hovered.width * s;
@@ -502,14 +559,15 @@ export const MediaGrid = memo(function MediaGrid(props: {
       let left = b.x + (b.w - w) / 2;
       let top = b.y + (b.h - h) / 2;
       left = Math.max(0, Math.min(width - w, left));
-      const vTop = Math.max(0, view.top + 4);
-      top = Math.max(vTop, Math.min(view.bottom - 4 - h, top));
+      const at = viewNow.current;
+      const vTop = Math.max(0, at.top + 4);
+      top = Math.max(vTop, Math.min(at.bottom - 4 - h, top));
       pop = { left, top, w, h, item: hovered };
     }
   }
 
   const showMini = !!props.minimap && wantsMinimap(layout.height, view.bottom - view.top);
-  const labelAt = (i: number) => {
+  const labelNow = (i: number) => {
     const gs = props.groups;
     if (gs?.length) {
       let label: string | null = null;
@@ -518,19 +576,21 @@ export const MediaGrid = memo(function MediaGrid(props: {
     }
     return props.items[i] ? props.minimapLabel?.(props.items[i]) ?? null : null;
   };
+  const label = useRef(labelNow);
+  label.current = labelNow;
+  const labelAt = useCallback((i: number) => label.current(i), []);
 
-  // Previews while scrolling fast: only those already playing go on (lighter while it moves).
-  const scrolling = view.ahead > 900;
-  const playingNext = new Set<number>();
+  let loading = false;
   useLayoutEffect(() => {
-    playingNow.current = playingNext;
+    waiting.current = loading;
+    popUp.current = !!pop;
   });
   return (
     <div ref={ref} className={`mgrid${mode === 'shape' ? ' shape' : ''}`} style={{ height: layout.height, width: showMini ? `calc(100% - ${MINIMAP_RESERVE}px)` : undefined }} role="grid" aria-label="Media"
       {...tileEvents}>
       <AltEnlarge root={ref} items={props.items} />
-      {showMini && <Minimap items={props.items} layout={layout} gridW={width} scroller={props.scroller} grid={ref} view={view} labelAt={labelAt} />}
-      {layout.headers.filter((h) => h.y + HEADER_H >= view.top - 600 && h.y <= view.bottom + 600).map((h) => (
+      {showMini && <Minimap items={props.items} layout={layout} gridW={width} scroller={props.scroller} grid={ref} labelAt={labelAt} />}
+      {layout.headers.filter((h) => headerDrawn(h, view)).map((h) => (
         <div key={h.y} className="group-head" style={{ top: h.y, height: HEADER_H }}>
           <b>{h.label}</b> <span className="faint">{count(h.count)}</span>
         </div>
@@ -538,19 +598,20 @@ export const MediaGrid = memo(function MediaGrid(props: {
       {props.items.slice(from, to).map((it, k) => {
         const i = from + k;
         const b = layout.boxes[i];
-        // While scrolling fast no new previews start (those playing go on): lighter while it moves.
-        const playing = live(it, props.preview, hover) && pop?.item.id !== it.id && onScreen(i) && (!scrolling || playingNow.current.has(it.id));
-        if (playing) playingNext.add(it.id);
         const ver = readyVersion(it);
         // Its thumbnail's address (a new address is a new QueuedThumb).
         const url = tileThumbUrl(it, b.w, b.h, ver);
+        // Shown (or failed) already: no turn to wait for, and nothing about the scroll concerns it.
+        const shown = thumbCache.has(url) || loaded.current.has(url);
+        const prio = shown ? 0 : tilePriority(b.y, b.y + b.h, view.top, view.bottom, view.dir);
+        if (!shown && it.thumb === 'ok') loading = true;
         const faces = props.faceBoxes || props.faceCrop ? props.faces?.get(it.id) : undefined;
         return (
           <Tile key={it.id} it={it} x={b.x} y={b.y} w={b.w} h={b.h} mode={mode} store={selStore}
-            flinging={view.ahead > 900} prio={thumbCache.has(url) || loaded.current.has(url) ? 0 : tilePriority(b.y, b.y + b.h, view.top, view.bottom, view.dir)}
-            dimmed={!!props.dimmed?.has(it.id)} hoverInfo={!!props.hoverInfo}
-            playing={playing} layer={playing && it.kind === 'video' ? layerOf(it.id) : 'thumb'} eager={hover === it.id}
-            hasStrip={hasStrip(it)} hasTiny={hasTiny(it)}
+            flinging={!shown && view.fling} prio={prio}
+            dimmed={!!props.dimmed?.has(it.id)} hoverInfo={!!props.hoverInfo} pointedAt={!!props.hoverInfo && hover === it.id}
+            layer={pop?.item.id === it.id ? null : layers.get(it.id) ?? null}
+            hasStrip={hasStrip(it)} hasTiny={hasTiny(it)} clip={clipVersion(it.id)} onCantPlay={cantPlay}
             faces={faces} faceBoxes={!!props.faceBoxes} faceCrop={!!props.faceCrop}
             faceNames={props.faceBoxes && faces?.length ? faces.map((f) => (f.person != null ? props.personName?.(f.person) ?? '' : '')).join('\u0001') : ''}
             watched={watchedShare(it.kind, it.durationMs, resumeOf(it))} />
@@ -558,13 +619,10 @@ export const MediaGrid = memo(function MediaGrid(props: {
       })}
       {pop && (
         <div className="whole-pop" style={{ left: pop.left, top: pop.top, width: pop.w, height: pop.h }} aria-hidden="true">
-          {pop.item.kind === 'video'
-            ? <>
-                <img src={itemThumbUrl(pop.item)} alt="" draggable={false} />
-                <VideoPreview key={pop.item.id} id={pop.item.id} layer="real" eager hasStrip={hasStrip(pop.item)} hasTiny={hasTiny(pop.item)} durationMs={pop.item.durationMs}
-                  w={pop.w} h={pop.h} aspect={pop.w / pop.h} fit="contain" />
-              </>
-            : <img key={pop.item.id} src={mediaUrl(pop.item.id)} alt="" draggable={false} />}
+          <img src={itemThumbUrl(pop.item)} alt="" draggable={false} />
+          <VideoPreview key={pop.item.id} id={pop.item.id} eager layer={quality === 'tiny' && hasTiny(pop.item) ? 'tiny' : pop.item.kind !== 'gif' ? 'real' : paused ? 'thumb' : 'gif'}
+            hasStrip={hasStrip(pop.item)} hasTiny={hasTiny(pop.item)} clip={clipVersion(pop.item.id)} durationMs={pop.item.durationMs}
+            w={pop.w} h={pop.h} aspect={pop.w / pop.h} fit="contain" />
         </div>
       )}
     </div>
@@ -615,12 +673,17 @@ const Tile = memo(function Tile(p: {
   flinging: boolean;
   prio: number;
   dimmed: boolean;
+  /** Name and size show when the mouse is on it… */
   hoverInfo: boolean;
-  playing: boolean;
-  layer: Layer;
-  eager: boolean;
+  /** …as it is now. */
+  pointedAt: boolean;
+  /** What plays on it (null: nothing). */
+  layer: Layer | null;
   hasStrip: boolean;
   hasTiny: boolean;
+  /** Which preview clip (previews.ts clipVersion). */
+  clip: number;
+  onCantPlay: (id: number) => void;
   faces: FaceBox[] | undefined;
   faceBoxes: boolean;
   faceCrop: boolean;
@@ -636,7 +699,6 @@ const Tile = memo(function Tile(p: {
   useThumbVersion(it.thumb === 'ok' ? null : it.id);
   const ready = readyVersion(it);
   const hasThumb = it.thumb === 'ok' || ready !== undefined;
-  const playing = p.playing;
   const place = p.faces ? placement(it, w, h, mode, p.faces, p.faceCrop) : null;
   const names = p.faceNames.split('\u0001');
   // An original the window can't show itself (HEIC, MOV…): a calm placeholder, not "Can't play".
@@ -660,11 +722,10 @@ const Tile = memo(function Tile(p: {
       ) : (
         <span className="tile-msg"><span className="spinner small" /></span>
       )}
-      {playing && it.kind === 'video' && (
-        <VideoPreview id={it.id} layer={p.layer} eager={p.eager} hasStrip={p.hasStrip} hasTiny={p.hasTiny} durationMs={it.durationMs}
+      {p.layer && (
+        <VideoPreview id={it.id} layer={p.layer} hasStrip={p.hasStrip} hasTiny={p.hasTiny} clip={p.clip} onCantPlay={p.onCantPlay} durationMs={it.durationMs}
           w={b.w} h={b.h} aspect={it.width && it.height ? it.width / it.height : b.w / b.h} fit={mode === 'shape' ? 'contain' : 'cover'} />
       )}
-      {playing && it.kind === 'gif' && <img className="live" src={mediaUrl(it.id)} alt="" draggable={false} />}
       {p.faceBoxes && place && (it.kind === 'image' || it.kind === 'gif') && p.faces?.map((f, fi) => {
         const known = f.person != null;
         const name = known ? names[fi] || undefined : undefined;
@@ -678,7 +739,7 @@ const Tile = memo(function Tile(p: {
           </span>
         );
       })}
-      {p.hoverInfo && (
+      {p.pointedAt && (
         <span className="tile-info" aria-hidden="true">
           <span className="ellipsis">{it.name}</span>
           <span className="faint">{[it.width && it.height ? `${it.width}×${it.height}` : '', formatBytes(it.size)].filter(Boolean).join(' · ')}</span>

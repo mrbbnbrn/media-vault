@@ -7,7 +7,7 @@
 // each reason on its own.
 
 import { api, inTauri } from './api';
-import { onBusyChange, userBusy } from './calm';
+import { onBusyChange, sinceInput, userBusy } from './calm';
 
 let videoPlaying = 0;
 let showing = 0;
@@ -47,6 +47,37 @@ export function setShowing(on: boolean) {
   tellBackend();
 }
 
+// Videos and GIFs playing in the library's grid. They go on by themselves for as long as the page is
+// open, so they only count while somebody may be watching: until the window hasn't been touched for a
+// while (else previews left on overnight would hold up the background work for good).
+let previewsOn = false;
+let previewsTimer: ReturnType<typeof setInterval> | null = null;
+/** Previews nobody touched the window for this long no longer count as watched. */
+export const PREVIEWS_WATCHED_MS = 30 * 60_000;
+const previewsWatched = () => previewsOn && sinceInput() < PREVIEWS_WATCHED_MS;
+
+/** Previews play in the grid (or stopped: scrolled away, covered, the window hidden). Saying the same again is fine. */
+export function setPreviewsPlaying(on: boolean) {
+  if (previewsOn === on) return;
+  previewsOn = on;
+  if (previewsTimer) clearInterval(previewsTimer);
+  // (Looked at again now and then: they stop counting, and count again, without anything else changing.)
+  previewsTimer = on ? setInterval(tellBackend, 60_000) : null;
+  tellBackend();
+}
+
+/** Something moving is being watched: a video, the river, the museum, a slideshow, previews in the grid. */
+export const watching = () => videoPlaying > 0 || showing > 0 || previewsWatched();
+
+/**
+ * For work that fills the graphics card (the AI models) and that nobody waits for on screen:
+ * returns once nothing moving is watched any more (or `stopped()`). Everything drawn would
+ * stutter under such work, however short the rests between two items are.
+ */
+export async function whileNobodyWatches(stopped: () => boolean = () => false): Promise<void> {
+  while (!stopped() && watching()) await new Promise((r) => setTimeout(r, 500));
+}
+
 /** The window can't be seen (minimised): nobody is using it, and its timers only run now and then. Work you asked for goes on without stepping aside. */
 export const unseen = () => typeof document !== 'undefined' && document.hidden && !pausedAll;
 
@@ -70,7 +101,7 @@ export async function giveWay(stopped: () => boolean = () => false, asked = fals
   const from = Date.now();
   while (!stopped() && (pausedAll || (userBusy() && !(asked && Date.now() - from >= ASKED_WAIT_MS)))) await new Promise((r) => setTimeout(r, 250));
   if (stopped()) return;
-  const heavy = videoPlaying > 0 || showing > 0;
+  const heavy = watching();
   if (heavy) await new Promise((r) => setTimeout(r, 400));
   await idle(heavy ? 1000 : 300);
 }
@@ -78,7 +109,7 @@ export async function giveWay(stopped: () => boolean = () => false, asked = fals
 // ---- the backend's own loops ---------------------------------------------------------------------
 
 /** How the window is used now, each reason on its own. */
-export const using = () => ({ busy: userBusy(), video: videoPlaying > 0, paused: pausedAll, showing: showing > 0 });
+export const using = () => ({ busy: userBusy(), video: videoPlaying > 0, paused: pausedAll, showing: showing > 0, previews: previewsWatched() });
 
 let told = '';
 let tellTimer: ReturnType<typeof setTimeout> | null = null;
@@ -96,7 +127,7 @@ function tellBackend() {
     api.setUserBusy(now).catch(() => {
       told = ''; // said again with the next change
     });
-  }, u.busy || u.video || u.paused || u.showing ? 0 : 200);
+  }, u.busy || u.video || u.paused || u.showing || u.previews ? 0 : 200);
 }
 
 /** Say it again (a vault was opened: the backend forgot it when the last one locked). */

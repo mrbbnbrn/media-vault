@@ -291,8 +291,8 @@ Decrypting `meta.db.enc` gives a normal SQLite 3 database file. Save it as
   item's own thumbnail object stays the original; pages can all be deleted (rows and objects)
   at any time and the app makes them again.
 - `media.sketch` (v11) — a tiny colour sketch of the thumbnail (a few cells of colour as text), drawn blurred while the thumbnail loads; NULL = not made yet.
-- `media.tiny_object_id` (v12) — a video's tiny preview video: silent, about 426×240, a few
-  seconds made of short pieces spread through the video (WebM/VP9 or MP4/H.264, recognised by
+- `media.tiny_object_id` (v12) — a video's small preview video: silent, at most 960 pixels
+  wide or high (426 up to December 2026, see `clips_sharp`), a few seconds made of short pieces spread through the video (WebM/VP9 or MP4/H.264, recognised by
   its first bytes), stored like a thumbnail. NULL = not made yet, '' = couldn't be made. Can be
   deleted; the app makes it again.
 - `clip(media_id, vec, f16)` — smart-search vectors of an item: one or more groups of 512
@@ -353,6 +353,9 @@ Decrypting `meta.db.enc` gives a normal SQLite 3 database file. Save it as
 - `tags`, `media_tags`, `folder_tags` — tags; folder tags apply to everything inside
 - `left_out` — folders whose things don't come up by themselves (the river, Today's pick, Memories);
   made when missing, so it doesn't change the format number.
+- `clips_sharp` — which preview clips (`media.tiny_object_id`) are of the sharper kind made since
+  December 2026 (at most 960 pixels wide, before that 426), by their object id; the app makes the
+  others again. Made when missing as well. Since then GIFs (`media.kind` 'gif') have a clip there too
 - `presets`, `layouts`, `free_layouts`, `settings` — app settings. The setting `packs:known`
   says how far the packs went when the library was saved (the highest pack of each kind and
   where it ended): what is stored beyond that place came after it, so an object there that

@@ -5,8 +5,8 @@
 // - while idle: with a 3D or subject effect on and no keyboard or mouse for
 //   IDLE_MS, the pictures being viewed are worked out (and saved), a block at
 //   a time, one model after another (idlePlan), stopping as soon as there's
-//   input, and waiting while something plays, background work is paused, or you
-//   work in another program (the backend knows: userbusy.rs `may_prepare`);
+//   input, and waiting while something plays or moves on screen, background work is paused,
+//   or you work in another program (the backend knows: userbusy.rs `may_prepare`);
 // - while looking: the layers and the border of the next pictures
 //   (layersAhead), once the one on screen has its own;
 // - in the background, on request: the pictures missing a saved map (whole
@@ -16,7 +16,8 @@
 //   maps (one model after another, so models aren't swapped back and forth),
 //   or ("models in use") only the depth and outline models chosen in the 3D settings,
 //   at the detail and edge settings in use. One job at a time, the rest wait their turn; progress
-//   shows in Settings and in the background-jobs ring, with Stop. What was asked for is kept in the
+//   shows in Settings and in the background-jobs ring, with Stop. While something that moves is being
+//   watched it waits (quietwork.ts). What was asked for is kept in the
 //   vault until it is done or stopped (asked3d.ts), so it goes on after the next unlock.
 //
 // The maps go through the same one-at-a-time queues as the viewer (depth.ts,
@@ -29,15 +30,16 @@ import { api, mediaUrl, onLocked, vaultSession, type DepthMap, type DerivedKind,
 import { viewerPrefs } from './prefs';
 import { beginJob, endJob, updateJob } from './jobs';
 import { driveFull, ensureSaved, notePictures, savedGone, savedId, saveFailures } from './derived';
-import { depthChoice, depthOf, depthPack, depthSetup, depthTag, forgetDepth, knownDepth, lastSpeed, setupOf, softSetting, type DepthSetup } from './depth';
-import { flatDepth, forgetSubjects, knownSubject, lastSubjectSpeed, maskStats, subjectOf, subjectPack, subjectSetup, subjectSetupOf, subjectTag, type SubjectSetup } from './subject';
-import { backgroundPaused, giveWay, unseen } from './bgpace';
+import { depthAhead, depthChoice, depthOf, depthPack, depthSetup, depthTag, depthWanted, forgetDepth, knownDepth, lastSpeed, setupOf, softSetting, type DepthSetup } from './depth';
+import { flatDepth, forgetSubjects, knownSubject, lastSubjectSpeed, maskStats, subjectAhead, subjectOf, subjectPack, subjectSetup, subjectSetupOf, subjectTag, subjectWanted, type SubjectSetup } from './subject';
+import { backgroundPaused, giveWay, unseen, using, watching } from './bgpace';
+import { WAITS, whenUnwatched } from './quietwork';
 import { say } from './messages';
 import { aboutTime } from './video3d';
 import { onForget3d } from './forget3d';
 import { foreFor, forgetLayers, layerKey, layersSettled, layerTags, mapKey, plateFor, refinedDepth } from './plate';
 import { behindFor, behindsSettled, behindTag, borderFor, borderTag, bordersSettled, crispFor, forgetLooks } from './looklayers';
-import { forgetScenes } from './splat';
+import { forgetScenes, hasScene } from './splat';
 import { edgesStrength } from './layers';
 import { inpaintChoice, inpaintPack } from './inpaint';
 import { pictureSize } from './layerpixels';
@@ -113,7 +115,7 @@ export function startIdlePrepare(list: () => string[], want: { depth: boolean; s
     last = performance.now();
     nextLook = 0;
   };
-  const idle = () => !stopped && performance.now() - last >= IDLE_MS && !playing() && !backgroundPaused() && !state.running;
+  const idle = () => !stopped && performance.now() - last >= IDLE_MS && !playing() && !watching() && !backgroundPaused() && !state.running;
   const events = ['keydown', 'pointermove', 'pointerdown', 'wheel', 'touchstart'] as const;
   for (const e of events) window.addEventListener(e, poke, { capture: true, passive: true });
   const timer = window.setInterval(() => {
@@ -214,6 +216,8 @@ async function idleRun(srcs: string[], want: { depth: boolean; subject: boolean 
 /** Stayed on a picture this long (flicking through never starts it). */
 const AHEAD_MS = 1200;
 let aheadRun = 0;
+/** One of them is at work (or about to begin). */
+let aheadBusy = 0;
 onForget3d(() => {
   aheadRun += 1;
 });
@@ -222,34 +226,75 @@ const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 /**
  * The layers and the border of the `next` pictures (as the viewer will draw them), once the one on screen
  * (`current`) has its own, so they don't start only when you get there. Each call replaces the last one.
+ * `savedOnly`: something plays, or making them takes longer than a picture stays, so only those whose
+ * layers are saved are fetched. `scenes`: Real 3D is on, so a picture with a saved scene needs none.
  */
-export function layersAhead(current: string | null, next: string[]) {
+export function layersAhead(current: string | null, next: string[], how: { savedOnly?: boolean; scenes?: boolean } = {}) {
   const mine = ++aheadRun;
-  const gone = () => mine !== aheadRun || backgroundPaused();
+  if (!next.length) return;
+  const gone = () => mine !== aheadRun || backgroundPaused() || (!how.savedOnly && using().video);
+  aheadBusy += 1;
   void (async () => {
     await sleep(AHEAD_MS);
     if (gone()) return;
     const layers = await layerPlan();
-    const border = await looksPlan();
-    const crisp = !!viewerPrefs().depthCrisp;
-    if (!layers && !border && !crisp) return;
-    if (current) {
+    let border = await looksPlan();
+    let crisp = !!viewerPrefs().depthCrisp;
+    if (how.savedOnly) {
+      const ready = layers ? await savedLayers(layers) : null;
+      if (gone()) return;
+      next = next.filter((src) => ready?.has(savedId(src) ?? -1));
+      current = null;
+      border = null;
+      crisp = false;
+    }
+    if ((!layers && !border && !crisp) || !next.length) return;
+    if (current && !(how.scenes && (await hasScene(current)))) {
       // The one on screen goes first: its maps, then whatever the drawing asked for with them.
-      if (layers) await subjectOf(current);
-      if (layers?.depth || border || crisp) await depthOf(current);
+      if (layers) await subjectOf(current, false, undefined, true);
+      if (layers?.depth || border || crisp) await depthOf(current, false, undefined, true);
       await sleep(200);
       await Promise.all([layersSettled(), bordersSettled(), behindsSettled()]);
     }
     for (const src of next) {
       const x = { src, itemId: savedId(src) };
       if (gone()) return;
+      if (how.scenes && (await hasScene(src))) continue;
       if (layers) await makeLayers(x, layers, false).catch(() => 'failed');
       if (gone()) return;
       if (border) await makeBorder(x, border, false).catch(() => false);
       if (gone()) return;
       if (crisp) await makeBehindAhead(x).catch(() => {});
     }
-  })().catch(() => {});
+  })().catch(() => {}).finally(() => {
+    aheadBusy -= 1;
+  });
+}
+
+/** The vault items that have everything these layers need saved (maps, layers and all). */
+async function savedLayers(plan: LayerPlan): Promise<Set<number>> {
+  const want: [DerivedKind, string][] = [['outline', subjectTag(plan.subject)], ['fore', plan.tags.fore], ['plate', plan.tags.plate], ...(plan.depth ? [['depth', depthTag(plan.depth)] as [DerivedKind, string]] : [])];
+  const [first, ...rest] = (await Promise.all(want.map(([kind, tag]) => api.derivedHave(kind, tag).catch(() => [] as number[])))).map((ids) => new Set(ids));
+  return new Set([...first].filter((id) => rest.every((s) => s.has(id))));
+}
+
+/** The viewer that asked is gone (or shows no 3D any more): nothing more is worked out ahead for it. */
+export function stopAhead() {
+  aheadRun += 1;
+  depthAhead([]);
+  subjectAhead([]);
+}
+
+/** Some 3D the viewer wants isn't done yet: maps of the picture on screen or the next ones, their layers. */
+export const wants3d = () => depthWanted() || subjectWanted() || aheadBusy > 0;
+
+/** How long the outline and the layers of one picture take here (ms), as far as that is known. */
+export function layersMs(): { outline: number; all: number } {
+  const s = subjectSetup();
+  const p = viewerPrefs();
+  const outline = (s && knownMs(stillSpeed.outline(s))) ?? 0;
+  const use = layersInUse(p);
+  return { outline, all: outline + ((use && knownMs(layersSpeed(use.fill))) ?? 0) + ((p.depthBorder && knownMs(borderSpeed(inpaintChoice(p)))) || 0) };
 }
 
 // ---- in the background, on request -------------------------------------------------------------
@@ -563,13 +608,13 @@ async function layerPlan(): Promise<LayerPlan | null> {
  * the plate is then skipped when it couldn't be saved anyway). 'none': no clear subject, so there are none.
  */
 async function makeLayers(x: { src: string; itemId: number | null }, plan: LayerPlan, wait: boolean): Promise<'made' | 'none' | 'failed'> {
-  const mask = await subjectOf(x.src, false, plan.subject);
+  const mask = await subjectOf(x.src, false, plan.subject, !wait);
   if (!mask) return 'failed';
   if (!maskStats(mask)) {
     noSubject.add(`${subjectTag(plan.subject)}|${x.src}`);
     return 'none';
   }
-  let depth = plan.depth ? await depthOf(x.src, false, plan.depth) : flatDepth();
+  let depth = plan.depth ? await depthOf(x.src, false, plan.depth, !wait) : flatDepth();
   if (!depth) return 'failed';
   const size = await pictureSize(x.src);
   if (!size) return 'failed';
@@ -617,13 +662,13 @@ async function looksPlan(): Promise<LooksPlan | null> {
 
 /** One picture's border, made (or found saved) and saved, as the viewer makes it. False: it didn't work out. */
 async function makeBorder(x: { src: string; itemId: number | null }, plan: LooksPlan, wait: boolean): Promise<boolean> {
-  let depth: DepthMap | null = await depthOf(x.src, false, plan.depth);
+  let depth: DepthMap | null = await depthOf(x.src, false, plan.depth, !wait);
   if (!depth) return false;
   const name = depthTag(plan.depth);
   const subject = plan.subject ? subjectTag(plan.subject) : '';
   let edges = 0;
   if (plan.edges > 0 && plan.subject) {
-    const mask = await subjectOf(x.src, false, plan.subject);
+    const mask = await subjectOf(x.src, false, plan.subject, !wait);
     if (mask && maskStats(mask)) {
       edges = plan.edges;
       depth = refinedDepth(mapKey(x.src, name, subject), depth, mask, edges);
@@ -642,7 +687,7 @@ async function makeBorder(x: { src: string; itemId: number | null }, plan: Looks
 async function makeBehindAhead(x: { src: string; itemId: number | null }): Promise<void> {
   const s = depthSetup();
   if (!s || s.soft !== 0) return;
-  const raw = await depthOf(x.src, false, s);
+  const raw = await depthOf(x.src, false, s, true);
   const natural = await pictureSize(x.src);
   if (!raw || !natural) return;
   const p = viewerPrefs();
@@ -744,10 +789,27 @@ async function runOne(r: PrepareRequest): Promise<boolean> {
     let trouble = '';
     let unsaved = 0;
     const over = () => stopAsked || !!trouble;
+    /** What the ring says it is at. */
+    let at = r.what;
+    const say3d = (detail: string) => updateJob(JOB, { detail: (at = detail) });
+    /** Waiting because something plays: said in the ring and in Settings. */
+    let noteWas: string | null = null;
+    const waits = (on: boolean) => {
+      updateJob(JOB, { detail: on ? `${at} · ${WAITS}` : at });
+      const text = `Now ${WAITS}.`;
+      if (on) {
+        noteWas = state.note;
+        set({ note: text });
+      } else if (state.note === text) set({ note: noteWas });
+    };
     /** One map, layer or border, made and saved (`make`: whether it worked out). False: this ends here. */
     const one = async (make: () => Promise<boolean>, speed = ''): Promise<boolean> => {
-      // While you use the window, preparing waits between pictures (bgpace.ts). Not in a window nobody sees: its timers hardly run.
-      if (!unseen()) await giveWay(() => stopAsked);
+      // While you watch something that moves or use the window, preparing waits between pictures (bgpace.ts). Not
+      // in a window nobody sees: its timers hardly run.
+      do {
+        await whenUnwatched(() => stopAsked, waits);
+        if (!unseen()) await giveWay(() => stopAsked);
+      } while (!stopAsked && !unseen() && watching());
       if (stopAsked) return false;
       const before = saveFailures().n;
       const t0 = performance.now();
@@ -772,7 +834,7 @@ async function runOne(r: PrepareRequest): Promise<boolean> {
     };
     for (const { p, todo } of work) {
       if (over()) break;
-      if (todo.length) updateJob(JOB, { detail: `${r.what} · ${p.name}` });
+      if (todo.length) say3d(`${r.what} · ${p.name}`);
       for (const x of todo) {
         const go = await one(async () => {
           const m = p.kind === 'depth' ? await depthOf(x.src, false, p.setup) : await subjectOf(x.src, false, p.setup);
@@ -784,11 +846,11 @@ async function runOne(r: PrepareRequest): Promise<boolean> {
       }
     }
     if (layerTodo.length && plan && !over()) {
-      updateJob(JOB, { detail: `${r.what} · Lift-off and Layered 3D layers` });
+      say3d(`${r.what} · Lift-off and Layered 3D layers`);
       for (const x of layerTodo) if (!(await one(async () => (await makeLayers(x, plan, true)) !== 'failed', layersSpeed(plan.fill)))) break;
     }
     if (borderTodo.length && looks && !over()) {
-      updateJob(JOB, { detail: `${r.what} · Border fill` });
+      say3d(`${r.what} · Border fill`);
       for (const x of borderTodo) if (!(await one(() => makeBorder(x, looks, true), borderSpeed(looks.fill)))) break;
     }
     if (trouble) {

@@ -1,10 +1,11 @@
 // A folder card's picture (with its living preview and hover cycle).
 
 import { WholeCover } from './LibraryDialogs';
-import { mediaUrl, thumbUrl, type FolderCard } from '../../api';
+import { thumbUrl, type FolderCard } from '../../api';
 import { FolderIcon } from '../../components/Icons';
 import { CoverImg, useCardHovered, useFolderSamples, useHoverCycle } from '../../components/CoverImg';
 import { CoverVideo } from '../../components/VideoPreview';
+import { GifCover } from '../../components/GifCover';
 import { Framed } from '../../components/FramedCover';
 import { RoundCover } from '../../components/RoundCover';
 import { usePlaySlot } from '../../playslots';
@@ -24,11 +25,10 @@ export function FolderCover({ f, preview, whole, edge, box }: {
   const list = useFolderSamples(f.id, hovered);
   const cycle = useHoverCycle(hovered);
   const animated = f.coverKind === 'video' || f.coverKind === 'gif';
-  // "Play everything on screen": only what is on screen, and at most a dozen (playslots.ts), with the small
-  // preview clips. The one you hover always plays, with the video itself.
+  // "Play everything on screen": only what is on screen, and at most a dozen (playslots.ts). The one you hover
+  // always plays. All with the small preview clip where there is one: a card is never bigger than that.
   const slot = usePlaySlot(f.id, preview === 'all' && animated && f.cover != null, box);
   const playing = slot || (preview !== 'off' && hovered);
-  const light = !hovered;
   // Person folders: a round cover centred on the face; hovering opens it
   // into the card's square, and holding there cycles pictures from inside.
   if (f.person && f.cover) {
@@ -36,15 +36,14 @@ export function FolderCover({ f, preview, whole, edge, box }: {
     const cycling = hovered && others.length > 0 && cycle > 0 ? others[(cycle - 1) % others.length] : null;
     const before = hovered && others.length > 1 && cycle > 1 ? others[(cycle - 2) % others.length] : null;
     return <span className={`pcard${hovered ? ' open' : ''}`}><RoundCover folder={f} open={hovered} cycle={cycling} before={before}
-      play={playing} light={light} /></span>;
+      play={playing} light /></span>;
   }
   if (f.cover && playing && animated) {
     const still = <CoverImg id={f.cover} />;
     // "Show the whole video on hover": the hovered card's video/GIF also shows uncropped.
     if (hovered && whole) return <><WholeCover id={f.cover} kind={f.coverKind === 'gif' ? 'gif' : 'video'} />{still}</>;
-    if (f.coverPos) return <Framed pos={f.coverPos}>{f.coverKind === 'video' ? <>{still}<CoverVideo id={f.cover} light={light} /></> : <img src={mediaUrl(f.cover)} alt="" draggable={false} />}</Framed>;
-    if (f.coverKind === 'video') return <>{still}<CoverVideo id={f.cover} light={light} /></>;
-    return <img src={mediaUrl(f.cover)} alt="" draggable={false} />;
+    const moving = f.coverKind === 'video' ? <CoverVideo id={f.cover} light now={hovered} /> : <GifCover id={f.cover} />;
+    return f.coverPos ? <Framed pos={f.coverPos}>{still}{moving}</Framed> : <>{still}{moving}</>;
   }
   // Stacked card: two more pictures from inside peek out behind the cover;
   // hovering fans them out over the neighbouring cards (the mouse passes

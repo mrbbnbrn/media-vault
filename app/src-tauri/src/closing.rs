@@ -218,6 +218,7 @@ pub fn lock(app: &AppHandle, inner: &Inner, reason: LockReason) {
         crate::beatlisten::stop(&app);
         crate::upscale::cancel();
         crate::upscale::forget_all();
+        crate::sharp::stop_all();
         crate::focus::set(None);
         crate::analyse::stop();
         crate::userbusy::reset();

@@ -1,23 +1,25 @@
-// Video previews in the grid.
+// Previews of videos and GIFs in the grid.
 //
 // Every video gets two small things, made once in the background and kept
 // encrypted with the thumbnails:
 //  - a frame strip: 48 little frames in one picture (WebP; older ones JPEG) (flip-books and
 //    seek-bar previews), and
-//  - a tiny clip: a few seconds of small silent video, made of short pieces
-//    spread through the video.
-// The video tool makes both in one go (about a second); without it, or for a
-// video it can't read, the window does (tinyclip.ts, a few seconds each).
-// A tile shows, as each becomes ready: thumbnail → flip-book → tiny clip →
-// the real video (when the PC keeps up; previewplan.ts decides). Hover always
-// plays the real video.
+//  - a preview clip ("tiny" in the code): a few seconds of silent video, at most
+//    960 pixels wide, made of short pieces spread through the video.
+// A GIF gets a clip of its whole loop (at most 15 s): a video costs far less to
+// play than a GIF. Light GIFs play as they are (previewplan.ts lightGif).
+// The video tool makes them in one go (a few seconds); without it, or for a
+// file it can't read, the window does (tinyclip.ts).
+// Clips made before December 2026 are 426 pixels wide: they are used until the
+// new one is made, which comes last (cmd_media.rs next_previews).
+// Which tile shows what: previewplan.ts gridLayers.
 
 import { useSyncExternalStore } from 'react';
-import { api, jobsApi, mediaUrl, type PreviewPlan } from './api';
+import { api, jobsApi, mediaUrl, type PreviewPlan, type PreviewTask } from './api';
 import { loopJob } from './jobs';
-import { makeVideoPreviews } from './tinyclip';
+import { makeGifClip, makeVideoPreviews } from './tinyclip';
 import { previewsPaused, onPreviewsPaused, whenPreviewsMayRun } from './previewgate';
-import { giveWay } from './bgpace';
+import { giveWay, watching } from './bgpace';
 import { onVaultClosed } from './vaultclosed';
 import { passing, Retries } from './retries';
 import { errText } from './text';
@@ -73,11 +75,14 @@ export function tinyToSource(tinyTime: number, duration: number): number {
   return Math.min(Math.max(0, duration - 0.1), starts[k] + (t - k * piece));
 }
 
-/** Size of a tiny clip: 426 on the long side, even numbers, never bigger than the video. */
+/** Long side of a preview clip (videotool.rs TINY_LONG_SIDE). */
+export const CLIP_LONG_SIDE = 960;
+
+/** Size of a preview clip: 960 on the long side, even numbers, never bigger than the video. */
 export function tinySize(w: number, h: number): { w: number; h: number } {
-  const long = Math.min(426, Math.max(w, h));
+  const long = Math.min(CLIP_LONG_SIDE, Math.max(w, h));
   const s = long / Math.max(w, h, 1);
-  const even = (x: number) => Math.max(2, Math.round((x * s) / 2) * 2);
+  const even = (x: number) => Math.max(2, Math.floor((x * s) / 2 + 0.01) * 2);
   return { w: even(w), h: even(h) };
 }
 
@@ -90,11 +95,38 @@ let prefer: number[] = [];
 export type PreviewKind = 'strip' | 'tiny';
 const madeListeners = new Set<(id: number, kind: PreviewKind) => void>();
 
-/** Videos on screen that need a strip or tiny clip now (made first). */
-export function preferPreviews(ids: number[]) {
-  const fresh = ids.some((id) => !prefer.includes(id));
+let missing: number[] = [];
+/** A tile without a clip came on screen while the maker was busy: no rest after this one. */
+let hurry = false;
+
+/**
+ * The videos and GIFs on screen, nearest the middle first: what they still need is made before anything
+ * else. `without`: those of them that have no clip at all yet; new ones don't wait for the maker's rest.
+ */
+export function preferPreviews(ids: number[], without: number[]) {
+  const fresh = without.some((id) => !missing.includes(id));
   prefer = ids.slice(0, 64);
-  if (fresh) wake?.();
+  missing = without;
+  if (!fresh) return;
+  hurry = true;
+  wake?.();
+}
+
+/** Folder covers that play without a clip: theirs come right after those of the tiles on screen. */
+const covers = new Map<number, number>();
+export function wantCoverClip(id: number): () => void {
+  covers.set(id, (covers.get(id) ?? 0) + 1);
+  return () => {
+    const n = (covers.get(id) ?? 1) - 1;
+    if (n > 0) covers.set(id, n);
+    else covers.delete(id);
+  };
+}
+
+/** The maker's rest (ms) after a clip that took `took` ms: a real one while something moving is watched, short for a tile on screen without a clip. */
+export function restAfter(took: number, watched: boolean, onScreen: boolean): number {
+  if (!watched) return 150;
+  return onScreen ? 400 : Math.max(2000, Math.min(15_000, took * 1.5));
 }
 
 export function onPreviewMade(cb: (id: number, kind: PreviewKind) => void): () => void {
@@ -114,16 +146,22 @@ export const makerLog: { id: number; ms: number; how: string }[] = [];
 let noTool = false;
 const retries = new Retries();
 
-/** Make what one video is missing. */
-async function makeFor(t: { id: number; durationMs: number | null; needStrip: boolean; needTiny: boolean }, stopped: () => boolean) {
+/** Make what one video or GIF is missing. */
+async function makeFor(t: PreviewTask, stopped: () => boolean) {
   const t0 = performance.now();
   let { needStrip, needTiny } = t;
   let how = '';
   let toolSays = '';
+  const gif = t.kind === 'gif';
   // The video tool makes them outside the window (and the clip in H.264) when it is installed.
-  if (!noTool && t.durationMs) {
+  if (!noTool && (t.durationMs || gif)) {
     try {
-      const made = await api.makePreviewsWithTool(t.id, previewPlan(t.durationMs / 1000, needStrip, needTiny));
+      // (For a GIF the plan says nothing: it is always the whole loop.)
+      const made = await api.makePreviewsWithTool(t.id, previewPlan(gif ? 1 : t.durationMs! / 1000, needStrip, needTiny));
+      if (made?.still) {
+        retries.forget(t.id);
+        return 'tool: does not move';
+      }
       if (made) {
         how = 'tool';
         if (made.strip) madeListeners.forEach((l) => l(t.id, 'strip'));
@@ -141,9 +179,9 @@ async function makeFor(t: { id: number; durationMs: number | null; needStrip: bo
     return `${how} ${Math.round(performance.now() - t0)} ms`;
   }
   if (stopped()) return how;
-  let made;
+  let made: { strip?: Uint8Array; tiny?: Uint8Array | null };
   try {
-    made = await makeVideoPreviews(mediaUrl(t.id), { strip: needStrip, tiny: needTiny });
+    made = gif ? await makeGifClip(mediaUrl(t.id)) : await makeVideoPreviews(mediaUrl(t.id), { strip: needStrip, tiny: needTiny });
   } catch (e) {
     if (stopped()) return how;
     // A wait that was too long, not a video that can't be read: again later.
@@ -156,34 +194,35 @@ async function makeFor(t: { id: number; durationMs: number | null; needStrip: bo
   retries.forget(t.id);
   if (stopped()) return how;
   if (made.strip) {
-    await api.savePreview(t.id, made.strip);
+    await api.savePreview(t.id, made.strip, t.object);
     madeListeners.forEach((l) => l(t.id, 'strip'));
   }
   if (needTiny) {
     if (made.tiny) {
-      await api.saveTiny(t.id, made.tiny);
+      await api.saveTiny(t.id, made.tiny, t.object);
       madeListeners.forEach((l) => l(t.id, 'tiny'));
     } else {
-      // No video encoder here: the flip-book stands in.
+      // No video encoder here (the flip-book stands in), or a GIF that doesn't move.
       await api.tinyFailed(t.id).catch(() => {});
     }
   }
   return `${how ? how + '+' : ''}window ${Math.round(performance.now() - t0)} ms`;
 }
 
-/** Makes strips and tiny clips one video at a time in the background. Stops on lock. */
-/** Set by App: the ring's "Stop" turns "Make preview clips" off (Settings → Background work turns it on again). */
+/** Set by App: the ring's "Stop" makes no more clips until the vault is opened next time. */
 let stopAsker: (() => void) | null = null;
 export function setPreviewStopper(f: (() => void) | null) {
   stopAsker = f;
 }
 
+/** Makes strips and clips, one video or GIF at a time, in the background. Stops on lock. */
 export function startPreviewMaker(): () => void {
   if (running) return stopFn ?? (() => {});
   running = true;
   let stopped = false;
   const sleep = (ms: number) =>
     new Promise<void>((r) => {
+      if (hurry) return r();
       const t = setTimeout(r, ms);
       wake = () => {
         clearTimeout(t);
@@ -195,41 +234,50 @@ export function startPreviewMaker(): () => void {
     cancel: () => stopAsker?.(), cancelLabel: 'Stop',
   });
   (async () => {
+    let counted = -Infinity;
     while (!stopped) {
-      let tasks: { id: number; durationMs: number | null; needStrip: boolean; needTiny: boolean }[] = [];
+      // Asked again for each one: what is on screen may have changed meanwhile.
+      hurry = false;
+      let t: PreviewTask | undefined;
       try {
-        tasks = (await api.previewsNeeded(4 + retries.size, prefer)).filter((t) => !retries.resting(t.id)).slice(0, 4);
+        t = (await api.previewsNeeded(1 + retries.size, [...prefer.slice(0, covers.size ? 48 : 64), ...covers.keys()].slice(0, 64))).find((x) => !retries.resting(x.id));
       } catch {
         break; // locked
       }
-      if (!tasks.length) {
+      if (!t) {
         job.idle();
+        counted = -Infinity;
         await sleep(15_000);
         continue;
       }
-      job.batch();
-      for (const t of tasks) {
-        if (stopped) break;
-        // Not while the window is minimised or hidden (nothing would be drawn).
-        await whenPreviewsMayRun(() => stopped);
-        // Nor while you are using it (bgpace.ts).
-        await giveWay(() => stopped);
-        if (stopped) break;
-        const t0 = performance.now();
-        try {
-          const how = await makeFor(t, () => stopped);
-          makerLog.push({ id: t.id, ms: Math.round(performance.now() - t0), how });
-          if (makerLog.length > 50) makerLog.shift();
-        } catch {
-          // Saving failed (locked?): the next round tries again.
-        }
-        job.step();
-        // A short rest so the window stays smooth.
-        await new Promise((r) => setTimeout(r, 150));
+      if (performance.now() - counted > 10_000) {
+        counted = performance.now();
+        job.batch();
       }
+      const urgent = t.noClip && prefer.includes(t.id);
+      // Not while the window is minimised or hidden (nothing would be drawn).
+      await whenPreviewsMayRun(() => stopped);
+      // Nor while you are using it (bgpace.ts); a tile you look at that has no clip waits a second at most.
+      await giveWay(() => stopped || (hurry && !urgent), urgent);
+      if (stopped) break;
+      if (hurry && !urgent) continue;
+      const t0 = performance.now();
+      try {
+        const how = await makeFor(t, () => stopped);
+        makerLog.push({ id: t.id, ms: Math.round(performance.now() - t0), how });
+        if (makerLog.length > 50) makerLog.shift();
+      } catch {
+        // Saving failed (locked, the drive is full?): tried again, not at once.
+        retries.again(t.id);
+      }
+      job.step();
+      if (stopped) break;
+      // A rest so the window stays smooth (cut short when a tile without a clip comes on screen).
+      await sleep(restAfter(performance.now() - t0, watching(), urgent));
     }
     job.idle();
-    running = false;
+    // (Stopped: another one may be running by now.)
+    if (!stopped) running = false;
   })();
   stopFn = () => {
     stopped = true;
@@ -287,13 +335,19 @@ export function stopClip(el: HTMLElement) {
 // ---- which stand-ins exist (also those made while browsing) ----------------------------------
 
 let madeNow = new Map<number, Set<PreviewKind>>();
+/** How many times each item's clip was made since the vault was opened. Never back to 0 while the window is open: an address must not come back with something else behind it. */
+const clipCount = new Map<number, number>();
+/** For `tinyUrl`: which clip of this item it is (a clip made again has a new address). */
+export const clipVersion = (id: number) => clipCount.get(id) ?? 0;
 const madeSubs = new Set<() => void>();
 onVaultClosed(() => {
   madeNow = new Map();
   prefer = [];
+  missing = [];
   madeSubs.forEach((s) => s());
 });
 onPreviewMade((id, kind) => {
+  if (kind === 'tiny') clipCount.set(id, clipVersion(id) + 1);
   const next = new Map(madeNow);
   next.set(id, new Set([...(next.get(id) ?? []), kind]));
   madeNow = next;

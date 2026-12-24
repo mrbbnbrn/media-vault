@@ -1,14 +1,16 @@
-// A playing video tile: thumbnail → flip-book → tiny clip → real video, each
-// taking over (with a short fade) once its first picture is actually on
-// screen, so there is never a black flash. Players come from a shared pool
-// (videopool.ts) and rest when the library can't be seen (previewgate.ts).
-// Which layer a tile wants comes from the grid (previewplan.ts).
+// A playing tile of the grid: thumbnail → flip-book → preview clip (or the GIF
+// itself) → the video itself, each taking over (with a short fade) once its
+// first picture is actually on screen, so there is never a black flash. Players
+// come from a shared pool (videopool.ts) and rest when the library can't be
+// seen (previewgate.ts). Which layer a tile wants comes from the grid
+// (previewplan.ts).
 
-import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { mediaUrl, onLocked, previewUrl, tinyUrl } from '../api';
-import { CLIP_FPS, FRAMES, frameTimes, playClip, stopClip, tinyToSource } from '../previews';
+import { CLIP_FPS, clipVersion, FRAMES, frameTimes, playClip, stopClip, tinyToSource, useMadePreviews, wantCoverClip } from '../previews';
+import { useOriginalPlace } from '../playslots';
 import { PlayerPool } from '../videopool';
-import { Budget, type Layer } from '../previewplan';
+import type { Layer } from '../previewplan';
 import { onPreviewsPaused, previewsPaused } from '../previewgate';
 
 // ---- the player pool ------------------------------------------------------------------------
@@ -32,93 +34,8 @@ if (previewsPaused()) players.pauseAll();
 // Lock means lock: no player keeps a vault:// address or buffered frames.
 void onLocked(() => players.clearAll()).catch(() => {});
 
-/** For measurements in dev tools: `__mvPool.stats`, and `__mvPinBudget(n)` (null = automatic again). */
+/** For measurements in dev tools: `__mvPool.stats`. */
 (globalThis as unknown as { __mvPool?: PlayerPool<HTMLVideoElement> }).__mvPool = players;
-let pinned: number | null = null;
-(globalThis as unknown as { __mvPinBudget?: (n: number | null) => void }).__mvPinBudget = (n) => {
-  pinned = n;
-  budgetNow = n ?? budget.budget;
-  budgetSubs.forEach((s) => s());
-};
-
-// ---- watching how well the real videos play ------------------------------------------------------
-
-const budget = new Budget(2);
-let budgetNow = budget.budget;
-const budgetSubs = new Set<() => void>();
-let wanted = 0;
-let realAsked = 0;
-const lastQ = new WeakMap<HTMLVideoElement, { total: number; dropped: number }>();
-let monitoring = false;
-
-/** The grid says how many tiles play and how many of them it gave the real video. */
-export function reportPlan(playing: number, real: number) {
-  wanted = playing;
-  realAsked = real;
-  startMonitor();
-}
-
-export function useRealBudget(): number {
-  return useSyncExternalStore(
-    (cb) => {
-      budgetSubs.add(cb);
-      startMonitor();
-      return () => budgetSubs.delete(cb);
-    },
-    () => budgetNow,
-  );
-}
-
-function startMonitor() {
-  if (monitoring || typeof requestAnimationFrame === 'undefined') return;
-  monitoring = true;
-  let last = performance.now();
-  let frames = 0;
-  let slow = 0;
-  let sum = 0;
-  let windowStart = last;
-  const loop = (now: number) => {
-    const dt = now - last;
-    last = now;
-    const watching = wanted > 0 && !previewsPaused() && document.visibilityState === 'visible';
-    if (dt < 1000 && watching) {
-      frames++;
-      sum += dt;
-      if (dt > 50) slow++;
-    }
-    if (now - windowStart >= 2000) {
-      if (watching && frames > 10) {
-        let total = 0;
-        let dropped = 0;
-        for (const v of players.inUse()) {
-          if (v.dataset.layer !== 'real') continue;
-          const q = v.getVideoPlaybackQuality?.();
-          if (!q) continue;
-          const prev = lastQ.get(v);
-          // A reused player starts counting afresh.
-          if (prev && q.totalVideoFrames >= prev.total) {
-            total += q.totalVideoFrames - prev.total;
-            dropped += Math.max(0, q.droppedVideoFrames - prev.dropped);
-          }
-          lastQ.set(v, { total: q.totalVideoFrames, dropped: q.droppedVideoFrames });
-        }
-        const b = budget.look({ real: realAsked, wanted, frames: total, dropped, slowShare: slow / frames, avgFrameMs: sum / frames }, now);
-        if (pinned == null && b !== budgetNow) {
-          budgetNow = b;
-          budgetSubs.forEach((s) => s());
-        }
-      }
-      frames = 0;
-      slow = 0;
-      sum = 0;
-      windowStart = now;
-    }
-    // Every frame only while previews play; otherwise a look once a second (no busy loop).
-    if (wanted > 0 && !previewsPaused()) requestAnimationFrame(loop);
-    else setTimeout(() => requestAnimationFrame(loop), 1000);
-  };
-  requestAnimationFrame(loop);
-}
 
 // ---- one pooled player inside a layer ---------------------------------------------------------------
 
@@ -199,10 +116,15 @@ function flipTime(duration: number): number {
 
 // ---- a playing tile ----------------------------------------------------------------------------------
 
-const ORDER: Layer[] = ['flip', 'tiny', 'real'];
-const RANK: Record<Layer, number> = { thumb: 0, flip: 1, tiny: 2, real: 3 };
+/**
+ * What is stacked in a tile, by name: 'flip', 'gif', 'real', or 'tiny0', 'tiny1'… for the preview clip: one made
+ * again while its tile plays (sharper) fades in over the old one, whose file is about to be deleted.
+ */
+const kindOf = (name: string) => name.replace(/\d+$/, '') as Layer;
+const RANK: Record<Layer, number> = { thumb: 0, flip: 1, tiny: 2, gif: 2, real: 3 };
 const FADE_MS = 240;
-const SETTLE_MS = 160;
+/** Tiles flying past in a fast scroll never start a player. */
+export const SETTLE_MS = 160;
 
 export function VideoPreview(props: {
   id: number;
@@ -210,15 +132,18 @@ export function VideoPreview(props: {
   layer: Layer;
   hasStrip: boolean;
   hasTiny: boolean;
+  /** Which clip it is (previews.ts clipVersion). */
+  clip?: number;
+  /** The video (or the GIF) itself couldn't be played. */
+  onCantPlay?: (id: number) => void;
   durationMs: number | null;
   w: number;
   h: number;
   aspect: number;
   fit?: 'cover' | 'contain';
-  /** Start players at once (hover); otherwise only once the tile has stayed on screen a moment. */
+  /** Start at once; otherwise only once the tile has stayed on screen a moment. */
   eager?: boolean;
 }) {
-  // Tiles flying past in a fast scroll never start a player.
   const [settled, setSettled] = useState(!!props.eager);
   useEffect(() => {
     if (settled) return;
@@ -226,17 +151,23 @@ export function VideoPreview(props: {
     return () => clearTimeout(t);
   }, [settled]);
   // `top`: the layer on screen; `under`: the one it replaced, kept for the fade.
-  const [top, setTop] = useState<Layer>('thumb');
-  const [under, setUnder] = useState<Layer | null>(null);
-  const [ready, setReady] = useState<Set<Layer>>(() => new Set());
+  const [top, setTop] = useState('thumb');
+  const [under, setUnder] = useState<string | null>(null);
+  const [ready, setReady] = useState<Set<string>>(() => new Set());
+  /** Couldn't be played: the next best is shown instead. */
+  const [broken, setBroken] = useState<Set<string>>(() => new Set());
   const tinyEl = useRef<HTMLVideoElement | null>(null);
-  const want: Layer = settled || props.eager ? props.layer : 'thumb';
+  const tiny = `tiny${props.clip ?? 0}`;
+  const hasTiny = props.hasTiny && !broken.has(tiny);
+  const still = props.hasStrip ? 'flip' : 'thumb';
+  const wanted = props.layer === 'tiny' ? (hasTiny ? tiny : still) : props.layer;
+  const want = !settled && !props.eager ? 'thumb' : broken.has(wanted) ? (hasTiny ? tiny : still) : wanted;
   const duration = (props.durationMs ?? 0) / 1000;
 
   // While the wanted layer loads, a lighter one stands in if it is better than what shows
-  // (hover: the tiny clip at once, then the real video).
-  const standIn: Layer | null = want === 'real' ? (props.hasTiny ? 'tiny' : props.hasStrip ? 'flip' : null) : want === 'tiny' && props.hasStrip ? 'flip' : null;
-  const interim = standIn && !ready.has(want) && RANK[top] < RANK[standIn] ? standIn : null;
+  // (the mouse on a tile: the clip at once, then the video itself).
+  const standIn = want === 'real' ? (hasTiny ? tiny : still) : kindOf(want) === 'tiny' ? still : 'thumb';
+  const interim = standIn !== 'thumb' && !ready.has(want) && RANK[kindOf(top)] < RANK[kindOf(standIn)] ? standIn : null;
 
   // The wanted layer (or the stand-in) is ready: it fades in over the old one, which then goes.
   useEffect(() => {
@@ -252,49 +183,51 @@ export function VideoPreview(props: {
     return () => clearTimeout(t);
   }, [under, top]);
 
-  const markReady = (l: Layer) => setReady((r) => (r.has(l) ? r : new Set(r).add(l)));
-  const unready = (l: Layer) => setReady((r) => {
-    if (!r.has(l)) return r;
-    const n = new Set(r);
-    n.delete(l);
-    return n;
-  });
+  const mark = (l: string) => setReady((r) => (r.has(l) ? r : new Set(r).add(l)));
+  const fail = (l: string) => {
+    setBroken((b) => (b.has(l) ? b : new Set(b).add(l)));
+    setTop((t) => (t === l ? 'thumb' : t));
+    if (l === 'real' || l === 'gif') props.onCantPlay?.(props.id);
+  };
   // A layer that goes away must show its first picture again before it counts as ready.
-  const mounted = new Set<Layer>([want, top, ...(under ? [under] : []), ...(interim ? [interim] : [])].filter((l) => l !== 'thumb'));
-  const mountedKey = ORDER.filter((l) => mounted.has(l)).join(',');
+  const mounted = [...new Set([want, top, under, interim])].filter((l): l is string => l != null && l !== 'thumb').sort();
+  const mountedKey = mounted.join(',');
   useEffect(() => {
-    for (const l of ORDER) if (!mounted.has(l)) unready(l);
+    setReady((r) => ([...r].every((l) => mounted.includes(l)) ? r : new Set([...r].filter((l) => mounted.includes(l)))));
   }, [mountedKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const z = (l: Layer) => (l === top ? 2 : l === under ? 1 : 3);
-  const cls = (l: Layer) => `vlayer${ready.has(l) ? ' ready' : ''}`;
   const realStart = () => {
     const tv = tinyEl.current;
-    if (top === 'tiny' && tv && tv.isConnected && Number.isFinite(tv.currentTime)) return tinyToSource(tv.currentTime + 0.35, duration);
+    if (kindOf(top) === 'tiny' && tv && tv.isConnected && Number.isFinite(tv.currentTime)) return tinyToSource(tv.currentTime + 0.35, duration);
     if (top === 'flip') return flipTime(duration);
     return 0;
   };
-  return (
-    <span className="vstack" aria-hidden="true" data-top={top}>
-      {mounted.has('flip') && props.hasStrip && (
-        <span className={cls('flip')} style={{ zIndex: z('flip') }} ref={(el) => { if (el) markReady('flip'); }}>
-          <FlipBook id={props.id} w={props.w} h={props.h} aspect={props.aspect} />
-        </span>
-      )}
-      {mounted.has('tiny') && props.hasTiny && (
-        <span className={cls('tiny')} style={{ zIndex: z('tiny') }}>
-          <PooledVideo src={tinyUrl(props.id)} role="tiny" fit={props.fit}
+  const inside = (l: string) => {
+    switch (kindOf(l)) {
+      case 'flip':
+        return <FlipBook id={props.id} w={props.w} h={props.h} aspect={props.aspect} />;
+      case 'gif':
+        return <img className="live" src={mediaUrl(props.id)} alt="" draggable={false} style={{ objectFit: props.fit ?? 'cover' }} onLoad={() => mark(l)} onError={() => fail(l)} />;
+      case 'real':
+        return <PooledVideo src={mediaUrl(props.id)} role="real" fit={props.fit} startAt={realStart} onReady={() => mark(l)} onFail={() => fail(l)} />;
+      default:
+        return (
+          <PooledVideo src={tinyUrl(props.id, Number(l.slice(4)))} role="tiny" fit={props.fit} onFail={() => fail(l)}
             onReady={(v) => {
               tinyEl.current = v;
-              markReady('tiny');
+              mark(l);
             }} />
+        );
+    }
+  };
+  return (
+    <span className="vstack" aria-hidden="true" data-top={kindOf(top)}>
+      {mounted.map((l) => (
+        <span key={l} className={`vlayer${ready.has(l) ? ' ready' : ''}`} style={{ zIndex: l === top ? 2 : l === under ? 1 : 3 }}
+          ref={l === 'flip' ? (el) => { if (el) mark('flip'); } : undefined}>
+          {inside(l)}
         </span>
-      )}
-      {mounted.has('real') && (
-        <span className={cls('real')} style={{ zIndex: z('real') }}>
-          <PooledVideo src={mediaUrl(props.id)} role="real" fit={props.fit} startAt={realStart} onReady={() => markReady('real')} />
-        </span>
-      )}
+      ))}
     </span>
   );
 }
@@ -304,13 +237,34 @@ export function CoverVideo(props: {
   id: number;
   /** The small preview clip, when there is one (several cards playing at once); else the video itself. */
   light?: boolean;
+  /** The mouse is on the card: it plays whatever the others do. */
+  now?: boolean;
 }) {
-  const [shown, setShown] = useState(false);
+  /** The address whose first picture is there. */
+  const [shown, setShown] = useState('');
   // (Chosen when it starts: pointing at a card that plays doesn't start it over.)
   const [light, setLight] = useState(!!props.light);
+  // A clip made meanwhile (the first one, or a sharper one: the old one's file goes) is used at once.
+  useMadePreviews();
+  const clip = clipVersion(props.id);
+  const wantsClip = !!props.light;
+  /** Neither the clip nor the video itself plays: the still stays, and the place goes to another card. */
+  const [broken, setBroken] = useState(false);
+  useEffect(() => {
+    if (!clip || !wantsClip) return;
+    setLight(true);
+    setBroken(false);
+  }, [clip, wantsClip]);
+  // No clip yet: one is made soon, and until then only a few cards play the video itself.
+  const without = wantsClip && !light;
+  useEffect(() => (without ? wantCoverClip(props.id) : undefined), [without, props.id]);
+  const place = useOriginalPlace(without && !broken);
+  const src = light ? tinyUrl(props.id, clip) : mediaUrl(props.id);
   return (
-    <span className={`vlayer${shown ? ' ready' : ''}`} aria-hidden="true">
-      <PooledVideo src={light ? tinyUrl(props.id) : mediaUrl(props.id)} role="card" onReady={() => setShown(true)} onFail={() => setLight(false)} />
+    <span className={`vlayer${shown === src ? ' ready' : ''}`} aria-hidden="true">
+      {!broken && (!without || place || props.now) && (
+        <PooledVideo src={src} role="card" onReady={() => setShown(src)} onFail={() => (light ? setLight(false) : setBroken(true))} />
+      )}
     </span>
   );
 }

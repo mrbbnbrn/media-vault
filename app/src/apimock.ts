@@ -55,6 +55,7 @@ export const mock = {
       viewer: { smoothFit: true, smoothZoom: true, sharpen: false, seekSeconds: 5, seekBigSeconds: 30, muted: true, soundVolume: 0, gridColumns: 0, ambient: false, faceBoxes: false },
       builtinEngine: true,
       makePreviews: true,
+      previewsOnAgain: true,
       blockCapture: true,
       look: { sidebarRail: false, hoverInfo: true, faceCrop: false, uiScale: 1, style: 'default', tileGap: 10, tileRadius: 8, topBar: [] },
       stripMetadata: false,
@@ -276,6 +277,8 @@ export const mock = {
         return;
       case 'sharp_info':
         return { available: false, installed: false, problem: "SHARP isn't installed.", folder: 'C:\\MediaVault\\tools\\sharp', side: 1536 };
+      case 'sharp_cancel':
+        return;
       case 'subject_info':
         return mockSubjectInfo(String(a.model ?? ''));
       case 'subject_models':

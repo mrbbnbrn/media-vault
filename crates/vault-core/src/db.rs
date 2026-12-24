@@ -757,8 +757,10 @@ fn migrate(conn: &Connection) -> Result<()> {
     if has_table(conn, "faces")? {
         // The named faces without their fingerprints (half a KB each): what the
         // person folders' covers depend on is added up from this alone.
+        // And the faces not measured yet (poorfaces.rs), asked for all the time.
         conn.execute_batch(
-            "CREATE INDEX IF NOT EXISTS faces_named ON faces(person_id, auto, hidden, media_id) WHERE person_id IS NOT NULL;",
+            "CREATE INDEX IF NOT EXISTS faces_named ON faces(person_id, auto, hidden, media_id) WHERE person_id IS NOT NULL; \
+             CREATE INDEX IF NOT EXISTS faces_unmeasured ON faces(media_id) WHERE sharp IS NULL AND frame_ms = 0;",
         )?;
     }
     // ---- speed indexes (end) ----
@@ -774,6 +776,9 @@ fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS left_out (folder_id INTEGER PRIMARY KEY REFERENCES folders(id) ON DELETE CASCADE);",
     )?;
+    // The preview clips of the sharper kind (960 wide, December 2026), by their object id. An older
+    // app doesn't see the table: the clips it makes are the small ones, and aren't in here.
+    conn.execute_batch("CREATE TABLE IF NOT EXISTS clips_sharp (object_id TEXT PRIMARY KEY) WITHOUT ROWID;")?;
     Ok(())
 }
 
@@ -786,6 +791,9 @@ CREATE INDEX IF NOT EXISTS media_faces_queued ON media(id) WHERE faces_state = 2
 CREATE INDEX IF NOT EXISTS media_need_print ON media(id) WHERE phash_state = 0;
 CREATE INDEX IF NOT EXISTS media_need_previews ON media(id)
     WHERE kind = 'video' AND (preview_object_id IS NULL OR tiny_object_id IS NULL);
+CREATE INDEX IF NOT EXISTS media_need_gif_clips ON media(id) WHERE kind = 'gif' AND tiny_object_id IS NULL;
+-- (Clips of the smaller kind made before December 2026 are looked for among these.)
+CREATE INDEX IF NOT EXISTS media_clips ON media(id) WHERE kind = 'video' AND tiny_object_id > '';
 CREATE INDEX IF NOT EXISTS media_folder_items ON media(folder_id, imported_at, id);
 -- Each folder's newest and oldest item date (sorting folders by date), looked
 -- up per folder instead of reading the whole library after every change. Not
@@ -1301,7 +1309,7 @@ mod tests {
             [],
         )
         .unwrap();
-        c.execute_batch("DROP INDEX media_need_previews; ALTER TABLE media DROP COLUMN tiny_object_id; PRAGMA user_version = 11;").unwrap();
+        c.execute_batch("DROP INDEX media_need_previews; DROP INDEX media_need_gif_clips; DROP INDEX media_clips; ALTER TABLE media DROP COLUMN tiny_object_id; PRAGMA user_version = 11;").unwrap();
         migrate(&c).unwrap();
         let (p, t): (String, Option<String>) =
             c.query_row("SELECT preview_object_id, tiny_object_id FROM media", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
@@ -1493,7 +1501,7 @@ mod tests {
         c.execute("INSERT INTO faces(media_id, x, y, w, h, score, descriptor) VALUES (1, 0, 0, 0.1, 0.05, 1, x'00')", []).unwrap();
         c.execute("INSERT INTO faces(media_id, x, y, w, h, score, descriptor) VALUES (2, 0, 0, 0.1, 0.5, 1, x'00')", []).unwrap();
         // Back to how a v15 library looked (no v16 either), then upgrade.
-        c.execute_batch("ALTER TABLE faces DROP COLUMN px; ALTER TABLE faces DROP COLUMN sharp; ALTER TABLE faces DROP COLUMN turn; PRAGMA user_version = 15;").unwrap();
+        c.execute_batch("DROP INDEX faces_unmeasured; ALTER TABLE faces DROP COLUMN px; ALTER TABLE faces DROP COLUMN sharp; ALTER TABLE faces DROP COLUMN turn; PRAGMA user_version = 15;").unwrap();
         migrate(&c).unwrap();
         let v: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
         assert_eq!(v, SCHEMA_VERSION);
@@ -1762,6 +1770,17 @@ mod tests {
              AND deleted_at IS NULL AND thumb_object_id IS NOT NULL AND thumb_object_id <> '' ORDER BY id DESC LIMIT 5",
             "media_need_previews",
         );
+        uses(
+            "SELECT id FROM media WHERE kind = 'gif' AND tiny_object_id IS NULL AND NOT (size <= 9 AND IFNULL(width * height, 99) <= 9) \
+             AND deleted_at IS NULL AND thumb_object_id IS NOT NULL AND thumb_object_id <> '' ORDER BY id DESC LIMIT 5",
+            "media_need_gif_clips",
+        );
+        uses(
+            "SELECT id FROM media WHERE kind = 'video' AND preview_object_id IS NOT NULL AND (tiny_object_id > '' AND MAX(IFNULL(width, 9999), \
+             IFNULL(height, 9999)) > 480 AND NOT EXISTS (SELECT 1 FROM clips_sharp c WHERE c.object_id = media.tiny_object_id)) \
+             AND deleted_at IS NULL AND thumb_object_id IS NOT NULL AND thumb_object_id <> '' ORDER BY id DESC LIMIT 5",
+            "media_clips",
+        );
         uses("SELECT id FROM folders WHERE parent_id = 3", "folders_parent");
         uses("SELECT id FROM folders WHERE cover_media_id = 3", "folders_cover");
         uses("SELECT face_id FROM face_rejects WHERE folder_id = 3", "face_rejects_folder");
@@ -1773,6 +1792,7 @@ mod tests {
         // An item's free copies and the named faces are looked up too.
         uses("SELECT id FROM media m WHERE EXISTS(SELECT 1 FROM media c WHERE c.copy_of = m.id AND c.deleted_at IS NULL)", "media_copy_of");
         uses("SELECT COUNT(*), SUM(auto), SUM(hidden) FROM faces WHERE person_id IS NOT NULL", "COVERING INDEX faces_named");
+        uses("SELECT media_id FROM faces WHERE sharp IS NULL AND frame_ms = 0", "INDEX faces_unmeasured");
     }
 
     #[test]

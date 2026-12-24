@@ -280,7 +280,7 @@ export function Video3DSection() {
       </p>
       <div className="info" style={{ marginTop: 8 }}>
         {prep.running && prep.current
-          ? `${prep.stopping ? 'Stopping' : 'Preparing'} “${prep.current.name}”: ${Math.round(prep.current.fraction * 100)} %${!prep.stopping && prep.current.left != null ? `, ${aboutTime(prep.current.left)} left` : ''}${prep.queue.length ? ` · ${plural(prep.queue.length, 'more')} waiting` : ''}.`
+          ? `${prep.stopping ? 'Stopping' : 'Preparing'} “${prep.current.name}”: ${Math.round(prep.current.fraction * 100)} %${!prep.stopping && prep.waiting ? ', waiting while something plays' : !prep.stopping && prep.current.left != null ? `, ${aboutTime(prep.current.left)} left` : ''}${prep.queue.length ? ` · ${plural(prep.queue.length, 'more')} waiting` : ''}.`
           : 'Nothing is being prepared.'}
         {' '}Saved: {stats ? `${plural(count, 'video or GIF', 'videos and GIFs')} with 3D, ${formatBytes(bytes)}` : '…'}.
         {prep.lastError && (

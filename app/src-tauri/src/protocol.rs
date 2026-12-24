@@ -180,15 +180,25 @@ struct Row {
     folder: Option<i64>,
 }
 
-/// Items asked for recently, so a grid's thumbnails don't each wait for the
-/// library. All of it is thrown away as soon as anything in the library
-/// changes (Session::changes), and when the vault locks.
-struct Rows {
-    /// Which session and which change count the rows belong to.
-    stamp: Option<(usize, u64)>,
-    rows: std::collections::BTreeMap<i64, Row>,
+struct KeptRow {
+    row: Row,
+    /// The library's change count (Session::changes) when it was read.
+    at: u64,
 }
-static ROWS: Mutex<Rows> = Mutex::new(Rows { stamp: None, rows: std::collections::BTreeMap::new() });
+
+/// Items asked for recently, so a grid's thumbnails don't each wait for the
+/// library. After a change in the library they are read again, but while
+/// background work changes it all the time and something holds it, the one
+/// from before will do (see `item_row`): a few requests waiting for the
+/// library would stop every thumbnail and video. Emptied when the vault locks.
+struct Rows {
+    /// Which opening of a vault they belong to (Session::serial).
+    of: Option<u64>,
+    /// Counts how often they were emptied: what was read before that isn't put back.
+    emptied: u64,
+    rows: std::collections::BTreeMap<i64, KeptRow>,
+}
+static ROWS: Mutex<Rows> = Mutex::new(Rows { of: None, emptied: 0, rows: std::collections::BTreeMap::new() });
 /// More than this many kept: start again (a few hundred grids' worth).
 const ROWS_KEPT: usize = 20_000;
 
@@ -196,53 +206,125 @@ fn rows() -> std::sync::MutexGuard<'static, Rows> {
     ROWS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn item_row(s: &Session, id: i64) -> Option<Row> {
-    // Read before the library: a change made while it is read is never kept under the new count.
-    let stamp = (s as *const Session as usize, s.changes());
-    {
-        let mut g = rows();
-        if g.stamp != Some(stamp) {
-            g.stamp = Some(stamp);
-            g.rows.clear();
-        } else if let Some(r) = g.rows.get(&id) {
-            return Some(r.clone());
-        }
+impl Rows {
+    fn empty(&mut self, of: Option<u64>) {
+        self.of = of;
+        self.emptied += 1;
+        self.rows.clear();
     }
-    let row = s
-        .db()
+}
+
+/// The library as soon as it is free, but only a moment is waited for it (another
+/// request that looks something up has it no longer than that).
+fn db_soon(s: &Session) -> Option<crate::dbguard::DbGuard<'_>> {
+    s.try_db().or_else(|| {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        s.try_db()
+    })
+}
+
+/// An item's stored files. While something holds the library, those from
+/// before the last changes (then `true`), if only background work changed
+/// anything since (never after a picture was turned, say) and `old_will_do`
+/// finds them good enough. The caller asks again without that when one of
+/// them turns out to be gone.
+fn item_row(s: &Session, id: i64, old_will_do: impl FnOnce(&Row) -> bool) -> Option<(Row, bool)> {
+    // Read before the library: a change made while it is read is never kept under the new count.
+    let at = s.changes();
+    let (emptied, before) = {
+        let mut g = rows();
+        if s.is_closed() {
+            return None;
+        }
+        if g.of != Some(s.serial()) {
+            g.empty(Some(s.serial()));
+        }
+        let before = match g.rows.get(&id) {
+            Some(k) if k.at >= at => return Some((k.row.clone(), false)),
+            Some(k) if k.at >= s.last_real_change() && old_will_do(&k.row) => Some(k.row.clone()),
+            _ => None,
+        };
+        (g.emptied, before)
+    };
+    let db = match before {
+        None => s.db(),
+        Some(row) => match db_soon(s) {
+            Some(db) => db,
+            // (Locked in that moment: nothing is told any more.)
+            None => return (!s.is_closed()).then_some((row, true)),
+        },
+    };
+    let row = db
         .prepare_cached("SELECT object_id, thumb_object_id, ext, preview_object_id, tiny_object_id, folder_id FROM media WHERE id = ?")
         .and_then(|mut st| {
             st.query_row([id], |r| Ok(Row { obj: r.get(0)?, thumb: r.get(1)?, ext: r.get(2)?, preview: r.get(3)?, tiny: r.get(4)?, folder: r.get(5)? }))
         })
-        .ok()?;
+        .ok();
+    drop(db);
     let mut g = rows();
-    // (Locked meanwhile: nothing is kept, or it would stay until the next vault opens.)
-    if g.stamp == Some(stamp) && !s.is_closed() {
-        if g.rows.len() >= ROWS_KEPT {
-            g.rows.clear();
+    // (Locked meanwhile, or another library was put in its place: nothing is kept.)
+    if g.emptied == emptied && !s.is_closed() {
+        match &row {
+            None => {
+                g.rows.remove(&id);
+            }
+            Some(row) => {
+                if g.rows.len() >= ROWS_KEPT {
+                    g.rows.clear();
+                }
+                if g.rows.get(&id).is_none_or(|k| k.at <= at) {
+                    g.rows.insert(id, KeptRow { row: row.clone(), at });
+                }
+            }
         }
-        g.rows.insert(id, row.clone());
     }
-    Some(row)
+    // (Closed while this one waited for the library: nothing is told any more.)
+    if s.is_closed() {
+        return None;
+    }
+    row.map(|r| (r, false))
 }
 
 // ---- answering requests from a few threads -------------------------------------------------
 
-/// Requests from the window are answered by this many threads (instead of a
-/// new thread for each of the hundreds of thumbnails a grid asks for).
-const WORKERS: usize = 5;
+/// Requests from the window are answered by a few threads (instead of a new
+/// one for each of the hundreds of thumbnails a grid asks for), in two lanes:
+/// a video that plays never stands behind a screenful of thumbnails.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Lane {
+    /// Files and tiny preview clips.
+    Playing,
+    /// Thumbnails, frame strips and the rest.
+    Pictures,
+}
+
+/// Threads per lane.
+const WORKERS: usize = 4;
+
+pub fn lane(req: &Request<Vec<u8>>) -> Lane {
+    match req.uri().path().trim_start_matches('/').split('/').next() {
+        Some("media" | "tiny") => Lane::Playing,
+        _ => Lane::Pictures,
+    }
+}
 
 type Job = Box<dyn FnOnce() + Send + 'static>;
-static QUEUE: std::sync::OnceLock<Mutex<std::sync::mpsc::Sender<Job>>> = std::sync::OnceLock::new();
+type Queue = std::sync::OnceLock<Mutex<std::sync::mpsc::Sender<Job>>>;
+static PLAYING: Queue = Queue::new();
+static PICTURES: Queue = Queue::new();
 
-/// Answer a request on one of the worker threads (started the first time).
-pub fn run(job: impl FnOnce() + Send + 'static) {
-    let tx = QUEUE.get_or_init(|| {
+/// Answer a request on one of the lane's threads (started the first time).
+pub fn run(lane: Lane, job: impl FnOnce() + Send + 'static) {
+    let (queue, name) = match lane {
+        Lane::Playing => (&PLAYING, "playing"),
+        Lane::Pictures => (&PICTURES, "pictures"),
+    };
+    let tx = queue.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel::<Job>();
         let rx = Arc::new(Mutex::new(rx));
         for i in 0..WORKERS {
             let rx = rx.clone();
-            let _ = std::thread::Builder::new().name(format!("vault-protocol-{i}")).spawn(move || {
+            let _ = std::thread::Builder::new().name(format!("vault-{name}-{i}")).spawn(move || {
                 loop {
                     let job = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
                     let Ok(job) = job else { return };
@@ -293,9 +375,41 @@ fn serve_vault_inner(session: Option<&Session>, req: &Request<Vec<u8>>) -> Respo
             None => plain(StatusCode::NOT_FOUND, "Not found."),
         };
     }
-    let Some(Row { obj, thumb, ext, preview, tiny, folder }) = item_row(s, id) else {
+    // (An address that names another version of the thumbnail: the window
+    // keeps the answer under that name, so an older one won't do.)
+    // (Nor for a preview clip that was made again since the vault was opened: `tiny/7?n=1`.)
+    let made_again = |q: Option<&str>| q.is_some_and(|q| q.split('&').any(|kv| kv.starts_with("n=")));
+    let same = |r: &Row| match what {
+        "thumb" => is_version(req.uri().query(), r.thumb.as_deref()),
+        "tiny" => !made_again(req.uri().query()),
+        _ => true,
+    };
+    let Some((row, old)) = item_row(s, id, same) else {
         return plain(StatusCode::NOT_FOUND, "Not found.");
     };
+    let answer = serve_row(s, req, what, row);
+    let not_there = answer.status() == StatusCode::NOT_FOUND || answer.status().is_server_error();
+    if !old || !not_there {
+        return answer;
+    }
+    // Made, or replaced by another one, since that was read: as it is now.
+    match item_row(s, id, |_| false) {
+        Some((row, _)) => serve_row(s, req, what, row),
+        None => plain(StatusCode::NOT_FOUND, "Not found."),
+    }
+}
+
+/// The address asks for this thumbnail (`v` is the start of its object id), or for no special one.
+fn is_version(query: Option<&str>, thumb: Option<&str>) -> bool {
+    match query.and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("v="))) {
+        Some(v) => thumb.is_some_and(|t| v.len() == 8 && t.starts_with(v)),
+        None => true,
+    }
+}
+
+/// The answer from the files this item has.
+fn serve_row(s: &Session, req: &Request<Vec<u8>>, what: &str, row: Row) -> Response<Vec<u8>> {
+    let Row { obj, thumb, ext, preview, tiny, folder } = row;
     // An empty type: found from the first bytes below.
     let (kind, hex, mime) = match what {
         "media" => (ObjectKind::Media, obj, mime_for(&ext)),
@@ -336,6 +450,7 @@ fn serve_vault_inner(session: Option<&Session>, req: &Request<Vec<u8>>) -> Respo
     // Opening only needs the key briefly; reading happens without holding locks.
     let reader = s.vault().open_object(kind, &oid);
     match reader {
+        Ok(_) if s.is_closed() => plain(StatusCode::FORBIDDEN, "The vault is locked."),
         Ok(mut r) => {
             let len = r.len();
             let mime = if mime.is_empty() {
@@ -472,7 +587,7 @@ fn keep(s: &Session, f: impl FnOnce(&mut ChunkCache)) -> bool {
 /// another one opened).
 pub fn forget_cache() {
     chunks().clear();
-    *rows() = Rows { stamp: None, rows: std::collections::BTreeMap::new() };
+    rows().empty(None);
     thumbpages::forget();
 }
 
@@ -873,9 +988,10 @@ mod tests {
 
     #[test]
     fn an_answer_finished_after_locking_is_not_kept() {
+        let _one = crate::thumbpages::tests::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let t = tempfile::tempdir().unwrap();
         let (s, id, data) = vault_with_video(t.path(), 100_000);
-        let oid = ObjectId::from_hex(&item_row(&s, id).unwrap().obj).unwrap();
+        let oid = ObjectId::from_hex(&row_now(&s, id).unwrap().obj).unwrap();
         let ask = || serve_cached(&s, &oid, "video/mp4", "bytes=0-99");
         assert_eq!(ask().body()[..], data[..100]);
         s.close();
@@ -887,19 +1003,126 @@ mod tests {
 
     #[test]
     fn item_rows_are_kept_until_the_library_changes() {
+        let _one = crate::thumbpages::tests::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let t = tempfile::tempdir().unwrap();
         let (s, id, _) = vault_with_video(t.path(), 1000);
-        assert_eq!(item_row(&s, id).unwrap().thumb, None);
-        assert!(item_row(&s, id + 1).is_none());
+        assert_eq!(row_now(&s, id).unwrap().thumb, None);
+        assert!(row_now(&s, id + 1).is_none());
         s.db().execute("UPDATE media SET thumb_object_id = 'aa' WHERE id = ?", [id]).unwrap();
         s.mark_dirty_bg();
-        assert_eq!(item_row(&s, id).unwrap().thumb.as_deref(), Some("aa"), "a change shows at once");
+        assert_eq!(row_now(&s, id).unwrap().thumb.as_deref(), Some("aa"), "a change shows at once");
         // Answered from memory while nothing changes.
         s.db().execute("UPDATE media SET ext = 'mkv' WHERE id = ?", [id]).unwrap();
-        let r = item_row(&s, id).unwrap();
+        let r = row_now(&s, id).unwrap();
         assert!(r.ext == "mp4" || r.ext == "mkv");
         forget_cache();
-        assert_eq!(item_row(&s, id).unwrap().ext, "mkv");
+        assert_eq!(row_now(&s, id).unwrap().ext, "mkv");
+    }
+
+    fn row_now(s: &Session, id: i64) -> Option<Row> {
+        item_row(s, id, |_| true).map(|r| r.0)
+    }
+
+    /// The same request while another thread holds the library: the answer, and whether it had to wait for it.
+    fn while_held(s: &Session, req: impl Fn() -> Response<Vec<u8>> + Sync) -> (Response<Vec<u8>>, bool) {
+        std::thread::scope(|x| {
+            let held = s.db();
+            let job = x.spawn(&req);
+            let t0 = std::time::Instant::now();
+            while !job.is_finished() && t0.elapsed() < std::time::Duration::from_millis(700) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let waited = !job.is_finished();
+            drop(held);
+            (job.join().unwrap(), waited)
+        })
+    }
+
+    #[test]
+    fn a_busy_library_doesnt_stop_what_was_asked_for_before() {
+        // (Tests that use the rows take turns: each empties those of the others.)
+        let _one = crate::thumbpages::tests::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        let (s, id, data) = vault_with_video(t.path(), 1000);
+        let clip = |b: &[u8]| s.vault().add_object(ObjectKind::Thumbnail, b).unwrap().0;
+        let set = |column: &str, o: &ObjectId| s.db().execute(&format!("UPDATE media SET {column} = ?1 WHERE id = ?2"), rusqlite::params![o.to_hex(), id]).unwrap();
+        let get = |path: String| serve_vault(Some(&s), &Request::builder().uri(format!("vault://localhost/{path}")).body(Vec::new()).unwrap());
+        let media = || get(format!("media/{id}"));
+        let tiny = || get(format!("tiny/{id}"));
+        let (one, two) = (clip(b"\0\0\0\x18ftypone"), clip(b"\0\0\0\x18ftyptwo"));
+        set("tiny_object_id", &one);
+        // Never asked for: it has to wait.
+        let (r, waited) = while_held(&s, media);
+        assert!(waited && r.body() == &data);
+        // Background work changed something: what was known will do while the library is held…
+        s.mark_dirty_bg();
+        let (r, waited) = while_held(&s, media);
+        assert!(!waited && r.body() == &data);
+        assert!(tiny().body().ends_with(b"one"));
+        // …(not when the address says that the clip was made again since)…
+        s.mark_dirty_bg();
+        let (r, waited) = while_held(&s, || get(format!("tiny/{id}?n=1")));
+        assert!(waited && r.body().ends_with(b"one"));
+        s.mark_dirty_bg();
+        // …but not a clip that was deleted since: the new one is waited for.
+        set("tiny_object_id", &two);
+        s.vault().delete_object(ObjectKind::Thumbnail, &one).unwrap();
+        s.mark_dirty_bg();
+        let (r, waited) = while_held(&s, tiny);
+        assert!(waited && r.body().ends_with(b"two"), "{}", r.status());
+        // Nor a thumbnail that wasn't there yet, or is another one than the address names.
+        let pic = |b: u8| clip(&[&b"\xff\xd8\xff\xe0"[..], &[b; 20]].concat());
+        let (a, b) = (pic(1), pic(2));
+        assert_eq!(get(format!("thumb/{id}")).status(), StatusCode::NOT_FOUND);
+        set("thumb_object_id", &a);
+        s.mark_dirty_bg();
+        let (r, waited) = while_held(&s, || get(format!("thumb/{id}")));
+        assert!(waited && r.body().ends_with(&[1; 20]));
+        let named = |o: &ObjectId| format!("thumb/{id}?v={}", &o.to_hex()[..8]);
+        set("thumb_object_id", &b);
+        s.mark_dirty_bg();
+        let (r, waited) = while_held(&s, || get(named(&a)));
+        assert!(!waited && r.body().ends_with(&[1; 20]), "the one it asks for");
+        let (r, waited) = while_held(&s, || get(named(&b)));
+        assert!(waited && r.body().ends_with(&[2; 20]));
+        // You changed something (a picture turned): never what was before.
+        let turned = s.vault().add_object(ObjectKind::Media, &b"turned"[..]).unwrap().0;
+        set("object_id", &turned);
+        s.mark_dirty();
+        let (r, waited) = while_held(&s, media);
+        assert!(waited && r.body() == b"turned");
+        // Locked: nothing, whoever holds the library.
+        s.mark_dirty_bg();
+        s.close();
+        let (r, waited) = while_held(&s, media);
+        assert!(!waited && r.status() == StatusCode::FORBIDDEN);
+        assert!(item_row(&s, id, |_| true).is_none());
+    }
+
+    #[test]
+    fn what_was_read_before_the_rows_were_emptied_is_not_put_back() {
+        let _one = crate::thumbpages::tests::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        let (s, id, _) = vault_with_video(t.path(), 1000);
+        std::thread::scope(|x| {
+            let held = s.db();
+            let job = x.spawn(|| row_now(&s, id).is_some());
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            forget_cache(); // (another library is being put in its place)
+            drop(held);
+            assert!(job.join().unwrap());
+        });
+        let g = rows();
+        assert!(g.of != Some(s.serial()) || !g.rows.contains_key(&id));
+        drop(g);
+        // Another vault with the same item number never gets this one's row.
+        assert!(row_now(&s, id).is_some());
+        let t2 = tempfile::tempdir().unwrap();
+        let (s2, id2, data) = vault_with_video(t2.path(), 300);
+        assert_eq!(id, id2);
+        s2.mark_dirty_bg();
+        let (r, waited) = while_held(&s2, || serve_vault(Some(&s2), &Request::builder().uri(format!("vault://localhost/media/{id}")).body(Vec::new()).unwrap()));
+        assert!(waited && r.body() == &data);
     }
 
     #[test]
@@ -907,20 +1130,44 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         for i in 0..50 {
             let tx = tx.clone();
-            run(move || {
+            run(Lane::Playing, move || {
                 let _ = tx.send((i, std::thread::current().name().map(str::to_string)));
             });
         }
         // One that goes wrong doesn't stop the others.
-        run(|| panic!("a broken request"));
+        run(Lane::Playing, || panic!("a broken request"));
         let tx2 = tx.clone();
-        run(move || {
+        run(Lane::Playing, move || {
             let _ = tx2.send((99, std::thread::current().name().map(str::to_string)));
         });
         let got: Vec<(i32, Option<String>)> = (0..51).map(|_| rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap()).collect();
         let names: HashSet<String> = got.iter().filter_map(|g| g.1.clone()).collect();
-        assert!(names.len() <= WORKERS && names.iter().all(|n| n.starts_with("vault-protocol-")), "{names:?}");
+        assert!(names.len() <= WORKERS && names.iter().all(|n| n.starts_with("vault-playing-")), "{names:?}");
         assert!(got.iter().any(|g| g.0 == 99));
+    }
+
+    #[test]
+    fn a_video_doesnt_stand_behind_the_thumbnails() {
+        let of = |path: &str| lane(&Request::builder().uri(format!("vault://localhost/{path}")).body(Vec::new()).unwrap());
+        assert_eq!((of("media/7"), of("tiny/7?r=1")), (Lane::Playing, Lane::Playing));
+        assert_eq!((of("thumb/7?small=1"), of("preview/7"), of("upscaled/7"), of("")), (Lane::Pictures, Lane::Pictures, Lane::Pictures, Lane::Pictures));
+        // Every thread of the one lane is busy, and more wait.
+        let gate = Arc::new(Mutex::new(()));
+        let held = gate.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        for _ in 0..WORKERS * 3 {
+            let (gate, tx) = (gate.clone(), tx.clone());
+            run(Lane::Pictures, move || {
+                drop(gate.lock());
+                let _ = tx.send("a thumbnail");
+            });
+        }
+        run(Lane::Playing, move || {
+            let _ = tx.send("a video");
+        });
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap(), "a video");
+        drop(held);
+        assert_eq!(rx.iter().count(), WORKERS * 3);
     }
 
     fn get_range(s: &Session, id: i64, range: &str) -> Response<Vec<u8>> {
@@ -1029,16 +1276,16 @@ mod tests {
         let _one = crate::thumbpages::tests::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let t = tempfile::tempdir().unwrap();
         let (s, id, _) = vault_with_video(t.path(), 3 << 20);
-        let oid = ObjectId::from_hex(&item_row(&s, id).unwrap().obj).unwrap();
+        let oid = ObjectId::from_hex(&row_now(&s, id).unwrap().obj).unwrap();
         // A request got past the first look, then the vault was locked (lock_now: close, then forget).
         s.close();
         forget_cache();
         assert_eq!(serve_cached(&s, &oid, "video/mp4", "bytes=0-").status(), StatusCode::FORBIDDEN);
         assert!(chunks().file(&oid).is_none());
         assert!(!keep(&s, |c| c.add_file(oid, 1, 1)));
-        let _ = item_row(&s, id);
+        let _ = row_now(&s, id);
         let g = rows(); // (other tests use it too: only what belongs to this vault counts)
-        assert!(g.stamp.map(|x| x.0) != Some(&s as *const Session as usize) || !g.rows.contains_key(&id));
+        assert!(g.of != Some(s.serial()) || !g.rows.contains_key(&id));
     }
 
     /// Seek latency through the protocol, before (each request opens the file

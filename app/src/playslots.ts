@@ -3,7 +3,11 @@
 // playing cover is a decoder. The first ones there keep their turn; when one
 // scrolls away, the next one that waits gets it.
 
-import { useEffect, useSyncExternalStore } from 'react';
+import { useEffect, useState, useSyncExternalStore } from 'react';
+import { onPreviewsPaused, previewsPaused } from './previewgate';
+
+/** Previews rest (previewgate.ts): for what isn't a player and can't be paused, a GIF. */
+export const usePreviewsPaused = () => useSyncExternalStore(onPreviewsPaused, previewsPaused);
 
 export class PlaySlots {
   /** On screen and wanting to play, in the order they came. */
@@ -49,6 +53,20 @@ export class PlaySlots {
 }
 
 const slots = new PlaySlots(12);
+
+// Of those, the ones that have no preview clip yet play the video itself: at most four (previewplan.ts MAX_ORIGINALS).
+const originals = new PlaySlots(4);
+let cards = 0;
+/** May this card play the video itself now? (`on`: it has to, there is no clip.) */
+export function useOriginalPlace(on: boolean): boolean {
+  const [me] = useState(() => ++cards);
+  useEffect(() => {
+    if (!on) return;
+    originals.want(me);
+    return () => originals.leave(me);
+  }, [on, me]);
+  return useSyncExternalStore((f) => originals.subscribe(me, f), () => on && originals.plays(me));
+}
 
 // One watcher for all cards: which of them are on screen.
 const watched = new Map<Element, number>();

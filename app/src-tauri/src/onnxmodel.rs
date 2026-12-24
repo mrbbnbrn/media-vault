@@ -130,11 +130,17 @@ where
     let (kind, id, try_gpu) = (run.kind, run.id, run.try_gpu);
     // One model on the graphics card at a time (gpuroom.rs).
     let waited = Instant::now();
+    let queued = gpuroom::wanted(kind);
     let turn = gpuroom::turn();
+    drop(queued);
     let wait = waited.elapsed();
     let mut guard = slot.lock();
     if guard.as_ref().is_some_and(|l| l.key() != run.key) {
         *guard = None; // a different model (or size): free the old one first (they're big)
+    }
+    // Not on the card any more (gpuroom.rs `kept_off`).
+    if !try_gpu && guard.as_ref().is_some_and(|l| l.gpu()) {
+        *guard = None;
     }
     // On the processor since a fall-back: the graphics card again now and then.
     if try_gpu && guard.as_ref().is_some_and(|l| !l.gpu()) && gpuroom::retry_gpu_due(id) {
@@ -153,6 +159,11 @@ where
     for &dev in order {
         if run.gpu_only.is_some() && !dev.gpu() {
             break;
+        }
+        if dev.gpu() && gpuroom::kept_off(id) {
+            // (Asked again here: the card may have hung a moment ago, in this very run or while this one waited.)
+            *guard = None;
+            continue;
         }
         if !dev.gpu() {
             turn.off_card(); // the face scan may use it meanwhile
@@ -174,6 +185,7 @@ where
                 }
                 Err(e) => {
                     if dev.gpu() {
+                        gpuroom::trouble(&e);
                         card_said = Some(e.clone());
                     }
                     last_err = e;
@@ -222,6 +234,7 @@ where
             Err(e) => {
                 *guard = None;
                 if gpu {
+                    gpuroom::trouble(&e);
                     card_said = Some(e.clone());
                 }
                 last_err = e;

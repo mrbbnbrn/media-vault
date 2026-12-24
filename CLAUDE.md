@@ -185,6 +185,9 @@ app/src/                 React window
   screens/Viewer.tsx, components/Player.tsx   viewer, slideshow settings, every player window
   screens/MultiScreen.tsx, Settings.tsx, Start.tsx, CreateVault.tsx, Recover.tsx
   components/PhoneTransfer.tsx, transfer.ts, transferlogic.ts, mocktransfer.ts, phoneoriginal.ts   phone transfer UI
+  previewplan.ts, previews.ts   what each grid tile plays; making the preview clips
+  bgpace.ts, quietwork.ts, movingshown.ts   background work waits while something that moves is watched
+  wallfit.ts, ctrlwheel.ts, components/GifCover.tsx   pictures of walls at the size shown; Ctrl + wheel; GIF covers as clips
   presets.ts             PlaybackSettings (normalize old saves)
   crisp.ts, smart3d.ts   crisp depth edges, what lies behind them, sharper fill; auto strength, smart camera
   splat.ts, splatdraw.ts, components/Splat3D.tsx   Real 3D (SHARP): the scenes, drawing them (WebGL2)
@@ -387,6 +390,25 @@ How to record changes:
   build only after "go" (small bug fixes right away); ask questions directly; push once per finished batch.
 
 ### Recent changes
+- 2026-12-24 (Claude Code on the user's PC; the user: previews lag most of the time, "do all 3 rounds"): **the speed round.** No schema, vault format or wire
+  change (a table `clips_sharp` and three indexes are made when missing). Four builders, three independent reviews, their findings fixed.
+  - **Why it lagged:** nine 4K videos fill the graphics card's video decoder (measured: 100 %, 22 of 30 fps); preview clips were switched off; the old budget
+    kept swapping players; and background threads with Windows' background priority held the library for seconds when the processor was full.
+  - **Grid (`previewplan.ts gridLayers`):** tiles always play their preview clip; the video itself only under the mouse (after 250 ms) and for at most 4 tiles
+    without a clip; at most 30 clips; what is on screen goes first. Don't bring a measuring budget back to the grid (`Budget` is the river's only).
+  - **Clips:** at most 960 px, 30 fps, about 1.5 Mbit/s; GIFs get one too (light ones play as they are: `lightGif` = `LIGHT_GIF_*` in cmd_media.rs). Older
+    426 px clips are made again last of all (`clips_sharp` says which are new). About 1.1 GB per 1,000 videos. "Make preview clips" was switched on once
+    (`previews_on_again`); Stop in the ring lasts until the vault is opened next time.
+  - **Background work:** `Using.previews` / `whileNobodyWatches` (bgpace.ts, quietwork.ts): it waits while previews, videos, slideshows, GIFs or moving 3D are
+    watched (at most 30 minutes without input). Every "I am showing something" must be taken back on every path (movingshown.ts).
+  - **Library lock:** a background thread leaves Windows' background mode before it takes the library (`FullSpeed`, `DbGuard`). vault:// answers what it
+    knows while the library is held (protocol.rs `KeptRow`), in two lanes; so **a change of an item's original must call `mark_dirty()`, never `_bg`.**
+  - **Reclaim** after an unlock waits until nobody is at the PC (or 10 minutes, or less than 10 GB free) and rests in between.
+  - **Walls, covers, river, museum:** pictures decoded at the size shown (`wallfit.ts`), covers and wall GIFs as clips (`GifCover.tsx`; at most 24 GIFs, 4 covers
+    without a clip), Breathing by transforms, Ctrl + wheel in `ctrlwheel.ts`.
+  - **3D:** Real 3D starts after 5 s on a picture and stops when you leave it; look-ahead ends with the viewer; models are freed when idle; after a card hang
+    SHARP and the full BiRefNet stay off the card until the app restarts. End of `docs/picture-3d-looks-plan.md`.
+  - Tested: all window and Rust tests, clips against originals in a hidden Chromium window. **Not tried in the real app, on the real vault or with the real models.**
 - 2026-12-23 (Claude Code on the user's PC; sketched first, then "I like the design, add good camera motions", "Go, build it"): **the 3D menu is a panel
   beside the picture** (`components/Panel3D.tsx`, `styles/panel3d.css`) and one split button "3D | <look> ▾" (the three old ones and the long menu are gone;
   wherever these notes say "3D ▾", it is this menu now). Looks (`looks3d.ts`: six built-in, your own), Movement / Effects / Edges on tabs, Undo, "Hold: before",

@@ -833,8 +833,17 @@ pub(crate) fn reclaim_away(s: &Session, gate: &std::sync::Mutex<()>, waiting: &d
 }
 
 /// How long after unlocking the automatic reclaim looks whether there is
-/// anything to do: by then the first pages are shown.
-pub const AFTER_UNLOCK: std::time::Duration = std::time::Duration::from_secs(60);
+/// anything to do at the earliest: by then the first pages are shown.
+const AFTER_UNLOCK: std::time::Duration = std::time::Duration::from_secs(60);
+/// …and at the latest: from the one to the other it waits until nobody is at the PC.
+const AFTER_UNLOCK_AT_LATEST: std::time::Duration = std::time::Duration::from_secs(600);
+/// With less free space than this on the vault's drive it doesn't wait for that.
+const LOW_SPACE: u64 = 10_000_000_000;
+
+/// Whether the reclaim after unlocking begins now.
+fn after_unlock_due(since: std::time::Duration, away: bool, low: bool) -> bool {
+    since >= AFTER_UNLOCK && (away || low || since >= AFTER_UNLOCK_AT_LATEST)
+}
 
 /// What the two settings ask for: nothing by itself (None), or whether every
 /// pack holding anything deleted is rewritten. "Remove deleted files' bytes
@@ -933,6 +942,36 @@ pub(crate) fn reclaim_soon(inner: crate::Shared, s: std::sync::Arc<Session>, aft
     });
 }
 
+/// The automatic reclaim after unlocking. It may copy gigabytes, so it waits a
+/// while for a moment when nobody is at the PC. With "Remove deleted files'
+/// bytes right away" on it doesn't. `purged`: old items were just deleted from the trash.
+pub(crate) fn reclaim_after_unlock(inner: crate::Shared, s: std::sync::Arc<Session>, purged: bool) {
+    if inner.config.lock().unwrap_or_else(|e| e.into_inner()).reclaim_all {
+        if purged {
+            crate::cmd_library::reclaim_soon(inner.clone(), s.clone());
+        }
+        return reclaim_soon(inner, s, AFTER_UNLOCK);
+    }
+    std::thread::spawn(move || {
+        const LOOK: std::time::Duration = std::time::Duration::from_secs(20);
+        let begin = std::time::Instant::now();
+        let root = s.vault().root().to_path_buf();
+        // (Asked now and then only: a drive that sleeps would be woken.)
+        let is_low = || crate::diskspace::free_bytes(&root).is_some_and(|f| f < LOW_SPACE);
+        let (mut low, mut looked) = (is_low(), begin);
+        while !after_unlock_due(begin.elapsed(), crate::userbusy::away(), low) {
+            if s.is_closed() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            if !low && looked.elapsed() >= LOOK {
+                (low, looked) = (is_low(), std::time::Instant::now());
+            }
+        }
+        reclaim_soon(inner, s, std::time::Duration::ZERO);
+    });
+}
+
 /// After deleting for good: every pack holding anything deleted is rewritten,
 /// so no deleted file's bytes stay in the vault folder.
 pub fn reclaim_all_deleted(s: &Session) -> Result<ReclaimReport, String> {
@@ -955,6 +994,14 @@ fn worth_it(s: &Session, min_waste: f64, settled: std::time::Duration) -> Result
 
 fn gb(b: u64) -> String {
     format!("{:.2} GB", b as f64 / (1u64 << 30) as f64)
+}
+
+/// How long a clean-up nobody asked for rests in the middle of a big file,
+/// after `worked` without a rest: about as long, while the window is used or
+/// something plays in it. (Short: whoever wants to write to the pack waits.)
+fn breath(u: crate::userbusy::Using, worked: std::time::Duration) -> Option<std::time::Duration> {
+    use std::time::Duration;
+    if (u.hands || u.watched()) && worked >= Duration::from_millis(25) { Some(worked.min(Duration::from_millis(100))) } else { None }
 }
 
 /// Copy what is still used out of wasteful packs, in rounds of at most
@@ -1010,6 +1057,9 @@ fn reclaim_rounds(s: &Session, min_waste: f64, cancel: &AtomicBool, how: Manners
     // (Once for each library: a backup may be put back between two rounds.)
     let mut checked = None;
     loop {
+        if how.polite {
+            crate::userbusy::give_way(&|| stop() || waiting());
+        }
         // An import goes first (it may have ended the round before).
         while waiting() && !stop() {
             std::thread::sleep(std::time::Duration::from_millis(500));
@@ -1035,7 +1085,19 @@ fn reclaim_rounds(s: &Session, min_waste: f64, cancel: &AtomicBool, how: Manners
                 crate::userbusy::give_way(&|| stop() || waiting());
             }
         };
-        let plan = packs.compact_settled(min_waste, how.settled, room, &|| stop() || waiting(), &between).map_err(|e| e.to_string())?;
+        // Asked every few megabytes, also in the middle of a file, while the pack is held:
+        // nothing in here may wait for the vault or the library, only rest a moment.
+        let rested = std::cell::Cell::new(std::time::Instant::now());
+        let halt = || {
+            if how.polite
+                && let Some(d) = breath(crate::userbusy::now(), rested.get().elapsed())
+            {
+                std::thread::sleep(d);
+                rested.set(std::time::Instant::now());
+            }
+            stop() || waiting()
+        };
+        let plan = packs.compact_settled(min_waste, how.settled, room, &halt, &between).map_err(|e| e.to_string())?;
         rep.skipped_for_space = plan.skipped;
         rep.unreadable = plan.unreadable;
         rep.damaged += plan.damaged;
@@ -1074,6 +1136,7 @@ fn reclaim_rounds(s: &Session, min_waste: f64, cancel: &AtomicBool, how: Manners
 /// Delete the packs a reclaim emptied. Not while a library backup is being
 /// put back: what it lists may be in one of them, and is in the index again after that.
 pub(crate) fn delete_emptied(s: &Session, plan: &CompactPlan) -> Result<Vec<std::path::PathBuf>, String> {
+    let _fast = crate::analyse::full_speed(); // (every save waits for this)
     let _saves = s.hold_saves();
     // (The vault itself isn't held: a pack another program holds is waited for.)
     let packs = s.vault().packs();
@@ -1580,6 +1643,42 @@ mod tests {
         assert!(why.contains("2.bin"), "{why}");
         assert_eq!(crate::strays::missing_to_trash(&s).unwrap(), 1);
         assert!(reclaim_all_deleted(&s).unwrap().reclaimed_bytes >= 60_000);
+    }
+
+    #[test]
+    fn the_reclaim_after_unlocking_waits_for_a_quiet_moment() {
+        use std::time::Duration;
+        let secs = Duration::from_secs;
+        assert!(!after_unlock_due(secs(59), true, true), "the first pages come first");
+        assert!(after_unlock_due(secs(60), true, false), "nobody there");
+        assert!(after_unlock_due(secs(60), false, true), "the drive is nearly full");
+        assert!(!after_unlock_due(secs(599), false, false));
+        assert!(after_unlock_due(secs(600), false, false), "at the latest");
+        // In the middle of a big file: as long as it worked, while somebody is there.
+        let nobody = crate::userbusy::Using::default();
+        let watching = crate::userbusy::Using { previews: true, ..nobody };
+        let ms = Duration::from_millis;
+        assert_eq!(breath(nobody, secs(9)), None);
+        assert_eq!(breath(watching, ms(10)), None);
+        assert_eq!(breath(watching, ms(60)), Some(ms(60)));
+        assert_eq!(breath(crate::userbusy::Using { hands: true, ..nobody }, secs(9)), Some(ms(100)));
+    }
+
+    #[test]
+    fn a_reclaim_while_a_video_plays_is_slower_but_does_it_all() {
+        let _turn = crate::facescan::TEST_TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        let s = filled(t.path(), 8);
+        for i in 0..4 {
+            delete_for_good(&s, &format!("{i}.bin"));
+        }
+        crate::userbusy::set(crate::userbusy::Using { video: true, ..Default::default() });
+        let how = Manners { polite: true, ..Manners::default() };
+        let r = reclaim_over(&s, 1e-9, &AtomicBool::new(false), how, "test");
+        crate::userbusy::reset();
+        assert!(r.unwrap().reclaimed_bytes >= 4 * 60_000);
+        assert_eq!(info(&s).unwrap().reclaimable_bytes, 0);
+        check_all_present(&s).unwrap();
     }
 
     #[test]

@@ -108,6 +108,11 @@ pub fn is_valid(s: &str) -> bool {
 pub(crate) const BACKFILL_SQL: &str = "SELECT DISTINCT thumb_object_id FROM media WHERE sketch IS NULL \
      AND thumb_object_id IS NOT NULL AND thumb_object_id <> '' LIMIT 40";
 
+/// (No folder card shows a sketch: the cards kept in memory stay good.)
+fn store(conn: &rusqlite::Connection, thumb: &str, sketch: &str) -> rusqlite::Result<usize> {
+    crate::util::quietly(conn, |c| c.prepare_cached("UPDATE media SET sketch = ?1 WHERE thumb_object_id = ?2 AND sketch IS NULL")?.execute([sketch, thumb]))
+}
+
 /// Sketches for items that have a thumbnail but none yet (older libraries,
 /// free copies, thumbnails saved some other way). Slow and steady, while the
 /// vault is open; checks again every few seconds.
@@ -139,9 +144,7 @@ pub fn backfill(s: Arc<Session>) {
                     .and_then(|oid| s.vault().read_object(ObjectKind::Thumbnail, &oid).ok())
                     .and_then(|bytes| sketch_from_encoded(&bytes))
                     .unwrap_or_default();
-                let _ = s.db().prepare_cached("UPDATE media SET sketch = ?1 WHERE thumb_object_id = ?2 AND sketch IS NULL").and_then(|mut st| st.execute(
-                    rusqlite::params![sketch, thumb],
-                ));
+                let _ = store(&s.db(), &thumb, &sketch);
                 s.mark_dirty_bg();
                 // Leave the computer to the things you are doing.
                 std::thread::sleep(Duration::from_millis(3));
@@ -216,6 +219,21 @@ mod tests {
         assert!(!is_valid("43abc"));
         assert!(!is_valid(""));
         assert!(is_valid("11abc"));
+    }
+
+    #[test]
+    fn a_sketch_keeps_the_folder_cards() {
+        let c = vault_core::db::create_empty().unwrap();
+        c.execute_batch(
+            "INSERT INTO folders(id, name, created_at) VALUES (1, 'A', 0); \
+             INSERT INTO media(object_id, thumb_object_id, folder_id, kind, original_name, ext, size, sha256, imported_at) \
+             VALUES ('o', 't', 1, 'image', 'x', 'jpg', 1, 'h', 0), ('p', 't', 1, 'image', 'y', 'jpg', 1, 'h', 0);",
+        )
+        .unwrap();
+        let before = crate::util::conn_state(&c);
+        assert_eq!(store(&c, "t", "11abc").unwrap(), 2);
+        assert_eq!(crate::util::conn_state(&c), before);
+        assert_eq!(store(&c, "t", "11fff").unwrap(), 0, "only where there is none yet");
     }
 
     #[test]

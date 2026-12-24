@@ -4,6 +4,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { api, vaultSession } from './api';
 import { lockListeners } from './mockbus';
+import { setShowing } from './bgpace';
+import { jobList } from './jobs';
 import { resetSpeeds } from './speeds3d';
 import { cleanChoices, packIndex, parseIndex, type TrackIndex } from './trackformat';
 import { endPrepare3d, endPrepare3dOf, prep3dState, prepare3d, setPrepSource, stopPrepare3d, stopPrepare3dOf, type Want3d } from './video3d';
@@ -182,6 +184,30 @@ describe('preparing 3D for a video', { timeout: 60_000 }, () => {
     expect(events.indexOf('save s1')).toBeGreaterThan(secondDepth);
     // Frames are calmed in order.
     expect(events.filter((e) => e.startsWith('calm')).map((e) => Number(e.slice(5)))).toEqual(Array.from({ length: 95 }, (_, i) => i));
+  });
+
+  it('waits while something that moves is being watched, says so, and Stop works meanwhile', async () => {
+    source(60);
+    setShowing(true);
+    try {
+      prepare3d([video(1)], choices);
+      await until(() => prep3dState().waiting);
+      await new Promise((r) => setTimeout(r, 700));
+      expect(events).toEqual([]);
+      expect(jobList().find((j) => j.id === 'video3d')!.detail).toBe('clip 1 · waiting while something plays');
+      setShowing(false);
+      await until(() => events.includes('calm 30'));
+      setShowing(true); // in the middle of it: the next piece of work waits
+      await until(() => prep3dState().waiting);
+      const n = events.filter((e) => e.startsWith('depth')).length;
+      await new Promise((r) => setTimeout(r, 700));
+      expect(events.filter((e) => e.startsWith('depth'))).toHaveLength(n);
+      stopPrepare3d();
+      await until(() => !prep3dState().running);
+      expect([prep3dState().waiting, indexOf(1)?.complete]).toEqual([false, false]);
+    } finally {
+      setShowing(false);
+    }
   });
 
   it('keeps the old 3D until the new one is whole', async () => {

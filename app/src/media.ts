@@ -1,7 +1,8 @@
 // Media helpers: thumbnail making (in memory, never on disk), GIF / animated
 // WebP length, and the playable item shape shared by every player.
 
-import { api, jobsApi, mediaUrl, localUrl, thumbUrl, type Item, type Kind, type LocalItem } from './api';
+import { api, jobsApi, mediaUrl, localUrl, thumbUrl, tinyUrl, type Item, type Kind, type LocalItem } from './api';
+import { clipVersion } from './previews';
 import { loopJob } from './jobs';
 import type { Entry } from './playlist';
 import { decodeText, fetchBytes, pdfThumbCanvas, textThumbCanvas } from './docs';
@@ -26,6 +27,8 @@ export interface PlayItem extends Entry {
   resumeMs?: number | null;
   /** Videos: a small preview clip (frame strip) exists. */
   preview?: boolean;
+  /** Videos and GIFs: the address of their small silent preview clip, where there is one (walls play it in small tiles). */
+  tiny?: string | null;
   /** Picture size when known (for the grow-from-the-tile animation). */
   width?: number | null;
   height?: number | null;
@@ -48,6 +51,7 @@ export function fromItem(i: Item): PlayItem {
     favourite: i.favourite,
     resumeMs: i.resumeMs,
     preview: i.preview,
+    tiny: i.tiny ? tinyUrl(i.id, clipVersion(i.id)) : null,
     width: i.width,
     height: i.height,
   };

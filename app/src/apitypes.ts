@@ -205,7 +205,7 @@ export interface AppConfig {
   preview: 'all' | 'hover' | 'off';
   /** While previewing, the hovered video/GIF shows uncropped. */
   wholeOnHover: boolean;
-  /** Video previews: tiny clips first and the real video when the PC keeps up, or tiny clips only (hover still plays the real video). */
+  /** Tiles play their small clip; under the mouse the video itself ('auto') or the clip too ('tiny'). */
   previewQuality?: 'auto' | 'tiny';
   /** Grid shows every item at its true shape (no cropping). */
   gridShape: boolean;
@@ -216,8 +216,10 @@ export interface AppConfig {
   enginePrivate?: boolean;
   /** Small things the window remembers (switches.ts; changed only there). */
   remembered?: Record<string, string>;
-  /** Make small preview clips of videos in the background. */
+  /** Make small preview clips of videos and GIFs in the background. */
   makePreviews: boolean;
+  /** `makePreviews` was switched on once for everybody (App.tsx). */
+  previewsOnAgain?: boolean;
   /** Hide the app's windows from screenshots, screen recording and screen sharing. */
   blockCapture: boolean;
   look: LookSettings;

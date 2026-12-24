@@ -59,21 +59,24 @@ import { useFaceAlign } from './FaceAlign';
 // 3D photos (begin)
 import { depthAhead, depthPack, depthSetup, frameFeed, knownDepth, motionChoice, NO_DEPTH_PACK, pathFor, pickAhead } from '../depth';
 import { effectAmount, NEED_OUTLINE, subjectAhead, subjectOf, subjectPack } from '../subject';
+import { behindsSettled, bordersSettled } from '../looklayers';
 import { aheadCount, edgesStrength } from '../layers';
 import { notePictures } from '../derived';
-import { layersAhead, startIdlePrepare } from '../prepare';
+import { layersAhead, layersMs, startIdlePrepare, stopAhead, wants3d } from '../prepare';
 import { inpaintChoice, inpaintPack, noFillText } from '../inpaint';
 import { packText } from '../packs';
-import { subjectPng } from '../plate';
+import { layersSettled, subjectPng } from '../plate';
 import { lazyPart } from '../lazypart';
 import { beginStep, endStep, stepRunning } from '../perf';
-import { setVideoPlaying } from '../bgpace';
+import { setVideoPlaying, using } from '../bgpace';
+import { useShowing } from '../showing';
+import { useMovingShown } from '../movingshown';
 import { onLayersChange, topLayer } from '../keylayers';
 // The 3D picture and the upscale comparison (both WebGL) load when first used.
 const Depth3D = lazyPart(() => import('./Depth3D').then((m) => m.Depth3D));
 import type { PictureLooks } from './Depth3D';
 import { Splat3D } from './Splat3D';
-import { NO_SHARP, sceneFor, sharpPack } from '../splat';
+import { hasScene, makeScene, NO_SHARP, savedScene, sharpPack, whenStayed } from '../splat';
 import { autoStrength, smartMove } from '../smart3d';
 import { wiggleOptions } from '../depthlook';
 import { wiggleGif, wiggleGifSize } from '../wiggle';
@@ -220,6 +223,9 @@ const NO_LOOP = { a: null, b: null } as { a: number | null; b: number | null };
 
 /** SHARP is switched on but not there: said once, not on every picture. */
 let toldNoSharp = false;
+
+/** The viewer whose next pictures the 3D models work out ahead (the last one that asked): when it goes, so does its list. */
+let aheadFor: object | null = null;
 
 /** The loudness of the music, drawn on its own (it changes ten times a second). */
 function BeatMeter({ live }: { live: BeatLive }) {
@@ -1023,6 +1029,9 @@ export function Player(props: PlayerProps) {
     setVideoPlaying(true);
     return () => setVideoPlaying(false);
   }, [videoOn]);
+  // So does a slideshow, and a GIF that plays (a 3D picture moving by itself says so where it is drawn).
+  useShowing(slideshow && !halted && !!item && !isAudio);
+  useMovingShown(isGif && (imgInfo?.frames ?? 0) > 1 && !halted && !failed);
 
   // ---- continue watching: long videos opened by hand remember where you were ----
   const lastPos = useRef<{ id: number; at: number; dur: number; saved: number | null | undefined } | null>(null);
@@ -1480,9 +1489,12 @@ export function Player(props: PlayerProps) {
   const depthNatural = isVideo3d ? vidSize : imgInfo ? { w: imgInfo.width, h: imgInfo.height } : null;
   // (Pictures with a subject effect on show without the depth pack too: a flat depth map is used.)
   const depth3d = depthFor && (depthPackOk || subjectOn || !!trackHere) && !mini && !zoomed && !failed && rot === 0 && !up.src && !!depthNatural && !props.compact;
-  // Real 3D (SHARP): worked out for the picture you stay on; the usual 3D shows until it is there.
-  const sharpHere = !!prefs.depthSharp && depth3d && depthMotion && !wiggleHere && item?.kind === 'image';
-  const [splat, setSplat] = useState<{ key: string; scene: Uint8Array } | null>(null);
+  // Real 3D (SHARP): a saved scene shows at once; a new one is worked out for the picture you stay on, and the
+  // usual 3D shows until it is there.
+  const sharpOn = !!prefs.depthSharp && depthMotion && !depthWiggle;
+  const sharpHere = sharpOn && depth3d && !wiggleHere && item?.kind === 'image';
+  /** `has`: this picture has a scene (`scene`: once it is read); `cant`: it can't be drawn here. */
+  const [splat, setSplat] = useState<{ key: string; has: boolean; scene: Uint8Array | null; cant?: boolean } | null>(null);
   const [splatLive, setSplatLive] = useState('');
   useEffect(() => {
     setSplat(null);
@@ -1490,27 +1502,54 @@ export function Player(props: PlayerProps) {
     if (!sharpHere || !item) return;
     let alive = true;
     const { key, src } = item;
-    const wait = setTimeout(async () => {
-      const i = await sharpPack();
+    void (async () => {
+      const has = await hasScene(src);
       if (!alive) return;
+      setSplat({ key, has, scene: null });
+      if (!has) return;
+      const scene = await savedScene(src);
+      if (alive) setSplat({ key, has: !!scene, scene });
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [sharpHere, item?.key, item?.src]); // eslint-disable-line react-hooks/exhaustive-deps
+  const splatFor = sharpHere && splat?.key === item?.key ? splat : null;
+  const splatHere = splatFor?.scene ?? null;
+  /** Its scene takes this picture over (or it is being asked whether there is one): the usual 3D makes no layers for it. */
+  const splatComes = sharpHere && (!splatFor || splatFor.has);
+  // None yet (never in a slideshow: each would keep the graphics card from the next pictures).
+  const splatMissing = !!splatFor && !splatFor.has && !splatFor.cant && !slideshow;
+  useEffect(() => {
+    if (!splatMissing || !item) return;
+    const left = new AbortController();
+    const { signal } = left;
+    const { key, src } = item;
+    // (Its own movement is no reason to wait; a video, another slideshow, or 3D the pictures here still need is.)
+    const busy = () => document.hidden || anythingPlaying() || using().video || wants3d();
+    void (async () => {
+      const i = await sharpPack();
+      if (signal.aborted) return;
       if (!i?.available) {
         if (!toldNoSharp) setFlash(`${W.sharp.name}: ${i?.problem ?? 'not there'}`);
         toldNoSharp = true;
         return;
       }
-      try {
-        const scene = await sceneFor(src, () => alive, () => alive && setFlash(`${W.sharp.name}: working this picture out (10 to 20 seconds, once)`), !slideshow);
-        if (alive && scene) setSplat({ key, scene });
-      } catch (e) {
-        if (alive) setFlash(errText(e));
-      }
-    }, 700);
-    return () => {
-      alive = false;
-      clearTimeout(wait);
-    };
-  }, [sharpHere, item?.key, slideshow]); // eslint-disable-line react-hooks/exhaustive-deps
-  const splatHere = sharpHere && splat && splat.key === item?.key ? splat.scene : null;
+      do {
+        if (!(await whenStayed(signal, busy))) return;
+        // (The layers of this very picture.)
+        await Promise.all([layersSettled(), bordersSettled(), behindsSettled()]);
+      } while (!signal.aborted && busy());
+      const scene = await makeScene(src, signal, () => setFlash(`${W.sharp.name}: working this picture out (10 to 35 seconds, once)`));
+      if (scene && !signal.aborted) setSplat({ key, has: true, scene });
+    })().catch((e) => {
+      if (signal.aborted) return;
+      setFlash(errText(e));
+      // (It may be off from now on: the graphics card stopped responding.)
+      void sharpPack(true);
+    });
+    return () => left.abort();
+  }, [splatMissing, item?.key, item?.src]); // eslint-disable-line react-hooks/exhaustive-deps
   // A video or GIF with 3D on that isn't prepared yet: said once.
   const unprepared = movingVault && depthMoving && (depthAuto || depthByMouse) && track?.key === item?.key && !track?.index && !mini && !props.compact;
   const toldUnprepared = useRef('');
@@ -1532,23 +1571,53 @@ export function Player(props: PlayerProps) {
   const stay = slideshow ? (beatDriving && beat.bpm ? (60 / beat.bpm) * beat.every : s.imageSeconds) : null;
   const ahead = aheadCount(stay);
   const hereFirst = item?.kind === 'image' ? [item.src] : [];
+  // While a video or a GIF plays the graphics card is for that: only saved maps are fetched.
+  const onlySaved = isVideo || isGif;
+  // Outlines and layers that take longer than a picture stays would always come too late, and hold up the depth.
+  const took = stay == null ? null : layersMs();
+  const lateOutline = !!took && took.outline > stay! * 1000;
+  const lateLayers = !!took && took.all > stay! * 1000;
+  // The list goes with the viewer that asked (closed, or shrunk into the mini player), and when 3D is switched off.
+  const aheadOn = !mini && !props.compact && (depthRunning || outlineWanted || depthWiggle || depthFocus);
+  const aheadMe = useRef({});
+  useEffect(() => {
+    if (!aheadOn) return;
+    const me = aheadMe.current;
+    return () => {
+      if (aheadFor !== me) return;
+      aheadFor = null;
+      stopAhead();
+    };
+  }, [aheadOn]);
   useEffect(() => {
     // The neighbours' depth is worked out ahead (the next pictures and the previous one),
     // so slideshows don't wait and browsing by hand feels instant. Each new item replaces the
     // list, so flicking quickly never piles up work.
     // (The picture here first: while it still loads, nothing has asked for its own yet.)
-    if (depthRunning && depthPackOk) depthAhead([...hereFirst, ...pickAhead(listRef.current?.peek(ahead * 2) ?? [], listRef.current?.peekBack(2) ?? [], ahead)], ahead + 1 + hereFirst.length);
-  }, [item?.key, depthRunning, depthPackOk, depthModelKey, ahead]);
+    if (!aheadOn || !depthRunning || !depthPackOk) return;
+    aheadFor = aheadMe.current;
+    depthAhead([...hereFirst, ...pickAhead(listRef.current?.peek(ahead * 2) ?? [], listRef.current?.peekBack(2) ?? [], ahead)], ahead + 1 + hereFirst.length, onlySaved);
+  }, [item?.key, depthRunning, depthPackOk, depthModelKey, ahead, aheadOn, onlySaved]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
-    // The same for the subject outlines while something using them is on (pictures only).
-    if (outlineWanted && subjectPackOk && !mini) subjectAhead([...hereFirst, ...pickAhead(listRef.current?.peek(ahead * 2) ?? [], listRef.current?.peekBack(2) ?? [], ahead)], ahead + 1 + hereFirst.length);
-  }, [item?.key, outlineWanted, subjectPackOk, subjectModelKey, mini, ahead]);
+    // The same for the subject outlines while something using them is on (pictures only; not those Real 3D has a scene of).
+    if (!aheadOn || !outlineWanted || !subjectPackOk) return;
+    aheadFor = aheadMe.current;
+    const list = [...hereFirst, ...pickAhead(listRef.current?.peek(ahead * 2) ?? [], listRef.current?.peekBack(2) ?? [], ahead)];
+    const ask = (srcs: string[]) => subjectAhead(srcs, ahead + 1 + hereFirst.length, onlySaved || lateOutline);
+    if (!sharpOn) return ask(list);
+    let alive = true;
+    void Promise.all(list.map(hasScene)).then((has) => alive && ask(list.filter((_, i) => !has[i])));
+    return () => {
+      alive = false;
+    };
+  }, [item?.key, outlineWanted, subjectPackOk, subjectModelKey, aheadOn, ahead, onlySaved, lateOutline, sharpOn]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     // And the slow part for the next two pictures: their layers and border, once the picture here has its own.
     const still = depthRunning || depthWiggle || depthFocus;
-    if (mini || props.compact || !(depthLift || ((depthLayered || depthSubjectOnly) && still) || ((depthBorder || depthCrisp) && still && depthPackOk))) return;
-    layersAhead(item?.kind === 'image' ? item.src : null, pickAhead(listRef.current?.peek(ahead * 2) ?? [], [], 2));
-  }, [item?.key, depthRunning, depthPackOk, subjectPackOk, depthLift, depthLayered, depthSubjectOnly, depthBorder, depthCrisp, depthWiggle, depthFocus, mini]); // eslint-disable-line react-hooks/exhaustive-deps
+    if (!aheadOn || !(depthLift || ((depthLayered || depthSubjectOnly) && still) || ((depthBorder || depthCrisp) && still && depthPackOk))) return;
+    aheadFor = aheadMe.current;
+    layersAhead(item?.kind === 'image' ? item.src : null, pickAhead(listRef.current?.peek(ahead * 2) ?? [], [], 2), { savedOnly: onlySaved || lateLayers, scenes: sharpOn });
+  }, [item?.key, depthRunning, depthPackOk, subjectPackOk, depthLift, depthLayered, depthSubjectOnly, depthBorder, depthCrisp, depthWiggle, depthFocus, aheadOn, onlySaved, lateLayers, sharpOn]); // eslint-disable-line react-hooks/exhaustive-deps
   // Saved depth maps and outlines: the still pictures here are vault items whose maps can be saved (derived.ts).
   useEffect(() => notePictures(props.items), [props.items]);
   // Prepare while idle: with a 3D or subject effect on, the pictures here are worked out (and saved) after a while
@@ -1688,7 +1757,7 @@ export function Player(props: PlayerProps) {
     if (prepHere != null) {
       const now = prep.current?.id === id ? prep.current : null;
       if (now && prep.stopping) return { label: 'Stopping…', disabled: true, onSelect: () => {} };
-      return { label: prepHere > 0 ? `Preparing… ${Math.round(prepHere * 100)} % · stop` : 'Waiting to be prepared · stop', hint: now?.left != null ? `${aboutTime(now.left)} left` : undefined, onSelect: () => stopPrepare3dOf(id) };
+      return { label: prep.waiting && now ? 'Waits while something plays · stop' : prepHere > 0 ? `Preparing… ${Math.round(prepHere * 100)} % · stop` : 'Waiting to be prepared · stop', hint: now?.left != null ? `${aboutTime(now.left)} left` : undefined, onSelect: () => stopPrepare3dOf(id) };
     }
     const idx = trackHere;
     const ask = () => setPrepAsk({ initial: idx?.choices ?? null, name: item.name, items: [{
@@ -2460,7 +2529,11 @@ export function Player(props: PlayerProps) {
                   amount={(prefs.depthAmount ?? 1) * (prefs.depthAutoAmount && map ? autoStrength(map, true) : 1)}
                   mouse={depthByMouse ? { react: prefs.depthReact ?? 1 } : undefined}
                   motion={{ shape: smart?.shape ?? pathFor(motionChoice(prefs.depthShape), item.src), amount: (prefs.depthMotion ?? 1) * (smart?.amount ?? 1), speed: (prefs.depthSpeed ?? 1) * (smart?.speed ?? 1) }}
-                  onLive={(ok) => setSplatLive(ok ? item.key : '')} />
+                  onLive={(ok) => {
+                    setSplatLive(ok ? item.key : '');
+                    // (It can't be drawn here: the usual 3D with all it has.)
+                    if (!ok) setSplat({ key: item.key, has: false, scene: null, cant: true });
+                  }} />
               );
             })()}
             {depth3d && item && depthNatural && splatLive !== item.key && (
@@ -2486,6 +2559,7 @@ export function Player(props: PlayerProps) {
                 beat={prefs.depthBeat ? { live: beat3d.live, kind: prefs.depthBeatKind === 'bounce' ? 'bounce' : 'push', amount: prefs.depthBeatAmount ?? 1 } : undefined}
                 motion={{ shape: motionChoice(prefs.depthShape), amount: depthMotion ? prefs.depthMotion ?? 1 : 0, speed: prefs.depthSpeed ?? 1 }}
                 halted={(slideshow ? halted : !!props.hold) || !depthMotion}
+                bare={splatComes} savedOutline={lateOutline}
                 looks={looksHere} sharpen={prefs.sharpen && prefs.smoothFit} />
             )}
             {/* 3D photos (end) */}

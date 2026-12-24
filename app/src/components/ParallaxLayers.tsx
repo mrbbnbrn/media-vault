@@ -3,7 +3,13 @@
 // at different speeds (far = slower), for depth. Moving the mouse shifts the
 // layers a little (the near ones most). Pieces that drift off one side are
 // replaced by new ones coming in from the other (parallax.ts). Only a few
-// videos play (front ones first). Double-click a piece to watch it alone.
+// videos play (front ones first, never far behind). Double-click a piece to
+// watch it alone.
+//
+// Blur is only on pieces that hold still inside: it sits on the picture within
+// the moving piece, so it is drawn once with it and then only moved. A piece
+// that plays would have to be blurred again with every picture: it is sharp,
+// and dark under a see-through black cover (the same dimming).
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { PlayItem } from '../media';
@@ -112,14 +118,20 @@ export function ParallaxLayers(props: { items: PlayItem[]; settings: ParallaxSet
           {list.filter((p) => p.layer === li).map((q) => {
             const p = now.get(q.uid) ?? q;
             const b = placeOf(p, screen);
+            const far = def.id === 'far';
+            const soft = def.blur > 0 || def.dim < 1;
+            const plays = playing.has(p.uid) || (p.item.kind === 'gif' && !far);
             return (
               <button key={p.uid} type="button" data-item={p.item.key} className={`parallax-piece${hover === p.uid ? ' hover' : ''}`}
                 ref={(el) => { if (el) els.current.set(p.uid, el); else els.current.delete(p.uid); }}
-                style={{ width: b.w, height: b.h, transform: place(p), filter: def.blur || def.dim < 1 ? `blur(${def.blur}px) brightness(${def.dim})` : undefined }}
+                style={{ width: b.w, height: b.h, transform: place(p) }}
                 title={`${p.item.name} — double-click to watch it alone`}
                 onPointerEnter={() => setHover(p.uid)} onPointerLeave={() => setHover((h) => (h === p.uid ? null : h))}
                 onDoubleClick={() => props.onOpen(p.item)}>
-                <GridMedia item={p.item} onError={bad(p.item)} play={playing.has(p.uid)} stopped={stopped} big={def.id !== 'far'} />
+                <span className="parallax-media" style={soft && !plays ? { filter: `blur(${def.blur}px) brightness(${def.dim})` } : undefined}>
+                  <GridMedia item={far && p.item.kind === 'gif' ? { ...p.item, kind: 'image' } : p.item} box={b} onError={bad(p.item)} play={playing.has(p.uid)} stopped={stopped} />
+                </span>
+                {soft && plays && <span className="parallax-dim" style={{ background: `rgba(0, 0, 0, ${1 - def.dim})` }} aria-hidden="true" />}
               </button>
             );
           })}

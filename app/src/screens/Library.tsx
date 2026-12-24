@@ -58,6 +58,7 @@ import { Delete3DData, type Delete3DTarget } from '../components/Delete3DData';
 import { Prepare3DDialog } from '../components/Prepare3D';
 import { PrepareAllDialog } from '../components/PrepareAll';
 import type { Want3d } from '../video3d';
+import { ctrlWheel } from '../ctrlwheel';
 import { SeparateFaces, type SeparateTarget } from '../components/SeparateFaces';
 import { MediaGrid } from '../components/MediaGrid';
 import { CoverFrameEditor } from '../components/CoverFrameEditor';
@@ -1159,23 +1160,8 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
 
   const colsRef = useRef(cols);
   colsRef.current = cols;
-  // Ctrl + mouse wheel: fewer (bigger) or more (smaller) items per row.
-  useEffect(() => {
-    const el = scroller.current;
-    if (!el) return;
-    let acc = 0;
-    const onWheel = (e: WheelEvent) => {
-      if (!e.ctrlKey) return;
-      e.preventDefault();
-      acc += e.deltaY;
-      if (Math.abs(acc) < 40) return;
-      const step = acc > 0 ? 1 : -1;
-      acc = 0;
-      setCols(colsRef.current + step);
-    };
-    el.addEventListener('wheel', onWheel, { passive: false });
-    return () => el.removeEventListener('wheel', onWheel);
-  }, [setCols]);
+  // Ctrl + mouse wheel (or a pinch on the touchpad): fewer (bigger) or more (smaller) items per row.
+  useEffect(() => (scroller.current ? ctrlWheel(scroller.current, (step) => setCols(colsRef.current + step)) : undefined), [setCols]);
 
   const showHelp = useCallback(() => {
     if (!asleepRef.current) setDialog({ t: 'shortcuts' });
@@ -3141,9 +3127,9 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
         ...PREVIEWS.map((p) => ({ label: p.label, hint: p.hint, checked: p.id === preview, onSelect: () => saveCfg({ preview: p.id }) })),
         { label: 'Show the whole video on hover', hint: 'uncropped', checked: !!cfg.wholeOnHover, sepBefore: true,
           disabled: preview === 'off', onSelect: () => saveCfg({ wholeOnHover: !cfg.wholeOnHover }) },
-        { label: 'Video quality: automatic', hint: 'real videos when your PC keeps up', checked: (cfg.previewQuality ?? 'auto') === 'auto', sepBefore: true,
+        { label: 'Under the mouse: the video itself', hint: 'the other tiles play small clips', checked: (cfg.previewQuality ?? 'auto') === 'auto', sepBefore: true,
           disabled: preview === 'off', onSelect: () => saveCfg({ previewQuality: 'auto' }) },
-        { label: 'Video quality: tiny clips only', hint: 'lightest; hover still plays the video', checked: cfg.previewQuality === 'tiny',
+        { label: 'Under the mouse: its small clip', hint: 'the lightest', checked: cfg.previewQuality === 'tiny',
           disabled: preview === 'off', onSelect: () => saveCfg({ previewQuality: 'tiny' }) },
       ]} /> },
     slideshow: { label: 'Slideshow', node: <button type="button" className="btn btn-sm" onClick={() => playItems(true)} disabled={!shown.length || inTrash}

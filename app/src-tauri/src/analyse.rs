@@ -14,7 +14,9 @@
 //! formats, a missing faces pack) the window's loops still do; while this runs
 //! they leave the rest to it (`window_*` below), so nothing is done twice.
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
+use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -300,6 +302,13 @@ pub(crate) fn try_again(ids: &[i64]) {
     }
 }
 
+/// A thumbnail made here. (At the ordinary priority: the window's thumbnails
+/// and previews go into the same pack file, one after another.)
+fn store_made(s: &Session, id: i64, webp: &[u8], pic: &picture::Rgb) -> Result<(), String> {
+    let _fast = full_speed();
+    crate::cmd_media::store_thumb(s, id, webp, Some(pic.w as i64), Some(pic.h as i64), None, false)
+}
+
 /// The faces of one item (none is an answer too), stored and counted.
 fn store_faces(s: &Session, id: i64, found: &[faces::FaceIn]) -> usize {
     let db = s.db();
@@ -396,7 +405,7 @@ fn work_on(s: &Session, t: &Task, caps: Caps, emit: &dyn Fn(i64)) -> ItemReport 
             Ok(pic) => {
                 if t.make_thumb {
                     match picture::thumbnail(&pic) {
-                        Ok((_, webp)) => match crate::cmd_media::store_thumb(s, t.id, &webp, Some(pic.w as i64), Some(pic.h as i64), None, false) {
+                        Ok((_, webp)) => match store_made(s, t.id, &webp, &pic) {
                             Ok(()) => {
                                 DONE.thumbs.fetch_add(1, Ordering::Relaxed);
                                 rep.thumb = true;
@@ -465,38 +474,72 @@ fn work_on(s: &Session, t: &Task, caps: Caps, emit: &dyn Fn(i64)) -> ItemReport 
     rep
 }
 
+/// How this thread runs: whether it is a polite one, and how many things it
+/// holds now for which it runs at the ordinary priority (see [`full_speed`]).
+#[derive(Clone, Copy)]
+struct Pace {
+    polite: bool,
+    full: u32,
+}
+
+thread_local! {
+    static PACE: Cell<Pace> = const { Cell::new(Pace { polite: false, full: 0 }) };
+}
+
 /// Background threads are polite: lower priority (and on Windows lower disk priority too).
 pub(crate) fn polite_thread() {
-    #[cfg(windows)]
-    // SAFETY: only changes the calling thread's own scheduling priority.
-    unsafe {
-        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN};
-        SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+    let p = PACE.get();
+    PACE.set(Pace { polite: true, ..p });
+    if !p.polite && p.full == 0 {
+        in_background(true);
     }
 }
 
-/// Back to the ordinary priority until this is dropped: a polite thread that
-/// has the graphics card would let everybody else wait for it.
+#[cfg(test)]
+thread_local! {
+    /// Tests: whether this thread is in background mode now.
+    pub(crate) static BACKGROUND: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Windows' background mode for this thread, on or off.
+fn in_background(on: bool) {
+    #[cfg(windows)]
+    // SAFETY: only changes the calling thread's own scheduling priority.
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END};
+        SetThreadPriority(GetCurrentThread(), if on { THREAD_MODE_BACKGROUND_BEGIN } else { THREAD_MODE_BACKGROUND_END });
+    }
+    #[cfg(test)]
+    BACKGROUND.set(on);
+    #[cfg(not(any(windows, test)))]
+    let _ = on;
+}
+
+/// The ordinary priority until this is dropped (nothing changes for a thread
+/// that isn't polite): a polite thread that has the graphics card, the library
+/// or a lock the window needs would let everybody else wait for it, for
+/// seconds when the processor is busy. Counted, so one may be kept while
+/// others come and go, in any order.
 pub(crate) struct FullSpeed {
-    was_polite: bool,
+    /// It belongs to the thread that asked for it.
+    _here: PhantomData<*const ()>,
 }
 
 pub(crate) fn full_speed() -> FullSpeed {
-    #[cfg(windows)]
-    // SAFETY: only changes the calling thread's own scheduling priority (it fails when the thread wasn't polite).
-    let was_polite = unsafe {
-        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_END};
-        SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END) != 0
-    };
-    #[cfg(not(windows))]
-    let was_polite = false;
-    FullSpeed { was_polite }
+    let p = PACE.get();
+    PACE.set(Pace { full: p.full + 1, ..p });
+    if p.polite && p.full == 0 {
+        in_background(false);
+    }
+    FullSpeed { _here: PhantomData }
 }
 
 impl Drop for FullSpeed {
     fn drop(&mut self) {
-        if self.was_polite {
-            polite_thread();
+        let p = PACE.get();
+        PACE.set(Pace { full: p.full - 1, ..p });
+        if p.polite && p.full == 1 {
+            in_background(true);
         }
     }
 }
@@ -649,6 +692,7 @@ fn run_loop(app: &AppHandle, s: &Session, stop: &AtomicBool) {
     };
     let mut naming = Naming::new();
     let mut newcomers = facescan::Newcomers::default();
+    let mut unmeasured = Vec::new();
     let mut idle = true;
     while !stop.load(Ordering::SeqCst) && !s.is_closed() {
         let c = caps();
@@ -660,7 +704,7 @@ fn run_loop(app: &AppHandle, s: &Session, stop: &AtomicBool) {
         }
         // Poor faces: faces found before they were measured, a few pictures
         // at a time when there's nothing else to do (names are kept).
-        if tasks.is_empty() && c.faces && !c.asked_only && crate::poorfaces::measure_round(s, &here_sql()) > 0 {
+        if tasks.is_empty() && c.faces && !c.asked_only && crate::poorfaces::measure_round(s, &here_sql(), &mut unmeasured) > 0 {
             naming.wanted = true; // auto-names of faces now known to be poor are taken back
             // (The window may have scanned the last one meanwhile: that is said now, not after all this.)
             finish_scan(app, s, &mut naming);
@@ -950,6 +994,40 @@ mod tests {
         )
         .unwrap();
         c.last_insert_rowid()
+    }
+
+    #[test]
+    fn full_speed_ends_with_the_last_thing_that_needs_it() {
+        // (A thread of its own: this one stays as it is.)
+        std::thread::spawn(|| {
+            let slow = || BACKGROUND.get();
+            drop(full_speed());
+            assert!(!slow(), "a thread that was never polite stays as it is");
+            polite_thread();
+            polite_thread();
+            assert!(slow());
+            {
+                let _a = full_speed();
+                assert!(!slow());
+                drop(full_speed());
+                assert!(!slow(), "one inside another");
+            }
+            assert!(slow());
+            // Let go in another order than taken.
+            let (a, b) = (full_speed(), full_speed());
+            drop(a);
+            assert!(!slow(), "the second one is still there");
+            drop(b);
+            assert!(slow());
+            // It becomes polite while it holds something: from then on.
+            let a = full_speed();
+            polite_thread();
+            assert!(!slow());
+            drop(a);
+            assert!(slow());
+        })
+        .join()
+        .unwrap();
     }
 
     /// NOT_HERE and what comes first are shared: tests that use them take turns.

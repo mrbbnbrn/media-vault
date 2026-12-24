@@ -28,9 +28,15 @@ pub(crate) async fn library_folders(state: State<'_, Shared>) -> Result<Vec<libr
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct LibraryPage {
-    folders: Vec<library::FolderCard>,
+    #[serde(serialize_with = "as_list")]
+    folders: Arc<Vec<library::FolderCard>>,
     tags: Vec<library::TagCount>,
     items: Option<library::Rows>,
+}
+
+/// (The cards themselves are kept in memory: not copied to be sent.)
+fn as_list<S: serde::Serializer>(cards: &Arc<Vec<library::FolderCard>>, to: S) -> Result<S::Ok, S::Error> {
+    cards.as_slice().serialize(to)
 }
 
 #[tauri::command]
@@ -41,7 +47,7 @@ pub(crate) async fn library_page(state: State<'_, Shared>, filter: Option<librar
             None => None,
         };
         let folder = filter.as_ref().and_then(|f| f.folder.flatten());
-        Ok((LibraryPage { folders: library::all_folders(c)?, tags: library::all_tags(c)?, items }, folder))
+        Ok((LibraryPage { folders: library::kept_folders(c)?, tags: library::all_tags(c)?, items }, folder))
     })
     .await?;
     let (page, folder) = page;
