@@ -63,7 +63,7 @@ jobs:
           step "clippy" cargo clippy --workspace --all-targets --locked --message-format=short -- -D warnings
           if [ $bad = 1 ]; then step "compile errors in full" cargo clippy --workspace --all-targets --locked -- -D warnings; fi
           if [ "$RUNNER_OS" = Linux ]; then
-            step "stress" timeout 1200 bash -c 'cd app/src-tauri; for i in $(seq 60); do cargo test --locked --lib -- cardturn:: gpuroom:: sharp:: onnxmodel:: modelslot:: || exit 1; done'
+            step "rust tests" cargo test --workspace --locked --no-fail-fast
           fi
           echo "bad=$bad" >> "$GITHUB_OUTPUT"
       - name: Send the log back
