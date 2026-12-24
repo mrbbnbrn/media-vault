@@ -774,6 +774,9 @@ fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS left_out (folder_id INTEGER PRIMARY KEY REFERENCES folders(id) ON DELETE CASCADE);",
     )?;
+    // The preview clips of the sharper kind (960 wide, December 2026), by their object id. An older
+    // app doesn't see the table: the clips it makes are the small ones, and aren't in here.
+    conn.execute_batch("CREATE TABLE IF NOT EXISTS clips_sharp (object_id TEXT PRIMARY KEY) WITHOUT ROWID;")?;
     Ok(())
 }
 
@@ -786,6 +789,7 @@ CREATE INDEX IF NOT EXISTS media_faces_queued ON media(id) WHERE faces_state = 2
 CREATE INDEX IF NOT EXISTS media_need_print ON media(id) WHERE phash_state = 0;
 CREATE INDEX IF NOT EXISTS media_need_previews ON media(id)
     WHERE kind = 'video' AND (preview_object_id IS NULL OR tiny_object_id IS NULL);
+CREATE INDEX IF NOT EXISTS media_need_gif_clips ON media(id) WHERE kind = 'gif' AND tiny_object_id IS NULL;
 CREATE INDEX IF NOT EXISTS media_folder_items ON media(folder_id, imported_at, id);
 -- Each folder's newest and oldest item date (sorting folders by date), looked
 -- up per folder instead of reading the whole library after every change. Not
@@ -1761,6 +1765,11 @@ mod tests {
             "SELECT id FROM media WHERE kind = 'video' AND (preview_object_id IS NULL OR tiny_object_id IS NULL) \
              AND deleted_at IS NULL AND thumb_object_id IS NOT NULL AND thumb_object_id <> '' ORDER BY id DESC LIMIT 5",
             "media_need_previews",
+        );
+        uses(
+            "SELECT id FROM media WHERE kind = 'gif' AND tiny_object_id IS NULL AND NOT (size <= 9 AND IFNULL(width * height, 99) <= 9) \
+             AND deleted_at IS NULL AND thumb_object_id IS NOT NULL AND thumb_object_id <> '' ORDER BY id DESC LIMIT 5",
+            "media_need_gif_clips",
         );
         uses("SELECT id FROM folders WHERE parent_id = 3", "folders_parent");
         uses("SELECT id FROM folders WHERE cover_media_id = 3", "folders_cover");

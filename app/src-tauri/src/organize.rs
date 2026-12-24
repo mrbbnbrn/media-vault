@@ -237,7 +237,7 @@ fn copy_one(work: &mut Copying, id: i64, folder: Option<i64>) -> Result<i64, Str
     };
     let new_thumb = dup(thumb);
     let new_preview = dup(preview);
-    let new_tiny = dup(tiny);
+    let new_tiny = dup(tiny.clone());
     let made = (|| -> R<i64> {
         let db = s.db();
         // (It may have been deleted while the file was being copied.)
@@ -252,6 +252,12 @@ fn copy_one(work: &mut Copying, id: i64, folder: Option<i64>) -> Result<i64, Str
         )
         .map_err(e)?;
         let new_id = tx.last_insert_rowid();
+        // (A copy of a preview clip of the new kind is one too: cmd_media.rs `OLD_CLIP`.)
+        tx.execute(
+            "INSERT OR IGNORE INTO clips_sharp(object_id) SELECT ?1 WHERE ?1 > '' AND EXISTS(SELECT 1 FROM clips_sharp WHERE object_id = ?2)",
+            params![new_tiny, tiny],
+        )
+        .map_err(e)?;
         copy_tags(&tx, id, new_id)?;
         crate::faces::copy_faces(&tx, id, new_id)?;
         tx.commit().map_err(e)?;

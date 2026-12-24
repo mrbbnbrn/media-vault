@@ -346,8 +346,8 @@ pub struct AppConfig {
     pub preview: String,
     /// While previewing, the hovered video/GIF shows uncropped.
     pub whole_on_hover: bool,
-    /// Video previews: "auto" (tiny clips first, the real video when the PC
-    /// keeps up) or "tiny" (tiny clips only; hover still plays the real video).
+    /// What plays in the grid: "auto" (the small preview clips, and the video itself
+    /// under the mouse) or "tiny" (the clips, also under the mouse).
     pub preview_quality: String,
     /// Grid shows every item at its true shape (no cropping).
     pub grid_shape: bool,
@@ -358,8 +358,11 @@ pub struct AppConfig {
     pub engine_private: bool,
     /// Small things the window remembers (switches.ts): only those in REMEMBERED.
     pub remembered: BTreeMap<String, String>,
-    /// Make small preview clips of videos in the background (smooth grids).
+    /// Make small preview clips of videos and GIFs in the background (smooth grids).
     pub make_previews: bool,
+    /// `make_previews` was switched on once for everybody (App.tsx, December 2026): up to then "Stop" in
+    /// the jobs ring switched it off for good. False in files from before; what you choose after that stays.
+    pub previews_on_again: bool,
     /// Hide the app's windows from screenshots, screen recording and screen
     /// sharing (on Windows they show up black).
     pub block_capture: bool,
@@ -489,6 +492,7 @@ impl Default for AppConfig {
             engine_private: false,
             remembered: BTreeMap::new(),
             make_previews: true,
+            previews_on_again: false,
             block_capture: true,
             look: LookSettings::default(),
             strip_metadata: false,
@@ -887,6 +891,7 @@ mod tests {
         )
         .unwrap();
         assert!(!c.make_previews && !c.todays_pick, "the other settings are kept");
+        assert!(!c.previews_on_again, "the window switches preview clips on once");
         let saved = serde_json::to_string(&c).unwrap();
         assert!(!saved.contains("smart"), "and the smart-search ones are gone: {saved}");
     }

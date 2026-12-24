@@ -393,63 +393,94 @@ pub(crate) fn retry_failed_once(s: &Session) -> Result<Option<usize>, String> {
 
 // ---- preview clips (made by the window, or by the video tool) -----------------------------
 // Two kinds per video: the frame strip (one picture holding 48 small frames — WebP, older ones JPEG — for
-// flip-books and seek-bar previews) and the tiny clip (a silent
-// ~240p video of a few seconds that grid tiles play straight away). Both are
-// stored encrypted with the thumbnails. NULL = not made yet, '' = couldn't be.
+// flip-books and seek-bar previews) and the clip, "tiny" in the code (a silent video of a few seconds, at
+// most 960 wide, that grid tiles play). GIFs get a clip of their whole loop, except light ones (they cost
+// no more as they are). All are stored encrypted with the thumbnails. NULL = not made yet, '' = couldn't
+// be (or: a GIF that doesn't move).
+//
+// Clips made up to December 2026 are only 426 wide. They play until a sharper one is made, last of all.
+// The table `clips_sharp` holds the ids of the clips of the new kind (a clip an older build makes isn't in
+// it); an id of an old clip in it means: this one stays, a new one couldn't be made.
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PreviewTask {
     id: i64,
+    /// "video" or "gif".
+    kind: String,
     duration_ms: Option<i64>,
     /// The frame strip is still missing.
     need_strip: bool,
-    /// The tiny clip is still missing.
+    /// The clip is still missing, or it is an old, small one.
     need_tiny: bool,
+    /// It has no clip at all yet (not only an old one).
+    no_clip: bool,
 }
 
-const PREVIEW_TASK_COLS: &str = "id, duration_ms, preview_object_id IS NULL, tiny_object_id IS NULL";
-const PREVIEW_TASK_WHERE: &str = "kind = 'video' AND (preview_object_id IS NULL OR tiny_object_id IS NULL) \
-     AND deleted_at IS NULL AND thumb_object_id IS NOT NULL AND thumb_object_id <> ''";
+/// GIFs this small play as they are: no clip (previewplan.ts `lightGif` is the same rule).
+const LIGHT_GIF_BYTES: i64 = 1 << 20;
+const LIGHT_GIF_PIXELS: i64 = 120_000;
+
+/// SQL: the clip is one of the small ones made up to December 2026. (Videos about as small as that keep theirs.)
+const OLD_CLIP: &str = "(tiny_object_id > '' AND MAX(IFNULL(width, 9999), IFNULL(height, 9999)) > 480 \
+     AND NOT EXISTS (SELECT 1 FROM clips_sharp c WHERE c.object_id = media.tiny_object_id))";
+
+/// SQL: what there is to make, in this order. (The first two are worded as their indexes in db.rs are.)
+fn preview_queues() -> [String; 3] {
+    [
+        "kind = 'video' AND (preview_object_id IS NULL OR tiny_object_id IS NULL)".into(),
+        format!("kind = 'gif' AND tiny_object_id IS NULL AND NOT (size <= {LIGHT_GIF_BYTES} AND IFNULL(width * height, 1 << 40) <= {LIGHT_GIF_PIXELS})"),
+        format!("kind = 'video' AND preview_object_id IS NOT NULL AND {OLD_CLIP}"),
+    ]
+    .map(|q| format!("{q} AND deleted_at IS NULL AND thumb_object_id IS NOT NULL AND thumb_object_id <> ''"))
+}
 
 fn preview_task(r: &rusqlite::Row) -> rusqlite::Result<PreviewTask> {
-    Ok(PreviewTask { id: r.get(0)?, duration_ms: r.get(1)?, need_strip: r.get(2)?, need_tiny: r.get(3)? })
+    Ok(PreviewTask { id: r.get(0)?, kind: r.get(1)?, duration_ms: r.get(2)?, need_strip: r.get(3)?, need_tiny: r.get(4)?, no_clip: r.get(5)? })
 }
 
-/// Videos still missing a frame strip or a tiny clip; `prefer` (those on screen) first.
-#[tauri::command]
-pub(crate) async fn previews_needed(state: State<'_, Shared>, limit: i64, prefer: Vec<i64>) -> Result<Vec<PreviewTask>, String> {
-    read_db(state.inner(), move |c| {
-        let e = |x: rusqlite::Error| x.to_string();
-        // Not in folders where preview clips are turned off (previewsoff.rs).
-        let off = crate::previewsoff::off_sql(c)?;
-        let mut out: Vec<PreviewTask> = Vec::new();
+/// The next clips to make: of `prefer` (what is on screen) first, those with none before those with an
+/// old one, then of the rest of the library, newest items first.
+fn next_previews(c: &rusqlite::Connection, limit: usize, prefer: &[i64]) -> Result<Vec<PreviewTask>, String> {
+    let e = |x: rusqlite::Error| x.to_string();
+    // Not in folders where preview clips are turned off (previewsoff.rs).
+    let off = crate::previewsoff::off_sql(c)?;
+    let cols = format!(
+        "id, kind, duration_ms, kind = 'video' AND preview_object_id IS NULL, tiny_object_id IS NULL OR (kind = 'video' AND {OLD_CLIP}), tiny_object_id IS NULL"
+    );
+    let queues = preview_queues();
+    let mut out: Vec<PreviewTask> = Vec::new();
+    for q in &queues {
+        let mut st = c.prepare_cached(&format!("SELECT {cols} FROM media WHERE id = ? AND {q}{off}")).map_err(e)?;
         for id in prefer.iter().take(64) {
-            if let Ok(t) = c.query_row(
-                &format!("SELECT {PREVIEW_TASK_COLS} FROM media WHERE id = ? AND {PREVIEW_TASK_WHERE}{off}"),
-                [id],
-                preview_task,
-            ) {
-                out.push(t);
-            }
-            if out.len() as i64 >= limit {
+            if out.len() >= limit {
                 return Ok(out);
             }
-        }
-        let mut st = c
-            .prepare(&format!("SELECT {PREVIEW_TASK_COLS} FROM media WHERE {PREVIEW_TASK_WHERE}{off} ORDER BY id DESC LIMIT ?"))
-            .map_err(e)?;
-        for t in st.query_map([limit], preview_task).map_err(e)?.flatten() {
-            if out.len() as i64 >= limit {
-                break;
-            }
-            if !out.iter().any(|x| x.id == t.id) {
+            if let Some(t) = st.query_row([id], preview_task).optional().map_err(e)?
+                && !out.iter().any(|x| x.id == t.id)
+            {
                 out.push(t);
             }
         }
-        Ok(out)
-    })
-    .await
+    }
+    for q in &queues {
+        if out.len() >= limit {
+            break;
+        }
+        let mut st = c.prepare_cached(&format!("SELECT {cols} FROM media WHERE {q}{off} ORDER BY id DESC LIMIT ?")).map_err(e)?;
+        for t in st.query_map([(limit + out.len()) as i64], preview_task).map_err(e)?.flatten() {
+            if out.len() < limit && !out.iter().any(|x| x.id == t.id) {
+                out.push(t);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Videos and GIFs whose preview clips are still to make; `prefer` (those on screen) first.
+#[tauri::command]
+pub(crate) async fn previews_needed(state: State<'_, Shared>, limit: i64, prefer: Vec<i64>) -> Result<Vec<PreviewTask>, String> {
+    read_db(state.inner(), move |c| next_previews(c, limit.clamp(0, 1000) as usize, &prefer)).await
 }
 
 /// Store a preview object for an item (and its free copies), replacing the old one.
@@ -457,7 +488,12 @@ fn store_preview_object(s: &Session, id: i64, column: &str, data: &[u8]) -> Resu
     let (pid, _) = s.vault().add_object(vault_core::ObjectKind::Thumbnail, data).map_err(|e| e.to_string())?;
     let stored = (|| -> Result<Option<String>, String> {
         let db = s.db();
-        let old = db.query_row(&format!("SELECT {column} FROM media WHERE id = ?"), [id], |r| r.get(0)).ok().flatten();
+        let old: Option<String> = db.query_row(&format!("SELECT {column} FROM media WHERE id = ?"), [id], |r| r.get(0)).ok().flatten();
+        if column == "tiny_object_id" {
+            // One of the new kind (see `OLD_CLIP`).
+            db.execute("INSERT OR IGNORE INTO clips_sharp(object_id) VALUES (?)", [pid.to_hex()]).map_err(|e| e.to_string())?;
+            db.execute("DELETE FROM clips_sharp WHERE object_id = ?", [&old]).map_err(|e| e.to_string())?;
+        }
         db.execute(
             &format!("UPDATE media SET {column} = ?1 WHERE object_id = (SELECT object_id FROM media WHERE id = ?2)"),
             rusqlite::params![pid.to_hex(), id],
@@ -516,12 +552,27 @@ pub(crate) async fn save_tiny(state: State<'_, Shared>, request: tauri::ipc::Req
 
 #[tauri::command]
 pub(crate) async fn tiny_failed(state: State<'_, Shared>, id: i64) -> Result<(), String> {
-    edit_db_derived(state.inner(), move |c| {
-        c.execute("UPDATE media SET tiny_object_id = '' WHERE id = ? AND tiny_object_id IS NULL", [id])
-            .map_err(|e| e.to_string())?;
-        Ok(())
-    })
-    .await
+    edit_db_derived(state.inner(), move |c| no_new_clip(c, id)).await
+}
+
+/// No clip can be made of this item (or needs to be): it isn't asked for again. An old one it has stays.
+fn no_new_clip(c: &rusqlite::Connection, id: i64) -> Result<(), String> {
+    let e = |x: rusqlite::Error| x.to_string();
+    c.execute("UPDATE media SET tiny_object_id = '' WHERE id = ? AND tiny_object_id IS NULL", [id]).map_err(e)?;
+    c.execute("INSERT OR IGNORE INTO clips_sharp(object_id) SELECT tiny_object_id FROM media WHERE id = ? AND tiny_object_id > ''", [id]).map_err(e)?;
+    Ok(())
+}
+
+/// The ids in `clips_sharp` of clips that are gone (deleted items, clips deleted in the settings) go too.
+pub(crate) fn tidy_clips(s: &Session) -> Result<usize, String> {
+    let n = s
+        .db()
+        .execute("DELETE FROM clips_sharp WHERE object_id NOT IN (SELECT tiny_object_id FROM media WHERE tiny_object_id > '')", [])
+        .map_err(|e| e.to_string())?;
+    if n > 0 {
+        s.mark_dirty_soft();
+    }
+    Ok(n)
 }
 
 /// Which of the two were made and stored.
@@ -530,10 +581,13 @@ pub(crate) async fn tiny_failed(state: State<'_, Shared>, id: i64) -> Result<(),
 pub(crate) struct MadePreviews {
     strip: bool,
     tiny: bool,
+    /// A GIF that doesn't move: it needs no clip.
+    still: bool,
 }
 
 /// Make a video's frame strip and / or tiny clip with the video tool (when it
-/// is installed), in one go: see videotool::PreviewPlan. None = no video tool
+/// is installed), in one go: see videotool::PreviewPlan; of a GIF its clip (the
+/// plan doesn't matter then: it is the whole loop). None = no video tool
 /// here (the window makes them instead). Nothing touches the disk (videotool.rs).
 #[tauri::command]
 pub(crate) async fn make_previews_with_tool(state: State<'_, Shared>, id: i64, plan: videotool::PreviewPlan) -> Result<Option<MadePreviews>, String> {
@@ -542,6 +596,18 @@ pub(crate) async fn make_previews_with_tool(state: State<'_, Shared>, id: i64, p
     };
     let s = sess(state.inner())?;
     blocking(move || {
+        let kind: String = s.db().query_row("SELECT kind FROM media WHERE id = ?", [id], |r| r.get(0)).map_err(|e| e.to_string())?;
+        if kind == "gif" {
+            let clip = videotool::make_gif_clip(&s, &tool, id)?;
+            match &clip {
+                Some(clip) => store_preview_object(&s, id, "tiny_object_id", clip)?,
+                None => {
+                    no_new_clip(&s.db(), id)?;
+                    s.mark_dirty_bg();
+                }
+            }
+            return Ok(Some(MadePreviews { strip: false, tiny: clip.is_some(), still: clip.is_none() }));
+        }
         let made = videotool::make_previews(&s, &tool, id, &plan)?;
         if let Some(strip) = &made.strip {
             store_preview_object(&s, id, "preview_object_id", picture::strip_as_webp(strip).as_ref().unwrap_or(strip))?;
@@ -549,7 +615,7 @@ pub(crate) async fn make_previews_with_tool(state: State<'_, Shared>, id: i64, p
         if let Some(tiny) = &made.tiny {
             store_preview_object(&s, id, "tiny_object_id", tiny)?;
         }
-        Ok(Some(MadePreviews { strip: made.strip.is_some(), tiny: made.tiny.is_some() }))
+        Ok(Some(MadePreviews { strip: made.strip.is_some(), tiny: made.tiny.is_some(), still: false }))
     })
     .await
 }
@@ -878,7 +944,14 @@ pub(crate) async fn background_left(state: State<'_, Shared>) -> Result<Backgrou
         Ok(BackgroundLeft {
             // The window's share (the native analysis pass counts its own).
             thumbs: one(&format!("SELECT COUNT(*) FROM media WHERE thumb_object_id IS NULL{}", analyse::window_thumbs_sql()))?,
-            previews: one(&format!("SELECT COUNT(*) FROM media WHERE {PREVIEW_TASK_WHERE}{}", crate::previewsoff::off_sql(c)?))?,
+            previews: {
+                let off = crate::previewsoff::off_sql(c)?;
+                let mut n = 0;
+                for q in preview_queues() {
+                    n += one(&format!("SELECT COUNT(*) FROM media WHERE {q}{off}"))?;
+                }
+                n
+            },
         })
     })
     .await
@@ -949,6 +1022,47 @@ mod store_tests {
         assert!(stored(&old) && stored(&own));
         s.save().unwrap();
         assert!(!stored(&old) && !stored(&own));
+    }
+
+    #[test]
+    fn old_clips_are_made_again_last_and_known_apart() {
+        let t = tempfile::tempdir().unwrap();
+        let s = vault(t.path());
+        let add = |name: &str, kind: &str, strip: Option<&str>, tiny: Option<&str>, side: i64, size: i64| {
+            let id = import::add_bytes(&s, None, name, name.as_bytes()).unwrap();
+            s.db()
+                .execute(
+                    "UPDATE media SET kind = ?1, thumb_object_id = 'aa', preview_object_id = ?2, tiny_object_id = ?3, width = ?4, height = ?4, size = ?5 WHERE id = ?6",
+                    rusqlite::params![kind, strip, tiny, side, size, id],
+                )
+                .unwrap();
+            id
+        };
+        let old = add("old.mp4", "video", Some("s1"), Some("t1"), 1920, 9);
+        let small = add("small.mp4", "video", Some("s2"), Some("t2"), 400, 9);
+        let none = add("none.mp4", "video", None, None, 1920, 9);
+        let big = add("big.gif", "gif", None, None, 800, 5 << 20);
+        let light = add("light.gif", "gif", None, None, 200, 90_000);
+        let asked = |prefer: &[i64]| next_previews(&s.db(), 10, prefer).unwrap().iter().map(|t| (t.id, t.need_strip, t.need_tiny, t.no_clip)).collect::<Vec<_>>();
+        assert_eq!(asked(&[]), [(none, true, true, true), (big, false, true, true), (old, false, true, false)]);
+        // What is on screen first, and there the ones with no clip at all.
+        assert_eq!(asked(&[small, light, old, big]).iter().map(|t| t.0).collect::<Vec<_>>(), [big, old, none]);
+        assert_eq!(next_previews(&s.db(), 1, &[old]).unwrap()[0].id, old);
+        // The new clip takes the old one's place, and isn't asked for again.
+        store_preview_object(&s, old, "tiny_object_id", b"a sharper clip").unwrap();
+        assert_eq!(asked(&[old]).iter().map(|t| t.0).collect::<Vec<_>>(), [none, big]);
+        // One that can't be made again keeps the old one.
+        s.db().execute("UPDATE media SET tiny_object_id = 't3' WHERE id = ?", [old]).unwrap();
+        assert_eq!(asked(&[old])[0].0, old, "an older build made a clip");
+        no_new_clip(&s.db(), old).unwrap();
+        no_new_clip(&s.db(), big).unwrap();
+        assert_eq!((made(&s, old).2.as_deref(), made(&s, big).2.as_deref()), (Some("t3"), Some("")));
+        assert_eq!(asked(&[old, big]).iter().map(|t| t.0).collect::<Vec<_>>(), [none]);
+        // The list of new clips keeps only those there are.
+        let rows = || s.db().query_row("SELECT COUNT(*) FROM clips_sharp", [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(rows(), 2);
+        assert_eq!(tidy_clips(&s).unwrap(), 1);
+        assert_eq!(rows(), 1);
     }
 
     #[test]

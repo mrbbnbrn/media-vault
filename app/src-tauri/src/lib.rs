@@ -232,6 +232,7 @@ fn start_background(inner: Shared, s: Arc<Session>) {
             Err(x) => diaglog::note(&format!("failed thumbnails couldn't be queued again: {x}")),
             _ => {}
         }
+        let _ = cmd_media::tidy_clips(&s2);
         // Files kept for undoing rotations last time (the undo list is new now).
         let _ = rotate::clean_retired(&s2);
         // More layers was removed (2026-11-27): its saved layers go, once per library.
