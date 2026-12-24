@@ -96,6 +96,8 @@ export type PreviewKind = 'strip' | 'tiny';
 const madeListeners = new Set<(id: number, kind: PreviewKind) => void>();
 
 let missing: number[] = [];
+/** A tile without a clip came on screen while the maker was busy: no rest after this one. */
+let hurry = false;
 
 /**
  * The videos and GIFs on screen, nearest the middle first: what they still need is made before anything
@@ -105,7 +107,9 @@ export function preferPreviews(ids: number[], without: number[]) {
   const fresh = without.some((id) => !missing.includes(id));
   prefer = ids.slice(0, 64);
   missing = without;
-  if (fresh) wake?.();
+  if (!fresh) return;
+  hurry = true;
+  wake?.();
 }
 
 /** The maker's rest (ms) after a clip that took `took` ms: a real one while something moving is watched, short for a tile on screen without a clip. */
@@ -207,6 +211,7 @@ export function startPreviewMaker(): () => void {
   let stopped = false;
   const sleep = (ms: number) =>
     new Promise<void>((r) => {
+      if (hurry) return r();
       const t = setTimeout(r, ms);
       wake = () => {
         clearTimeout(t);
@@ -221,6 +226,7 @@ export function startPreviewMaker(): () => void {
     let counted = -Infinity;
     while (!stopped) {
       // Asked again for each one: what is on screen may have changed meanwhile.
+      hurry = false;
       let t: PreviewTask | undefined;
       try {
         t = (await api.previewsNeeded(1 + retries.size, prefer)).find((x) => !retries.resting(x.id));
@@ -241,15 +247,17 @@ export function startPreviewMaker(): () => void {
       // Not while the window is minimised or hidden (nothing would be drawn).
       await whenPreviewsMayRun(() => stopped);
       // Nor while you are using it (bgpace.ts); a tile you look at that has no clip waits a second at most.
-      await giveWay(() => stopped, urgent);
+      await giveWay(() => stopped || (hurry && !urgent), urgent);
       if (stopped) break;
+      if (hurry && !urgent) continue;
       const t0 = performance.now();
       try {
         const how = await makeFor(t, () => stopped);
         makerLog.push({ id: t.id, ms: Math.round(performance.now() - t0), how });
         if (makerLog.length > 50) makerLog.shift();
       } catch {
-        // Saving failed (locked?): the next round tries again.
+        // Saving failed (locked, the drive is full?): tried again, not at once.
+        retries.again(t.id);
       }
       job.step();
       if (stopped) break;
@@ -257,7 +265,8 @@ export function startPreviewMaker(): () => void {
       await sleep(restAfter(performance.now() - t0, watching(), urgent));
     }
     job.idle();
-    running = false;
+    // (Stopped: another one may be running by now.)
+    if (!stopped) running = false;
   })();
   stopFn = () => {
     stopped = true;
