@@ -320,15 +320,15 @@ pub fn estimate(rgba: &[u8], id: u64) -> Result<Vec<u8>, String> {
     // (Asked before the turn goes to somebody else. The model itself is freed already.)
     let card = if ran.is_err() { gpuroom::card_memory() } else { None };
     drop(turn);
+    if let Err(e) = &ran {
+        gpuroom::trouble(e);
+    }
     // (Left, but the run came to its end all the same: worth keeping, the window saves it.)
     if job.locked() || (ran.is_err() && job.off()) {
         crate::diaglog::note(&format!("SHARP: stopped after {took:.1} s (the picture was left)"));
         return Err(STOPPED.into());
     }
-    let a = ran.inspect_err(|e| {
-        crate::diaglog::note(&failure_line(e, &dir, took, card));
-        gpuroom::trouble(e);
-    })?;
+    let a = ran.inspect_err(|e| crate::diaglog::note(&failure_line(e, &dir, took, card)))?;
     let made = pack(&Raw { pos: &a.parts[0], size: &a.parts[1], rot: &a.parts[2], col: &a.parts[3], solid: &a.parts[4] })
         .inspect_err(|e| crate::diaglog::note(&failure_line(e, &dir, took, None)))?;
     crate::diaglog::note(&format!("SHARP: loaded in {:.1} s, ran in {:.1} s, {} MB made", a.load_s, a.run_s, made.len() >> 20));
