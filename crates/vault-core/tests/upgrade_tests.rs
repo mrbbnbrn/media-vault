@@ -81,9 +81,12 @@ fn old_library(faces: i64) -> Connection {
          INSERT INTO thumb_bundles VALUES ('b1', 2, 1, 1, 10, x'0102', 9);",
     )
     .unwrap();
-    // (A table other work adds at every opening: also here it has something in it.)
+    // (Tables other work adds at every opening: also here they have something in them.)
     if c.prepare("SELECT 1 FROM left_out").is_ok() {
         c.execute("INSERT INTO left_out(folder_id) VALUES (3)", []).unwrap();
+    }
+    if c.prepare("SELECT 1 FROM clips_sharp").is_ok() {
+        c.execute("INSERT INTO clips_sharp(object_id) VALUES ('0a')", []).unwrap();
     }
     for i in 1..=200i64 {
         c.execute(

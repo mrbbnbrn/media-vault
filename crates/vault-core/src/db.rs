@@ -1305,7 +1305,7 @@ mod tests {
             [],
         )
         .unwrap();
-        c.execute_batch("DROP INDEX media_need_previews; ALTER TABLE media DROP COLUMN tiny_object_id; PRAGMA user_version = 11;").unwrap();
+        c.execute_batch("DROP INDEX media_need_previews; DROP INDEX media_need_gif_clips; ALTER TABLE media DROP COLUMN tiny_object_id; PRAGMA user_version = 11;").unwrap();
         migrate(&c).unwrap();
         let (p, t): (String, Option<String>) =
             c.query_row("SELECT preview_object_id, tiny_object_id FROM media", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
