@@ -390,7 +390,7 @@ How to record changes:
   build only after "go" (small bug fixes right away); ask questions directly; push once per finished batch.
 
 ### Recent changes
-- 2026-12-24 (Claude Code on the user's PC; the user: previews lag most of the time, "do all 3 rounds"): **the speed round.** No schema, vault format or wire
+- 2026-12-24 (Claude Code on the user's PC; the user: previews lag most of the time, "do all 3 rounds"): **the speed round, released as build-124.** No schema, vault format or wire
   change (a table `clips_sharp` and three indexes are made when missing). Four builders, three independent reviews, their findings fixed.
   - **Why it lagged:** nine 4K videos fill the graphics card's video decoder (measured: 100 %, 22 of 30 fps); preview clips were switched off; the old budget
     kept swapping players; and background threads with Windows' background priority held the library for seconds when the processor was full.
