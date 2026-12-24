@@ -221,11 +221,10 @@ fn start_background(inner: Shared, s: Arc<Session>) {
             return;
         }
         storage::pack_apart_soon(s2.clone());
-        match cmd_library::purge_old_trash(&s2) {
-            Ok(true) => cmd_library::reclaim_soon(inner2.clone(), s2.clone()),
-            Ok(false) => {}
-            Err(x) => diaglog::note(&format!("the 30-day trash clean-up stopped: {x}")),
-        }
+        let purged = cmd_library::purge_old_trash(&s2).unwrap_or_else(|x| {
+            diaglog::note(&format!("the 30-day trash clean-up stopped: {x}"));
+            false
+        });
         // Thumbnails and preview clips that failed in older builds: one more try, once per library.
         match cmd_media::retry_failed_once(&s2) {
             Ok(Some(n)) if n > 0 => diaglog::note(&format!("{n} items whose thumbnail or preview clip had failed are tried again")),
@@ -245,7 +244,8 @@ fn start_background(inner: Shared, s: Arc<Session>) {
         // Space left in the packs by anything (deleted items, replaced thumbnails,
         // previews and 3D data, an interrupted reclaim): reclaimed after each
         // unlock when worth it (cheap when not; logged in diagnostics.log).
-        storage::reclaim_soon(inner2.clone(), s2.clone(), storage::AFTER_UNLOCK);
+        // It waits a while for a moment when nobody is at the PC.
+        storage::reclaim_after_unlock(inner2.clone(), s2.clone(), purged);
         // The kept folder counts are checked once per unlock (put right if ever wrong).
         if let Ok(false) = vault_core::db::check_folder_stats(&s2.db()) {
             s2.mark_dirty();
@@ -595,7 +595,7 @@ pub fn run() {
         .register_asynchronous_uri_scheme_protocol("vault", |ctx, req, responder| {
             let inner = ctx.app_handle().state::<Shared>().inner().clone();
             // A few worker threads answer them all (protocol::run).
-            protocol::run(move || {
+            protocol::run(protocol::lane(&req), move || {
                 let s = inner.session.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 responder.respond(protocol::serve_vault(s.as_deref(), &req));
             });

@@ -53,7 +53,34 @@ fn next_month((y, m): (i32, u32)) -> (i32, u32) {
     if m >= 12 { (y + 1, 1) } else { (y, m + 1) }
 }
 
+/// The last answer, for which state of the library (util::conn_state) and
+/// which hour ("the last 30 days" move on by themselves).
+type Kept = Option<((u64, u64), i64, Growth)>;
+static KEPT: std::sync::Mutex<Kept> = std::sync::Mutex::new(None);
+
+/// The vault locked.
+pub fn forget() {
+    *KEPT.lock().unwrap_or_else(|x| x.into_inner()) = None;
+}
+
+/// How the vault grew. Kept until the library changes: every stored file is counted for it.
 pub fn growth(conn: &Connection, now: i64) -> R<Growth> {
+    // Inside a transaction nothing is kept: it might still be undone.
+    if !conn.is_autocommit() {
+        return work_out(conn, now);
+    }
+    let (state, hour) = (crate::util::conn_state(conn), now.div_euclid(3600));
+    if let Some((s, h, g)) = KEPT.lock().unwrap_or_else(|x| x.into_inner()).as_ref()
+        && (*s, *h) == (state, hour)
+    {
+        return Ok(g.clone());
+    }
+    let g = work_out(conn, now)?;
+    *KEPT.lock().unwrap_or_else(|x| x.into_inner()) = Some((state, hour, g.clone()));
+    Ok(g)
+}
+
+fn work_out(conn: &Connection, now: i64) -> R<Growth> {
     // One row per stored file: when it first came in, its size, and whether
     // every item using it is in the trash.
     const FILES: &str = "SELECT object_id, MIN(imported_at) AS first, MAX(size) AS size, \
@@ -185,6 +212,20 @@ mod tests {
         assert_eq!(g.months.last().unwrap().month, "2026-06", "runs up to this month");
         assert_eq!(g.months.len(), 8);
         assert!(g.months.iter().all(|m| m.total_bytes == 300));
+    }
+
+    #[test]
+    fn it_is_kept_until_something_changes() {
+        let c = db::create_empty().unwrap();
+        let now = ts(2026, 6);
+        add(&c, "a", 300, now - 86_400, None, false);
+        let first = growth(&c, now).unwrap();
+        assert_eq!(growth(&c, now + 1).unwrap(), first);
+        add(&c, "b", 200, now, None, false);
+        assert_eq!(growth(&c, now + 1).unwrap().total_bytes, 500);
+        // The days go by, and another library is another one.
+        assert_eq!(growth(&c, now + 40 * 86_400).unwrap().last30_bytes, 0);
+        assert_eq!(growth(&db::create_empty().unwrap(), now).unwrap().total_bytes, 0);
     }
 
     #[test]

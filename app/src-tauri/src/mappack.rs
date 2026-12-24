@@ -73,7 +73,7 @@ pub fn unpack(b: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
 
 /// In the library's settings once every map of it was looked at.
 const DONE: &str = "derived:small";
-/// Let unlocking, the first grids and the reclaim after unlocking go first.
+/// Let unlocking and the first grids go first.
 const AFTER_UNLOCK: Duration = Duration::from_secs(180);
 /// The rest after each map stored again (that takes about as long, on one core).
 const REST: Duration = Duration::from_millis(40);
@@ -179,7 +179,10 @@ pub fn repack(s: &Session, stop: &dyn Fn() -> bool, between: &dyn Fn(bool)) -> R
         let Ok(map) = s.vault().read_object(ObjectKind::Thumbnail, &id) else { continue };
         let small = if is_packed(&map) { None } else { pack(&map) };
         if let Some(small) = &small {
+            // (At the ordinary priority: the window's thumbnails go into the same pack file, one after another.)
+            let fast = crate::analyse::full_speed();
             let r = s.vault().replace_object(ObjectKind::Thumbnail, &id, small);
+            drop(fast);
             if let Err(x) = r {
                 if !s.vault().packs().contains(&id) {
                     continue; // deleted or made again meanwhile: there is nothing to store
