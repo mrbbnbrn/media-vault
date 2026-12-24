@@ -1,9 +1,10 @@
-// Making a video's preview pictures in one pass, in memory (nothing decrypted
-// ever reaches the disk):
+// Making the grid's previews in the window, in memory (nothing decrypted
+// ever reaches the disk), when the video tool can't:
 //  - the frame strip (48 small frames in one WebP picture: flip-books and
 //    seek-bar previews), and
-//  - the tiny clip (a few seconds of small silent video that grid tiles play
-//    straight away), encoded with WebCodecs and written as WebM (webm.ts).
+//  - the preview clip (a few seconds of small silent video that grid tiles
+//    play), encoded with WebCodecs and written as WebM (webm.ts);
+//  - for a GIF only a clip: its whole loop, frame by frame.
 //
 // The video is seeked once per piece and then played (muted, at double speed)
 // while frames are picked up as they are shown — far quicker than seeking to
@@ -16,8 +17,9 @@ import { writeWebm, type WebmFrame } from './webm';
 import { canvasPicture, STRIP_JPEG_QUALITY, STRIP_WEBP_QUALITY } from './canvaspic';
 
 const CELL = 240;
-export const TINY_FPS = 24;
-const TINY_BITRATE = 350_000;
+/** At most this many frames a second, and about this many bits (as videotool.rs). */
+export const TINY_FPS = 30;
+const TINY_BITRATE = 1_500_000;
 /** How fast the pieces are played while their frames are picked up. */
 const PLAY_RATE = 2;
 
@@ -39,9 +41,9 @@ export function tinyEncoder(): Promise<{ codec: string; webm: 'V_VP9' | 'V_VP8' 
   if (!codecChoice) {
     codecChoice = (async () => {
       if (typeof VideoEncoder === 'undefined') return null;
-      for (const [codec, webm] of [['vp09.00.21.08', 'V_VP9'], ['vp8', 'V_VP8']] as const) {
+      for (const [codec, webm] of [['vp09.00.31.08', 'V_VP9'], ['vp8', 'V_VP8']] as const) {
         try {
-          const s = await VideoEncoder.isConfigSupported({ codec, width: 426, height: 240, bitrate: TINY_BITRATE, framerate: TINY_FPS });
+          const s = await VideoEncoder.isConfigSupported({ codec, width: 960, height: 540, bitrate: TINY_BITRATE, framerate: TINY_FPS });
           if (s.supported) return { codec, webm };
         } catch {
           // try the next one
@@ -252,5 +254,103 @@ export async function makeVideoPreviews(src: string, want: { strip: boolean; tin
     if (encoder && encoder.state !== 'closed') encoder.close();
     v.removeAttribute('src');
     v.load();
+  }
+}
+
+// ---- GIFs ------------------------------------------------------------------------------------------
+
+/** A clip shows at most this much of a GIF, and short ones go round until it is this long (ms; as videotool.rs). */
+const GIF_MOST_MS = 15_000;
+const GIF_LEAST_MS = 4_000;
+/** What shows through a GIF's see-through parts: the colour of a tile. */
+const TILE_COLOUR = '#1a1d22';
+
+/**
+ * When each frame of a GIF's clip is shown: `delays` are the GIF's own (ms). The whole loop at its own
+ * pace, at most about 30 frames a second, round and round until the clip is long enough. Empty: it doesn't move.
+ */
+export function gifFrames(delays: number[]): { frames: { index: number; ms: number }[]; total: number } {
+  if (delays.length < 2) return { frames: [], total: 0 };
+  const once: { index: number; ms: number }[] = [];
+  let at = 0;
+  for (let i = 0; i < delays.length && at < GIF_MOST_MS; i++) {
+    if (!once.length || at - once[once.length - 1].ms >= 29) once.push({ index: i, ms: at });
+    at += delays[i];
+  }
+  const loop = Math.min(at, GIF_MOST_MS);
+  const rounds = Math.max(1, Math.ceil(GIF_LEAST_MS / loop));
+  return { frames: Array.from({ length: rounds }, (_, r) => once.map((f) => ({ index: f.index, ms: f.ms + r * loop }))).flat(), total: rounds * loop };
+}
+
+interface AnimationDecoder {
+  tracks: { ready: Promise<void>; selectedTrack: { frameCount: number } | null };
+  completed: Promise<void>;
+  decode(o: { frameIndex: number }): Promise<{ image: VideoFrame }>;
+  close(): void;
+}
+
+/** The clip of a GIF or animated WebP. `tiny` null: it doesn't move, or this window can't encode video. */
+export async function makeGifClip(src: string): Promise<{ tiny: Uint8Array | null }> {
+  const enc = await tinyEncoder();
+  const Decoder = (globalThis as unknown as { ImageDecoder?: new (o: { data: ArrayBuffer; type: string }) => AnimationDecoder }).ImageDecoder;
+  if (!enc || !Decoder) return { tiny: null };
+  const r = await timeout(fetch(src), 30_000);
+  if (!r.ok) throw new Error('network');
+  const d = new Decoder({ data: await r.arrayBuffer(), type: r.headers.get('content-type') || 'image/gif' });
+  let encoder: VideoEncoder | null = null;
+  try {
+    await timeout(d.completed, 30_000);
+    const delays: number[] = [];
+    const count = d.tracks.selectedTrack?.frameCount ?? 0;
+    for (let i = 0, sum = 0; i < count && sum < GIF_MOST_MS; i++) {
+      const { image } = await d.decode({ frameIndex: i });
+      const ms = Math.max(1, (image.duration ?? 100_000) / 1000);
+      image.close();
+      delays.push(ms);
+      sum += ms;
+    }
+    const plan = gifFrames(delays);
+    if (!plan.frames.length) return { tiny: null };
+    const chunks: WebmFrame[] = [];
+    let failed: unknown = null;
+    encoder = new VideoEncoder({
+      output: (chunk) => {
+        const data = new Uint8Array(chunk.byteLength);
+        chunk.copyTo(data);
+        chunks.push({ data, timestampUs: chunk.timestamp, key: chunk.type === 'key' });
+      },
+      error: (e) => {
+        failed = e;
+      },
+    });
+    let size = { w: 0, h: 0 };
+    const canvas = document.createElement('canvas');
+    let g: CanvasRenderingContext2D | null = null;
+    for (const f of plan.frames) {
+      const { image } = await d.decode({ frameIndex: f.index });
+      if (!g) {
+        size = tinySize(image.displayWidth, image.displayHeight);
+        canvas.width = size.w;
+        canvas.height = size.h;
+        g = canvas.getContext('2d', { alpha: false })!;
+        g.imageSmoothingQuality = 'high';
+        encoder.configure({ codec: enc.codec, width: size.w, height: size.h, bitrate: TINY_BITRATE, framerate: TINY_FPS, latencyMode: 'quality' });
+      }
+      g.fillStyle = TILE_COLOUR;
+      g.fillRect(0, 0, size.w, size.h);
+      g.drawImage(image, 0, 0, size.w, size.h);
+      image.close();
+      while (encoder.encodeQueueSize > 4 && !failed) await new Promise((res) => setTimeout(res, 10));
+      if (failed) break;
+      const v = new VideoFrame(canvas, { timestamp: Math.round(f.ms * 1000) });
+      encoder.encode(v, { keyFrame: f.ms === 0 });
+      v.close();
+    }
+    if (!failed) await encoder.flush();
+    if (failed) throw failed instanceof Error ? failed : new Error('could not encode');
+    return { tiny: chunks.length ? writeWebm({ codec: enc.webm, width: size.w, height: size.h }, chunks, Math.round(plan.total * 1000)) : null };
+  } finally {
+    if (encoder && encoder.state !== 'closed') encoder.close();
+    d.close();
   }
 }

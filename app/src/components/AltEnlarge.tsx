@@ -8,7 +8,7 @@
 // window (so it doesn't wake up the window menu). Alt+F4 and Alt+Tab still
 // work — only the Alt key itself is held back, never another key.
 
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { mediaUrl, thumbUrl, type Item } from '../api';
 import { enlargeBox, type Rect } from '../tilemaths';
@@ -27,7 +27,7 @@ interface Shown {
 const rectOf = (r: DOMRect): Rect => ({ left: r.left, top: r.top, width: r.width, height: r.height });
 const same = (a: Rect, b: Rect) => a.left === b.left && a.top === b.top && a.width === b.width && a.height === b.height;
 
-export function AltEnlarge(props: { root: React.RefObject<HTMLDivElement | null>; items: Item[] }) {
+export const AltEnlarge = memo(function AltEnlarge(props: { root: React.RefObject<HTMLDivElement | null>; items: Item[] }) {
   const [shown, setShown] = useState<Shown | null>(null);
   const [ready, setReady] = useState<number | null>(null);
   const cur = useRef<Shown | null>(null);
@@ -144,4 +144,4 @@ export function AltEnlarge(props: { root: React.RefObject<HTMLDivElement | null>
     </div>,
     document.body,
   );
-}
+});

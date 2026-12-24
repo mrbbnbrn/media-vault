@@ -348,14 +348,17 @@ export const api = {
 
   // preview clips
   previewsNeeded: (limit: number, prefer: number[]) =>
-    call<{ id: number; durationMs: number | null; needStrip: boolean; needTiny: boolean }[]>('previews_needed', { limit, prefer }),
+    call<PreviewTask[]>('previews_needed', { limit, prefer }),
   savePreview: (id: number, data: Bytes) => callRaw<void>('save_preview', { id }, data),
   previewFailed: (id: number, reason: string | null = null) => call<void>('preview_failed', { id, reason }),
   /** A tiny preview video made by the window (WebM or MP4 bytes). */
   saveTiny: (id: number, data: Bytes) => callRaw<void>('save_tiny', { id }, data),
   tinyFailed: (id: number) => call<void>('tiny_failed', { id }),
-  /** Make the strip and / or the tiny clip with the video tool, in one go; null = no video tool installed. */
-  makePreviewsWithTool: (id: number, plan: PreviewPlan) => call<{ strip: boolean; tiny: boolean } | null>('make_previews_with_tool', { id, plan }),
+  /**
+   * Make the strip and / or the tiny clip with the video tool, in one go (of a GIF: its clip, whatever the
+   * plan; `still`: it doesn't move, nothing is needed); null = no video tool installed.
+   */
+  makePreviewsWithTool: (id: number, plan: PreviewPlan) => call<{ strip: boolean; tiny: boolean; still: boolean } | null>('make_previews_with_tool', { id, plan }),
 
   // outside-vault player
   scanLocal: (paths: string[]) => call<LocalSet>('scan_local', { paths }),
@@ -620,6 +623,18 @@ export const api = {
   rotateUndo: (turned: Turned) => call<void>('rotate_undo', { turned }),
 };
 
+/** An item whose preview clips are still to make. */
+export interface PreviewTask {
+  id: number;
+  kind: 'video' | 'gif';
+  durationMs: number | null;
+  needStrip: boolean;
+  /** The clip is missing, or an old small one. */
+  needTiny: boolean;
+  /** There is no clip at all yet. */
+  noClip: boolean;
+}
+
 /** What the video tool makes of a video for the grid (previews.ts previewPlan). */
 export interface PreviewPlan {
   /** Where each piece starts (seconds). */
@@ -881,7 +896,8 @@ export function smallEnough(w: number, h: number, pw: number | null | undefined,
   return need <= SMALL_THUMB * 1.1;
 }
 export const previewUrl = (id: number) => proto('vault', `preview/${id}`);
-export const tinyUrl = (id: number) => proto('vault', `tiny/${id}`);
+/** An item's preview clip. `made`: how many times it was made while the window is open (a new clip is a new address). */
+export const tinyUrl = (id: number, made = 0) => proto('vault', `tiny/${id}`) + (made ? `?n=${made}` : '');
 export const localUrl = (key: string) => proto('local', `f/${key}`);
 
 export async function pickFolder(title: string): Promise<string | null> {

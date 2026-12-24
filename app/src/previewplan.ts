@@ -1,13 +1,71 @@
-// Which grid tiles may play the real video, and which stay on their tiny
-// clip (or flip-book). Pure rules, so they can be tested.
+// What each playing tile of the grid shows, and how many videos the river plays.
+// Pure rules, so they can be tested.
 //
-// Tiles start on their tiny clip. While the PC keeps up (hardly any dropped
-// video frames, the window drawing smoothly) a few more tiles at a time switch
-// to the real video; when it starts to struggle, tiles go back to their tiny
-// clips and the number that struggled is remembered for a while. The hovered
-// tile always plays the real video.
+// The grid: tiles play their small preview clip (previews.ts), always: nine
+// 4K videos at once fill a graphics card's video decoder completely, nine
+// clips take a fifth of it. The video itself plays only under the mouse, and
+// for a few tiles that have no clip yet (they keep it: nothing swaps back
+// and forth). Nothing is measured and nothing grows.
+//
+// The river (riverplay.ts): cards play their clip too, and the real video as
+// long as the PC keeps up (`Budget`).
 
-export type Layer = 'thumb' | 'flip' | 'tiny' | 'real';
+/** 'thumb': only the still; 'flip': the flip-book; 'tiny': the preview clip; 'gif': the GIF itself; 'real': the video itself. */
+export type Layer = 'thumb' | 'flip' | 'tiny' | 'gif' | 'real';
+
+// ---- the grid ------------------------------------------------------------------------------------
+
+/** Tiles without a clip that play the video (or the GIF) itself: at most this many of each, nearest the middle. */
+export const MAX_ORIGINALS = 4;
+/** Clips playing at once (a grid of many small tiles): about two thirds of what a graphics card's decoder can do. */
+export const MAX_CLIPS = 30;
+/** The video itself starts once the mouse has stayed on its tile this long (ms): sweeping over tiles starts nothing. */
+export const HOVER_SETTLE_MS = 250;
+/** A tile that plays goes on until it is this far off screen (px). */
+export const KEEP_PX = 200;
+
+/** A GIF this small plays as it is and gets no clip (cmd_media.rs LIGHT_GIF… is the same rule). */
+export function lightGif(it: { size: number; width?: number | null; height?: number | null }): boolean {
+  return it.size <= 1 << 20 && !!it.width && !!it.height && it.width * it.height <= 120_000;
+}
+
+export interface GridWant {
+  id: number;
+  kind: 'video' | 'gif';
+  hasTiny: boolean;
+  hasStrip: boolean;
+  /** A GIF that costs next to nothing to play as it is. */
+  light: boolean;
+  /** The mouse has rested on it a moment. */
+  hovered: boolean;
+  /** Smaller = nearer the middle of the view. */
+  rank: number;
+}
+
+/**
+ * What every playing tile of the grid shows. `before`: what each showed last (a tile keeps its
+ * place among the few that play something heavy for as long as it is on screen).
+ * `most`: how many tiles without a clip may play the video or GIF itself.
+ */
+export function gridLayers(tiles: GridWant[], before: ReadonlyMap<number, Layer>, quality: 'auto' | 'tiny', most = MAX_ORIGINALS): Map<number, Layer> {
+  const out = new Map<number, Layer>();
+  // Those that had a place first, then the nearest.
+  const inLine = (l: Layer) => (a: GridWant, b: GridWant) => Number(before.get(b.id) === l) - Number(before.get(a.id) === l) || a.rank - b.rank;
+  const still = (t: GridWant): Layer => (t.hasStrip ? 'flip' : 'thumb');
+  const pointedAt = (t: GridWant) => t.hovered && t.kind === 'video' && (quality === 'auto' || !t.hasTiny);
+  for (const t of tiles) if (pointedAt(t)) out.set(t.id, 'real');
+  const clips = tiles.filter((t) => t.hasTiny && !out.has(t.id)).sort((a, b) => Number(b.hovered) - Number(a.hovered) || inLine('tiny')(a, b));
+  clips.forEach((t, i) => out.set(t.id, i < MAX_CLIPS ? 'tiny' : still(t)));
+  // Clips only: a video without one shows its flip-book; the mouse still plays it.
+  const videos = tiles.filter((t) => t.kind === 'video' && !out.has(t.id)).sort(inLine('real'));
+  videos.forEach((t, i) => out.set(t.id, quality === 'auto' && i < most ? 'real' : still(t)));
+  const gifs = tiles.filter((t) => t.kind === 'gif' && !out.has(t.id) && !t.light && !t.hovered).sort(inLine('gif'));
+  gifs.forEach((t, i) => out.set(t.id, i < most ? 'gif' : 'thumb'));
+  for (const t of tiles) if (!out.has(t.id)) out.set(t.id, 'gif');
+  return out;
+}
+
+// ---- the river -----------------------------------------------------------------------------------
 
 export interface TileWant {
   id: number;
@@ -56,12 +114,24 @@ export interface Sample {
   avgFrameMs: number;
 }
 
-/** Looks every couple of seconds and sets how many tiles may play the real video. */
+/** A second struggle within this long (ms) after the last one: it stays at the lower number for good. */
+export const SETTLE_WITHIN_MS = 5 * 60_000;
+
+/**
+ * Looks every couple of seconds and sets how many cards may play the real video. What counts as
+ * smooth follows the screen: the best frame time seen so far (a 180 Hz screen draws every 5.6 ms;
+ * 20 ms a frame is a stutter there).
+ */
 export class Budget {
   budget = 4;
   private ceiling = Infinity;
   private ceilingUntil = 0;
   private calm = 0;
+  /** The screen's own frame time (ms): 60 Hz until faster was seen. */
+  private screenMs = 1000 / 60;
+  /** When it last struggled, and whether it has been smooth since. */
+  private struggled = -Infinity;
+  private smoothSince = false;
 
   constructor(start = 4) {
     this.budget = start;
@@ -70,23 +140,29 @@ export class Budget {
   /** One look (every ~2 s). Returns the new budget. */
   look(s: Sample, now: number): number {
     if (now >= this.ceilingUntil) this.ceiling = Infinity;
+    if (s.avgFrameMs > 0) this.screenMs = Math.max(2, Math.min(this.screenMs, s.avgFrameMs));
     if (s.wanted === 0) return this.budget;
-    const jank = s.slowShare > 0.12 || s.avgFrameMs > 30;
+    const jank = s.slowShare > 0.12 || s.avgFrameMs > this.screenMs * 1.8;
     const droppy = s.frames >= 20 && s.dropped / s.frames > 0.08;
     if (jank || droppy) {
-      // Struggling: back to half of what played, and remember it for a minute.
+      // Struggling: back to half of what played, and remember it for a minute. The second time
+      // in a few minutes it is no accident: going up and down again and again would only be restless.
       this.calm = 0;
+      const again = this.smoothSince && now - this.struggled < SETTLE_WITHIN_MS;
       const was = Math.min(this.budget, s.real);
       this.budget = Math.max(0, Math.floor(was / 2));
       this.ceiling = this.budget;
-      this.ceilingUntil = now + 60_000;
+      this.ceilingUntil = again || this.ceilingUntil === Infinity ? Infinity : now + 60_000;
+      this.struggled = now;
+      this.smoothSince = false;
       return this.budget;
     }
-    const smooth = s.slowShare < 0.04 && s.avgFrameMs < 22 && (s.frames < 20 || s.dropped / s.frames < 0.02);
+    const smooth = s.slowShare < 0.04 && s.avgFrameMs < this.screenMs * 1.32 && (s.frames < 20 || s.dropped / s.frames < 0.02);
     if (!smooth) {
       this.calm = 0;
       return this.budget;
     }
+    this.smoothSince = true;
     this.calm++;
     // Grow only when the budget is in use and more tiles would like it.
     if (s.real >= this.budget && s.wanted > this.budget) {
