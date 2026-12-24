@@ -1,13 +1,14 @@
-//! Background work steps aside. The window says four things apart
+//! Background work steps aside. The window says five things apart
 //! (bgpace.ts): your hands are on it (moving the mouse, scrolling, pressing
 //! keys), a video plays, something that keeps the computer busy is showing
-//! (the river, the museum), and "Pause background work".
+//! (the river, the museum), previews play in the library's grid, and "Pause
+//! background work".
 //!
 //! - **On screen**: a picture you are looking at needs its thumbnail: never waits.
 //! - **Paused**: everything else waits for as long as it stays paused.
 //! - **Hands**: waits until you rest, but never longer than 20 s at a time
 //!   (the window may have missed saying "calm"); work you asked for 1 s.
-//! - **A video, the river, the museum**: a short breather after each item.
+//! - **A video, the river, the museum, previews**: a short breather after each item.
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -18,6 +19,9 @@ pub struct Using {
     pub hands: bool,
     pub video: bool,
     pub showing: bool,
+    /// Videos or GIFs play in the library's grid, and somebody may be watching (the window
+    /// ends this itself once it wasn't touched for half an hour).
+    pub previews: bool,
     pub paused: bool,
 }
 
@@ -32,7 +36,7 @@ pub enum Work {
     Quiet,
 }
 
-static USING: Mutex<Using> = Mutex::new(Using { hands: false, video: false, showing: false, paused: false });
+static USING: Mutex<Using> = Mutex::new(Using { hands: false, video: false, showing: false, previews: false, paused: false });
 
 /// Longest wait for your hands to rest, for work nobody waits for and for work you asked for.
 const MAX_WAIT: Duration = Duration::from_secs(20);
@@ -51,7 +55,7 @@ pub fn now() -> Using {
 /// Being used: saving your changes waits a little longer (it holds the library for a moment).
 pub fn busy() -> bool {
     let u = now();
-    u.hands || u.video || u.showing
+    u.hands || u.watched()
 }
 
 /// What a piece of work does next.
@@ -64,6 +68,11 @@ enum Next {
 }
 
 impl Using {
+    /// Something moving is being watched.
+    pub fn watched(self) -> bool {
+        self.video || self.showing || self.previews
+    }
+
     /// `waited`: how long it has waited for your hands already.
     fn next(self, work: Work, waited: Duration) -> Next {
         let most = match work {
@@ -73,7 +82,7 @@ impl Using {
         };
         if self.paused || (self.hands && waited < most) {
             Next::Wait
-        } else if self.video || self.showing {
+        } else if self.watched() {
             Next::After(BREATHER)
         } else {
             Next::Go
@@ -84,7 +93,7 @@ impl Using {
     pub fn why(self) -> Option<&'static str> {
         if self.paused {
             Some("pausedAll")
-        } else if self.video {
+        } else if self.video || self.previews {
             Some("video")
         } else if self.showing {
             Some("showing")
@@ -98,8 +107,8 @@ impl Using {
     /// How many of `all` threads background work may use.
     pub fn workers(self, work: Work, all: usize) -> usize {
         match work {
-            Work::Quiet if self.video || self.showing => 1,
-            Work::Asked if self.video || self.showing => all.div_ceil(2),
+            Work::Quiet if self.watched() => 1,
+            Work::Asked if self.watched() => all.div_ceil(2),
             _ => all,
         }
     }
@@ -147,7 +156,7 @@ pub fn away() -> bool {
 }
 
 fn is_away(u: Using, idle: Duration) -> bool {
-    !u.hands && !u.video && !u.showing && idle >= AWAY_AFTER
+    !u.hands && !u.watched() && idle >= AWAY_AFTER
 }
 
 /// How long nobody used the keyboard or the mouse, in any program (None: Windows doesn't say).
@@ -265,12 +274,12 @@ fn say_awake(on: bool) {
 #[cfg(not(windows))]
 fn say_awake(_on: bool) {}
 
-/// `paused` and `showing` are new (2026-12): an older page leaves them out.
+/// `paused`, `showing` and `previews` are new (2026-12): an older page leaves them out.
 #[tauri::command]
-pub fn set_user_busy(busy: bool, video: bool, paused: Option<bool>, showing: Option<bool>) {
+pub fn set_user_busy(busy: bool, video: bool, paused: Option<bool>, showing: Option<bool>, previews: Option<bool>) {
     let before = now();
     let paused = paused.unwrap_or(false);
-    set(Using { hands: busy, video, showing: showing.unwrap_or(false), paused });
+    set(Using { hands: busy, video, showing: showing.unwrap_or(false), previews: previews.unwrap_or(false), paused });
     if before.paused && !paused {
         crate::analyse::kick(); // look again now, not in a few seconds
     }
@@ -280,7 +289,7 @@ pub fn set_user_busy(busy: bool, video: bool, paused: Option<bool>, showing: Opt
 mod tests {
     use super::*;
 
-    const NONE: Using = Using { hands: false, video: false, showing: false, paused: false };
+    const NONE: Using = Using { hands: false, video: false, showing: false, previews: false, paused: false };
 
     fn secs(n: u64) -> Duration {
         Duration::from_secs(n)
@@ -298,13 +307,13 @@ mod tests {
         assert_eq!(hands.next(Work::Quiet, secs(20)), Next::Go);
         assert_eq!(hands.next(Work::Asked, secs(1)), Next::Go, "what you asked for waits a second at most");
         // A picture on screen gets its thumbnail whatever happens.
-        let all = Using { hands: true, video: true, showing: true, paused: true };
+        let all = Using { hands: true, video: true, showing: true, previews: true, paused: true };
         assert_eq!(all.next(Work::OnScreen, secs(0)), Next::Go);
     }
 
     #[test]
     fn a_video_slows_work_down_but_does_not_stop_it() {
-        for u in [Using { video: true, ..NONE }, Using { showing: true, ..NONE }] {
+        for u in [Using { video: true, ..NONE }, Using { showing: true, ..NONE }, Using { previews: true, ..NONE }] {
             assert_eq!(u.next(Work::Quiet, secs(0)), Next::After(BREATHER));
             assert_eq!(u.workers(Work::Quiet, 6), 1);
             assert_eq!(u.workers(Work::Asked, 6), 3);
@@ -324,6 +333,7 @@ mod tests {
         assert!(!is_away(NONE, secs(119)));
         assert!(!is_away(Using { video: true, ..NONE }, secs(900)), "watching a film");
         assert!(!is_away(Using { showing: true, ..NONE }, secs(900)), "the museum is open");
+        assert!(!is_away(Using { previews: true, ..NONE }, secs(900)), "previews play in the grid");
         assert!(is_away(Using { paused: true, ..NONE }, secs(900)));
     }
 

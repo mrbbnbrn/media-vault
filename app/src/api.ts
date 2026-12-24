@@ -81,7 +81,7 @@ export const api = {
   /** A long job you started runs: the computer doesn't go to sleep by itself meanwhile (userbusy.rs). */
   keepAwake: (on: boolean): Promise<void> => call<void>('keep_awake', { on }),
   /** How the window is used now: the backend's background loops wait or go slower (bgpace.ts, userbusy.rs). */
-  setUserBusy: (u: { busy: boolean; video: boolean; paused: boolean; showing: boolean }) => call<void>('set_user_busy', u),
+  setUserBusy: (u: { busy: boolean; video: boolean; paused: boolean; showing: boolean; previews: boolean }) => call<void>('set_user_busy', u),
   /** The vault list comes without sizes the first time (adding them up takes a while): they come here. */
   getState: () => call<AppState>('get_state').then((s) => {
     keepSerial(s?.session);
