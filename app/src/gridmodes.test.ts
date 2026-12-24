@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { approach, lensShares, normalizeBreathing, trackAt, wanderAt } from './breathing';
+import { approach, coverSize, lensShares, mostShare, normalizeBreathing, squeeze, trackAt, trackSpans, wanderAt } from './breathing';
 import { normalizePulse, swapOnWave, tileToSwap, waveDelays, waveLook } from './pulse';
 import {
   chooseVideos, laneGap, LAYERS, normalizeParallax, placeOf, seed, step, type Drifter, type Screen, type Source,
@@ -16,6 +16,33 @@ function seeded(seed: number) {
 const sum = (a: number[]) => a.reduce((x, y) => x + y, 0);
 
 describe('breathing grid', () => {
+  it('tracks fill the screen with their gaps, as a CSS grid would', () => {
+    const t = trackSpans(lensShares(4, 0.3, 1.1), 1009, 3);
+    expect(t[0].at).toBe(0);
+    expect(t[3].at + t[3].size).toBeCloseTo(1009, 6);
+    for (let i = 1; i < 4; i++) expect(t[i].at - t[i - 1].at - t[i - 1].size).toBeCloseTo(3, 6);
+  });
+  it('no track ever gets bigger than what pieces are laid out at', () => {
+    for (const n of [3, 4, 5]) for (const gain of [1.1, 2.6]) {
+      const most = mostShare(n, gain);
+      for (let x = 0; x <= 1; x += 0.0137) expect(Math.max(...lensShares(n, x, gain))).toBeLessThanOrEqual(most + 1e-3);
+    }
+  });
+  it('a scaled piece shows just what object-fit: cover would: same middle, never squeezed, no edge bare', () => {
+    const base = { w: 900, h: 500 };
+    for (const [w, h] of [[900, 500], [300, 480], [850, 120], [200, 90]]) for (const aspect of [0.4, 1, 16 / 9, 4]) {
+      const q = squeeze(w, h, base, aspect);
+      const inner = coverSize(base, aspect);
+      // On screen: the piece's scale on top of the picture's own.
+      const seen = { x: q.x * q.sx, y: q.y * q.sy, w: inner.w * q.ix * q.sx, h: inner.h * q.iy * q.sy };
+      expect(base.w * q.sx).toBeCloseTo(w, 6);
+      expect(base.h * q.sy).toBeCloseTo(h, 6);
+      expect(seen.w / seen.h).toBeCloseTo(aspect, 6);
+      expect(seen.x + seen.w / 2).toBeCloseTo(w / 2, 6);
+      expect(seen.y + seen.h / 2).toBeCloseTo(h / 2, 6);
+      expect(Math.min(seen.w / w, seen.h / h)).toBeCloseTo(1, 6);
+    }
+  });
   it('shares always fill the screen and the track under the lens is biggest', () => {
     for (const n of [3, 4, 5]) {
       for (const at of [0, 0.13, 0.45, 0.77, 1]) {
@@ -179,6 +206,10 @@ describe('parallax layers', () => {
     const chosen = list.filter((p) => vids.has(p.uid));
     const nearVids = list.filter((p) => p.layer === 2 && p.item.kind === 'video' && p.lead > 0 && p.lead - p.len < s.W);
     expect(chosen.filter((p) => p.layer === 2).length).toBe(Math.min(3, nearVids.length));
+    // Nothing plays far behind, however many may.
+    const all = chooseVideos(list, s, 1000);
+    expect(list.some((p) => p.layer === 0 && p.item.kind === 'video')).toBe(true);
+    expect(list.filter((p) => all.has(p.uid)).every((p) => p.layer > 0)).toBe(true);
   });
   it('odd saved settings fall back to the defaults', () => {
     expect(normalizeParallax({ direction: 'down', speed: 'calm' })).toEqual({ direction: 'left', speed: 'calm' });

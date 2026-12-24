@@ -1,12 +1,12 @@
 // Wall mode: many small tiles, each swapping to a new item at random times.
 // Picks follow the weights (0 = never). Only a few videos play at once so a
-// big wall stays smooth; the rest show their thumbnail. Always muted.
+// big wall stays smooth; the rest show their thumbnail. Pictures and videos are
+// only as big as a tile needs (gridmedia.tsx). Always muted.
 // Double-click a tile to watch it alone.
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { PlayItem } from '../media';
-import { emptyWhenGone } from '../videopool';
-import { useBad, useHidden, usePointed, WallGif } from './gridmedia';
+import { evenPiece, GridMedia, useBad, useHidden, useInner, usePointed } from './gridmedia';
 import { ContextMenu, type MenuItem } from './Dialogs';
 import { LockIcon } from './Icons';
 import { bestMatch, columnOrder, quantile, sortSlots } from '../colour';
@@ -140,6 +140,8 @@ export function Wall(props: { items: PlayItem[]; count: number; speed: 'calm' | 
   const gen = useRef(0);
   const { usable, bad } = useBad(props.items, (key) => setTiles((cur) => swapKey(cur, key, usable(), () => gen.current++)));
   const ref = useRef<HTMLDivElement>(null);
+  const inner = useInner(ref);
+  const box = useMemo(() => evenPiece(inner, cols, rows), [inner, cols, rows]);
   const colour = !!props.colour;
   const colourRef = useRef(colour);
   colourRef.current = colour;
@@ -246,7 +248,6 @@ export function Wall(props: { items: PlayItem[]; count: number; speed: 'calm' | 
     return keys;
   }, [tiles, locked]);
 
-  const big = props.count <= 12;
   return (
     <div ref={ref} className="wall" onPointerMove={(e) => pointed.moved(e)} onPointerLeave={() => pointed.over(null)} style={{ gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))`, gridTemplateRows: `repeat(${rows}, minmax(0, 1fr))` }}>
       {tiles.map((t, i) => (
@@ -259,17 +260,9 @@ export function Wall(props: { items: PlayItem[]; count: number; speed: 'calm' | 
           }}>
           {locked.has(t.item.key) && <span className="wall-lock" aria-label="Locked"><LockIcon size={13} /></span>}
           <div key={t.gen} className="wall-media">
-            {t.item.kind === 'video' && playing.has(i) ? (
-              <video ref={emptyWhenGone} onError={bad(t.item)} src={t.item.src} muted loop autoPlay={!paused} playsInline preload="auto"
-                onLoadedMetadata={(e) => {
-                  const v = e.currentTarget;
-                  if (Number.isFinite(v.duration) && v.duration > 6) v.currentTime = Math.random() * (v.duration - 5);
-                }} />
-            ) : t.item.kind === 'video' || t.item.kind === 'text' || t.item.kind === 'pdf' ? (
+            {(t.item.kind === 'video' && !playing.has(i)) || t.item.kind === 'text' || t.item.kind === 'pdf' ? (
               t.item.thumb ? <img src={t.item.thumb} alt="" draggable={false} onError={bad(t.item)} /> : <span className="wall-name">{t.item.name}</span>
-            ) : t.item.kind === 'gif' ? <WallGif src={t.item.src} stopped={paused} onError={bad(t.item)} /> : (
-              <img src={big || !t.item.thumb ? t.item.src : t.item.thumb} alt="" draggable={false} onError={bad(t.item)} />
-            )}
+            ) : box.w > 0 && <GridMedia item={t.item} box={box} play stopped={paused} onError={bad(t.item)} />}
           </div>
         </button>
       ))}

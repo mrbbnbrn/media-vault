@@ -65,8 +65,11 @@ export const WALK = 5.25;
 export const RUN = 13.1;
 const WALK_KEYS = ['KeyW', 'KeyA', 'KeyS', 'KeyD', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'];
 const DIRS = [1, -1] as const;
-/** Standing still for this long (ms), with no film or moving picture playing nearby, it draws 30 times a second. */
+/** Standing still for this long (ms), it draws 30 times a second… */
 const CALM_MS = 3000;
+const CALM_EVERY = 29;
+/** …and with films or moving pictures nearby, when one of them has a new picture (at least this often, ms, for the dust in the light). */
+const FILM_EVERY = 60;
 
 type Bucket =
   | 'lamp' | 'floor' | 'damask' | 'wood' | 'goldRail' | 'skirt' | 'marble' | 'frameGold' | 'gold' | 'carpet' | 'ceiling' | 'velvet' | 'pool' | 'shade'
@@ -95,6 +98,8 @@ interface Slot {
   normal: THREE.Vector3;
   /** Bumped on every dispose so late loads are dropped. */
   gen: number;
+  /** The version of the moving picture that was drawn last (a film or a GIF). */
+  drawn: number;
   /** An animated GIF playing on the full texture. */
   anim: { stop: () => void } | null;
   group: THREE.Group;
@@ -114,6 +119,8 @@ interface Glide {
   follow: boolean;
 }
 
+/** The texture that changes by itself in this frame: a film's, or a GIF's. */
+const living = (s: Slot): THREE.Texture | null => s.videoTex ?? (s.anim ? s.full : null);
 const v3 = (x: number, y: number, z: number) => new THREE.Vector3(x, y, z);
 const ease = (t: number) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
 const wrap = (a: number) => Math.atan2(Math.sin(a), Math.cos(a));
@@ -432,17 +439,28 @@ export class MuseumEngine {
     this.show(s);
   }
 
-  /** Nothing has moved for a while: not you, no glide, no film or moving picture, no texture waiting. */
+  /** Nothing but films and moving pictures has moved for a while: not you, no glide, no texture waiting. */
   private calm(now: number): boolean {
     const p = this.pose;
     const q = this.stood;
-    const moving = !!this.glide || this.uploads.length > 0 || this.keys.size > 0 || p.x !== q.x || p.y !== q.y || p.yaw !== q.yaw || p.pitch !== q.pitch
-      || this.slots.some((s) => !!s.video || !!s.anim);
+    const moving = !!this.glide || this.uploads.length > 0 || this.keys.size > 0 || p.x !== q.x || p.y !== q.y || p.yaw !== q.yaw || p.pitch !== q.pitch;
     if (moving) {
       this.stoodSince = now;
       this.stood = { x: p.x, y: p.y, yaw: p.yaw, pitch: p.pitch };
     }
     return now - this.stoodSince > CALM_MS;
+  }
+
+  /** Films and moving pictures nearby: none, or whether one of them has a picture that wasn't drawn yet. */
+  private films(): 'none' | 'same' | 'new' {
+    let any = false;
+    for (const s of this.slots) {
+      const t = living(s);
+      if (!t) continue;
+      if (t.version !== s.drawn) return 'new';
+      any = true;
+    }
+    return any ? 'same' : 'none';
   }
 
   /**
@@ -1099,7 +1117,7 @@ export class MuseumEngine {
     group.add(mesh);
     this.slots.push({
       frame: f, mesh, mat, thumb: null, full: null, video: null, videoTex: null, loadingThumb: false, loadingFull: false, dist: Infinity,
-      plaque: null, plaqueAt: pa, right, normal: n, gen: 0, anim: null, group,
+      plaque: null, plaqueAt: pa, right, normal: n, gen: 0, drawn: 0, anim: null, group,
     });
   }
 
@@ -1291,9 +1309,12 @@ export class MuseumEngine {
     this.raf = requestAnimationFrame(this.loop);
     if (document.hidden) return;
     const now = performance.now();
-    // Standing still for a while: every second frame is plenty (looking round or walking draws the next one at once).
+    // Standing still for a while: every few frames is plenty (looking round or walking draws the next one at once).
     const calm = this.calm(now);
-    if (calm && now - this.last < 29) return;
+    if (calm) {
+      const films = this.films();
+      if (films !== 'new' && now - this.last < (films === 'none' ? CALM_EVERY : FILM_EVERY)) return;
+    }
     const raw = (now - this.last) / 1000;
     const dt = Math.min(0.05, raw);
     this.last = now;
@@ -1341,7 +1362,8 @@ export class MuseumEngine {
         this.events.onAim(a);
       }
     }
-    for (const s of this.slots) if (s.videoTex && s.video && s.video.readyState >= 2) s.videoTex.needsUpdate = true;
+    // (A film's texture says itself when it has a new picture: three's VideoTexture. Sending it again every frame cost more than the hall.)
+    for (const s of this.slots) s.drawn = living(s)?.version ?? 0;
     this.renderer.info.reset();
     if (this.composer) this.composer.render();
     else this.renderer.render(this.scene, this.camera);
@@ -1853,6 +1875,8 @@ export class MuseumEngine {
       t.generateMipmaps = false;
       t.minFilter = THREE.LinearFilter;
       cover(t, v.videoWidth || 16, v.videoHeight || 9, s.frame.w, s.frame.h);
+      // The picture that is there now: the next one may be long in coming (paused under the viewer).
+      t.needsUpdate = true;
       s.videoTex = t;
       this.show(s);
     }, { once: true });

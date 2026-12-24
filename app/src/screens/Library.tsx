@@ -58,6 +58,7 @@ import { Delete3DData, type Delete3DTarget } from '../components/Delete3DData';
 import { Prepare3DDialog } from '../components/Prepare3D';
 import { PrepareAllDialog } from '../components/PrepareAll';
 import type { Want3d } from '../video3d';
+import { ctrlWheel } from '../ctrlwheel';
 import { SeparateFaces, type SeparateTarget } from '../components/SeparateFaces';
 import { MediaGrid } from '../components/MediaGrid';
 import { CoverFrameEditor } from '../components/CoverFrameEditor';
@@ -1159,23 +1160,8 @@ export function Library({ nav, view, setView, refine = setView, history, reveal,
 
   const colsRef = useRef(cols);
   colsRef.current = cols;
-  // Ctrl + mouse wheel: fewer (bigger) or more (smaller) items per row.
-  useEffect(() => {
-    const el = scroller.current;
-    if (!el) return;
-    let acc = 0;
-    const onWheel = (e: WheelEvent) => {
-      if (!e.ctrlKey) return;
-      e.preventDefault();
-      acc += e.deltaY;
-      if (Math.abs(acc) < 40) return;
-      const step = acc > 0 ? 1 : -1;
-      acc = 0;
-      setCols(colsRef.current + step);
-    };
-    el.addEventListener('wheel', onWheel, { passive: false });
-    return () => el.removeEventListener('wheel', onWheel);
-  }, [setCols]);
+  // Ctrl + mouse wheel (or a pinch on the touchpad): fewer (bigger) or more (smaller) items per row.
+  useEffect(() => (scroller.current ? ctrlWheel(scroller.current, (step) => setCols(colsRef.current + step)) : undefined), [setCols]);
 
   const showHelp = useCallback(() => {
     if (!asleepRef.current) setDialog({ t: 'shortcuts' });

@@ -1,17 +1,19 @@
 // Mosaic mode: the whole screen filled with pictures, GIFs and videos, each at
 // its own shape (tall stays tall, wide stays wide), packed edge to edge in
 // justified rows. Every few seconds one piece is swapped for a new one (by
-// weight, no repeats on screen) and the others glide to their new places.
+// weight, no repeats on screen) and the others glide to their new places: laid
+// out there at once, and only moved and scaled on the way (nothing is laid out or
+// painted for every step). Pictures and videos are only as big as their piece
+// needs (gridmedia.tsx).
 // Only a few videos play at once (they take turns); sound, when on, plays for
 // the piece under the mouse. Double-click a piece to watch it alone.
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { PlayItem } from '../media';
-import { emptyWhenGone } from '../videopool';
 import { pickWeighted } from './Wall';
-import { useBad, usePointed, WallGif } from './gridmedia';
+import { GridMedia, useBad, usePointed, WallVideo } from './gridmedia';
 import {
-  chooseMosaic, MOSAIC_MAX_VIDEOS, MOSAIC_SPEEDS, mosaicPace, mosaicRows, orderByColour, packMosaic, polish, swapPiece,
+  chooseMosaic, glideFrom, MOSAIC_MAX_VIDEOS, MOSAIC_SPEEDS, mosaicPace, mosaicRows, orderByColour, packMosaic, polish, swapPiece,
   type Box, type Chooser, type MosaicSettings,
 } from '../mosaic';
 import { measureColours, onColours, rainbowOf, stopMeasuring } from '../colourcache';
@@ -37,6 +39,8 @@ interface Piece {
 }
 
 const MOVE_MS = 600;
+const MOVE_EASE = 'cubic-bezier(0.22, 0.8, 0.24, 1)';
+const reducedMotion = () => typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
 /** How often the videos that play take turns (ms). */
 const TURN_MS = 12_000;
 
@@ -53,7 +57,7 @@ export function MosaicWall(props: {
   const ref = useRef<HTMLDivElement>(null);
   const [size, setSize] = useState({ w: 0, h: 0 });
   const [pieces, setPieces] = useState<Piece[]>([]);
-  const [leaving, setLeaving] = useState<(Piece & { box: Box })[]>([]);
+  const [leaving, setLeaving] = useState<(Piece & { box: Box; plays: boolean })[]>([]);
   const [hover, setHover] = useState<number | null>(null);
   const pointed = usePointed();
   /** The piece that stays where it is: the one you point at, or the video you are listening to. */
@@ -144,6 +148,7 @@ export function MosaicWall(props: {
   }, [size.w, size.h, shapeTick]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const boxOf = useRef(new Map<number, Box>());
+  const playingNow = useRef<ReadonlySet<number>>(new Set());
   pieces.forEach((p, i) => fit.boxes[i] && boxOf.current.set(p.uid, fit.boxes[i]));
 
   // Change pieces so each stays about as long as the speed says (the oldest go first).
@@ -170,7 +175,7 @@ export function MosaicWall(props: {
       list = orderByColour(list, chooser, size.w, size.h, rows, new Set(cur.filter((p) => p.uid === hv).map((p) => p.item.key)));
       const next = wrap(list, cur);
       const stayIds = new Set(next.map((p) => p.uid));
-      const gone = cur.filter((p) => !stayIds.has(p.uid)).map((p) => ({ ...p, box: boxOf.current.get(p.uid)! })).filter((p) => p.box);
+      const gone = cur.filter((p) => !stayIds.has(p.uid)).map((p) => ({ ...p, box: boxOf.current.get(p.uid)!, plays: playingNow.current.has(p.uid) })).filter((p) => p.box);
       gone.forEach((p) => born.current.delete(p.uid));
       setLeaving((l) => [...l, ...gone]);
       setTimeout(() => setLeaving((l) => l.filter((x) => !gone.includes(x))), MOVE_MS + 100);
@@ -220,6 +225,40 @@ export function MosaicWall(props: {
     return set;
   }, [pieces, turn, hover, locked]);
 
+  playingNow.current = playing;
+
+  // Pieces whose place or size changed glide there from where they are now (also in the middle of a glide).
+  const els = useRef(new Map<number, HTMLElement>());
+  const placed = useRef(new Map<number, { box: Box; glide: Animation | null }>());
+  useLayoutEffect(() => {
+    const moves: { uid: number; el: HTMLElement; from: Box; to: Box }[] = [];
+    pieces.forEach((p, i) => {
+      const to = fit.boxes[i];
+      const el = els.current.get(p.uid);
+      const was = placed.current.get(p.uid);
+      if (!to || !el || (was && was.box.x === to.x && was.box.y === to.y && was.box.w === to.w && was.box.h === to.h)) return;
+      let from = was?.box;
+      if (was?.glide?.playState === 'running') {
+        const m = new DOMMatrixReadOnly(getComputedStyle(el).transform);
+        from = { x: m.e, y: m.f, w: was.box.w * m.a, h: was.box.h * m.d };
+      }
+      if (from) moves.push({ uid: p.uid, el, from, to });
+      else placed.current.set(p.uid, { box: to, glide: null });
+    });
+    const still = reducedMotion();
+    for (const { uid: id, el, from, to } of moves) {
+      placed.current.get(id)?.glide?.cancel();
+      const g = glideFrom(from, to);
+      const glide = still || !el.animate ? null : el.animate([
+        { transform: `translate(${g.x}px, ${g.y}px) scale(${g.sx}, ${g.sy})` },
+        { transform: `translate(${to.x}px, ${to.y}px) scale(1, 1)` },
+      ], { duration: MOVE_MS, easing: MOVE_EASE });
+      placed.current.set(id, { box: to, glide });
+    }
+    const here = new Set(pieces.map((p) => p.uid));
+    for (const id of placed.current.keys()) if (!here.has(id)) placed.current.delete(id);
+  }, [fit, pieces]);
+
   // Pause or resume the videos.
   useEffect(() => {
     ref.current?.querySelectorAll<HTMLVideoElement>('video[data-play]').forEach((v) => (stopped ? v.pause() : v.play().catch(() => {})));
@@ -244,44 +283,30 @@ export function MosaicWall(props: {
     return () => clearTimeout(t);
   }, [pieces]);
 
-  const useThumb = rows >= 4;
-  const media = (p: Piece) => {
+  const media = (p: Piece, box: Box, plays: boolean) => {
     const it = p.item;
-    if (it.kind === 'video') {
-      if (playing.has(p.uid))
-        return (
-          <video data-play src={it.src} loop autoPlay={!stopped} playsInline preload="auto"
-            muted={!(props.settings.sound && hover === p.uid && !stopped)}
-            ref={emptyWhenGone} onError={bad(it)}
-            onLoadedMetadata={(e) => {
-              const v = e.currentTarget;
-              learnShape(it, v.videoWidth, v.videoHeight);
-              if (Number.isFinite(v.duration) && v.duration > 6) v.currentTime = Math.random() * (v.duration - 5);
-            }} />
-        );
-      if (it.thumb) return <img src={it.thumb} alt="" draggable={false} onError={bad(it)} />;
-      // No thumbnail (files on this PC): the video's own first frame.
-      return <video ref={emptyWhenGone} onError={bad(it)} src={it.src} muted playsInline preload="metadata" onLoadedMetadata={(e) => learnShape(it, e.currentTarget.videoWidth, e.currentTarget.videoHeight)} />;
-    }
-    if (useThumb && it.kind === 'image' && it.thumb) return <img src={it.thumb} alt="" draggable={false} onError={bad(it)} />;
-    if (it.kind === 'gif') return <WallGif src={it.src} stopped={stopped} onError={bad(it)} onLoad={(e) => learnShape(it, e.currentTarget.naturalWidth, e.currentTarget.naturalHeight)} />;
-    return <img src={it.src} alt="" draggable={false} onError={bad(it)} onLoad={(e) => learnShape(it, e.currentTarget.naturalWidth, e.currentTarget.naturalHeight)} />;
+    const shape = (w: number, h: number) => learnShape(it, w, h);
+    // With sound on, the videos themselves play (their preview clips are silent).
+    if (it.kind === 'video' && plays)
+      return <WallVideo item={it} box={box} stopped={stopped} muted={!(props.settings.sound && hover === p.uid && !stopped)} clip={!props.settings.sound} onError={bad(it)} onShape={shape} />;
+    return <GridMedia item={it} box={box} play={false} stopped={stopped} onError={bad(it)} onShape={shape} />;
   };
 
+  // One list, always in the order the pieces came: an element that is moved in the page would stop its video, and one
+  // that leaves fades out as it is (nothing is loaded again for it).
+  const all = [
+    ...pieces.flatMap((p, i) => (fit.boxes[i] ? [{ p, b: fit.boxes[i], gone: null as null | (typeof leaving)[number] }] : [])),
+    ...leaving.filter((l) => !pieces.some((p) => p.uid === l.uid)).map((l) => ({ p: l as Piece, b: l.box, gone: l })),
+  ].sort((x, y) => x.p.uid - y.p.uid);
   const style = (b: Box) => ({ width: b.w, height: b.h, transform: `translate(${b.x}px, ${b.y}px)` });
   return (
     <div ref={ref} className={`mosaic${props.settings.sound ? ' sound' : ''}`} onPointerMove={(e) => pointed.moved(e)} onPointerLeave={() => { setHover(null); pointed.over(null); }}>
-      {leaving.map((p) => (
-        <div key={`gone-${p.uid}`} className="mosaic-piece leaving" style={style(p.box)} aria-hidden="true">
-          {p.item.kind === 'video' ? (p.item.thumb ? <img src={p.item.thumb} alt="" /> : null) : <img src={useThumb && p.item.thumb ? p.item.thumb : p.item.src} alt="" />}
-        </div>
-      ))}
-      {pieces.map((p, i) => {
-        const b = fit.boxes[i];
-        if (!b) return null;
-        const isLocked = locked.has(p.item.key);
+      {all.map(({ p, b, gone }) => {
+        const isLocked = !gone && locked.has(p.item.key);
         return (
-          <button key={p.uid} type="button" data-item={p.item.key} className={`mosaic-piece${fresh.current.has(p.uid) ? ' entering' : ''}${hover === p.uid ? ' hover' : ''}${isLocked ? ' locked' : ''}`}
+          <button key={p.uid} type="button" data-item={gone ? undefined : p.item.key} tabIndex={gone ? -1 : undefined} aria-hidden={gone ? true : undefined}
+            ref={(el) => { if (el) els.current.set(p.uid, el); else els.current.delete(p.uid); }}
+            className={`mosaic-piece${gone ? ' leaving' : fresh.current.has(p.uid) ? ' entering' : ''}${!gone && hover === p.uid ? ' hover' : ''}${isLocked ? ' locked' : ''}`}
             style={style(b)} title={`${p.item.name}${isLocked ? ' (locked)' : ''} — double-click to watch it alone, right-click to ${isLocked ? 'unlock' : 'lock'}`}
             onPointerEnter={() => { setHover(p.uid); pointed.over(p.uid); }} onDoubleClick={() => props.onOpen(p.item)}
             onContextMenu={(e) => {
@@ -289,7 +314,7 @@ export function MosaicWall(props: {
               e.stopPropagation();
               setMenu({ x: e.clientX, y: e.clientY, item: p.item });
             }}>
-            {media(p)}
+            {media(p, b, gone ? gone.plays : playing.has(p.uid))}
             {isLocked && <span className="mosaic-lock" aria-label="Locked"><LockIcon size={13} /></span>}
           </button>
         );
