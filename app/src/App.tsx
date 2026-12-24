@@ -331,20 +331,34 @@ export function App() {
   // pictures it reads, each decoded once (the loops above and below only do
   // the rest).
   useEffect(() => (open ? whenGridShown(startNativeAnalyser) : undefined), [open]);
-  // Small preview clips for smooth grids (can be turned off in Settings → Background work,
-  // or with Stop in the jobs ring, which turns that switch off).
+  // Small preview clips for smooth grids (Settings → Background work). Stop in the jobs ring
+  // stops them only until the vault is opened next time (or the switch is turned on again).
+  const [clipsStopped, setClipsStopped] = useState(false);
   useEffect(() => {
     setPreviewStopper(() => {
-      void saveAppConfig((c) => ({ ...c, makePreviews: false })).then(() => {
-        refreshRef.current?.();
-        say('Preview clips are no longer made. Turn “Make preview clips” on in Settings → Background work to start again.', 'done');
-      }).catch(() => {});
+      setClipsStopped(true);
+      say('No more preview clips are made until you open the vault next time. To switch them off for good: Settings → Background work.', 'done');
     });
     return () => setPreviewStopper(null);
   }, []);
   const liveCfg = useAppConfig();
-  const makePreviews = open && (liveCfg ?? app?.config)?.makePreviews !== false;
+  const cfgNow = liveCfg ?? app?.config;
+  const clipsWanted = cfgNow?.makePreviews !== false;
+  useEffect(() => setClipsStopped(false), [openVault, clipsWanted]);
+  const makePreviews = open && clipsWanted && !clipsStopped;
   useEffect(() => (makePreviews ? whenGridShown(startPreviewMaker) : undefined), [makePreviews]);
+  // Up to December 2026 that Stop switched them off for good, mostly without anybody meaning to: on again, once.
+  const clipsOnAgain = open && !!cfgNow && !cfgNow.previewsOnAgain;
+  useEffect(() => {
+    if (!clipsOnAgain) return;
+    let wasOff = false;
+    saveAppConfig((c) => {
+      wasOff = c.makePreviews === false;
+      return { ...c, makePreviews: true, previewsOnAgain: true };
+    }).then(() => {
+      if (wasOff) say('Small preview clips of your videos and GIFs are made in the background again: the grid plays them instead of the originals, so it stays smooth. You can switch this off in Settings → Background work.', 'note');
+    }).catch(() => {});
+  }, [clipsOnAgain]);
   // Picture fingerprints for finding look-alikes (tiny, made from the thumbnails).
   useEffect(() => (open ? whenGridShown(startFingerprinter) : undefined), [open]);
   // 3D preparing that wasn't finished last time goes on.

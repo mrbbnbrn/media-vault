@@ -5,7 +5,7 @@
 // thumbnails already in memory and the others' colours; those are fetched once
 // you rest somewhere, in line behind the grid's own (loadqueue.ts).
 
-import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
+import { memo, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
 import { thumbUrl, type Item } from '../api';
 import { visibleRange, type Layout } from '../gridlayout';
 import { boxesBetween, scrollForStrip } from '../tilemaths';
@@ -64,16 +64,15 @@ function MiniThumb({ it, rest, style }: { it: Item; rest: boolean; style: CSSPro
   return <span style={sketch ? { ...style, backgroundImage: `url("${sketch}")`, backgroundSize: 'cover', backgroundPosition: 'center' } : style} />;
 }
 
-export function Minimap(props: {
+/** Memoised: scrolling the grid doesn't draw it again (it follows the scroller itself). */
+export const Minimap = memo(function Minimap(props: {
   items: Item[];
   layout: Layout;
   /** Width the layout was made for. */
   gridW: number;
   scroller: React.RefObject<HTMLElement | null>;
   grid: React.RefObject<HTMLDivElement | null>;
-  /** What is on screen, in grid pixels (for the scroll position read by assistive tech). */
-  view: { top: number; bottom: number };
-  /** The month or name to show with the preview at item index i. */
+  /** The month or name to show with the preview at item index i (always the same function). */
   labelAt?: (i: number) => string | null;
 }) {
   const [place, setPlace] = useState<{ left: number; top: number; h: number } | null>(null);
@@ -88,6 +87,9 @@ export function Minimap(props: {
   }, [hover]);
   const { layout } = props;
   const L = layout.height;
+  /** How far down the grid is (%), for assistive tech: written straight to the strip while scrolling. */
+  const strip = useRef<HTMLDivElement>(null);
+  const percent = useRef(0);
 
   // Where the strip goes: flush against the scrollbar, from the top of the
   // grid (not over the bar and folder cards above it) to the bottom.
@@ -106,6 +108,9 @@ export function Minimap(props: {
       const bottom = top0 + sc.clientHeight;
       const top = Math.min(bottom - 120, Math.max(top0, g.getBoundingClientRect().top));
       const next = { left: s.left + sc.clientLeft + sc.clientWidth - MINIMAP_W, top, h: Math.max(40, bottom - top) };
+      const gb = g.getBoundingClientRect();
+      percent.current = Math.max(0, Math.min(100, Math.round(((s.top - gb.top) / Math.max(1, gb.height)) * 100)));
+      strip.current?.setAttribute('aria-valuenow', String(percent.current));
       setPlace((p) => (p && p.left === next.left && p.top === next.top && p.h === next.h ? p : next));
     };
     measure();
@@ -161,9 +166,9 @@ export function Minimap(props: {
 
   return (
     <>
-      <div className={`minimap${dragging ? ' dragging' : ''}`} style={{ left: place.left, top: place.top, height: place.h, width: MINIMAP_W }}
+      <div ref={strip} className={`minimap${dragging ? ' dragging' : ''}`} style={{ left: place.left, top: place.top, height: place.h, width: MINIMAP_W }}
         role="scrollbar" aria-orientation="vertical" aria-label="Scroll preview — point for a look, click to jump"
-        aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round((props.view.top / Math.max(1, L)) * 100)}
+        aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent.current}
         onPointerDown={(e) => {
           if (e.button !== 0) return;
           e.preventDefault();
@@ -190,4 +195,4 @@ export function Minimap(props: {
       {preview}
     </>
   );
-}
+});

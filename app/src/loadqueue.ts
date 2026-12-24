@@ -161,5 +161,10 @@ export function lookAhead(speed: number): number {
   return 600 + Math.min(2400, Math.max(0, Math.abs(speed)) * 400);
 }
 
+/** `lookAhead` in steps: the grid draws again when the step changes, not for every small change of speed. */
+export function lookAheadStep(speed: number): number {
+  return Math.round(lookAhead(speed) / 600) * 600;
+}
+
 /** The one queue for grid thumbnails. */
 export const thumbQueue = new LoadQueue(6);

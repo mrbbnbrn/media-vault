@@ -116,6 +116,37 @@ export function visibleRange(boxes: Box[], top: number, bottom: number): [number
   return [lo, end];
 }
 
+/** What the grid is drawn for: the view in grid pixels, which way the scroll goes (+1 down), how far ahead tiles are drawn, a fling. */
+export interface GridView {
+  top: number;
+  bottom: number;
+  dir: number;
+  ahead: number;
+  fling: boolean;
+}
+
+/** Tiles drawn: 600 px past the view, further where the scroll is heading. */
+export const drawnRange = (boxes: Box[], v: GridView): [number, number] =>
+  visibleRange(boxes, v.top - (v.dir < 0 ? v.ahead : 600), v.bottom + (v.dir > 0 ? v.ahead : 600));
+
+/** The headers drawn (a little past the view too). */
+export const headerDrawn = (h: { y: number }, v: GridView) => h.y + HEADER_H >= v.top - 600 && h.y <= v.bottom + 600;
+
+/** 2: some of it is on screen; 1: no more than `margin` px off it; 0: further away. */
+export function nearScreen(b: Box, v: GridView, margin: number): 0 | 1 | 2 {
+  if (b.y + b.h > v.top && b.y < v.bottom) return 2;
+  return b.y + b.h > v.top - margin && b.y < v.bottom + margin ? 1 : 0;
+}
+
+/** Two views with the same answer draw the same grid: scrolling from one to the other needs no new drawing. */
+export function drawnKey(layout: Pick<Layout, 'boxes' | 'headers'>, v: GridView, margin: number): string {
+  const [from, to] = drawnRange(layout.boxes, v);
+  let near = '';
+  for (let i = from; i < to; i++) near += nearScreen(layout.boxes[i], v, margin);
+  const heads = layout.headers.map((h, i) => (headerDrawn(h, v) ? i : '')).join('');
+  return `${from} ${near} ${heads} ${v.dir} ${v.ahead} ${v.fling} ${v.bottom - v.top}`;
+}
+
 /** Day groups for Recently viewed ("Today", "Yesterday", "Monday 14 December"…); newest first. */
 export function dayGroups(dates: number[], now = new Date()): Group[] {
   const out: Group[] = [];

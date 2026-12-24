@@ -1,11 +1,69 @@
 import { describe, expect, it } from 'vitest';
-import { Budget, chooseLayers, MAX_REAL, type TileWant } from './previewplan';
+import { Budget, chooseLayers, gridLayers, lightGif, MAX_CLIPS, MAX_REAL, type GridWant, type Layer, type TileWant } from './previewplan';
 import { MIN_SPARE, PlayerPool, type PoolPlayer } from './videopool';
 import { FRAMES, frameTimes, TINY_PIECE, tinyPieces, tinySize, tinyToSource } from './previews';
 
 const tile = (id: number, o: Partial<TileWant> = {}): TileWant => ({ id, hasTiny: true, hasStrip: true, hovered: false, rank: id, ...o });
 
-describe('which tiles play the real video', () => {
+describe('what the tiles of the grid show', () => {
+  const clip = (id: number, o: Partial<GridWant> = {}): GridWant => ({ id, kind: 'video', hasTiny: true, hasStrip: true, light: false, hovered: false, rank: id, ...o });
+  const none = new Map<number, Layer>();
+  const by = (m: Map<number, Layer>, l: Layer) => [...m].filter(([, x]) => x === l).map(([id]) => id).sort((a, b) => a - b);
+
+  it('every tile plays its clip, and only the one under the mouse the video itself', () => {
+    const tiles = Array.from({ length: 12 }, (_, i) => clip(i, { hovered: i === 5 }));
+    expect(by(gridLayers(tiles, none, 'auto'), 'real')).toEqual([5]);
+    expect(by(gridLayers(tiles, none, 'auto'), 'tiny')).toHaveLength(11);
+    expect(by(gridLayers(tiles, none, 'tiny'), 'tiny')).toHaveLength(12);
+  });
+
+  it('of the videos without a clip the four nearest the middle play themselves, and keep it while they are there', () => {
+    const tiles = Array.from({ length: 8 }, (_, i) => clip(i, { hasTiny: false, hasStrip: i % 2 === 0 }));
+    const first = gridLayers(tiles, none, 'auto');
+    expect(by(first, 'real')).toEqual([0, 1, 2, 3]);
+    expect(by(first, 'flip')).toEqual([4, 6]);
+    expect(by(first, 'thumb')).toEqual([5, 7]);
+    // Scrolled: others are nearer the middle now, but nothing swaps.
+    const moved = tiles.map((t) => ({ ...t, rank: 8 - t.id }));
+    expect(by(gridLayers(moved, first, 'auto'), 'real')).toEqual([0, 1, 2, 3]);
+    // Two have gone, one got its clip: the free places go to the nearest.
+    const left = moved.filter((t) => t.id > 1).map((t) => (t.id === 2 ? { ...t, hasTiny: true } : t));
+    const then = gridLayers(left, first, 'auto');
+    expect(by(then, 'real')).toEqual([3, 5, 6, 7]);
+    expect(then.get(2)).toBe('tiny');
+    // The mouse on one that shows its flip-book: that one as well.
+    expect(by(gridLayers(tiles.map((t) => ({ ...t, hovered: t.id === 6 })), first, 'auto'), 'real')).toEqual([0, 1, 2, 3, 6]);
+  });
+
+  it('clips only: no video plays itself, unless the mouse is on one that has no clip', () => {
+    const tiles = [clip(1, { hasTiny: false }), clip(2, { hasTiny: false, hasStrip: false }), clip(3), clip(4, { hasTiny: false, hovered: true })];
+    expect([...gridLayers(tiles, none, 'tiny')].sort((a, b) => a[0] - b[0])).toEqual([[1, 'flip'], [2, 'thumb'], [3, 'tiny'], [4, 'real']]);
+  });
+
+  it('GIFs play their clip; without one only a few play themselves, light ones always', () => {
+    const gif = (id: number, o: Partial<GridWant> = {}) => clip(id, { kind: 'gif', hasStrip: false, hasTiny: false, ...o });
+    const tiles = [gif(0, { hasTiny: true, hovered: true }), ...[1, 2, 3, 4, 5, 6].map((id) => gif(id)), gif(7, { light: true }), gif(8, { hovered: true })];
+    const l = gridLayers(tiles, none, 'auto');
+    expect(l.get(0)).toBe('tiny');
+    expect(by(l, 'gif')).toEqual([1, 2, 3, 4, 7, 8]);
+    expect(by(l, 'thumb')).toEqual([5, 6]);
+    expect(by(gridLayers(tiles.map((t) => ({ ...t, rank: 9 - t.id })), l, 'auto'), 'gif')).toEqual([1, 2, 3, 4, 7, 8]);
+    expect(lightGif({ size: 300_000, width: 320, height: 240 })).toBe(true);
+    expect(lightGif({ size: 300_000, width: 800, height: 600 })).toBe(false);
+    expect(lightGif({ size: 5_000_000, width: 320, height: 240 })).toBe(false);
+    expect(lightGif({ size: 300_000, width: null, height: null })).toBe(false);
+  });
+
+  it('a page of very many small tiles plays only so many clips', () => {
+    const tiles = Array.from({ length: 50 }, (_, i) => clip(i));
+    const l = gridLayers(tiles, none, 'auto');
+    expect(by(l, 'tiny')).toEqual(Array.from({ length: MAX_CLIPS }, (_, i) => i));
+    expect(by(l, 'flip')).toHaveLength(50 - MAX_CLIPS);
+    expect(by(gridLayers(tiles.map((t) => ({ ...t, rank: 50 - t.id })), l, 'auto'), 'tiny')).toEqual(by(l, 'tiny'));
+  });
+});
+
+describe('which cards of the river play the real video', () => {
   it('hover always plays the real video, even with no budget or tiny clips only', () => {
     const l = chooseLayers([tile(1), tile(2, { hovered: true })], 0, 'tiny');
     expect(l.get(2)).toBe('real');
@@ -62,6 +120,36 @@ describe('the real-video budget', () => {
     expect(j.look({ real: 6, wanted: 6, frames: 0, dropped: 0, slowShare: 0.3, avgFrameMs: 40 }, 0)).toBe(3);
     expect(j.look({ real: 3, wanted: 6, frames: 0, dropped: 0, slowShare: 0.3, avgFrameMs: 40 }, 2000)).toBe(1);
     expect(j.look({ real: 1, wanted: 6, frames: 0, dropped: 0, slowShare: 0.3, avgFrameMs: 40 }, 4000)).toBe(0);
+  });
+
+  it('struggling twice within minutes: it stays there for good', () => {
+    const b = new Budget(8);
+    const bad = { frames: 400, dropped: 80, slowShare: 0, avgFrameMs: 17 };
+    expect(b.look({ ...bad, real: 8, wanted: 20 }, 0)).toBe(4);
+    expect(b.look({ ...smooth, real: 4, wanted: 20 }, 2000)).toBe(4);
+    expect(b.look({ ...smooth, real: 4, wanted: 20 }, 62_000)).toBe(6);
+    expect(b.look({ ...bad, real: 6, wanted: 20 }, 64_000)).toBe(3);
+    for (let t = 66_000; t < 3_600_000; t += 20_000) expect(b.look({ ...smooth, real: 3, wanted: 20 }, t)).toBe(3);
+    // Still lower when even that is too much.
+    expect(b.look({ ...bad, real: 3, wanted: 20 }, 3_600_000)).toBe(1);
+    expect(b.look({ ...smooth, real: 1, wanted: 20 }, 9_000_000)).toBe(1);
+  });
+
+  it('one bad stretch counts once, however long it is', () => {
+    const b = new Budget(8);
+    const bad = { frames: 400, dropped: 80, slowShare: 0, avgFrameMs: 17 };
+    expect(b.look({ ...bad, real: 8, wanted: 20 }, 0)).toBe(4);
+    expect(b.look({ ...bad, real: 4, wanted: 20 }, 2000)).toBe(2);
+    expect(b.look({ ...smooth, real: 2, wanted: 20 }, 4000)).toBe(2);
+    expect(b.look({ ...smooth, real: 2, wanted: 20 }, 63_000)).toBeGreaterThan(2);
+  });
+
+  it('smooth means smooth for this screen', () => {
+    // 180 Hz: a frame every 5.6 ms. 12 ms a frame is less than half of it.
+    const b = new Budget(4);
+    expect(b.look({ ...smooth, avgFrameMs: 5.6, real: 4, wanted: 20 }, 0)).toBe(6);
+    expect(b.look({ ...smooth, avgFrameMs: 8.5, real: 6, wanted: 20 }, 2000)).toBe(6);
+    expect(b.look({ ...smooth, avgFrameMs: 12, real: 6, wanted: 20 }, 4000)).toBe(3);
   });
 
   it('leaves the budget alone when nothing plays', () => {
@@ -219,9 +307,9 @@ describe('tiny clips', () => {
   });
 
   it('is small and even-sized, never bigger than the video', () => {
-    expect(tinySize(1920, 1080)).toEqual({ w: 426, h: 240 });
-    expect(tinySize(1080, 1920)).toEqual({ w: 240, h: 426 });
-    expect(tinySize(320, 181)).toEqual({ w: 320, h: 182 });
-    expect(tinySize(4000, 3)).toEqual({ w: 426, h: 2 });
+    expect(tinySize(1920, 1080)).toEqual({ w: 960, h: 540 });
+    expect(tinySize(1080, 1920)).toEqual({ w: 540, h: 960 });
+    expect(tinySize(321, 181)).toEqual({ w: 320, h: 180 });
+    expect(tinySize(4000, 3)).toEqual({ w: 960, h: 2 });
   });
 });

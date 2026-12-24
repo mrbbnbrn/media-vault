@@ -1617,9 +1617,20 @@ pub fn run_cut(s: &Arc<Session>, tool_path: &Path, req: &CutRequest, cancel: &At
 
 // ---- tiny preview clips -----------------------------------------------------------------
 
-/// Long side of a tiny preview clip, in pixels.
-pub const TINY_LONG_SIDE: u32 = 426;
-const TINY_FPS: u32 = 24;
+/// Long side of a preview clip, in pixels (previews.ts CLIP_LONG_SIDE). Up to December 2026 it
+/// was 426: those are made again (cmd_media.rs `OLD_CLIP`).
+pub const TINY_LONG_SIDE: u32 = 960;
+/// About what a clip may take (bits per second).
+const TINY_BITRATE: u64 = 1_500_000;
+/// Decoders and encoders of a small background run use this many threads: it isn't slower than all of
+/// them on a busy PC (four pieces are read at once), and everything else stays smooth.
+const FEW_THREADS: &str = "2";
+/// A clip of a GIF: at most this much of it, and short ones go round until it is this long (ms), so
+/// the player starts over less often.
+const GIF_CLIP_MOST: u64 = 15_000;
+const GIF_CLIP_LEAST: u64 = 4_000;
+/// What shows through a GIF's see-through parts: the colour of a tile.
+const TILE_COLOUR: &str = "0x1a1d22";
 
 /// Cells of a frame strip, and the long side of one (previews.ts, tinyclip.ts).
 const STRIP: (usize, usize) = (8, 6);
@@ -1659,14 +1670,14 @@ impl PreviewPlan {
 /// ffmpeg has an H.264 encoder (the Windows window decodes it in hardware),
 /// else VP9 or VP8 in WebM. The strip (one picture of 8 × 6 frames) goes to
 /// `sink` when both are made, else to stdout.
-fn preview_args(tool: &Tool, url: &str, p: &PreviewPlan, sink: &str) -> Result<Vec<String>, String> {
+fn preview_args(tool: &Tool, url: &str, p: &PreviewPlan, sink: &str, card: bool) -> Result<Vec<String>, String> {
     let mut a: Vec<String> = Vec::new();
     let long = (if p.tiny { p.piece } else { 0.0 }).max(if p.strip { p.step * p.per as f64 } else { 0.0 });
     for s in &p.starts {
         // Input seeking: jumps to the keyframe before, then decodes only from there.
-        a.extend(["-ss".into(), format!("{s:.3}"), "-t".into(), format!("{long:.3}"), "-i".into(), url.to_string()]);
+        a.extend(["-threads".into(), FEW_THREADS.into(), "-ss".into(), format!("{s:.3}"), "-t".into(), format!("{long:.3}"), "-i".into(), url.to_string()]);
     }
-    // At most `side` on the long side, never bigger than the video, even numbers.
+    // `side` on the long side, even numbers.
     let small = |side: u32| format!("scale=w='if(gte(iw,ih),{side},-2)':h='if(gte(iw,ih),-2,{side})':flags=bicubic,setsar=1");
     let mut graph = String::new();
     for i in 0..p.starts.len() {
@@ -1677,7 +1688,14 @@ fn preview_args(tool: &Tool, url: &str, p: &PreviewPlan, sink: &str) -> Result<V
             (format!("[{i}:v:0]"), format!("[{i}:v:0]"))
         };
         if p.tiny {
-            graph.push_str(&format!("{clip}trim=duration={:.3},{},fps={TINY_FPS},format=yuv420p[v{i}];", p.piece, small(TINY_LONG_SIDE)));
+            // The video's own frame rate up to 30 a second, every second (third…) frame of a faster one: no
+            // uneven steps. Every piece exactly as many frames, also when a frame is missing at its end.
+            graph.push_str(&format!(
+                "{clip}setpts=PTS-STARTPTS,fps=fps='if(between(source_fps,1,240),source_fps/ceil(source_fps/30.5),30)',\
+                 tpad=stop_mode=clone:stop_duration=1,trim=duration={:.3},{},format=yuv420p[v{i}];",
+                p.piece,
+                clip_scale()
+            ));
         }
         if p.strip {
             // The frame that is showing at each moment ("up": never one that comes later), and always `per` of them.
@@ -1698,32 +1716,10 @@ fn preview_args(tool: &Tool, url: &str, p: &PreviewPlan, sink: &str) -> Result<V
     }
     graph.push_str(&ends.join(";"));
     let push = |a: &mut Vec<String>, v: &[&str]| a.extend(v.iter().map(|x| x.to_string()));
-    push(&mut a, &["-filter_complex", &graph]);
+    push(&mut a, &["-filter_complex_threads", "1", "-filter_complex", &graph]);
     if p.tiny {
-        push(&mut a, &["-map", "[out]", "-an", "-sn", "-dn", "-map_metadata", "-1"]);
-        // A keyframe at the start of every piece.
-        let gop = ((p.piece * TINY_FPS as f64).round() as u32).max(1).to_string();
-        if tool.has("libx264") || tool.has("libopenh264") || tool.has("h264_mf") {
-            a.extend(h264_args(tool, false, 30, 350_000));
-            if tool.has("libx264") {
-                // Smaller and quicker for a clip this size.
-                if let Some(i) = a.iter().position(|x| x == "medium") {
-                    a[i] = "veryfast".into();
-                }
-                if let Some(i) = a.iter().position(|x| x == "high") {
-                    a[i] = "main".into();
-                }
-            }
-            push(&mut a, &["-g", &gop, "-movflags", FRAG_MP4, "-f", "mp4", "pipe:1"]);
-        } else if tool.has("libvpx-vp9") {
-            push(&mut a, &["-c:v", "libvpx-vp9", "-b:v", "0", "-crf", "40", "-deadline", "realtime", "-cpu-used", "8", "-row-mt", "1"]);
-            push(&mut a, &["-g", &gop, "-f", "webm", "pipe:1"]);
-        } else if tool.has("libvpx") {
-            push(&mut a, &["-c:v", "libvpx", "-b:v", "400k", "-deadline", "realtime", "-cpu-used", "8"]);
-            push(&mut a, &["-g", &gop, "-f", "webm", "pipe:1"]);
-        } else {
-            return Err("this copy of the video tool can't make small videos".into());
-        }
+        // A keyframe at the start of every piece: every `piece` × frame rate frames (n / t is the frame rate).
+        a.extend(clip_output(tool, card, &format!("expr:if(n,not(mod(n,ceil({:.3}*n/t-0.001))),1)", p.piece))?);
     }
     if p.strip {
         push(&mut a, &["-map", "[strip]", "-frames:v", "1"]);
@@ -1733,6 +1729,52 @@ fn preview_args(tool: &Tool, url: &str, p: &PreviewPlan, sink: &str) -> Result<V
             push(&mut a, &["-c:v", "mjpeg", "-q:v", "3", "-pix_fmt", "yuvj420p", "-f", "image2pipe"]);
         }
         a.push(if p.tiny { sink.to_string() } else { "pipe:1".into() });
+    }
+    Ok(a)
+}
+
+/// The size of a preview clip: [`TINY_LONG_SIDE`] on the long side, never bigger than the original, even numbers.
+fn clip_scale() -> String {
+    let side = TINY_LONG_SIDE;
+    format!(
+        "scale=w='2*trunc(max(2,if(gte(iw,ih),min({side},iw),iw*min({side},ih)/ih))/2+0.01)':\
+         h='2*trunc(max(2,if(gte(iw,ih),ih*min({side},iw)/iw,min({side},ih)))/2+0.01)':flags=bicubic,setsar=1"
+    )
+}
+
+/// The end of the arguments for a preview clip: silent, H.264 (or VP9 / VP8) without B-frames, to stdout.
+/// `keys`: where keyframes go (ffmpeg's -force_key_frames).
+fn clip_output(tool: &Tool, card: bool, keys: &str) -> Result<Vec<String>, String> {
+    let mut a: Vec<String> = Vec::new();
+    let push = |a: &mut Vec<String>, v: &[&str]| a.extend(v.iter().map(|x| x.to_string()));
+    push(&mut a, &["-map", "[out]", "-an", "-sn", "-dn", "-map_metadata", "-1"]);
+    let (most, buffer) = ((TINY_BITRATE * 11 / 10).to_string(), (TINY_BITRATE * 2).to_string());
+    let mp4 = card || tool.has("libx264") || tool.has("libopenh264") || tool.has("h264_mf");
+    if mp4 {
+        a.extend(h264_args(tool, card, 26, TINY_BITRATE));
+        if card {
+            push(&mut a, &["-forced-idr", "1", "-maxrate", &most, "-bufsize", &buffer]);
+        } else if tool.has("libx264") {
+            // Quicker for a clip this size.
+            for (from, to) in [("medium", "veryfast"), ("high", "main")] {
+                if let Some(i) = a.iter().position(|x| x == from) {
+                    a[i] = to.into();
+                }
+            }
+            push(&mut a, &["-bf", "0", "-maxrate", &most, "-bufsize", &buffer]);
+        }
+    } else if tool.has("libvpx-vp9") {
+        push(&mut a, &["-c:v", "libvpx-vp9", "-b:v", &TINY_BITRATE.to_string(), "-crf", "34", "-deadline", "realtime", "-cpu-used", "8", "-row-mt", "1"]);
+    } else if tool.has("libvpx") {
+        push(&mut a, &["-c:v", "libvpx", "-b:v", &TINY_BITRATE.to_string(), "-deadline", "realtime", "-cpu-used", "8"]);
+    } else {
+        return Err("this copy of the video tool can't make small videos".into());
+    }
+    push(&mut a, &["-threads", FEW_THREADS, "-g", "300", "-force_key_frames", keys]);
+    if mp4 {
+        push(&mut a, &["-movflags", FRAG_MP4, "-f", "mp4", "pipe:1"]);
+    } else {
+        push(&mut a, &["-f", "webm", "pipe:1"]);
     }
     Ok(a)
 }
@@ -1761,7 +1803,18 @@ pub fn make_previews(s: &Arc<Session>, tool_path: &Path, item: i64, plan: &Previ
     let sink = Arc::new(Sink::default());
     let to = server.add("strip", Source::Sink(sink.clone()));
     let stop = || s.is_closed();
-    let out = run(&tool, Run::small("preview clips"), &preview_args(&tool, &url, plan, &to)?, None, &stop, &mut |_| {})?;
+    let out = if plan.tiny {
+        // (Both can be made, or neither: asked before anything runs.)
+        preview_args(&tool, &url, plan, &to, false).or_else(|e| if tool.card() { Ok(Vec::new()) } else { Err(e) })?;
+        let args = |card: bool| {
+            // Tried again without the graphics card: a strip the first try sent isn't taken for this one's.
+            let _ = sink.take(Duration::ZERO);
+            preview_args(&tool, &url, plan, &to, card).unwrap_or_default()
+        };
+        run_h264(&tool, Run::small("preview clips"), &args, None, &stop, &mut |_| {})?
+    } else {
+        run(&tool, Run::small("preview clips"), &preview_args(&tool, &url, plan, &to, false)?, None, &stop, &mut |_| {})?
+    };
     let mut made = Previews::default();
     if plan.tiny {
         if plan.strip {
@@ -1777,6 +1830,181 @@ pub fn make_previews(s: &Arc<Session>, tool_path: &Path, item: i64, plan: &Previ
         return Err("the video tool made something unexpected".into());
     }
     Ok(made)
+}
+
+// ---- preview clips of GIFs -------------------------------------------------------------------
+
+/// How long each frame of a GIF or animated WebP shows (ms), as browsers play it: a frame said to
+/// last 10 ms or less gets 100. Reads only the file's structure, and no further than
+/// [`GIF_CLIP_MOST`]. A damaged end is left out; anything else than these two gives an empty list.
+fn frame_delays(r: &mut dyn Read) -> Vec<u64> {
+    fn skip(r: &mut dyn Read, n: u64) -> bool {
+        io::copy(&mut r.take(n), &mut io::sink()).is_ok_and(|k| k == n)
+    }
+    /// A GIF's data blocks, up to the empty one that ends them.
+    fn skip_blocks(r: &mut dyn Read) -> bool {
+        let mut n = [0u8; 1];
+        while r.read_exact(&mut n).is_ok() {
+            if n[0] == 0 {
+                return true;
+            }
+            if !skip(r, n[0] as u64) {
+                return false;
+            }
+        }
+        false
+    }
+    let palette = |flags: u8| if flags & 0x80 != 0 { 3u64 << ((flags & 7) + 1) } else { 0 };
+    let shown = |ms: u64| if ms <= 10 { 100 } else { ms };
+    let mut out: Vec<u64> = Vec::new();
+    let mut sum = 0;
+    let mut head = [0u8; 12];
+    if r.read_exact(&mut head).is_err() {
+        return out;
+    }
+    if head.starts_with(b"RIFF") && head.ends_with(b"WEBP") {
+        let mut chunk = [0u8; 8];
+        while sum < GIF_CLIP_MOST && r.read_exact(&mut chunk).is_ok() {
+            let len = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]) as u64;
+            let mut left = len + (len & 1);
+            if chunk.starts_with(b"ANMF") && len >= 16 {
+                // Place and size (12 bytes), then how long it shows (3 bytes).
+                let mut frame = [0u8; 16];
+                if r.read_exact(&mut frame).is_err() {
+                    break;
+                }
+                left -= 16;
+                let ms = shown(u32::from_le_bytes([frame[12], frame[13], frame[14], 0]) as u64);
+                out.push(ms);
+                sum += ms;
+            }
+            if !skip(r, left) {
+                break;
+            }
+        }
+        return out;
+    }
+    // "GIF89a", width, height, flags, background; the shape of pixels (1 byte) is still to come.
+    if !head.starts_with(b"GIF8") || !skip(r, 1 + palette(head[10])) {
+        return out;
+    }
+    let mut delay = 0;
+    let mut kind = [0u8; 1];
+    while sum < GIF_CLIP_MOST && r.read_exact(&mut kind).is_ok() {
+        match kind[0] {
+            // An extension; the "graphic control" one says how long the next frame shows.
+            0x21 => {
+                if r.read_exact(&mut kind).is_err() {
+                    break;
+                }
+                if kind[0] == 0xf9 {
+                    let mut b = [0u8; 5];
+                    if r.read_exact(&mut b).is_err() {
+                        break;
+                    }
+                    delay = u16::from_le_bytes([b[2], b[3]]) as u64 * 10;
+                }
+                if !skip_blocks(r) {
+                    break;
+                }
+            }
+            // A frame: place, size and flags, its own palette, the code size, the data.
+            0x2c => {
+                let mut b = [0u8; 9];
+                if r.read_exact(&mut b).is_err() || !skip(r, palette(b[8]) + 1) || !skip_blocks(r) {
+                    break;
+                }
+                let ms = shown(delay);
+                out.push(ms);
+                sum += ms;
+                delay = 0;
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
+/// How a GIF's clip is timed: one frame every `step` ms, `frames` of them for one time round,
+/// and `rounds` times round.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct GifTiming {
+    step: f64,
+    frames: u64,
+    rounds: u64,
+}
+
+/// None: it doesn't move.
+fn gif_timing(delays: &[u64]) -> Option<GifTiming> {
+    if delays.len() < 2 {
+        return None;
+    }
+    let sum = delays.iter().sum::<u64>();
+    let total = sum.min(GIF_CLIP_MOST);
+    // Steps every frame's time is a whole number of: exactly the GIF's own timing. Never more than about 30 a second.
+    let gcd = delays.iter().fold(0u64, |a, &b| {
+        let (mut a, mut b) = (a, b);
+        while b > 0 {
+            (a, b) = (b, a % b);
+        }
+        a
+    });
+    let same = delays.iter().all(|d| *d == delays[0]);
+    let step = if gcd >= 30 {
+        // (Not less than 5 a second, for players that wait for the next frame.)
+        gcd as f64 / gcd.div_ceil(200) as f64
+    } else if same {
+        // Faster than that: every second (third) frame.
+        (gcd * 30u64.div_ceil(gcd)) as f64
+    } else {
+        1000.0 / 30.0
+    };
+    let frames = ((total as f64 / step).round() as u64).max(1);
+    let rounds = if sum > GIF_CLIP_MOST { 1 } else { GIF_CLIP_LEAST.div_ceil(total.max(1)).max(1) };
+    Some(GifTiming { step, frames, rounds })
+}
+
+/// ffmpeg arguments for a GIF's clip: the whole of it, on the colour of a tile.
+fn gif_clip_args(tool: &Tool, url: &str, t: GifTiming, card: bool) -> Result<Vec<String>, String> {
+    let n = t.frames;
+    let again = if t.rounds > 1 { format!("loop=loop={}:size={n}:start=0,", t.rounds - 1) } else { String::new() };
+    let graph = format!(
+        "[0:v:0]fps=fps={:.6}:start_time=0,tpad=stop_mode=clone:stop={n},trim=end_frame={n},{},format=rgba,split[a][b];\
+         [a]drawbox=c={TILE_COLOUR}:t=fill:replace=1[back];[back][b]overlay=format=rgb,\
+         scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,{again}setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709[out]",
+        1000.0 / t.step,
+        clip_scale()
+    );
+    let mut a: Vec<String> = ["-threads", FEW_THREADS, "-i", url, "-filter_complex_threads", "1", "-filter_complex", &graph].map(String::from).to_vec();
+    a.extend(clip_output(tool, card, "expr:eq(n,0)")?);
+    Ok(a)
+}
+
+/// A GIF (or animated WebP) as a small silent video for the grid, in memory: one time round from
+/// start to end (the first 15 seconds of a long one). None: it is a picture that doesn't move.
+pub fn make_gif_clip(s: &Arc<Session>, tool_path: &Path, item: i64) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
+    let tool = Tool::probe(tool_path)?;
+    let row = load_row(s, item)?;
+    if row.kind != "gif" {
+        return Err("Only GIFs get this kind of clip.".into());
+    }
+    let oid = ObjectId::from_hex(&row.object).map_err(|e| e.to_string())?;
+    let file = s.vault().open_object(ObjectKind::Media, &oid).map_err(|e| e.to_string())?;
+    let delays = frame_delays(&mut BufReader::with_capacity(256 * 1024, file));
+    if delays.is_empty() {
+        return Err("it isn't a GIF".into());
+    }
+    let Some(timing) = gif_timing(&delays) else { return Ok(None) };
+    let server = Server::start().map_err(|e| format!("The video tool couldn't be prepared ({e})."))?;
+    let url = serve_row(&server, s, &row, 0)?;
+    gif_clip_args(&tool, &url, timing, false).or_else(|e| if tool.card() { Ok(Vec::new()) } else { Err(e) })?;
+    let args = |card: bool| gif_clip_args(&tool, &url, timing, card).unwrap_or_default();
+    let out = run_h264(&tool, Run::small("the preview clip of a GIF"), &args, None, &|| s.is_closed(), &mut |_| {})?;
+    drop(server);
+    if crate::protocol::tiny_mime(&out).is_none() {
+        return Err("the video tool made something unexpected".into());
+    }
+    Ok(Some(out))
 }
 
 // ---- one frame, for a thumbnail --------------------------------------------------------------
@@ -1924,13 +2152,16 @@ mod tests {
         assert!(made.strip.is_none());
         let out = made.tiny.unwrap().to_vec();
         assert_eq!(crate::protocol::tiny_mime(&out), Some("video/mp4"));
-        assert!(out.len() < 400_000, "{} bytes", out.len());
+        // About 1.5 Mbit/s at most: 5 seconds.
+        assert!(out.len() < 1_300_000, "{} bytes", out.len());
         assert!(decodes(&ffmpeg, &out));
-        // Small: 426 on the long side.
-        let tool = Tool::probe(&ffmpeg).unwrap();
-        let server = Server::start().unwrap();
-        let url = server.add("t.mp4", Source::Bytes(Arc::new(Zeroizing::new(out))));
-        assert_eq!(probe_size(&tool, &url), Some((426, 240)));
+        // Never bigger than the video.
+        assert_eq!(size_of(&ffmpeg, &out), Some((640, 360)));
+        // 30 frames a second, a keyframe at the start of every piece, nothing out of order.
+        let f = clip_frames(&ffmpeg, &out);
+        assert_eq!(f.len(), 4 * 38);
+        assert!([0, 38, 76, 114].iter().all(|i| f[*i].1 == 'I'), "{f:?}");
+        assert!(f.iter().all(|f| f.1 != 'B'));
         for bad in [
             PreviewPlan { starts: vec![], ..plan.clone() },
             PreviewPlan { starts: vec![f64::NAN], ..plan.clone() },
@@ -1940,6 +2171,135 @@ mod tests {
         ] {
             assert!(make_previews(&s, &ffmpeg, id, &bad).is_err(), "{bad:?}");
         }
+    }
+
+    fn size_of(ffmpeg: &Path, clip: &[u8]) -> Option<(u32, u32)> {
+        let tool = Tool::probe(ffmpeg).unwrap();
+        let server = Server::start().unwrap();
+        let url = server.add("t.mp4", Source::Bytes(Arc::new(Zeroizing::new(clip.to_vec()))));
+        probe_size(&tool, &url)
+    }
+
+    /// Each frame of a clip: its time (s) and its type (I, P or B), as ffmpeg's showinfo tells them.
+    fn clip_frames(ffmpeg: &Path, clip: &[u8]) -> Vec<(f64, char)> {
+        let server = Server::start().unwrap();
+        let url = server.add("t.mp4", Source::Bytes(Arc::new(Zeroizing::new(clip.to_vec()))));
+        let o = Command::new(ffmpeg).args(["-hide_banner", "-nostdin", "-i", &url, "-vf", "showinfo", "-f", "null", "-"]).stdin(Stdio::null()).output().unwrap();
+        String::from_utf8_lossy(&o.stderr)
+            .lines()
+            .filter(|l| l.contains("showinfo") && l.contains(" n:"))
+            .filter_map(|l| Some((crate::video3d::pts_time(l)?, l.split(" type:").nth(1)?.chars().next()?)))
+            .collect()
+    }
+
+    #[test]
+    fn preview_clips_are_960_wide_at_the_videos_own_pace() {
+        let Some(ffmpeg) = test_tool() else {
+            eprintln!("ffmpeg not found: skipped");
+            return;
+        };
+        let t = tempfile::tempdir().unwrap();
+        let s = vault(&t);
+        // (size, frames a second) of the video → size and frames a second of the clip.
+        for (n, (size, rate, want, fps)) in
+            [("1920x1080", "25", (960, 540), 25.0), ("1080x1920", "60", (540, 960), 30.0), ("321x181", "24", (320, 180), 24.0)].into_iter().enumerate()
+        {
+            let video = make(&ffmpeg, &["-f", "lavfi", "-i", &format!("testsrc2=size={size}:rate={rate}:duration=7"), "-c:v", "mpeg4", "-q:v", "8", "-f", "mp4", "-movflags", "frag_keyframe+empty_moov", "pipe:1"]);
+            let id = import::add_bytes(&s, None, &format!("{n}.mp4"), &video).unwrap();
+            let plan = PreviewPlan { starts: vec![0.7, 2.3, 3.9, 5.5], piece: 1.5, step: 0.125, per: 12, strip: false, tiny: true };
+            let clip = make_previews(&s, &ffmpeg, id, &plan).unwrap().tiny.unwrap();
+            assert_eq!(size_of(&ffmpeg, &clip), Some(want), "{size}");
+            let f = clip_frames(&ffmpeg, &clip);
+            let per = (1.5f64 * fps).ceil() as usize;
+            assert_eq!(f.len(), 4 * per, "{size}");
+            assert!((f[1].0 - f[0].0 - 1.0 / fps).abs() < 0.002, "{size}: {:?}", &f[..3]);
+            let keys: Vec<usize> = f.iter().enumerate().filter(|(_, f)| f.1 == 'I').map(|(i, _)| i).collect();
+            for k in 0..4 {
+                assert!(keys.contains(&(k * per)), "{size}: keyframes at {keys:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn how_long_a_gifs_frames_show() {
+        // One pixel, frames of 40 ms, 0 ms (shown for 100) and 250 ms; the second with a palette of its own.
+        let mut g = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff".to_vec();
+        g.extend(b"\x21\xff\x0bNETSCAPE2.0\x03\x01\x00\x00\x00");
+        let frame = |delay: u16, own: bool| {
+            let mut f = vec![0x21, 0xf9, 4, 0];
+            f.extend(delay.to_le_bytes());
+            f.extend([0, 0, 0x2c, 0, 0, 0, 0, 1, 0, 1, 0]);
+            f.push(if own { 0x80 } else { 0 });
+            f.extend(vec![7u8; if own { 6 } else { 0 }]);
+            f.extend([2, 2, 0x44, 1, 0]);
+            f
+        };
+        g.extend(frame(4, false));
+        g.extend(frame(0, true));
+        g.extend(frame(25, false));
+        let whole = [&g[..], &[0x3b]].concat();
+        assert_eq!(frame_delays(&mut &whole[..]), [40, 100, 250]);
+        // Cut off in its last frame: the ones before it.
+        assert_eq!(frame_delays(&mut &g[..g.len() - 2]), [40, 100]);
+        assert!(frame_delays(&mut &b"RIFF"[..]).is_empty() && frame_delays(&mut &b"\x89PNG and more of it"[..]).is_empty());
+        // An animated WebP.
+        let mut w = b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0\x02\0\0\0\0\0\0\0\0\0".to_vec();
+        for ms in [70u8, 30] {
+            w.extend(b"ANMF\x13\0\0\0");
+            w.extend([0; 12]);
+            w.extend([ms, 0, 0, 0, 1, 2, 3, 0]);
+        }
+        assert_eq!(frame_delays(&mut &w[..]), [70, 30]);
+    }
+
+    #[test]
+    fn a_gifs_clip_keeps_its_timing() {
+        let t = |d: &[u64]| gif_timing(d).unwrap();
+        // Its own steps, round and round until it is 4 seconds.
+        assert_eq!(t(&[80; 20]), GifTiming { step: 80.0, frames: 20, rounds: 3 });
+        assert_eq!(t(&[40, 40, 2000]), GifTiming { step: 40.0, frames: 52, rounds: 2 });
+        // 50 a second: every second frame. Uneven quick ones: 30 a second.
+        assert_eq!(t(&[20; 300]), GifTiming { step: 40.0, frames: 150, rounds: 1 });
+        let odd = t(&[30, 40, 30]);
+        assert!((odd.step - 33.33).abs() < 0.01 && odd.frames == 3, "{odd:?}");
+        // Slow slides get at least 5 frames a second; a long one its first 15 seconds.
+        assert_eq!(t(&[1000, 1000]), GifTiming { step: 200.0, frames: 10, rounds: 2 });
+        assert_eq!(t(&[100; 400]), GifTiming { step: 100.0, frames: 150, rounds: 1 });
+        assert_eq!(gif_timing(&[100]), None);
+    }
+
+    #[test]
+    fn gifs_become_small_videos_of_the_whole_loop() {
+        let Some(ffmpeg) = test_tool() else {
+            eprintln!("ffmpeg not found: skipped");
+            return;
+        };
+        let t = tempfile::tempdir().unwrap();
+        let s = vault(&t);
+        // 1.6 seconds at 12.5 a second, 1200 wide.
+        let gif = make(&ffmpeg, &["-f", "lavfi", "-i", "testsrc2=size=1200x600:rate=25/2:duration=1.6", "-f", "gif", "pipe:1"]);
+        let id = import::add_bytes(&s, None, "a.gif", &gif).unwrap();
+        let clip = make_gif_clip(&s, &ffmpeg, id).unwrap().unwrap();
+        assert_eq!(size_of(&ffmpeg, &clip), Some((960, 480)));
+        let f = clip_frames(&ffmpeg, &clip);
+        assert_eq!(f.len(), 60, "three times round");
+        assert!(f.iter().enumerate().all(|(i, f)| (f.0 - i as f64 * 0.08).abs() < 0.002 && f.1 != 'B'), "{f:?}");
+        // A see-through one lies on the colour of a tile.
+        let clear = make(&ffmpeg, &[
+            "-f", "lavfi", "-i", "color=c=red:s=64x64:r=10:d=0.5,format=rgba,geq=r=255:g=0:b=0:a='if(gt(X,40),255,0)'",
+            "-filter_complex", "split[a][b];[a]palettegen=reserve_transparent=1[p];[b][p]paletteuse", "-f", "gif", "pipe:1",
+        ]);
+        let id = import::add_bytes(&s, None, "b.gif", &clear).unwrap();
+        let clip = make_gif_clip(&s, &ffmpeg, id).unwrap().unwrap();
+        let server = Server::start().unwrap();
+        let url = server.add("c.mp4", Source::Bytes(Arc::new(clip)));
+        let px = make(&ffmpeg, &["-i", &url, "-frames:v", "1", "-vf", "crop=2:2:4:4,format=rgb24", "-f", "rawvideo", "pipe:1"]);
+        assert!(px[..3].iter().zip([0x1a, 0x1d, 0x22]).all(|(a, b)| a.abs_diff(b) <= 4), "{:?}", &px[..3]);
+        // One that doesn't move has no clip; a video isn't one.
+        let still = make(&ffmpeg, &["-f", "lavfi", "-i", "testsrc2=size=64x64:rate=5:duration=1", "-frames:v", "1", "-f", "gif", "pipe:1"]);
+        let id = import::add_bytes(&s, None, "c.gif", &still).unwrap();
+        assert!(make_gif_clip(&s, &ffmpeg, id).unwrap().is_none());
+        assert!(make_gif_clip(&s, &ffmpeg, 999_999).is_err());
     }
 
     /// Grey of the middle of strip cell `k`.

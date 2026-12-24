@@ -268,7 +268,7 @@ export function Settings({ nav, page, at }: { nav: Nav; page?: SettingsPage; at?
                 </div>
                 <Toggle title="Show the whole video on hover" desc="The video or GIF under the mouse is shown uncropped while it plays." disabled={cfg.preview === 'off'}
                   on={!!cfg.wholeOnHover} set={(v) => update({ ...cfg, wholeOnHover: v })} />
-                <Toggle title="Lightest video previews" desc="Only the tiny preview clips play in the grid; the one under the mouse still plays the real video. Off: the real videos play when your PC keeps up." disabled={cfg.preview === 'off'}
+                <Toggle title="Lightest video previews" desc="The grid always plays small preview clips. Off: the video under the mouse plays itself, in full quality. On: it plays its clip too." disabled={cfg.preview === 'off'}
                   on={cfg.previewQuality === 'tiny'} set={(v) => update({ ...cfg, previewQuality: v ? 'tiny' : 'auto' })} />
                 <Toggle title="Show pictures at their true shape" desc="Nothing is cropped. Off: tiles of the same size with the edges cropped. Also in the library’s View ▾ menu."
                   on={!!cfg.gridShape} set={(v) => update({ ...cfg, gridShape: v })} />
@@ -976,7 +976,7 @@ function BackgroundSection({ cfg, update }: { cfg: AppConfig; update: (c: AppCon
       <section className="section">
         <h2>Other background work</h2>
         <Toggle title="Make preview clips" on={cfg.makePreviews !== false} set={(v) => update({ ...cfg, makePreviews: v })}
-          desc="A few seconds of small, silent video and a strip of little frames for each video, made once in the background. Grid tiles play them straight away and switch to the real video when your PC keeps up." />
+          desc="A few seconds of small, silent video for each video and GIF (about 1 MB each), made once in the background. The grid plays these instead of the originals, so it stays smooth. Stop in the jobs ring stops this only until you open the vault next time." />
         <Toggle title="Make viewable copies of MOV, HEIC and similar files" on={cfg.viewableCopies !== false} set={(v) => update({ ...cfg, viewableCopies: v })}
           desc="Some pictures and videos can't be shown here as they are (HEIC, TIFF, MOV, MKV, AVI and a few more). When you add one, the original is kept untouched and a JPG or MP4 copy is made next to it, in the background. It uses the video tool and some extra space. Off: only the original is kept; right-click it for “Make a viewable copy”." />
         <Toggle title="Give back unused space automatically" on={cfg.autoReclaim !== false} set={(v) => update({ ...cfg, autoReclaim: v })}
