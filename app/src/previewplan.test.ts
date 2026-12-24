@@ -54,6 +54,24 @@ describe('what the tiles of the grid show', () => {
     expect(lightGif({ size: 300_000, width: null, height: null })).toBe(false);
   });
 
+  it('a tile scrolled out of view gives its place to one you see, and one that can never play takes none', () => {
+    const tiles = Array.from({ length: 12 }, (_, i) => clip(i, { hasTiny: false, hasStrip: false }));
+    const first = gridLayers(tiles, none, 'auto');
+    const scrolled = tiles.map((t) => ({ ...t, onScreen: t.id > 3, rank: Math.abs(t.id - 7) }));
+    expect(by(gridLayers(scrolled, first, 'auto'), 'real')).toEqual([5, 6, 7, 8]);
+    // Places to spare: it goes on.
+    expect(by(gridLayers(scrolled.slice(0, 6), first, 'auto'), 'real')).toEqual([2, 3, 4, 5]);
+    const dud = tiles.map((t) => ({ ...t, cantPlay: t.id < 4 }));
+    expect(by(gridLayers(dud, first, 'auto'), 'real')).toEqual([4, 5, 6, 7]);
+  });
+
+  it('a tile the mouse was on goes on with its clip, however many there are', () => {
+    const tiles = Array.from({ length: 40 }, (_, i) => clip(i));
+    const on = gridLayers(tiles.map((t) => ({ ...t, hovered: t.id === 3 })), gridLayers(tiles, none, 'auto'), 'auto');
+    expect(on.get(3)).toBe('real');
+    expect(gridLayers(tiles, on, 'auto').get(3)).toBe('tiny');
+  });
+
   it('a page of very many small tiles plays only so many clips', () => {
     const tiles = Array.from({ length: 50 }, (_, i) => clip(i));
     const l = gridLayers(tiles, none, 'auto');

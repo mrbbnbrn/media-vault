@@ -257,6 +257,25 @@ export function WallVideo({ item, box, stopped, muted = true, clip = true, onErr
   );
 }
 
+/** GIFs that play at once on the walls (all of them together): each takes a decoder, as a video does. */
+export const MAX_WALL_GIFS = 24;
+let gifsPlaying = 0;
+
+/** A GIF: it plays while there is a place, taken when its piece appears and given back when it goes; else a still. */
+function GifPiece(props: PieceProps & { stopped: boolean }) {
+  const [plays, setPlays] = useState(false);
+  useLayoutEffect(() => {
+    if (gifsPlaying >= MAX_WALL_GIFS) return;
+    gifsPlaying += 1;
+    setPlays(true);
+    return () => {
+      gifsPlaying -= 1;
+      setPlays(false);
+    };
+  }, []);
+  return plays ? <WallVideo {...props} /> : <FitStill {...props} />;
+}
+
 export function GridMedia({ item, play, stopped, box, onError, onShape }: PieceProps & { play: boolean; stopped: boolean }) {
   if (item.kind === 'video') {
     if (play) return <WallVideo item={item} box={box} stopped={stopped} onError={onError} onShape={onShape} />;
@@ -264,7 +283,7 @@ export function GridMedia({ item, play, stopped, box, onError, onShape }: PieceP
     // No thumbnail (files on this PC): the video's own first frame.
     return <video ref={emptyWhenGone} onError={onError} src={item.src} muted playsInline preload="metadata" onLoadedMetadata={(e) => onShape?.(e.currentTarget.videoWidth, e.currentTarget.videoHeight)} />;
   }
-  if (item.kind === 'gif') return <WallVideo item={item} box={box} stopped={stopped} onError={onError} onShape={onShape} />;
+  if (item.kind === 'gif') return <GifPiece item={item} box={box} stopped={stopped} onError={onError} onShape={onShape} />;
   if (item.kind === 'image') return <FitStill item={item} box={box} onError={onError} onShape={onShape} />;
   return item.thumb ? <img src={item.thumb} alt="" draggable={false} /> : <span className="grid-name">{item.name}</span>;
 }

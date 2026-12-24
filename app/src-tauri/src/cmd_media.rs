@@ -100,11 +100,6 @@ pub(crate) async fn save_thumb(state: State<'_, Shared>, request: tauri::ipc::Re
     blocking(move || store_thumb(&s, a.id, &data, a.width, a.height, a.duration_ms, a.sharper.unwrap_or(false))).await
 }
 
-#[derive(serde::Deserialize)]
-struct IdArgs {
-    id: i64,
-}
-
 /// Store a new thumbnail for an item (from the window, or made natively by
 /// the analysis pass). `same_picture`: a sharper copy of the same picture,
 /// so its look-alike fingerprint stays valid.
@@ -406,6 +401,8 @@ pub(crate) fn retry_failed_once(s: &Session) -> Result<Option<usize>, String> {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PreviewTask {
     id: i64,
+    /// The file they are made from: a clip that comes back after the item got another file (rotated) isn't kept.
+    object: String,
     /// "video" or "gif".
     kind: String,
     duration_ms: Option<i64>,
@@ -436,7 +433,7 @@ fn preview_queues() -> [String; 3] {
 }
 
 fn preview_task(r: &rusqlite::Row) -> rusqlite::Result<PreviewTask> {
-    Ok(PreviewTask { id: r.get(0)?, kind: r.get(1)?, duration_ms: r.get(2)?, need_strip: r.get(3)?, need_tiny: r.get(4)?, no_clip: r.get(5)? })
+    Ok(PreviewTask { id: r.get(0)?, kind: r.get(1)?, duration_ms: r.get(2)?, need_strip: r.get(3)?, need_tiny: r.get(4)?, no_clip: r.get(5)?, object: r.get(6)? })
 }
 
 /// The next clips to make: of `prefer` (what is on screen) first, those with none before those with an
@@ -446,7 +443,7 @@ fn next_previews(c: &rusqlite::Connection, limit: usize, prefer: &[i64]) -> Resu
     // Not in folders where preview clips are turned off (previewsoff.rs).
     let off = crate::previewsoff::off_sql(c)?;
     let cols = format!(
-        "id, kind, duration_ms, kind = 'video' AND preview_object_id IS NULL, tiny_object_id IS NULL OR (kind = 'video' AND {OLD_CLIP}), tiny_object_id IS NULL"
+        "id, kind, duration_ms, kind = 'video' AND preview_object_id IS NULL, tiny_object_id IS NULL OR (kind = 'video' AND {OLD_CLIP}), tiny_object_id IS NULL, object_id"
     );
     let queues = preview_queues();
     let mut out: Vec<PreviewTask> = Vec::new();
@@ -483,20 +480,25 @@ pub(crate) async fn previews_needed(state: State<'_, Shared>, limit: i64, prefer
     read_db(state.inner(), move |c| next_previews(c, limit.clamp(0, 1000) as usize, &prefer)).await
 }
 
-/// Store a preview object for an item (and its free copies), replacing the old one.
-fn store_preview_object(s: &Session, id: i64, column: &str, data: &[u8]) -> Result<(), String> {
+/// Store a preview object for an item (and its free copies), replacing the old one. `of`: the file it was
+/// made from; when the item has another one by now (it was rotated meanwhile), nothing is stored.
+fn store_preview_object(s: &Session, id: i64, of: &str, column: &str, data: &[u8]) -> Result<(), String> {
     let (pid, _) = s.vault().add_object(vault_core::ObjectKind::Thumbnail, data).map_err(|e| e.to_string())?;
     let stored = (|| -> Result<Option<String>, String> {
         let db = s.db();
-        let old: Option<String> = db.query_row(&format!("SELECT {column} FROM media WHERE id = ?"), [id], |r| r.get(0)).ok().flatten();
+        let (now, old): (String, Option<String>) =
+            db.query_row(&format!("SELECT object_id, {column} FROM media WHERE id = ?"), [id], |r| Ok((r.get(0)?, r.get(1)?))).map_err(|e| e.to_string())?;
+        if now != of {
+            return Err("The file was changed meanwhile.".into());
+        }
         if column == "tiny_object_id" {
             // One of the new kind (see `OLD_CLIP`).
             db.execute("INSERT OR IGNORE INTO clips_sharp(object_id) VALUES (?)", [pid.to_hex()]).map_err(|e| e.to_string())?;
             db.execute("DELETE FROM clips_sharp WHERE object_id = ?", [&old]).map_err(|e| e.to_string())?;
         }
         db.execute(
-            &format!("UPDATE media SET {column} = ?1 WHERE object_id = (SELECT object_id FROM media WHERE id = ?2)"),
-            rusqlite::params![pid.to_hex(), id],
+            &format!("UPDATE media SET {column} = ?1 WHERE object_id = ?2"),
+            rusqlite::params![pid.to_hex(), of],
         )
         .map_err(|e| e.to_string())?;
         Ok(old)
@@ -513,15 +515,31 @@ fn store_preview_object(s: &Session, id: i64, column: &str, data: &[u8]) -> Resu
     Ok(())
 }
 
-/// Raw body: {id}, then the frame strip (binbody.rs).
+#[derive(serde::Deserialize)]
+struct MadeOf {
+    id: i64,
+    /// `PreviewTask::object`; none: the file it has now.
+    object: Option<String>,
+}
+
+impl MadeOf {
+    fn file(&self, s: &Session) -> Result<String, String> {
+        match &self.object {
+            Some(o) => Ok(o.clone()),
+            None => s.db().query_row("SELECT object_id FROM media WHERE id = ?", [self.id], |r| r.get(0)).map_err(|e| e.to_string()),
+        }
+    }
+}
+
+/// Raw body: {id, object}, then the frame strip (binbody.rs).
 #[tauri::command]
 pub(crate) async fn save_preview(state: State<'_, Shared>, request: tauri::ipc::Request<'_>) -> Result<(), String> {
     let s = sess(state.inner())?;
-    let (IdArgs { id }, data) = binbody::request(&request)?;
+    let (of, data): (MadeOf, &[u8]) = binbody::request(&request)?;
     let data = zeroize::Zeroizing::new(data.to_vec());
     blocking(move || {
         let strip = picture::strip_as_webp(&data);
-        store_preview_object(&s, id, "preview_object_id", strip.as_deref().map_or(&data[..], |v| &v[..]))
+        store_preview_object(&s, of.id, &of.file(&s)?, "preview_object_id", strip.as_deref().map_or(&data[..], |v| &v[..]))
     })
     .await
 }
@@ -537,17 +555,17 @@ pub(crate) async fn preview_failed(state: State<'_, Shared>, id: i64, reason: Op
     .await
 }
 
-/// A tiny clip made by the window (WebM or MP4 bytes). Raw body: {id}, then
-/// the clip (binbody.rs).
+/// A tiny clip made by the window (WebM or MP4 bytes). Raw body: {id, object},
+/// then the clip (binbody.rs).
 #[tauri::command]
 pub(crate) async fn save_tiny(state: State<'_, Shared>, request: tauri::ipc::Request<'_>) -> Result<(), String> {
-    let (IdArgs { id }, data) = binbody::request(&request)?;
+    let (of, data): (MadeOf, &[u8]) = binbody::request(&request)?;
     if protocol::tiny_mime(data).is_none() {
         return Err("That isn't a WebM or MP4 video.".into());
     }
     let data = zeroize::Zeroizing::new(data.to_vec());
     let s = sess(state.inner())?;
-    blocking(move || store_preview_object(&s, id, "tiny_object_id", &data)).await
+    blocking(move || store_preview_object(&s, of.id, &of.file(&s)?, "tiny_object_id", &data)).await
 }
 
 #[tauri::command]
@@ -596,11 +614,12 @@ pub(crate) async fn make_previews_with_tool(state: State<'_, Shared>, id: i64, p
     };
     let s = sess(state.inner())?;
     blocking(move || {
-        let kind: String = s.db().query_row("SELECT kind FROM media WHERE id = ?", [id], |r| r.get(0)).map_err(|e| e.to_string())?;
+        let (kind, of): (String, String) =
+            s.db().query_row("SELECT kind, object_id FROM media WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?))).map_err(|e| e.to_string())?;
         if kind == "gif" {
             let clip = videotool::make_gif_clip(&s, &tool, id)?;
             match &clip {
-                Some(clip) => store_preview_object(&s, id, "tiny_object_id", clip)?,
+                Some(clip) => store_preview_object(&s, id, &of, "tiny_object_id", clip)?,
                 None => {
                     no_new_clip(&s.db(), id)?;
                     s.mark_dirty_bg();
@@ -610,10 +629,10 @@ pub(crate) async fn make_previews_with_tool(state: State<'_, Shared>, id: i64, p
         }
         let made = videotool::make_previews(&s, &tool, id, &plan)?;
         if let Some(strip) = &made.strip {
-            store_preview_object(&s, id, "preview_object_id", picture::strip_as_webp(strip).as_ref().unwrap_or(strip))?;
+            store_preview_object(&s, id, &of, "preview_object_id", picture::strip_as_webp(strip).as_ref().unwrap_or(strip))?;
         }
         if let Some(tiny) = &made.tiny {
-            store_preview_object(&s, id, "tiny_object_id", tiny)?;
+            store_preview_object(&s, id, &of, "tiny_object_id", tiny)?;
         }
         Ok(Some(MadePreviews { strip: made.strip.is_some(), tiny: made.tiny.is_some(), still: false }))
     })
@@ -989,6 +1008,10 @@ mod store_tests {
         assert!(stored(&thumb_of(&s, id)));
     }
 
+    fn file_of(s: &Session, id: i64) -> String {
+        s.db().query_row("SELECT object_id FROM media WHERE id = ?", [id], |r| r.get(0)).unwrap()
+    }
+
     /// What is stored for an item: (thumbnail, preview strip, tiny clip).
     fn made(s: &Session, id: i64) -> (Option<String>, Option<String>, Option<String>) {
         s.db().query_row("SELECT thumb_object_id, preview_object_id, tiny_object_id FROM media WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap()
@@ -1002,7 +1025,7 @@ mod store_tests {
         let copy = crate::organize::free_copy(&s.db(), &[id], None).unwrap()[0];
         let phone = import::add_bytes(&s, None, "b.mov", b"a phone's original").unwrap();
         store_thumb(&s, id, b"a black frame", None, None, None, false).unwrap();
-        store_preview_object(&s, id, "preview_object_id", b"a good strip").unwrap();
+        store_preview_object(&s, id, &file_of(&s, id), "preview_object_id", b"a good strip").unwrap();
         let old = thumb_of(&s, id);
         let strip = made(&s, id).1;
         // A copy that (rarely) has one of its own: that goes too.
@@ -1049,7 +1072,13 @@ mod store_tests {
         assert_eq!(asked(&[small, light, old, big]).iter().map(|t| t.0).collect::<Vec<_>>(), [big, old, none]);
         assert_eq!(next_previews(&s.db(), 1, &[old]).unwrap()[0].id, old);
         // The new clip takes the old one's place, and isn't asked for again.
-        store_preview_object(&s, old, "tiny_object_id", b"a sharper clip").unwrap();
+        // (Not one made from the file it had before it was rotated.)
+        let stored = || s.vault().list_objects(ObjectKind::Thumbnail).unwrap().len();
+        let before = stored();
+        assert!(store_preview_object(&s, old, "ff", "tiny_object_id", b"the clip of the file before").is_err());
+        assert_eq!((stored(), made(&s, old).2.as_deref()), (before, Some("t1")));
+        assert_eq!(asked(&[old])[0].0, old);
+        store_preview_object(&s, old, &file_of(&s, old), "tiny_object_id", b"a sharper clip").unwrap();
         assert_eq!(asked(&[old]).iter().map(|t| t.0).collect::<Vec<_>>(), [none, big]);
         // One that can't be made again keeps the old one.
         s.db().execute("UPDATE media SET tiny_object_id = 't3' WHERE id = ?", [old]).unwrap();
@@ -1110,7 +1139,7 @@ mod store_tests {
             .unwrap();
         assert!(import::add_bytes(&s, None, "b.png", &[0x89, b'P', b'N', b'G', 9, 9]).is_err());
         assert!(store_thumb(&s, id, b"a thumbnail", None, None, None, false).is_err());
-        assert!(store_preview_object(&s, id, "tiny_object_id", b"a clip").is_err());
+        assert!(store_preview_object(&s, id, &file_of(&s, id), "tiny_object_id", b"a clip").is_err());
         assert_eq!((count(ObjectKind::Media), count(ObjectKind::Thumbnail)), (media, thumbs));
     }
 }

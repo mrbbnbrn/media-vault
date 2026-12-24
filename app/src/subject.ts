@@ -178,10 +178,11 @@ export function knownSubject(src: string): SubjectMask | null | undefined {
 }
 
 /** The outline of the picture at `src` (null if it can't be had); `urgent` puts it ahead of the pictures worked out in advance. */
-export function subjectOf(src: string, urgent = false, use?: SubjectSetup): Promise<SubjectMask | null> {
+export function subjectOf(src: string, urgent = false, use?: SubjectSetup, ahead = false): Promise<SubjectMask | null> {
+  // `ahead`: only for a picture that may come next (prepare.ts layersAhead): dropped with the others wanted ahead.
   // `use`: another model than the viewer's (preparing in the background for every installed model).
   const s = use ?? setup;
-  if (!s) return subjectPack().then(() => (setup ? subjectOf(src, urgent) : null));
+  if (!s) return subjectPack().then(() => (setup ? subjectOf(src, urgent, undefined, ahead) : null));
   const key = subjectKey(src, s);
   if (known(key)) {
     const m = cache.get(key)!;
@@ -193,9 +194,9 @@ export function subjectOf(src: string, urgent = false, use?: SubjectSetup): Prom
     if (w) {
       if (urgent && !w.urgent) w.seq = ++seq;
       w.urgent ||= urgent;
-      w.kept ||= !urgent;
+      w.kept ||= !urgent && !ahead;
       w.resolve.push(resolve);
-    } else waiting.set(key, { src, setup: s, urgent, kept: !urgent, seq: ++seq, resolve: [resolve] });
+    } else waiting.set(key, { src, setup: s, urgent, kept: !urgent && !ahead, seq: ++seq, resolve: [resolve] });
     if (urgent) askedAnew();
     void pump();
   });
@@ -247,9 +248,8 @@ export function subjectAhead(srcs: string[], max = AHEAD_MAX, look = false) {
   const s = setup;
   if (!s) return;
   const keys = srcs.slice(0, max).map((src) => subjectKey(src, s));
-  for (const k of aheadKeys) {
-    const w = waiting.get(k);
-    if (w && !keys.includes(k) && !w.urgent && !w.kept && k !== running) {
+  for (const [k, w] of [...waiting]) {
+    if (!keys.includes(k) && !w.urgent && !w.kept && k !== running) {
       waiting.delete(k);
       w.resolve.forEach((r) => r(null));
     }

@@ -7,7 +7,8 @@
 
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { mediaUrl, onLocked, previewUrl, tinyUrl } from '../api';
-import { CLIP_FPS, FRAMES, frameTimes, playClip, stopClip, tinyToSource } from '../previews';
+import { CLIP_FPS, clipVersion, FRAMES, frameTimes, playClip, stopClip, tinyToSource, useMadePreviews, wantCoverClip } from '../previews';
+import { useOriginalPlace } from '../playslots';
 import { PlayerPool } from '../videopool';
 import type { Layer } from '../previewplan';
 import { onPreviewsPaused, previewsPaused } from '../previewgate';
@@ -133,6 +134,8 @@ export function VideoPreview(props: {
   hasTiny: boolean;
   /** Which clip it is (previews.ts clipVersion). */
   clip?: number;
+  /** The video (or the GIF) itself couldn't be played. */
+  onCantPlay?: (id: number) => void;
   durationMs: number | null;
   w: number;
   h: number;
@@ -184,6 +187,7 @@ export function VideoPreview(props: {
   const fail = (l: string) => {
     setBroken((b) => (b.has(l) ? b : new Set(b).add(l)));
     setTop((t) => (t === l ? 'thumb' : t));
+    if (l === 'real' || l === 'gif') props.onCantPlay?.(props.id);
   };
   // A layer that goes away must show its first picture again before it counts as ready.
   const mounted = [...new Set([want, top, under, interim])].filter((l): l is string => l != null && l !== 'thumb').sort();
@@ -234,12 +238,25 @@ export function CoverVideo(props: {
   /** The small preview clip, when there is one (several cards playing at once); else the video itself. */
   light?: boolean;
 }) {
-  const [shown, setShown] = useState(false);
+  /** The address whose first picture is there. */
+  const [shown, setShown] = useState('');
   // (Chosen when it starts: pointing at a card that plays doesn't start it over.)
   const [light, setLight] = useState(!!props.light);
+  // A clip made meanwhile (the first one, or a sharper one: the old one's file goes) is used at once.
+  useMadePreviews();
+  const clip = clipVersion(props.id);
+  const wantsClip = !!props.light;
+  useEffect(() => {
+    if (clip && wantsClip) setLight(true);
+  }, [clip, wantsClip]);
+  // No clip yet: one is made soon, and until then only a few cards play the video itself.
+  const without = wantsClip && !light;
+  useEffect(() => (without ? wantCoverClip(props.id) : undefined), [without, props.id]);
+  const place = useOriginalPlace(without);
+  const src = light ? tinyUrl(props.id, clip) : mediaUrl(props.id);
   return (
-    <span className={`vlayer${shown ? ' ready' : ''}`} aria-hidden="true">
-      <PooledVideo src={light ? tinyUrl(props.id) : mediaUrl(props.id)} role="card" onReady={() => setShown(true)} onFail={() => setLight(false)} />
+    <span className={`vlayer${shown === src ? ' ready' : ''}`} aria-hidden="true">
+      {(!without || place) && <PooledVideo src={src} role="card" onReady={() => setShown(src)} onFail={() => setLight(false)} />}
     </span>
   );
 }

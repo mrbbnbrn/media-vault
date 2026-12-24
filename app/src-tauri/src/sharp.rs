@@ -68,6 +68,8 @@ pub struct SharpInfo {
     pub side: usize,
 }
 
+const HUNG: &str = "SHARP is off until the app is started again: the graphics card stopped responding.";
+
 pub fn info() -> SharpInfo {
     let dir = folder();
     let shown = dir.as_ref().map(|d| d.display().to_string());
@@ -79,7 +81,7 @@ pub fn info() -> SharpInfo {
         match rt {
             None => Some(upscale::NO_RUNTIME.to_string()),
             Some(rt) if !onnxmodel::can_use_gpu(Some(&rt)) => Some("SHARP needs a graphics card that works with DirectML.".to_string()),
-            Some(_) if gpuroom::hung() => Some("SHARP is off until the app is started again: the graphics card stopped responding.".to_string()),
+            Some(_) if gpuroom::hung() => Some(HUNG.to_string()),
             Some(_) => None,
         }
     };
@@ -306,6 +308,10 @@ pub fn estimate(rgba: &[u8], id: u64) -> Result<Vec<u8>, String> {
     job.check()?;
     // One model on the card at a time, and this one needs all of it: every other one goes first (Rank::Last).
     let turn = gpuroom::turn_unless(&|| job.off()).ok_or(STOPPED)?;
+    // (The card may have hung while this one waited.)
+    if gpuroom::hung() {
+        return Err(HUNG.into());
+    }
     let n = SIDE * SIDE;
     let mut planar = vec![0.0f32; 3 * n];
     for (k, p) in rgba.chunks_exact(4).enumerate() {
@@ -319,10 +325,11 @@ pub fn estimate(rgba: &[u8], id: u64) -> Result<Vec<u8>, String> {
     let took = started.elapsed().as_secs_f64();
     // (Asked before the turn goes to somebody else. The model itself is freed already.)
     let card = if ran.is_err() { gpuroom::card_memory() } else { None };
-    drop(turn);
+    // (Said before the next one gets its turn.)
     if let Err(e) = &ran {
         gpuroom::trouble(e);
     }
+    drop(turn);
     // (Left, but the run came to its end all the same: worth keeping, the window saves it.)
     if job.locked() || (ran.is_err() && job.off()) {
         crate::diaglog::note(&format!("SHARP: stopped after {took:.1} s (the picture was left)"));

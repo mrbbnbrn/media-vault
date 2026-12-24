@@ -1513,7 +1513,7 @@ export function Player(props: PlayerProps) {
     return () => {
       alive = false;
     };
-  }, [sharpHere, item?.key]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [sharpHere, item?.key, item?.src]); // eslint-disable-line react-hooks/exhaustive-deps
   const splatFor = sharpHere && splat?.key === item?.key ? splat : null;
   const splatHere = splatFor?.scene ?? null;
   /** Its scene takes this picture over (or it is being asked whether there is one): the usual 3D makes no layers for it. */
@@ -1549,7 +1549,7 @@ export function Player(props: PlayerProps) {
       void sharpPack(true);
     });
     return () => left.abort();
-  }, [splatMissing, item?.key]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [splatMissing, item?.key, item?.src]); // eslint-disable-line react-hooks/exhaustive-deps
   // A video or GIF with 3D on that isn't prepared yet: said once.
   const unprepared = movingVault && depthMoving && (depthAuto || depthByMouse) && track?.key === item?.key && !track?.index && !mini && !props.compact;
   const toldUnprepared = useRef('');

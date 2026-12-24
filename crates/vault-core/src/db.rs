@@ -792,6 +792,8 @@ CREATE INDEX IF NOT EXISTS media_need_print ON media(id) WHERE phash_state = 0;
 CREATE INDEX IF NOT EXISTS media_need_previews ON media(id)
     WHERE kind = 'video' AND (preview_object_id IS NULL OR tiny_object_id IS NULL);
 CREATE INDEX IF NOT EXISTS media_need_gif_clips ON media(id) WHERE kind = 'gif' AND tiny_object_id IS NULL;
+-- (Clips of the smaller kind made before December 2026 are looked for among these.)
+CREATE INDEX IF NOT EXISTS media_clips ON media(id) WHERE kind = 'video' AND tiny_object_id > '';
 CREATE INDEX IF NOT EXISTS media_folder_items ON media(folder_id, imported_at, id);
 -- Each folder's newest and oldest item date (sorting folders by date), looked
 -- up per folder instead of reading the whole library after every change. Not
@@ -1307,7 +1309,7 @@ mod tests {
             [],
         )
         .unwrap();
-        c.execute_batch("DROP INDEX media_need_previews; DROP INDEX media_need_gif_clips; ALTER TABLE media DROP COLUMN tiny_object_id; PRAGMA user_version = 11;").unwrap();
+        c.execute_batch("DROP INDEX media_need_previews; DROP INDEX media_need_gif_clips; DROP INDEX media_clips; ALTER TABLE media DROP COLUMN tiny_object_id; PRAGMA user_version = 11;").unwrap();
         migrate(&c).unwrap();
         let (p, t): (String, Option<String>) =
             c.query_row("SELECT preview_object_id, tiny_object_id FROM media", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
@@ -1772,6 +1774,12 @@ mod tests {
             "SELECT id FROM media WHERE kind = 'gif' AND tiny_object_id IS NULL AND NOT (size <= 9 AND IFNULL(width * height, 99) <= 9) \
              AND deleted_at IS NULL AND thumb_object_id IS NOT NULL AND thumb_object_id <> '' ORDER BY id DESC LIMIT 5",
             "media_need_gif_clips",
+        );
+        uses(
+            "SELECT id FROM media WHERE kind = 'video' AND preview_object_id IS NOT NULL AND (tiny_object_id > '' AND MAX(IFNULL(width, 9999), \
+             IFNULL(height, 9999)) > 480 AND NOT EXISTS (SELECT 1 FROM clips_sharp c WHERE c.object_id = media.tiny_object_id)) \
+             AND deleted_at IS NULL AND thumb_object_id IS NOT NULL AND thumb_object_id <> '' ORDER BY id DESC LIMIT 5",
+            "media_clips",
         );
         uses("SELECT id FROM folders WHERE parent_id = 3", "folders_parent");
         uses("SELECT id FROM folders WHERE cover_media_id = 3", "folders_cover");

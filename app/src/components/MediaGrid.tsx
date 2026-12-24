@@ -416,6 +416,9 @@ export const MediaGrid = memo(function MediaGrid(props: {
   const quality = props.previewQuality ?? 'auto';
   const hasStrip = (it: Item) => it.preview || !!made.get(it.id)?.has('strip');
   const hasTiny = (it: Item) => !!it.tiny || !!made.get(it.id)?.has('tiny');
+  // Files this PC can't play (found out by trying): they don't keep the few places from others.
+  const [broken, setBroken] = useState<ReadonlySet<number>>(() => new Set());
+  const cantPlay = useCallback((id: number) => setBroken((b) => (b.has(id) ? b : new Set(b).add(id))), []);
   // Only tiles on screen start to play; those playing go on until they are well out of it, also
   // while scrolling fast, when no new ones start.
   const plays = (it: Item, i: number) => {
@@ -432,6 +435,7 @@ export const MediaGrid = memo(function MediaGrid(props: {
     wants.push({
       id: it.id, kind: it.kind, hasTiny: hasTiny(it), hasStrip: hasStrip(it), light: it.kind === 'gif' && lightGif(it),
       hovered: rested === it.id, rank: Math.abs(b.y + b.h / 2 - mid),
+      onScreen: nearScreen(b, view, 0) === 2, cantPlay: broken.has(it.id),
     });
   }
   // One item per row (scroll mode): its tile is as big as the viewer, so the one in the middle plays the video itself.
@@ -607,7 +611,7 @@ export const MediaGrid = memo(function MediaGrid(props: {
             flinging={!shown && view.fling} prio={prio}
             dimmed={!!props.dimmed?.has(it.id)} hoverInfo={!!props.hoverInfo} pointedAt={!!props.hoverInfo && hover === it.id}
             layer={pop?.item.id === it.id ? null : layers.get(it.id) ?? null}
-            hasStrip={hasStrip(it)} hasTiny={hasTiny(it)} clip={clipVersion(it.id)}
+            hasStrip={hasStrip(it)} hasTiny={hasTiny(it)} clip={clipVersion(it.id)} onCantPlay={cantPlay}
             faces={faces} faceBoxes={!!props.faceBoxes} faceCrop={!!props.faceCrop}
             faceNames={props.faceBoxes && faces?.length ? faces.map((f) => (f.person != null ? props.personName?.(f.person) ?? '' : '')).join('\u0001') : ''}
             watched={watchedShare(it.kind, it.durationMs, resumeOf(it))} />
@@ -616,7 +620,7 @@ export const MediaGrid = memo(function MediaGrid(props: {
       {pop && (
         <div className="whole-pop" style={{ left: pop.left, top: pop.top, width: pop.w, height: pop.h }} aria-hidden="true">
           <img src={itemThumbUrl(pop.item)} alt="" draggable={false} />
-          <VideoPreview key={pop.item.id} id={pop.item.id} eager layer={quality === 'tiny' && hasTiny(pop.item) ? 'tiny' : pop.item.kind === 'gif' ? 'gif' : 'real'}
+          <VideoPreview key={pop.item.id} id={pop.item.id} eager layer={quality === 'tiny' && hasTiny(pop.item) ? 'tiny' : pop.item.kind !== 'gif' ? 'real' : paused ? 'thumb' : 'gif'}
             hasStrip={hasStrip(pop.item)} hasTiny={hasTiny(pop.item)} clip={clipVersion(pop.item.id)} durationMs={pop.item.durationMs}
             w={pop.w} h={pop.h} aspect={pop.w / pop.h} fit="contain" />
         </div>
@@ -679,6 +683,7 @@ const Tile = memo(function Tile(p: {
   hasTiny: boolean;
   /** Which preview clip (previews.ts clipVersion). */
   clip: number;
+  onCantPlay: (id: number) => void;
   faces: FaceBox[] | undefined;
   faceBoxes: boolean;
   faceCrop: boolean;
@@ -718,7 +723,7 @@ const Tile = memo(function Tile(p: {
         <span className="tile-msg"><span className="spinner small" /></span>
       )}
       {p.layer && (
-        <VideoPreview id={it.id} layer={p.layer} hasStrip={p.hasStrip} hasTiny={p.hasTiny} clip={p.clip} durationMs={it.durationMs}
+        <VideoPreview id={it.id} layer={p.layer} hasStrip={p.hasStrip} hasTiny={p.hasTiny} clip={p.clip} onCantPlay={p.onCantPlay} durationMs={it.durationMs}
           w={b.w} h={b.h} aspect={it.width && it.height ? it.width / it.height : b.w / b.h} fit={mode === 'shape' ? 'contain' : 'cover'} />
       )}
       {p.faceBoxes && place && (it.kind === 'image' || it.kind === 'gif') && p.faces?.map((f, fi) => {

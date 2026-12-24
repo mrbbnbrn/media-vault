@@ -5,7 +5,7 @@
 
 import { useEffect, useState, type CSSProperties } from 'react';
 import { api, mediaUrl } from '../api';
-import { onPreviewMade } from '../previews';
+import { onPreviewMade, wantCoverClip } from '../previews';
 import { usePreviewsPaused } from '../playslots';
 import { onVaultClosed } from '../vaultclosed';
 import { CoverVideo } from './VideoPreview';
@@ -39,6 +39,7 @@ function useClip(id: number): boolean | undefined {
 export function GifCover({ id, className = 'gif-cover', style }: { id: number; className?: string; style?: CSSProperties }) {
   const clip = useClip(id);
   const resting = usePreviewsPaused();
+  useEffect(() => (clip === false ? wantCoverClip(id) : undefined), [clip, id]);
   if (clip === undefined) return null;
   if (clip) return style ? <span className="pround-vid" style={style}><CoverVideo id={id} light /></span> : <CoverVideo id={id} light />;
   return resting ? null : <img className={className} src={mediaUrl(id)} alt="" draggable={false} style={style} />;

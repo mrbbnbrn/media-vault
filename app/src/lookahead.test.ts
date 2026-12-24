@@ -59,6 +59,22 @@ afterEach(() => {
 });
 
 describe('the next pictures', () => {
+  it('what was asked for a picture that was left, or by a viewer that closed, is dropped; what preparing asked for is not', async () => {
+    let go = () => {};
+    slow = new Promise((r) => (go = r));
+    void depthOf(src(1), true); // running
+    void subjectOf(src(1), true);
+    await wait(5);
+    const left = [depthOf(src(2), false, undefined, true), subjectOf(src(2), false, undefined, true), depthOf(src(3), false, undefined, true)];
+    const kept = depthOf(src(4));
+    stopAhead();
+    expect(await Promise.all(left)).toEqual([null, null, null]);
+    go();
+    await kept;
+    await wait(20);
+    expect([...new Set(made)].sort()).toEqual([1, 4]);
+  });
+
   it('while a video or a GIF plays only saved maps are fetched, nothing is worked out', async () => {
     saved.add(2);
     depthAhead([src(1), src(2)], 3, true);

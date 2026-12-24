@@ -251,8 +251,8 @@ export function layersAhead(current: string | null, next: string[], how: { saved
     if ((!layers && !border && !crisp) || !next.length) return;
     if (current && !(how.scenes && (await hasScene(current)))) {
       // The one on screen goes first: its maps, then whatever the drawing asked for with them.
-      if (layers) await subjectOf(current);
-      if (layers?.depth || border || crisp) await depthOf(current);
+      if (layers) await subjectOf(current, false, undefined, true);
+      if (layers?.depth || border || crisp) await depthOf(current, false, undefined, true);
       await sleep(200);
       await Promise.all([layersSettled(), bordersSettled(), behindsSettled()]);
     }
@@ -608,13 +608,13 @@ async function layerPlan(): Promise<LayerPlan | null> {
  * the plate is then skipped when it couldn't be saved anyway). 'none': no clear subject, so there are none.
  */
 async function makeLayers(x: { src: string; itemId: number | null }, plan: LayerPlan, wait: boolean): Promise<'made' | 'none' | 'failed'> {
-  const mask = await subjectOf(x.src, false, plan.subject);
+  const mask = await subjectOf(x.src, false, plan.subject, !wait);
   if (!mask) return 'failed';
   if (!maskStats(mask)) {
     noSubject.add(`${subjectTag(plan.subject)}|${x.src}`);
     return 'none';
   }
-  let depth = plan.depth ? await depthOf(x.src, false, plan.depth) : flatDepth();
+  let depth = plan.depth ? await depthOf(x.src, false, plan.depth, !wait) : flatDepth();
   if (!depth) return 'failed';
   const size = await pictureSize(x.src);
   if (!size) return 'failed';
@@ -662,13 +662,13 @@ async function looksPlan(): Promise<LooksPlan | null> {
 
 /** One picture's border, made (or found saved) and saved, as the viewer makes it. False: it didn't work out. */
 async function makeBorder(x: { src: string; itemId: number | null }, plan: LooksPlan, wait: boolean): Promise<boolean> {
-  let depth: DepthMap | null = await depthOf(x.src, false, plan.depth);
+  let depth: DepthMap | null = await depthOf(x.src, false, plan.depth, !wait);
   if (!depth) return false;
   const name = depthTag(plan.depth);
   const subject = plan.subject ? subjectTag(plan.subject) : '';
   let edges = 0;
   if (plan.edges > 0 && plan.subject) {
-    const mask = await subjectOf(x.src, false, plan.subject);
+    const mask = await subjectOf(x.src, false, plan.subject, !wait);
     if (mask && maskStats(mask)) {
       edges = plan.edges;
       depth = refinedDepth(mapKey(x.src, name, subject), depth, mask, edges);
@@ -687,7 +687,7 @@ async function makeBorder(x: { src: string; itemId: number | null }, plan: Looks
 async function makeBehindAhead(x: { src: string; itemId: number | null }): Promise<void> {
   const s = depthSetup();
   if (!s || s.soft !== 0) return;
-  const raw = await depthOf(x.src, false, s);
+  const raw = await depthOf(x.src, false, s, true);
   const natural = await pictureSize(x.src);
   if (!raw || !natural) return;
   const p = viewerPrefs();

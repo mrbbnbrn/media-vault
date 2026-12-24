@@ -189,6 +189,7 @@ export function FolderBannerView({ banner, title, note, preview, scroller, editi
         )}
         {banner.kind === 'video' && playing && (
           <video ref={videoRef} className="fbanner-full" src={mediaUrl(banner.media)} muted loop autoPlay playsInline disablePictureInPicture style={{ objectPosition: pos }}
+            onPlay={(e) => away && e.currentTarget.pause() /* (started by the gate while it is out of sight) */}
             onPlaying={() => setFull(true)} onLoadedMetadata={(e) => learn(e.currentTarget.videoWidth, e.currentTarget.videoHeight)} />
         )}
       </div>

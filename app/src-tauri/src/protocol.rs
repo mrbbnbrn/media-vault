@@ -278,6 +278,10 @@ fn item_row(s: &Session, id: i64, old_will_do: impl FnOnce(&Row) -> bool) -> Opt
             }
         }
     }
+    // (Closed while this one waited for the library: nothing is told any more.)
+    if s.is_closed() {
+        return None;
+    }
     row.map(|r| (r, false))
 }
 
@@ -373,8 +377,14 @@ fn serve_vault_inner(session: Option<&Session>, req: &Request<Vec<u8>>) -> Respo
     }
     // (An address that names another version of the thumbnail: the window
     // keeps the answer under that name, so an older one won't do.)
-    let same_thumb = |r: &Row| what != "thumb" || is_version(req.uri().query(), r.thumb.as_deref());
-    let Some((row, old)) = item_row(s, id, same_thumb) else {
+    // (Nor for a preview clip that was made again since the vault was opened: `tiny/7?n=1`.)
+    let made_again = |q: Option<&str>| q.is_some_and(|q| q.split('&').any(|kv| kv.starts_with("n=")));
+    let same = |r: &Row| match what {
+        "thumb" => is_version(req.uri().query(), r.thumb.as_deref()),
+        "tiny" => !made_again(req.uri().query()),
+        _ => true,
+    };
+    let Some((row, old)) = item_row(s, id, same) else {
         return plain(StatusCode::NOT_FOUND, "Not found.");
     };
     let answer = serve_row(s, req, what, row);
@@ -440,6 +450,7 @@ fn serve_row(s: &Session, req: &Request<Vec<u8>>, what: &str, row: Row) -> Respo
     // Opening only needs the key briefly; reading happens without holding locks.
     let reader = s.vault().open_object(kind, &oid);
     match reader {
+        Ok(_) if s.is_closed() => plain(StatusCode::FORBIDDEN, "The vault is locked."),
         Ok(mut r) => {
             let len = r.len();
             let mime = if mime.is_empty() {
@@ -1048,6 +1059,11 @@ mod tests {
         let (r, waited) = while_held(&s, media);
         assert!(!waited && r.body() == &data);
         assert!(tiny().body().ends_with(b"one"));
+        // …(not when the address says that the clip was made again since)…
+        s.mark_dirty_bg();
+        let (r, waited) = while_held(&s, || get(format!("tiny/{id}?n=1")));
+        assert!(waited && r.body().ends_with(b"one"));
+        s.mark_dirty_bg();
         // …but not a clip that was deleted since: the new one is waited for.
         set("tiny_object_id", &two);
         s.vault().delete_object(ObjectKind::Thumbnail, &one).unwrap();

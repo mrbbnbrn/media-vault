@@ -112,6 +112,17 @@ export function preferPreviews(ids: number[], without: number[]) {
   wake?.();
 }
 
+/** Folder covers that play without a clip: theirs come right after those of the tiles on screen. */
+const covers = new Map<number, number>();
+export function wantCoverClip(id: number): () => void {
+  covers.set(id, (covers.get(id) ?? 0) + 1);
+  return () => {
+    const n = (covers.get(id) ?? 1) - 1;
+    if (n > 0) covers.set(id, n);
+    else covers.delete(id);
+  };
+}
+
 /** The maker's rest (ms) after a clip that took `took` ms: a real one while something moving is watched, short for a tile on screen without a clip. */
 export function restAfter(took: number, watched: boolean, onScreen: boolean): number {
   if (!watched) return 150;
@@ -183,12 +194,12 @@ async function makeFor(t: PreviewTask, stopped: () => boolean) {
   retries.forget(t.id);
   if (stopped()) return how;
   if (made.strip) {
-    await api.savePreview(t.id, made.strip);
+    await api.savePreview(t.id, made.strip, t.object);
     madeListeners.forEach((l) => l(t.id, 'strip'));
   }
   if (needTiny) {
     if (made.tiny) {
-      await api.saveTiny(t.id, made.tiny);
+      await api.saveTiny(t.id, made.tiny, t.object);
       madeListeners.forEach((l) => l(t.id, 'tiny'));
     } else {
       // No video encoder here (the flip-book stands in), or a GIF that doesn't move.
@@ -229,7 +240,7 @@ export function startPreviewMaker(): () => void {
       hurry = false;
       let t: PreviewTask | undefined;
       try {
-        t = (await api.previewsNeeded(1 + retries.size, prefer)).find((x) => !retries.resting(x.id));
+        t = (await api.previewsNeeded(1 + retries.size, [...prefer.slice(0, covers.size ? 48 : 64), ...covers.keys()].slice(0, 64))).find((x) => !retries.resting(x.id));
       } catch {
         break; // locked
       }

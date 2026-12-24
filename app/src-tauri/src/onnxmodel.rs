@@ -160,6 +160,11 @@ where
         if run.gpu_only.is_some() && !dev.gpu() {
             break;
         }
+        if dev.gpu() && gpuroom::kept_off(id) {
+            // (Asked again here: the card may have hung a moment ago, in this very run or while this one waited.)
+            *guard = None;
+            continue;
+        }
         if !dev.gpu() {
             turn.off_card(); // the face scan may use it meanwhile
         }

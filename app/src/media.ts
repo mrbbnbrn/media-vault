@@ -2,6 +2,7 @@
 // WebP length, and the playable item shape shared by every player.
 
 import { api, jobsApi, mediaUrl, localUrl, thumbUrl, tinyUrl, type Item, type Kind, type LocalItem } from './api';
+import { clipVersion } from './previews';
 import { loopJob } from './jobs';
 import type { Entry } from './playlist';
 import { decodeText, fetchBytes, pdfThumbCanvas, textThumbCanvas } from './docs';
@@ -50,7 +51,7 @@ export function fromItem(i: Item): PlayItem {
     favourite: i.favourite,
     resumeMs: i.resumeMs,
     preview: i.preview,
-    tiny: i.tiny ? tinyUrl(i.id) : null,
+    tiny: i.tiny ? tinyUrl(i.id, clipVersion(i.id)) : null,
     width: i.width,
     height: i.height,
   };

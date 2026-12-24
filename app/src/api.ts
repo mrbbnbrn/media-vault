@@ -349,10 +349,11 @@ export const api = {
   // preview clips
   previewsNeeded: (limit: number, prefer: number[]) =>
     call<PreviewTask[]>('previews_needed', { limit, prefer }),
-  savePreview: (id: number, data: Bytes) => callRaw<void>('save_preview', { id }, data),
+  /** `object`: the file it was made from (PreviewTask); refused when the item has another one by now. */
+  savePreview: (id: number, data: Bytes, object: string | null = null) => callRaw<void>('save_preview', { id, object }, data),
   previewFailed: (id: number, reason: string | null = null) => call<void>('preview_failed', { id, reason }),
   /** A tiny preview video made by the window (WebM or MP4 bytes). */
-  saveTiny: (id: number, data: Bytes) => callRaw<void>('save_tiny', { id }, data),
+  saveTiny: (id: number, data: Bytes, object: string | null = null) => callRaw<void>('save_tiny', { id, object }, data),
   tinyFailed: (id: number) => call<void>('tiny_failed', { id }),
   /**
    * Make the strip and / or the tiny clip with the video tool, in one go (of a GIF: its clip, whatever the
@@ -629,6 +630,8 @@ export const api = {
 export interface PreviewTask {
   id: number;
   kind: 'video' | 'gif';
+  /** The file they are made from (saveTiny). */
+  object: string;
   durationMs: number | null;
   needStrip: boolean;
   /** The clip is missing, or an old small one. */

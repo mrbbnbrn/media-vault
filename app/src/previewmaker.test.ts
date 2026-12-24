@@ -7,7 +7,7 @@ vi.mock('./tinyclip', () => ({ makeVideoPreviews: vi.fn(async () => ({ strip: ne
 const { clipVersion, preferPreviews, startPreviewMaker, useMadePreviews } = await import('./previews');
 void useMadePreviews;
 
-const task = (id: number, more: Partial<PreviewTask> = {}): PreviewTask => ({ id, kind: 'video', durationMs: 60_000, needStrip: false, needTiny: true, noClip: true, ...more });
+const task = (id: number, more: Partial<PreviewTask> = {}): PreviewTask => ({ id, kind: 'video', object: `o${id}`, durationMs: 60_000, needStrip: false, needTiny: true, noClip: true, ...more });
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 let stop: (() => void) | null = null;
 const was = mock.call;

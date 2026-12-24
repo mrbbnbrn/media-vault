@@ -40,6 +40,10 @@ export interface GridWant {
   hovered: boolean;
   /** Smaller = nearer the middle of the view. */
   rank: number;
+  /** Not scrolled out of view (those just outside go on only while there are places to spare). Default: it is. */
+  onScreen?: boolean;
+  /** The file itself couldn't be played here: it takes no place among those that play it. */
+  cantPlay?: boolean;
 }
 
 /**
@@ -49,14 +53,19 @@ export interface GridWant {
  */
 export function gridLayers(tiles: GridWant[], before: ReadonlyMap<number, Layer>, quality: 'auto' | 'tiny', most = MAX_ORIGINALS): Map<number, Layer> {
   const out = new Map<number, Layer>();
-  // Those that had a place first, then the nearest.
-  const inLine = (l: Layer) => (a: GridWant, b: GridWant) => Number(before.get(b.id) === l) - Number(before.get(a.id) === l) || a.rank - b.rank;
+  // What is on screen first; there those that had a place, then the nearest.
+  const seen = (t: GridWant) => Number(t.onScreen !== false);
+  const inLine = (...ls: Layer[]) => {
+    const had = (t: GridWant) => Number(ls.includes(before.get(t.id) ?? 'thumb'));
+    return (a: GridWant, b: GridWant) => seen(b) - seen(a) || had(b) - had(a) || a.rank - b.rank;
+  };
   const still = (t: GridWant): Layer => (t.hasStrip ? 'flip' : 'thumb');
   const pointedAt = (t: GridWant) => t.hovered && t.kind === 'video' && (quality === 'auto' || !t.hasTiny);
   for (const t of tiles) if (pointedAt(t)) out.set(t.id, 'real');
-  const clips = tiles.filter((t) => t.hasTiny && !out.has(t.id)).sort((a, b) => Number(b.hovered) - Number(a.hovered) || inLine('tiny')(a, b));
+  const clips = tiles.filter((t) => t.hasTiny && !out.has(t.id)).sort((a, b) => Number(b.hovered) - Number(a.hovered) || inLine('tiny', 'real')(a, b));
   clips.forEach((t, i) => out.set(t.id, i < MAX_CLIPS ? 'tiny' : still(t)));
   // Clips only: a video without one shows its flip-book; the mouse still plays it.
+  for (const t of tiles) if (t.cantPlay && !out.has(t.id)) out.set(t.id, still(t));
   const videos = tiles.filter((t) => t.kind === 'video' && !out.has(t.id)).sort(inLine('real'));
   videos.forEach((t, i) => out.set(t.id, quality === 'auto' && i < most ? 'real' : still(t)));
   const gifs = tiles.filter((t) => t.kind === 'gif' && !out.has(t.id) && !t.light && !t.hovered).sort(inLine('gif'));

@@ -79,6 +79,20 @@ it('a small piece plays the preview clip, a big one, one with sound or one whose
   expect(page.doc.querySelector('img').src).toBe('m/1');
 });
 
+it('only so many GIFs play at once; one that goes gives its place back', async () => {
+  const { GridMedia, MAX_WALL_GIFS } = await import('./gridmedia');
+  const gifs = Array.from({ length: MAX_WALL_GIFS + 6 }, (_, i) => ({ ...pic(i + 1), kind: 'gif', thumb: `t/${i + 1}`, tiny: `tiny/${i + 1}` }));
+  root = createRoot(page.doc.body.appendChild(page.doc.createElement('div')));
+  const show = async (list: any[]) => {
+    root.render(<>{list.map((g) => <GridMedia key={g.key} item={g} box={{ w: 200, h: 200 }} play={false} stopped={false} />)}</>);
+    await sleep(60);
+    return page.doc.querySelectorAll('video').length;
+  };
+  expect(await show(gifs)).toBe(MAX_WALL_GIFS);
+  expect(await show(gifs.slice(10, MAX_WALL_GIFS))).toBe(MAX_WALL_GIFS - 10);
+  expect(await show([...gifs.slice(10, MAX_WALL_GIFS), ...gifs.slice(MAX_WALL_GIFS)])).toBe(MAX_WALL_GIFS - 4);
+});
+
 it.each([
   ['wall', 14, (items: any[]) => <Wall items={items} count={12} speed="calm" paused onOpen={() => {}} />],
   ['breathing grid', 18, (items: any[]) => <BreathingGrid items={items} settings={DEFAULT_GRID_MODES.breathing} paused onOpen={() => {}} />],
