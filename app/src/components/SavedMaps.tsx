@@ -106,7 +106,7 @@ export function SavedMapsSection(props: { viewer: ViewerSettings; setViewer: (pa
       )}
       {note && !job.running && <div className="faint" style={{ marginTop: 6 }}>{note}</div>}
       <div style={{ marginTop: 12 }}>
-        <Toggle title="Prepare while idle" desc="With a 3D or subject effect on: after 20 seconds without mouse or keyboard, the pictures in the open folder are worked out ahead (the next ones with their layers and border too). It waits while something plays, while background work is paused, and while you use another program or one needs the graphics card."
+        <Toggle title="Prepare while idle" desc="With a 3D or subject effect on: after 20 seconds without mouse or keyboard, the pictures in the open folder are worked out ahead (the next ones with their layers and border too). It waits while something plays or a 3D picture moves by itself, while background work is paused, and while you use another program or one needs the graphics card."
           on={props.viewer.depthIdlePrepare !== false} set={(v) => props.setViewer({ depthIdlePrepare: v })} />
       </div>
       {all && (

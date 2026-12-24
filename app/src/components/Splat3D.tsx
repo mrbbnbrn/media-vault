@@ -1,11 +1,17 @@
 // Real 3D (SHARP), an experiment: the picture drawn as a scene of 3D blobs
 // (splat.ts, splatdraw.ts) in place of Depth3D, moved by the same camera and mouse.
 // It lies over the plain picture; where the scene has a gap, the picture shows.
+// A million blobs over the whole screen are a lot even for a good card: while the camera
+// moves they are drawn with fewer pixels (splatdraw.ts MOVING_SCALE), stretched to the
+// same place, and once more with all of them when it rests; then nothing is drawn.
 
 import { useEffect, useRef, useState } from 'react';
 import { atRest, cameraAt, easeToward, framePose, leaveRoute, mouseLean, mousePose, scalePose, takeRoute, sharedCamera, type CameraPath } from '../depth';
 import { drawnRect, type Fit } from '../flip';
-import { splatDrawer } from '../splatdraw';
+import { onLocked } from '../api';
+import { MovingShown } from '../movingshown';
+import { OneShared } from '../onesurface';
+import { MOVING_SCALE, REST_MS, splatBox, splatDrawer, type SplatDrawer } from '../splatdraw';
 
 interface Props {
   scene: Uint8Array;
@@ -21,6 +27,44 @@ interface Props {
   onLive: (ok: boolean) => void;
 }
 
+interface Surface {
+  canvas: HTMLCanvasElement;
+  d: SplatDrawer;
+}
+
+/**
+ * One drawing surface for all pictures, as Depth3D's: a new one each time means a new WebGL context and its
+ * programs. It holds the last scene, so it goes a minute after its last use and on lock.
+ */
+const shared = new OneShared<Surface>((t) => t.d.free());
+void onLocked(() => shared.drop()).catch(() => {});
+
+/** The shared surface when it is free, else one of its own (two pictures crossfading). Null: it can't be drawn here. */
+function takeSurface(): { s: Surface; own: boolean } | null {
+  const usable = (t: Surface) => !t.canvas.getContext('webgl2')?.isContextLost();
+  const kept = shared.take(usable);
+  if (kept) return { s: kept, own: false };
+  const own = shared.taken;
+  const canvas = document.createElement('canvas');
+  canvas.className = 'depth3d';
+  canvas.setAttribute('aria-hidden', 'true');
+  const d = splatDrawer(canvas);
+  if (!d) return null;
+  const s = { canvas, d };
+  if (!own) {
+    shared.put(s);
+    canvas.addEventListener('webglcontextlost', () => shared.lost(s));
+  }
+  return { s, own };
+}
+
+function giveBack({ s, own }: { s: Surface; own: boolean }) {
+  s.d.clear();
+  s.canvas.remove();
+  if (own) s.d.free();
+  else shared.giveBack(s);
+}
+
 export function Splat3D(props: Props) {
   const host = useRef<HTMLDivElement>(null);
   const [live, setLive] = useState(false);
@@ -30,18 +74,19 @@ export function Splat3D(props: Props) {
   useEffect(() => {
     const el = host.current;
     if (!el) return;
-    const canvas = document.createElement('canvas');
-    canvas.className = 'depth3d';
-    canvas.setAttribute('aria-hidden', 'true');
-    el.appendChild(canvas);
-    const d = splatDrawer(canvas);
-    if (!d) {
-      canvas.remove();
+    const taken = takeSurface();
+    if (!taken) {
       now.current.onLive(false);
       return;
     }
+    const { canvas, d } = taken.s;
+    el.appendChild(canvas);
     d.load(props.scene);
     let raf = 0;
+    /** It stands still: all its pixels are due (once). */
+    let rest: ReturnType<typeof setTimeout> | null = null;
+    let full = true;
+    const goes = new MovingShown();
     let last = performance.now();
     const lean = { x: 0, y: 0 };
     const want = { x: 0, y: 0 };
@@ -52,13 +97,6 @@ export function Splat3D(props: Props) {
       const p = now.current;
       const cw = canvas.clientWidth || 1;
       const ch = canvas.clientHeight || 1;
-      const r = window.devicePixelRatio || 1;
-      const bw = Math.max(1, Math.round(cw * r));
-      const bh = Math.max(1, Math.round(ch * r));
-      if (canvas.width !== bw || canvas.height !== bh) {
-        canvas.width = bw;
-        canvas.height = bh;
-      }
       const t = performance.now();
       const dt = Math.min(t - last, 34);
       last = t;
@@ -67,11 +105,26 @@ export function Splat3D(props: Props) {
       const pose = p.mouse ? mousePose(lean, p.amount) : scalePose(cameraAt(sharedCamera, p.motion.shape, p.motion.speed, t, !p.halted, route), p.amount * p.motion.amount);
       const box = drawnRect(cw, ch, p.natural.w, p.natural.h, p.fit);
       const f = framePose(pose, box.width, box.height, d.pivot);
-      const w = Math.round(box.width * r);
-      const h = Math.round(box.height * r);
-      d.draw(f, { x: Math.round(box.left * r), y: bh - Math.round(box.top * r) - h, w, h });
       const still = p.mouse ? Math.abs(lean.x - want.x) + Math.abs(lean.y - want.y) <= 0.0005 : p.halted || atRest(sharedCamera, route);
+      if (!still) full = false;
+      // (Drawn in the same go as its size changes: the page never shows an empty canvas in between.)
+      const b = splatBox(cw, ch, box, (window.devicePixelRatio || 1) * (full ? 1 : MOVING_SCALE));
+      if (canvas.width !== b.W || canvas.height !== b.H) {
+        canvas.width = b.W;
+        canvas.height = b.H;
+      }
+      d.draw(f, b);
+      goes.set(!still && !p.mouse);
+      if (rest) clearTimeout(rest);
+      rest = null;
       if (!still) raf = requestAnimationFrame(frame);
+      else if (!full) {
+        rest = setTimeout(() => {
+          rest = null;
+          full = true;
+          kick.current();
+        }, REST_MS);
+      }
     };
     kick.current = () => {
       if (!raf) raf = requestAnimationFrame(frame);
@@ -95,7 +148,11 @@ export function Splat3D(props: Props) {
     document.documentElement.addEventListener('pointerleave', onLeave);
     const ro = new ResizeObserver(() => kick.current());
     ro.observe(el);
-    const onLost = () => now.current.onLive(false);
+    const onLost = () => {
+      cancelAnimationFrame(raf);
+      goes.set(false);
+      now.current.onLive(false);
+    };
     canvas.addEventListener('webglcontextlost', onLost);
     frame();
     setLive(true);
@@ -105,13 +162,14 @@ export function Splat3D(props: Props) {
       clearTimeout(shown);
       leaveRoute(picture, performance.now());
       cancelAnimationFrame(raf);
+      if (rest) clearTimeout(rest);
+      goes.set(false);
       kick.current = () => {};
       window.removeEventListener('pointermove', onMove);
       document.documentElement.removeEventListener('pointerleave', onLeave);
       canvas.removeEventListener('webglcontextlost', onLost);
       ro.disconnect();
-      d.free();
-      canvas.remove();
+      giveBack(taken);
     };
   }, [props.scene]);
   useEffect(() => kick.current(), [props.halted, props.fit, props.amount, props.mouse, props.motion.shape, props.motion.amount, props.motion.speed]);

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { bigEnough, budgetBytes, cachedPicture, displayScale, forgetPictures, fullPicture, holdPicture, loadPicture, Lru, preloadHovered, viewerOpened, type Picture, type ShownBox } from './picturecache';
+import { bigEnough, bitmapOffThread, budgetBytes, cachedPicture, decodedFor, displayScale, forgetPictures, fullPicture, holdPicture, loadPicture, Lru, pixelsOffThread, preloadHovered, viewerOpened, type Picture, type ShownBox } from './picturecache';
 
 const MB = 1024 * 1024;
 
@@ -173,6 +173,38 @@ describe('sharing decoded pictures', () => {
     expect(made[0].closed).toBe(0);
     panelDone();
     expect(made.map((b) => b.closed)).toEqual([1, 0]);
+  });
+
+  it('the 3D drawing and its models use what is in memory instead of fetching it again', async () => {
+    engine();
+    vi.stubGlobal('OffscreenCanvas', class {
+      constructor(public w: number, public h: number) {}
+      getContext() {
+        return { drawImage() {}, getImageData: (_x: number, _y: number, w: number, h: number) => ({ data: new Uint8ClampedArray(w * h * 4) }) };
+      }
+    });
+    let fetched = 0;
+    vi.stubGlobal('fetch', async () => ((fetched += 1), { ok: true, arrayBuffer: async () => new ArrayBuffer(8) }));
+    const done = holdPicture('a');
+    const pic = (await loadPicture('a', 'image', size, screen)) as Picture; // a copy of 2000 px, the file beside it
+    expect([pic.bmp.width, pic.full, fetched]).toEqual([2000, false, 1]);
+    await pixelsOffThread('a', 518, 518, true);
+    await bitmapOffThread('a', 1600, 1200);
+    expect(fetched).toBe(1);
+    expect(pic.bytes?.byteLength).toBe(8); // (its own bytes were not lent away)
+    expect(made[0].closed).toBe(0);
+    await pixelsOffThread('b', 518, 518, true); // not in memory
+    expect(fetched).toBe(2);
+    // The decoded copy itself: for a model that wants half as much or less, never for the drawing (softer).
+    expect(decodedFor('a', 518, 518, true)).toBe(pic.bmp);
+    expect(decodedFor('a', 1024, 1024, true)).toBeNull();
+    expect(decodedFor('a', 1600, 1200, false)).toBeNull();
+    // The whole picture gives the very same pixels as the file.
+    const small = { w: 900, h: 600 };
+    engine(small);
+    const whole = (await loadPicture('c', 'image', small, screen)) as Picture;
+    expect([whole.full, decodedFor('c', 800, 533, false)]).toEqual([true, whole.bmp]);
+    done();
   });
 
   it('asked for by a small and a big window at once: the big one gets enough', async () => {

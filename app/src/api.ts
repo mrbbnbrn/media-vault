@@ -559,7 +559,9 @@ export const api = {
   depthForget: () => call<void>('depth_forget'),
   /** Real 3D (SHARP), an experiment: whether it is there, and a picture's scene (sharp.rs). */
   sharpInfo: () => call<SharpInfo>('sharp_info'),
-  sharpEstimate: (rgba: Uint8Array) => sharpEstimate(rgba),
+  sharpEstimate: (job: number, rgba: Uint8Array) => sharpEstimate(job, rgba),
+  /** The picture of this job was left: not started any more, or asked to end. */
+  sharpCancel: (job: number) => call<void>('sharp_cancel', { job }),
   // Subject effects (Lift-off and friends): a subject outline per picture (Rust: subject.rs; window side: subject.ts, components/Depth3D.tsx)
   /** What the subject effects will use for this choice (model '' = the best installed). */
   subjectInfo: (model = '') => call<SubjectInfo>('subject_info', { model }),
@@ -1168,10 +1170,10 @@ export interface SharpInfo {
   side: number;
 }
 
-async function sharpEstimate(rgba: Uint8Array): Promise<Uint8Array> {
+async function sharpEstimate(job: number, rgba: Uint8Array): Promise<Uint8Array> {
   if (!inTauri) throw new Error('Preview: SHARP works in the real app.');
   try {
-    return new Uint8Array(await invoke<ArrayBuffer>('sharp_estimate', rawBody({}, rgba)));
+    return new Uint8Array(await invoke<ArrayBuffer>('sharp_estimate', rawBody({ job }, rgba)));
   } catch (e) {
     throw new Error(typeof e === 'string' ? e : String(e));
   }

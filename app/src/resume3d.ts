@@ -1,12 +1,14 @@
 // 3D preparing that wasn't finished when the vault closed goes on by itself a while
 // after the next unlock: what was asked for is kept in the vault (asked3d.ts). It
 // waits until the library has shown and you have had a moment, then works as
-// always, stepping aside while you use the window. A message says so, with
+// always, stepping aside while you use the window. While something that moves is being
+// watched it doesn't begin at all. A message says so, with
 // "Don't", and offers to keep the vault open and the computer awake until it is
 // done (by itself it stops when the vault locks because you left). When the app stopped three times in a row with nothing done (a
 // graphics card that brings it down, say), it only offers to go on.
 
 import { api, type Item } from './api';
+import { unseen, whileNobodyWatches } from './bgpace';
 import { leftFromBefore, startOnItsOwn, startsSoFar, takeLeft, untilDone, type Asked3d } from './asked3d';
 import { say } from './messages';
 import { prepareInBackground, stopRebuild } from './prepare';
@@ -78,7 +80,11 @@ export async function resumeLeft(gone: () => boolean = () => false): Promise<voi
 /** App, once the library has shown: returns how to call it off. */
 export function startResume3d(): () => void {
   let stopped = false;
-  const t = setTimeout(() => void resumeLeft(() => stopped).catch((e) => console.warn('3D preparing could not go on:', e)), AFTER_MS);
+  const t = setTimeout(() => {
+    void whileNobodyWatches(() => stopped || unseen())
+      .then(() => (stopped ? undefined : resumeLeft(() => stopped)))
+      .catch((e) => console.warn('3D preparing could not go on:', e));
+  }, AFTER_MS);
   return () => {
     stopped = true;
     clearTimeout(t);

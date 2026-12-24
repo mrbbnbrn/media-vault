@@ -28,6 +28,7 @@ setPrefsConfig(structuredClone(mock.state).config as any);
 const { Player } = await import('./Player');
 const { DEFAULT_PLAYBACK } = await import('../presets');
 const { anythingPlaying } = await import('../activity');
+const { watching } = await import('../bgpace');
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 async function until(what: () => unknown) {
   for (const end = Date.now() + 15_000; !what();) {
@@ -91,6 +92,31 @@ it('a video that has ended does not play any more, and one press plays it again'
   key(' ');
   await until(() => anythingPlaying() && plays);
   expect(ref.current.isPaused()).toBe(false);
+});
+
+it('a slideshow counts as something moving while it runs, on every way out', async () => {
+  expect(watching()).toBe(false);
+  show([1, 2, 3].map((i) => one(i)), { imageSeconds: 30 });
+  await until(() => watching());
+  ref.current.setPaused(true);
+  await until(() => !watching());
+  ref.current.setPaused(false);
+  await until(() => watching());
+  // The window can't be seen: nothing to step aside for.
+  page.doc.visibilityState = 'hidden';
+  page.doc.dispatchEvent(event('visibilitychange', {}));
+  await until(() => !watching());
+  page.doc.visibilityState = 'visible';
+  page.doc.dispatchEvent(event('visibilitychange', {}));
+  await until(() => watching());
+  root.unmount(); // closed, or the vault locked
+  await sleep(20);
+  expect(watching()).toBe(false);
+  // Just looking at a picture that stands still isn't.
+  show([one(1), one(2)], {}, { autoSlideshow: false });
+  await until(() => shown.length === 1);
+  await sleep(60);
+  expect(watching()).toBe(false);
 });
 
 it('a slideshow that ends on a video stands still', async () => {

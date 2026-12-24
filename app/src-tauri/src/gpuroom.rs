@@ -20,15 +20,20 @@
 //!   What a model needs is measured here: its peak while it runs, and the
 //!   (smaller) part it keeps between runs, because the big models run without
 //!   DirectML's memory pool (upscale.rs `Pool`).
-//! - **A model too big for the card stays** beside the small ones although they
-//!   get slow (loading it again takes longer), until the runs it slows down
-//!   have lost more time than loading it takes: then it goes (`Squeeze`).
+//! - **A model too big for the card** slows all the others down 5–25× for as
+//!   long as it is loaded. It goes before anything runs for the picture on
+//!   screen, and a few seconds after its last run when no more work for it
+//!   comes (`watch_big`). Other work in the background doesn't free it in the
+//!   middle of its own pictures (loading it again takes longer), until the
+//!   runs it slows down have lost more time than loading it takes (`Squeeze`).
+//! - **After the card hung** (Windows reset its driver) the biggest models stay
+//!   off it until the app is started again (`trouble`, `kept_off`).
 //! - **A log** of the last runs (device, waiting, loading and running times) for
 //!   the timing panel (`models_log`), and one line in diagnostics.log per load,
 //!   failure, fall-back and slow run (model names and sizes only).
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -63,6 +68,28 @@ thread_local! {
 /// Wait for this model's turn on the graphics card (held while it loads and runs).
 pub fn turn() -> Turn<'static> {
     DESK.turn(RANK.get())
+}
+
+/// The same for work that can be called off while it waits (None: `gone` said so).
+pub fn turn_unless(gone: &dyn Fn() -> bool) -> Option<Turn<'static>> {
+    DESK.turn_unless(RANK.get(), gone)
+}
+
+/// How many runs of each kind wait for their turn.
+static WANTED: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+
+/// A run of this kind waits for its turn, until this is dropped.
+pub struct Wanted(Kind);
+
+pub fn wanted(k: Kind) -> Wanted {
+    WANTED[idx(k)].fetch_add(1, Ordering::SeqCst);
+    Wanted(k)
+}
+
+impl Drop for Wanted {
+    fn drop(&mut self) {
+        WANTED[idx(self.0)].fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// Do this with turns of that rank: the picture on screen goes before what is asked for ahead (cardturn.rs).
@@ -536,6 +563,91 @@ fn much_less(now: u64, usual: u64) -> bool {
     (now as f64) < usual as f64 * 0.8
 }
 
+// ---- a model too big for the card goes as soon as it can ------------------------------------------
+
+/// When each kind last finished a run.
+static ENDED: Mutex<[Option<Instant>; 3]> = Mutex::new([None; 3]);
+
+/// How long nobody has used this kind (None: never used, or freed since).
+fn unused_for(k: Kind) -> Option<Duration> {
+    // (`last_used` is when a run began: a long one has just ended.)
+    let ended = ENDED.lock().unwrap_or_else(|e| e.into_inner())[idx(k)];
+    last_used(k).max(ended).map(|t| t.elapsed())
+}
+
+/// Its next picture comes within this time while there is work for it (reading and decoding it included).
+const BIG_REST: Duration = Duration::from_secs(4);
+
+/// A model too big for the card may go: nothing waits for it, and nothing came for a while.
+fn big_may_go(waiting: usize, unused: Option<Duration>) -> bool {
+    waiting == 0 && unused.is_none_or(|d| d >= BIG_REST)
+}
+
+/// A model too big for the card ran: free it once no more work for it comes.
+fn watch_big(k: Kind) {
+    static WATCHED: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
+    if WATCHED[idx(k)].swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let watch = std::thread::Builder::new().name("big-model".into()).spawn(move || {
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            if !loaded(k) || !loaded_too_big(k) {
+                break;
+            }
+            if big_may_go(WANTED[idx(k)].load(Ordering::SeqCst), unused_for(k)) {
+                unload(k); // (not while it runs)
+                if !loaded(k) {
+                    say(&format!("model: {} freed: too big for the graphics card, and nothing more to do for it", k.name()));
+                    break;
+                }
+            }
+        }
+        WATCHED[idx(k)].store(false, Ordering::SeqCst);
+    });
+    if watch.is_err() {
+        WATCHED[idx(k)].store(false, Ordering::SeqCst); // (its idle time frees it)
+    }
+}
+
+/// Runs of this rank have somebody waiting at the screen: they don't share the card with one that is too big for it.
+fn for_the_screen(rank: Rank) -> bool {
+    rank <= Rank::Screen
+}
+
+// ---- the card hung ---------------------------------------------------------------------------------
+
+/// The graphics card stopped responding and Windows reset its driver, since the app started.
+static HUNG: AtomicBool = AtomicBool::new(false);
+/// The models that are too much for a card that hung once (SHARP asks `hung` itself).
+const HEAVY: [&str; 2] = ["birefnet", "birefnet-fp16"];
+
+/// An error that means the card's driver hung or was reset (not just: no memory left).
+fn is_hang(e: &str) -> bool {
+    let e = e.to_ascii_lowercase();
+    ["887a0005", "887a0006", "887a0007", "887a0020", "dxgi_error_device", "device removed", "device hung"].iter().any(|s| e.contains(s))
+}
+
+/// A model failed on the graphics card with this error: after a hang the big ones stay off it.
+pub fn trouble(e: &str) {
+    if is_hang(e) && !HUNG.swap(true, Ordering::SeqCst) {
+        crate::diaglog::note("model: the graphics card stopped responding: SHARP and the biggest outline model stay off it until the app is started again");
+    }
+}
+
+pub fn hung() -> bool {
+    HUNG.load(Ordering::SeqCst)
+}
+
+/// This model isn't run on the graphics card any more (it hung, and this one needs nearly all of it).
+pub fn kept_off(model: &str) -> bool {
+    kept_off_after(hung(), model)
+}
+
+fn kept_off_after(hung: bool, model: &str) -> bool {
+    hung && (HEAVY.contains(&model) || too_big(model))
+}
+
 /// The big ones that keep most of the card, freed for this kind; their names for the log.
 fn free_big_ones(keep: Kind) -> String {
     let big: Vec<Kind> = KINDS.into_iter().filter(|&k| k != keep && loaded(k) && loaded_too_big(k)).collect();
@@ -558,14 +670,20 @@ fn reload_ms(keep: Kind) -> f64 {
 /// beside the others, free them, the least recently used first, until it does.
 /// Returns the card's memory before loading and a note for the log.
 pub fn fit(keep: Kind, model: &str, is_loaded: bool) -> (Option<u64>, String) {
-    let card = card_memory();
+    let mut card = card_memory();
     note_budget(card);
-    let Some((mut used, budget)) = card else { return (None, String::new()) };
+    // For the screen: another kind's model that is too big for the card goes first, whatever it leaves free.
+    let big = if for_the_screen(RANK.get()) { free_big_ones(keep) } else { String::new() };
+    if !big.is_empty() {
+        card = card_memory().or(card);
+    }
+    let big = if big.is_empty() { big } else { format!("freed {big} (too big for the graphics card) for the picture on screen") };
+    let Some((mut used, budget)) = card else { return (None, big) };
     let need = still_needs(size_of(model), is_loaded);
     // Too big even on its own, or no room beside a model that is: freeing the
     // small ones would only make them load again.
     if too_big_now(model) || no_room_beside(kept_by_big_ones(keep), need, budget) {
-        return (Some(used), String::new());
+        return (Some(used), big);
     }
     let mut freed = Vec::new();
     for k in others_loaded(keep) {
@@ -577,6 +695,7 @@ pub fn fit(keep: Kind, model: &str, is_loaded: bool) -> (Option<u64>, String) {
         used = card_memory().map(|m| m.0).unwrap_or(used);
     }
     let note = if freed.is_empty() { String::new() } else { format!("freed {} to fit", names(&freed)) };
+    let note = if big.is_empty() || note.is_empty() { big + &note } else { format!("{big}; {note}") };
     (Some(used), note)
 }
 
@@ -651,6 +770,7 @@ pub struct Ran<'a> {
 pub fn after(r: &Ran) -> (String, Option<(u64, u64)>) {
     let (keep, model) = (r.kind, r.model);
     ran(keep, model);
+    ENDED.lock().unwrap_or_else(|e| e.into_inner())[idx(keep)] = Some(Instant::now());
     let mut card = card_memory();
     note_budget(card);
     if let (true, Some(b), Some((u, _))) = (r.fresh, r.before, card) {
@@ -658,6 +778,9 @@ pub fn after(r: &Ran) -> (String, Option<(u64, u64)>) {
         if top > b {
             note_size(model, top - b, u.saturating_sub(b));
         }
+    }
+    if too_big_now(model) {
+        watch_big(keep);
     }
     let ms = r.took.as_secs_f64() * 1000.0 / r.count.max(1) as f64;
     // Its usual time here, before this run joins it: the quickest since the vault was opened, or as kept.
@@ -726,20 +849,26 @@ pub fn ran_on_processor(model: &str, fresh: bool, took: Duration, count: usize) 
 
 // ---- the viewer closed ---------------------------------------------------------------------------
 
-/// After the viewer closed, a model that keeps much of the card is freed this
-/// soon (other programs want the card); the small ones stay for their idle time.
+/// After the viewer closed, a model nobody used for this long is freed: the
+/// library's previews and other programs want the card.
 const REST_AFTER: Duration = Duration::from_secs(8);
+/// Something was still at work then: looked at again this often.
+const REST_LOOK: Duration = Duration::from_secs(2);
 /// Counts openings and closings, so a viewer opened again in time keeps its models.
 static RESTS: AtomicU64 = AtomicU64::new(0);
 
-/// Keeps a good part of the card (a quarter or more of what the app may use).
-fn keeps_much(k: Kind) -> bool {
-    let model = LAST_MODEL.lock().unwrap_or_else(|e| e.into_inner())[idx(k)].clone();
-    let Some((s, b)) = model.as_deref().and_then(size_of).zip(budget_usual()) else { return false };
-    s.held_mb << 20 >= b / 4
+/// One look after the viewer closed: frees what hasn't been used for a while. False: nothing is loaded any more.
+/// (What goes on without a viewer, preparing 3D say, uses its model again and again: that one stays until it is done.)
+fn rest_look(loaded: &dyn Fn(Kind) -> bool, unused: &dyn Fn(Kind) -> Option<Duration>, free: &mut dyn FnMut(Kind)) -> bool {
+    for k in KINDS {
+        if loaded(k) && unused(k).is_none_or(|d| d >= REST_AFTER) {
+            free(k);
+        }
+    }
+    KINDS.into_iter().any(loaded)
 }
 
-/// The viewer closed (`rest`) or opened: big models don't stay on the card
+/// The viewer closed (`rest`) or opened: the models don't stay on the card
 /// for their whole idle time when nobody is looking at pictures.
 #[tauri::command]
 pub fn models_rest(rest: bool) {
@@ -747,16 +876,10 @@ pub fn models_rest(rest: bool) {
     if !rest {
         return;
     }
-    let from = Instant::now();
     std::thread::spawn(move || {
         std::thread::sleep(REST_AFTER);
-        if RESTS.load(Ordering::SeqCst) != mine {
-            return;
-        }
-        for k in KINDS {
-            if loaded(k) && keeps_much(k) && last_used(k).is_none_or(|t| t <= from) {
-                unload(k);
-            }
+        while RESTS.load(Ordering::SeqCst) == mine && rest_look(&loaded, &unused_for, &mut unload) {
+            std::thread::sleep(REST_LOOK);
         }
     });
 }
@@ -1054,7 +1177,7 @@ pub fn log(kind: Kind, model: &str, gpu: bool, wait: Duration, load_ms: f64, run
     }
     if worth_a_line(&entry, count) {
         let peak_mb = size_of(model).map(|s| s.peak_mb).filter(|p| gpu && *p > 0);
-        write_line(entry.clone(), count, Around { peak_mb, whole_mb: None, behind: RANK.get() == Rank::Behind });
+        write_line(entry.clone(), count, Around { peak_mb, whole_mb: None, behind: !for_the_screen(RANK.get()) });
     }
     let mut l = LOG.lock().unwrap_or_else(|e| e.into_inner());
     l.push_back(entry);
@@ -1234,11 +1357,62 @@ mod tests {
         assert!(!too_big("t-unknown"));
         let f = models_fit();
         assert!(f.iter().any(|x| x.model == "t-huge" && !x.fits && x.need_mb == 10752 && x.card_mb == 7168));
-        // A too-big model is never freed for the others.
         ran(Kind::Subject, "t-huge");
-        assert!(loaded_too_big(Kind::Subject) && keeps_much(Kind::Subject));
+        assert!(loaded_too_big(Kind::Subject));
         ran(Kind::Subject, "t-small");
-        assert!(!loaded_too_big(Kind::Subject) && !keeps_much(Kind::Subject));
+        assert!(!loaded_too_big(Kind::Subject));
+        // The card hung: this one and the full BiRefNet stay off it.
+        assert!(kept_off_after(true, "t-huge") && kept_off_after(true, "birefnet"));
+        assert!(!kept_off_after(true, "t-small") && !kept_off_after(true, "birefnet-lite") && !kept_off_after(false, "birefnet"));
+    }
+
+    #[test]
+    fn a_model_too_big_for_the_card_goes_when_its_work_is_done_not_between_two_pictures() {
+        let s = |n: u64| Some(Duration::from_secs(n));
+        assert!(!big_may_go(0, s(1)), "its next picture is being read");
+        assert!(!big_may_go(1, s(60)), "it waits for its turn");
+        assert!(big_may_go(0, Some(BIG_REST)) && big_may_go(0, None));
+        // For the screen it goes at once; work in the background (its own pictures between others) leaves it.
+        assert!(for_the_screen(Rank::Moves) && for_the_screen(Rank::Screen));
+        assert!(!for_the_screen(Rank::Behind) && !for_the_screen(Rank::Last));
+        // Who waits is counted, and no longer once the turn is there.
+        let before = WANTED[idx(Kind::Subject)].load(Ordering::SeqCst);
+        let (a, b) = (wanted(Kind::Subject), wanted(Kind::Subject));
+        drop(a);
+        assert_eq!(WANTED[idx(Kind::Subject)].load(Ordering::SeqCst), before + 1);
+        drop(b);
+        assert_eq!(WANTED[idx(Kind::Subject)].load(Ordering::SeqCst), before);
+    }
+
+    #[test]
+    fn after_the_viewer_closed_every_model_goes_once_its_work_is_done() {
+        let secs = |n: u64| Some(Duration::from_secs(n));
+        let mut there = vec![Kind::Depth, Kind::Subject, Kind::Fill];
+        // The small ones rest already; the outline left over from the viewer is still being worked out.
+        let look = |there: &mut Vec<Kind>, subject: Option<Duration>| {
+            let now = there.clone();
+            let mut gone = Vec::new();
+            rest_look(&|k| now.contains(&k), &|k| if k == Kind::Subject { subject } else { secs(9) }, &mut |k| gone.push(k));
+            there.retain(|k| !gone.contains(k));
+            !there.is_empty()
+        };
+        assert!(look(&mut there, secs(1)), "looked at again");
+        assert_eq!(there, vec![Kind::Subject]);
+        assert!(look(&mut there, secs(3)));
+        assert!(!look(&mut there, secs(8)), "done: that was the last one");
+    }
+
+    #[test]
+    fn a_hang_is_told_from_a_full_card() {
+        for e in [
+            "Non-zero status code returned while running DmlFusedNode. 887A0006 The GPU will not respond to more commands",
+            "HRESULT: 887a0005",
+            "DXGI_ERROR_DEVICE_REMOVED",
+        ] {
+            assert!(is_hang(e), "{e}");
+        }
+        assert!(!is_hang("8007000E Not enough memory resources are available"));
+        assert!(!is_hang("wrong shape"));
     }
 
     #[test]

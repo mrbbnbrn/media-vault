@@ -973,6 +973,7 @@ pub fn run() {
             depth::depth_forget,
             sharp::sharp_info,
             sharp::sharp_estimate,
+            sharp::sharp_cancel,
             // Subject outlines (subject.rs)
             subject::subject_info,
             subject::subject_models,

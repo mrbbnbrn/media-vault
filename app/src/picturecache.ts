@@ -5,7 +5,8 @@
 //    panel's), so a 50-megapixel photo opens without freezing the window and
 //    costs ~10 MB to keep instead of ~200 MB. The decrypted file stays
 //    alongside, so the full picture can be decoded (again off the main
-//    thread) once you zoom in past what that copy holds.
+//    thread) once you zoom in past what that copy holds, and the 3D
+//    drawing and its models don't fetch and decrypt it again.
 //  - A copy too small for a bigger box is decoded again. Only this cache ever
 //    closes a bitmap, and never one somebody draws (holdPicture).
 //  - The last few pictures stay decoded (going back and forth is instant),
@@ -300,13 +301,58 @@ async function bitmapOf(bytes: Uint8Array<ArrayBuffer>, resizeWidth?: number, re
   return { bmp: await bitmapHere(bytes, resizeWidth, resizeHeight), bytes };
 }
 
+/** A file up to this big is copied from memory (a moment); a bigger one is fetched again. */
+const COPY_BYTES = 32 * MB;
+/** A decoded picture up to this many pixels is copied to the worker (that part is done by the window's thread). */
+const COPY_PIXELS = 6_000_000;
+
+/** The decrypted file: a copy of the one kept with the picture on screen, else fetched. */
+async function bytesOf(src: string): Promise<Uint8Array<ArrayBuffer>> {
+  const v = cache.get(src);
+  const kept = v && !('gif' in v) ? v.bytes : null;
+  return kept?.byteLength && kept.byteLength <= COPY_BYTES ? kept.slice() : fetchBytes(src);
+}
+
+/**
+ * The decoded picture in memory, when `w` × `h` can be made from it as well as from the file: the whole
+ * picture (the very same pixels come out), or, for a model's input (`input`), a copy at least twice as big.
+ * (A copy hardly bigger than what is wanted would come out softer.)
+ */
+export function decodedFor(src: string, w: number, h: number, input: boolean): ImageBitmap | null {
+  const v = cache.get(src);
+  if (!v || 'gif' in v || !w || !h) return null;
+  const { width, height } = v.bmp;
+  if (!width || width * height > COPY_PIXELS) return null;
+  return v.full || (input && width >= 2 * w && height >= 2 * h) ? v.bmp : null;
+}
+
+/** `bmp` resized to `w` × `h` in the worker, as a bitmap or as pixels (null: not there, or it failed). `bmp` stays as it is. */
+async function fromDecoded(bmp: ImageBitmap, w: number, h: number, pixels: boolean): Promise<Decoded | null> {
+  const wk = decoder();
+  if (!wk) return null;
+  const id = ++jobId;
+  try {
+    return await new Promise<Decoded>((ok, fail) => {
+      jobs.set(id, { ok, fail });
+      wk.postMessage({ id, bmp, resizeWidth: w, resizeHeight: h, pixels }); // (a copy travels)
+    });
+  } catch {
+    jobs.delete(id);
+    return null;
+  }
+}
+
 /**
  * A picture's RGBA pixels at `w` × `h` (stretched to it), decoded, resized and read in
  * the worker: the 3D models' input, the 3D layers. Nothing of it runs on the window's
  * thread (a high-quality resize there froze the window for up to a second per photo).
+ * `input`: for a model (it may be made from the copy on screen; the layers need the file's own pixels).
  */
-export async function pixelsOffThread(src: string, w: number, h: number): Promise<{ data: Uint8ClampedArray; w: number; h: number } | null> {
-  const bytes = await fetchBytes(src).catch(() => null);
+export async function pixelsOffThread(src: string, w: number, h: number, input = false): Promise<{ data: Uint8ClampedArray; w: number; h: number } | null> {
+  const here = decodedFor(src, w, h, input);
+  const made = here && (await fromDecoded(here, w, h, true));
+  if (made?.data) return { data: new Uint8ClampedArray(made.data), w: made.w!, h: made.h! };
+  const bytes = await bytesOf(src).catch(() => null);
   if (!bytes) return null;
   const wk = decoder();
   if (wk) {
@@ -322,7 +368,7 @@ export async function pixelsOffThread(src: string, w: number, h: number): Promis
     }
   }
   try {
-    const again = bytes.buffer.byteLength ? bytes : await fetchBytes(src);
+    const again = bytes.buffer.byteLength ? bytes : await bytesOf(src);
     const bmp = await bitmapHere(again, w, h);
     try {
       const c = new OffscreenCanvas(bmp.width, bmp.height);
@@ -340,7 +386,10 @@ export async function pixelsOffThread(src: string, w: number, h: number): Promis
 
 /** A picture decoded and resized to `w` × `h` in the worker (for drawing it, e.g. as a 3D texture). */
 export async function bitmapOffThread(src: string, w: number, h: number): Promise<ImageBitmap | null> {
-  const bytes = await fetchBytes(src).catch(() => null);
+  const here = decodedFor(src, w, h, false);
+  const made = here && (await fromDecoded(here, w, h, false));
+  if (made?.bmp) return made.bmp;
+  const bytes = await bytesOf(src).catch(() => null);
   if (!bytes) return null;
   try {
     return (await bitmapOf(bytes, w, h)).bmp;
@@ -356,20 +405,8 @@ export async function bitmapOffThread(src: string, w: number, h: number): Promis
 export async function resizeOffThread(bmp: ImageBitmap, w: number, h: number): Promise<ImageBitmap> {
   const resizeWidth = Math.max(1, Math.round(w));
   const resizeHeight = Math.max(1, Math.round(h));
-  const wk = decoder();
-  if (wk) {
-    const id = ++jobId;
-    try {
-      const r = await new Promise<Decoded>((ok, fail) => {
-        jobs.set(id, { ok, fail });
-        wk.postMessage({ id, bmp, resizeWidth, resizeHeight }); // (a copy travels)
-      });
-      if (r.bmp) return r.bmp;
-    } catch {
-      jobs.delete(id);
-      // Below, here.
-    }
-  }
+  const made = await fromDecoded(bmp, resizeWidth, resizeHeight, false);
+  if (made?.bmp) return made.bmp;
   return createImageBitmap(bmp, { resizeWidth, resizeHeight, resizeQuality: 'high' });
 }
 
