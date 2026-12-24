@@ -237,6 +237,8 @@ export function CoverVideo(props: {
   id: number;
   /** The small preview clip, when there is one (several cards playing at once); else the video itself. */
   light?: boolean;
+  /** The mouse is on the card: it plays whatever the others do. */
+  now?: boolean;
 }) {
   /** The address whose first picture is there. */
   const [shown, setShown] = useState('');
@@ -246,17 +248,23 @@ export function CoverVideo(props: {
   useMadePreviews();
   const clip = clipVersion(props.id);
   const wantsClip = !!props.light;
+  /** Neither the clip nor the video itself plays: the still stays, and the place goes to another card. */
+  const [broken, setBroken] = useState(false);
   useEffect(() => {
-    if (clip && wantsClip) setLight(true);
+    if (!clip || !wantsClip) return;
+    setLight(true);
+    setBroken(false);
   }, [clip, wantsClip]);
   // No clip yet: one is made soon, and until then only a few cards play the video itself.
   const without = wantsClip && !light;
   useEffect(() => (without ? wantCoverClip(props.id) : undefined), [without, props.id]);
-  const place = useOriginalPlace(without);
+  const place = useOriginalPlace(without && !broken);
   const src = light ? tinyUrl(props.id, clip) : mediaUrl(props.id);
   return (
     <span className={`vlayer${shown === src ? ' ready' : ''}`} aria-hidden="true">
-      {(!without || place) && <PooledVideo src={src} role="card" onReady={() => setShown(src)} onFail={() => setLight(false)} />}
+      {!broken && (!without || place || props.now) && (
+        <PooledVideo src={src} role="card" onReady={() => setShown(src)} onFail={() => (light ? setLight(false) : setBroken(true))} />
+      )}
     </span>
   );
 }

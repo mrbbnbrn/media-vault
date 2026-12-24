@@ -42,7 +42,7 @@ export function FolderCover({ f, preview, whole, edge, box }: {
     const still = <CoverImg id={f.cover} />;
     // "Show the whole video on hover": the hovered card's video/GIF also shows uncropped.
     if (hovered && whole) return <><WholeCover id={f.cover} kind={f.coverKind === 'gif' ? 'gif' : 'video'} />{still}</>;
-    const moving = f.coverKind === 'video' ? <CoverVideo id={f.cover} light /> : <GifCover id={f.cover} />;
+    const moving = f.coverKind === 'video' ? <CoverVideo id={f.cover} light now={hovered} /> : <GifCover id={f.cover} />;
     return f.coverPos ? <Framed pos={f.coverPos}>{still}{moving}</Framed> : <>{still}{moving}</>;
   }
   // Stacked card: two more pictures from inside peek out behind the cover;

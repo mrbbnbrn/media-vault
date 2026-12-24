@@ -263,16 +263,17 @@ let gifsPlaying = 0;
 
 /** A GIF: it plays while there is a place, taken when its piece appears and given back when it goes; else a still. */
 function GifPiece(props: PieceProps & { stopped: boolean }) {
-  const [plays, setPlays] = useState(false);
+  /** Null: not decided yet (before anything is drawn, so the still isn't decoded for nothing). */
+  const [plays, setPlays] = useState<boolean | null>(null);
   useLayoutEffect(() => {
-    if (gifsPlaying >= MAX_WALL_GIFS) return;
+    if (gifsPlaying >= MAX_WALL_GIFS) return setPlays(false);
     gifsPlaying += 1;
     setPlays(true);
     return () => {
       gifsPlaying -= 1;
-      setPlays(false);
     };
   }, []);
+  if (plays === null) return null;
   return plays ? <WallVideo {...props} /> : <FitStill {...props} />;
 }
 

@@ -59,7 +59,7 @@ export function RoundCover(props: {
         }} />
       {/* The moving cover sits exactly over its still (same size and place). */}
       {playing && coverKind === 'gif' && <GifCover id={cover} className="pround-anim" style={at!} />}
-      {playing && coverKind === 'video' && <span className="pround-vid" style={at!}><CoverVideo id={cover} light={props.light} /></span>}
+      {playing && coverKind === 'video' && <span className="pround-vid" style={at!}><CoverVideo id={cover} light={props.light} now={props.open} /></span>}
       {props.before != null && <img key={`b${props.before}`} className="pround-cycle still" src={thumbUrl(props.before)} alt="" draggable={false} />}
       {props.cycle != null && <img key={props.cycle} className="pround-cycle" src={thumbUrl(props.cycle)} alt="" draggable={false} />}
     </span>
