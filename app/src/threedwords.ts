@@ -66,7 +66,7 @@ export const WORDS_3D = {
   },
   sharp: {
     name: 'Real 3D (SHARP)', hint: 'an experiment',
-    text: "Apple's SHARP turns the picture into a real 3D scene that can be seen a little from the side. The first time takes 10 to 20 seconds per picture (the 3D you know shows until then); the scene is then saved in the vault, about 23 MB each. Slideshows show it where it is saved already. Works with the gentle motion, the mouse and the smart camera; the other effects don't show in it.",
+    text: "Apple's SHARP turns the picture into a real 3D scene that can be seen a little from the side. A new scene begins once you have stayed about 5 seconds on a picture with nothing playing, and takes 10 to 35 seconds (the 3D you know shows until then; leaving the picture stops it). The scene is then saved in the vault, about 23 MB each. Slideshows show it where it is saved already. Works with the gentle motion, the mouse and the smart camera; the other effects don't show in it.",
   },
   layered: {
     name: 'Layered 3D', hint: 'fills in behind the subject',

@@ -520,13 +520,18 @@ fn with_model<T>(pack: &Pack, count: usize, loaded_ms: &mut f64, f: &mut dyn FnM
     if gpu_only && !pack.gpu {
         return Err(refused("no graphics card here"));
     }
+    // After the card hung once, the big model stays off it (gpuroom.rs): on the processor, or another one.
+    let card = pack.gpu && !gpuroom::kept_off(&key);
+    if gpu_only && !card {
+        return Err(refused("the graphics card stopped responding"));
+    }
     let run = onnxmodel::Run {
         kind: crate::gpuroom::Kind::Subject,
         id: &key,
         key: &key,
         measured_as: Some(&key),
         count,
-        try_gpu: pack.gpu,
+        try_gpu: card,
         gpu_only: if gpu_only { Some(&refused) } else { None },
         failed: "Subject outlines couldn't run.",
     };

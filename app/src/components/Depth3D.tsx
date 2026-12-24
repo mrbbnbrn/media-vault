@@ -60,11 +60,12 @@ import { COLS, motionDamp, ROWS, tileRect, type FrameInfo, type TileName } from 
 import { drawnRect, type Fit } from '../flip';
 import type { BeatLive } from '../beats';
 import {
-  fadeAt, fadeDone, fadeTo, flatDepth, maskStats, newFade, subjectDepth, subjectFrame, subjectLetGo, subjectOf,
+  fadeAt, fadeDone, fadeTo, flatDepth, maskStats, newFade, subjectDepth, subjectFrame, subjectLetGo, subjectSaved, subjectOf,
   type SubjectStats,
 } from '../subject';
 import { bgDepthNear } from '../layers';
 import { foreFor, holeFor, layerKey, layerTags, mapKey, peekRefined, plateFor, refinedDepth } from '../plate';
+import { MovingShown } from '../movingshown';
 import { OneShared } from '../onesurface';
 import { savedId } from '../derived';
 import { packText } from '../packs';
@@ -124,6 +125,10 @@ interface Props {
   layers?: PictureLayers;
   /** The 3D looks (still pictures only): Focus, Border fill, Wiggle. */
   looks?: PictureLooks;
+  /** Real 3D is about to take this picture over (its scene is saved): no outline, layers, border or fill are made for it. */
+  bare?: boolean;
+  /** The picture doesn't stay long enough to work its outline out: only a saved one is used. */
+  savedOutline?: boolean;
 }
 
 /** The 3D looks for still pictures (docs/picture-3d-looks-plan.md); each null = off. */
@@ -1030,7 +1035,7 @@ export function DepthSection(props: { viewer: ViewerSettings; setViewer: (patch:
 }
 
 /** Something on this still picture uses its subject's outline. */
-const wantsOutline = (p: Props) => !p.frames && !p.video && !p.track && ((!!p.subject && p.subject.lift > 0) || layersOn(p.layers) || !!p.looks?.outline);
+const wantsOutline = (p: Props) => !p.bare && !p.frames && !p.video && !p.track && ((!!p.subject && p.subject.lift > 0) || layersOn(p.layers) || !!p.looks?.outline);
 
 export function Depth3D(props: Props) {
   /** Where the drawing surface goes (the shared canvas is moved in here). */
@@ -1081,6 +1086,8 @@ export function Depth3D(props: Props) {
     let stopMouse = () => {};
     let stopLost = () => {};
     let stopFrames = () => {};
+    /** The camera moves by itself: background work steps aside (never what this picture itself needs). */
+    const goes = new MovingShown();
     const moving = !!propsRef.current.frames;
     const vref = propsRef.current.video;
     const vid = vref?.ref.current ? { el: vref.ref.current } : null;
@@ -1159,6 +1166,7 @@ export function Depth3D(props: Props) {
       picture = null;
       const onLost = () => {
         cancelAnimationFrame(raf);
+        goes.set(false);
         if (alive) setLive(false);
       };
       canvas.addEventListener('webglcontextlost', onLost);
@@ -1378,7 +1386,7 @@ export function Depth3D(props: Props) {
         // place never shows (no doubled edge, no outline), and the subject's own layer (clean rim, its own
         // depth). Both are made once per picture in the background; until then, as before.
         const liftWanted = !!p.subject && p.subject.lift > 0;
-        const layerWanted = !!mk && (!!lay?.layered || liftWanted || !!lay?.subjectOnly);
+        const layerWanted = !!mk && !p.bare && (!!lay?.layered || liftWanted || !!lay?.subjectOnly);
         const fillModel = lay?.layered?.model ?? '';
         // Asked for once the depth map is final (with sharper edges: once they are worked out), so
         // nothing is made twice and the saved layers (made the same way) are found.
@@ -1444,7 +1452,7 @@ export function Depth3D(props: Props) {
         // Border fill: made once the depth is final; until then the picture zooms as before.
         // (Sharper edges change the depth it's made with: it waits for the outline, so it isn't painted twice.)
         const edgesDue = !!lk?.border && (lay?.edges ?? 0) > 0 && wantsOutline(p) && maskAsked.current !== `${p.src}|${p.subjectModel ?? ''}`;
-        const bdw = lk?.border && realDepth && roomy && ds && depthFinal && !edgesDue ? lk.border : null;
+        const bdw = lk?.border && !p.bare && realDepth && roomy && ds && depthFinal && !edgesDue ? lk.border : null;
         const bKey = bdw ? `${layersId}|b${bdw.size}|${bdw.model}` : '';
         if (bdw && bord?.key !== bKey) {
           const key = bKey;
@@ -1461,7 +1469,7 @@ export function Depth3D(props: Props) {
           });
         }
         // Crisp edges: until what lies behind is made, the picture stays still (crispIn).
-        const cw3 = isCrisp && roomy && ds && lk?.crisp ? lk.crisp : null;
+        const cw3 = isCrisp && !p.bare && roomy && ds && lk?.crisp ? lk.crisp : null;
         const hKey = cw3 ? `${mapKey(p.src, depthName, '')}|${fillTag(cw3.model, sharpFill)}` : '';
         if (cw3 && behind?.key !== hKey) {
           const key = hKey;
@@ -1704,6 +1712,7 @@ export function Depth3D(props: Props) {
         // Still (paused, done moving, or the camera has caught up with the mouse): no need to keep drawing.
         const looksBusy = !fadeDone(focusF, t) || lookIn < 1 || (isCrisp && (!!behind?.ready || !!behind?.failed) && crispIn < 1) || (focusV > 0 && focusBusy);
         const still = (byMouse && !wig ? Math.abs(lean.x - want.x) + Math.abs(lean.y - want.y) <= 0.0005 : halted || (!wig && atRest(sharedCamera, route))) && !looksBusy;
+        goes.set((!byMouse || !!wig) && !halted && (!!wig || !atRest(sharedCamera, route)) && amount > 0);
         // (Videos and GIFs: also while their 3D eases in or out.)
         const fading = !!tr && trkFade !== (trkOn() ? 1 : 0);
         if (!still || env > 0 || subjBusy || fading) raf = requestAnimationFrame(frame);
@@ -1780,6 +1789,7 @@ export function Depth3D(props: Props) {
       stopVideo();
       player?.close();
       cancelAnimationFrame(raf);
+      goes.set(false);
       kick.current = () => {};
       stopMouse();
       leave();
@@ -1796,7 +1806,8 @@ export function Depth3D(props: Props) {
     if (!subjOn) return;
     let alive = true;
     const src = props.src;
-    void (props.depth === false ? Promise.resolve(null) : depthOf(src, true)).then(() => (alive ? subjectOf(src, true) : null)).then((m) => {
+    void (props.savedOutline ? subjectSaved(src)
+      : (props.depth === false ? Promise.resolve(null) : depthOf(src, true)).then(() => (alive ? subjectOf(src, true) : null))).then((m) => {
       if (!alive) return;
       const stats = maskStats(m);
       maskRef.current = m && stats ? { src, mask: m, stats } : null;
@@ -1807,13 +1818,13 @@ export function Depth3D(props: Props) {
       alive = false;
       subjectLetGo(src);
     };
-  }, [props.src, subjOn, props.subjectModel]);
+  }, [props.src, subjOn, props.subjectModel, !!props.savedOutline]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Resumed, resized, refitted, made stronger or a subject effect switched: draw again.
   useEffect(() => {
     kick.current();
   }, [props.halted, props.fit, props.amount, props.motion?.amount, props.motion?.speed, props.motion?.shape, props.subject?.lift,
-    props.layers?.edges, props.layers?.subjectOnly, props.layers?.layered?.model, !!props.layers?.layered, props.calm, props.looks]);
+    props.layers?.edges, props.layers?.subjectOnly, props.layers?.layered?.model, !!props.layers?.layered, props.calm, props.looks, props.bare]);
   useEffect(() => {
     const el = hostRef.current;
     if (!el) return;

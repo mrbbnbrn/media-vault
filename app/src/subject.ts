@@ -16,7 +16,8 @@
 
 import { api, type DepthMap, type SubjectInfo, type SubjectMask, type ViewerSettings } from './api';
 import { viewerPrefs } from './prefs';
-import { savedId, savedOr } from './derived';
+import { loadSaved, savedId, savedOr } from './derived';
+import { using } from './bgpace';
 import { depthBefore } from './depth';
 import { Failures } from './failures';
 import { onForget3d } from './forget3d';
@@ -122,6 +123,10 @@ interface Waiting {
   src: string;
   setup: SubjectSetup;
   urgent: boolean;
+  /** Asked for on its own too (preparing), not only wanted ahead or by a picture on screen. */
+  kept?: boolean;
+  /** Only wanted ahead, and nothing new is worked out now: the saved one or none. */
+  look?: boolean;
   seq: number;
   resolve: ((m: SubjectMask | null) => void)[];
 }
@@ -188,11 +193,34 @@ export function subjectOf(src: string, urgent = false, use?: SubjectSetup): Prom
     if (w) {
       if (urgent && !w.urgent) w.seq = ++seq;
       w.urgent ||= urgent;
+      w.kept ||= !urgent;
       w.resolve.push(resolve);
-    } else waiting.set(key, { src, setup: s, urgent, seq: ++seq, resolve: [resolve] });
+    } else waiting.set(key, { src, setup: s, urgent, kept: !urgent, seq: ++seq, resolve: [resolve] });
     if (urgent) askedAnew();
     void pump();
   });
+}
+
+/** The viewer wants an outline that isn't there yet (the one on screen, or one ahead). */
+export function subjectWanted(): boolean {
+  for (const w of waiting.values()) if (w.urgent || !w.kept) return true;
+  return false;
+}
+
+/** The outline of this picture only if it is there (in memory, or saved): nothing is worked out. */
+export async function subjectSaved(src: string): Promise<SubjectMask | null> {
+  if (!setup) await subjectPack();
+  const s = setup;
+  const id = savedId(src);
+  if (!s) return null;
+  const key = subjectKey(src, s);
+  const has = cache.get(key);
+  if (has || id == null) return has ?? null;
+  const gen = generation;
+  const m = await loadSaved('outline', subjectTag(s), id);
+  if (gen !== generation) return null;
+  if (m) remember(key, m);
+  return m;
 }
 
 /** The picture at `src` was left before its outline came: dropped unless it's wanted ahead or already running. */
@@ -212,15 +240,16 @@ export function subjectLetGo(src: string) {
 /**
  * Work out the outlines of these pictures in the background, most wanted
  * first (the next two pictures and the previous one: depth.ts pickAhead).
- * Each call replaces the last one's list.
+ * Each call replaces the last one's list. `look`: something plays, or they
+ * would come too late anyway, so only saved ones are fetched.
  */
-export function subjectAhead(srcs: string[], max = AHEAD_MAX) {
+export function subjectAhead(srcs: string[], max = AHEAD_MAX, look = false) {
   const s = setup;
   if (!s) return;
   const keys = srcs.slice(0, max).map((src) => subjectKey(src, s));
   for (const k of aheadKeys) {
     const w = waiting.get(k);
-    if (w && !keys.includes(k) && !w.urgent && k !== running) {
+    if (w && !keys.includes(k) && !w.urgent && !w.kept && k !== running) {
       waiting.delete(k);
       w.resolve.forEach((r) => r(null));
     }
@@ -228,7 +257,9 @@ export function subjectAhead(srcs: string[], max = AHEAD_MAX) {
   aheadKeys = keys;
   for (const src of srcs.slice(0, max)) {
     const k = subjectKey(src, s);
-    if (!known(k) && !waiting.has(k)) waiting.set(k, { src, setup: s, urgent: false, seq: ++seq, resolve: [] });
+    const w = waiting.get(k);
+    if (w) w.look = look;
+    else if (!known(k)) waiting.set(k, { src, setup: s, urgent: false, look, seq: ++seq, resolve: [] });
   }
   void pump();
 }
@@ -270,15 +301,27 @@ async function pump() {
       running = key;
       let m: SubjectMask | null = null;
       let broke = false;
+      const id = savedId(job.src);
+      /** Only wanted ahead, and nothing new is worked out now: the saved one, or none. */
+      const look = () => !job.urgent && !job.kept && (!!job.look || using().video);
+      const looked = look();
       try {
         const work = () => compute(job.src, job.setup, job.urgent);
-        m = savedId(job.src) == null ? await work() : await savedOr('outline', subjectTag(job.setup), job.src, work);
+        if (looked) m = id == null ? null : await loadSaved('outline', subjectTag(job.setup), id);
+        else m = id == null ? await work() : await savedOr('outline', subjectTag(job.setup), job.src, work);
       } catch {
         broke = true;
       } finally {
         running = null;
       }
       if (gen !== generation) continue;
+      if (looked && !m) {
+        // Not saved. Asked for in earnest meanwhile: worked out after all.
+        if (!look()) continue;
+        waiting.delete(key);
+        job.resolve.forEach((r) => r(null));
+        continue;
+      }
       const w = waiting.get(key);
       waiting.delete(key);
       if (broke) failed.note(key);
@@ -305,7 +348,7 @@ async function computeReal(src: string, s: SubjectSetup, urgent: boolean): Promi
   const side = s.side;
   const t0 = performance.now();
   // Decoded and resized in the worker (picturecache.ts): the window doesn't freeze.
-  const got = await pixelsOffThread(src, side, side);
+  const got = await pixelsOffThread(src, side, side, true);
   if (!got) throw new Error("the picture couldn't be read");
   const px = got.data;
   const m = await api.subjectEstimate({ width: side, height: side, model: s.model, urgent }, new Uint8Array(px.buffer, px.byteOffset, px.byteLength));

@@ -63,7 +63,8 @@ void main() {
   float l2 = max(m - d, 0.02);
   vec2 v1 = abs(xy) > 1e-6 ? normalize(vec2(xy, l1 - xx)) : (xx >= yy ? vec2(1.0, 0.0) : vec2(0.0, 1.0));
   vec2 v2 = vec2(-v1.y, v1.x);
-  const float REACH = 2.8;
+  // (A faint one ends sooner: past this it is too thin to be drawn at all, see the fragment shader.)
+  float REACH = min(2.8, sqrt(2.0 * log(max(aCol.a, 0.0022) / 0.002)));
   vec2 off = (v1 * min(sqrt(l1), 400.0) * aCorner.x + v2 * min(sqrt(l2), 400.0) * aCorner.y) * REACH;
   vAt = aCorner * REACH;
   vCol = aCol;
@@ -88,7 +89,22 @@ export interface SplatDrawer {
   /** Into the current canvas: `box` in pixels from the bottom left. */
   draw(pose: SplatPose, box: { x: number; y: number; w: number; h: number }): void;
   pivot: number;
+  /** Nothing is on it any more (its canvas is kept for the next picture). */
+  clear(): void;
   free(): void;
+}
+
+/** Drawn at this share of the screen's pixels while the camera moves (half the pixels), and at all of them once it rests. */
+export const MOVING_SCALE = 0.7;
+/** The camera counts as resting this long after its last step (following the mouse, it stops and goes all the time). */
+export const REST_MS = 180;
+
+/** The canvas and the picture's place in it (from the bottom left, whole pixels), for a box of CSS pixels at `scale` pixels each. */
+export function splatBox(cw: number, ch: number, box: { left: number; top: number; width: number; height: number }, scale: number) {
+  const px = (v: number) => Math.round(v * scale);
+  const H = Math.max(1, px(ch));
+  const h = Math.max(1, px(box.height));
+  return { W: Math.max(1, px(cw)), H, x: px(box.left), y: H - px(box.top) - h, w: Math.max(1, px(box.width)), h };
 }
 
 /** Null: no WebGL2 here. */
@@ -138,9 +154,13 @@ export function splatDrawer(canvas: HTMLCanvasElement): SplatDrawer | null {
   gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
   gl.clearColor(0, 0, 0, 0);
   let count = 0;
+  /** What is in the card's memory: the same scene again isn't sent again. */
+  let loaded: Uint8Array | null = null;
   const me: SplatDrawer = {
     pivot: 0.5,
     load(scene) {
+      if (scene === loaded) return;
+      loaded = scene;
       const v = new DataView(scene.buffer, scene.byteOffset, scene.byteLength);
       count = v.getUint32(4, true);
       gl.uniform2f(u.z, v.getFloat32(8, true), v.getFloat32(12, true));
@@ -164,7 +184,11 @@ export function splatDrawer(canvas: HTMLCanvasElement): SplatDrawer | null {
       gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, count);
       gl.disable(gl.SCISSOR_TEST);
     },
+    clear() {
+      if (!gl.isContextLost()) gl.clear(gl.COLOR_BUFFER_BIT);
+    },
     free() {
+      loaded = null;
       gl.deleteBuffer(corners);
       gl.deleteBuffer(blobs);
       gl.deleteVertexArray(vao);

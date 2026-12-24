@@ -16,13 +16,15 @@
 //
 // Videos are decoded by the backend's ffmpeg (video3d.rs), GIFs here.
 // One video at a time; the others wait in the queue. It steps aside while you
-// use the window, waits with "Pause background work", and stops on lock. What
+// use the window, waits while something that moves is being watched (quietwork.ts)
+// and with "Pause background work", and stops on lock. What
 // was asked for is kept in the vault until it is done or stopped (asked3d.ts),
 // so it goes on after the next unlock.
 
 import { useSyncExternalStore } from 'react';
 import { api, mediaUrl, onLocked, vaultSession, type DepthMap, type DerivedKind, type SubjectMask } from './api';
-import { backgroundPaused, giveWay, unseen } from './bgpace';
+import { backgroundPaused, giveWay, unseen, watching } from './bgpace';
+import { WAITS, whenUnwatched } from './quietwork';
 import { Conveyor } from './conveyor';
 import { saveViewerPrefs, viewerPrefs } from './prefs';
 import { beginJob, endJob, updateJob } from './jobs';
@@ -194,6 +196,8 @@ export interface Prep3dState {
   running: boolean;
   /** Stop was pressed: it ends after what the models are working on right now. */
   stopping: boolean;
+  /** Something that moves is being watched: it goes on after that. */
+  waiting: boolean;
   /** The one being prepared now (fraction 0–1; `left`: seconds still to go, from how fast it really goes, null = not known yet). */
   current: { id: number; name: string; fraction: number; left: number | null } | null;
   queue: { id: number; name: string }[];
@@ -201,7 +205,7 @@ export interface Prep3dState {
   lastError?: string;
 }
 
-let state: Prep3dState = { running: false, stopping: false, current: null, queue: [], lastError: '' };
+let state: Prep3dState = { running: false, stopping: false, waiting: false, current: null, queue: [], lastError: '' };
 const subs = new Set<() => void>();
 function set(patch: Partial<Prep3dState>) {
   state = { ...state, ...patch };
@@ -353,7 +357,7 @@ async function run() {
         currentTag = setup.tag;
         const whole = await prepareOne(it, setup, c, session, (f, left) => {
           set({ current: { id: it.id, name: it.name, fraction: f, left } });
-          if (stopped()) return;
+          if (stopped() || state.waiting) return;
           const all = doneFrames + mine + queue.reduce((n, q) => n + framesOf(q.it, q.c.every).frames, 0);
           const fraction = (doneFrames + f * mine) / Math.max(1, all);
           // (The ring works out its own time left once it has gone on for a bit.)
@@ -388,7 +392,7 @@ async function run() {
     const stopped = stopAll && !full;
     currentChoices = null;
     currentTag = null;
-    set({ running: false, stopping: false, current: null });
+    set({ running: false, stopping: false, waiting: false, current: null });
     endJob(JOB, {
       failed: failed > 0 && done === 0,
       summary: stopped ? `3D preparing stopped (${done} done; what was made is kept)` : failed ? `3D prepared for ${done}, failed for ${failed} (${lastError})` : `3D prepared for ${done} ${done === 1 ? 'video' : 'videos'}`,
@@ -650,12 +654,25 @@ interface CalmedShot {
 
 /** While you use the window, preparing lets go of the graphics card between two calls, for at most this long (ms). */
 const ASIDE_MS = 4000;
-/** Steps aside for you, and waits as long as background work is paused. Returns how long it waited (ms). */
+/** Waiting because something plays: said in the ring and the Prepare 3D window. */
+function waits(on: boolean) {
+  set({ waiting: on });
+  const name = state.current?.name;
+  if (name && !state.stopping) updateJob(JOB, { detail: on ? `${name} · ${WAITS}` : name });
+}
+/**
+ * Steps aside for you, waits while something that moves is being watched and as long as background work is
+ * paused. Returns how long it waited (ms).
+ */
 async function stepAside(stopped: () => boolean): Promise<number> {
   // (Nobody is looking: on with it. A hidden window's timers also only run now and then.)
   if (unseen()) return 0;
   const t0 = performance.now();
-  await giveWay(() => stopped() || (!backgroundPaused() && performance.now() - t0 > ASIDE_MS));
+  do {
+    await whenUnwatched(stopped, waits);
+    const t1 = performance.now();
+    await giveWay(() => stopped() || (!backgroundPaused() && performance.now() - t1 > ASIDE_MS));
+  } while (!stopped() && !unseen() && watching());
   return performance.now() - t0;
 }
 
@@ -703,6 +720,9 @@ async function prepareOne(it: Want3d, s: Setup, c: Video3dChoices, session: numb
   const last = index?.segs[index.segs.length - 1];
   // Carries on after the last saved piece.
   const from = last ? (it.kind === 'gif' ? last.t1 + 1 : last.t1 + 0.0005) : 0;
+  // (Before the video is opened: its reader is given up when it isn't asked for frames for long.)
+  if (watching()) await stepAside(stopped);
+  if (stopped()) return false;
   const src = await openSource(it, s.size, from);
   const worker = asking(new Worker(new URL('./video3dworker.ts', import.meta.url), { type: 'module' }));
   const squares = squareMaker(src.w, src.h);
@@ -792,6 +812,8 @@ async function prepareOne(it: Want3d, s: Setup, c: Video3dChoices, session: numb
       // per frame reloaded them for every frame. Meanwhile the worker finishes the block before.
       const t0 = performance.now();
       aside = 0;
+      if (k > 0 && watching()) aside += await stepAside(stopped);
+      if (stopped()) break;
       const frames: Shot[] = [];
       while (frames.length < block) {
         const f = await src.next();

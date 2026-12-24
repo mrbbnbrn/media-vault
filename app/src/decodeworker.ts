@@ -8,7 +8,8 @@
 // Out: { id, bmp, bytes } (both transferred back) or { id, error, bytes };
 // with `pixels`: { id, data: ArrayBuffer (RGBA), w, h, bytes } instead of the bitmap
 // (the 3D models' input and the 3D layers: no picture work on the window's thread at all).
-// Or In: { id, bmp, resizeWidth, resizeHeight }: a copy of a decoded picture, sharply resized. Out: { id, bmp }.
+// Or In: { id, bmp, resizeWidth, resizeHeight, pixels? }: a copy of a decoded picture, sharply resized.
+// Out: { id, bmp }, or with `pixels` { id, data, w, h }.
 
 interface Job {
   id: number;
@@ -21,12 +22,28 @@ interface Job {
 
 const post = (msg: unknown, transfer: Transferable[]) => (self as unknown as Worker).postMessage(msg, transfer);
 
+/** The bitmap's RGBA pixels (it is closed). */
+function read(bmp: ImageBitmap): { data: ArrayBuffer; w: number; h: number } {
+  const { width: w, height: h } = bmp;
+  try {
+    const ctx = new OffscreenCanvas(w, h).getContext('2d', { willReadFrequently: true });
+    if (!ctx) throw new Error('No canvas.');
+    ctx.drawImage(bmp, 0, 0);
+    return { data: ctx.getImageData(0, 0, w, h).data.buffer, w, h };
+  } finally {
+    bmp.close();
+  }
+}
+
 self.onmessage = async (e: MessageEvent<Job>) => {
   const { id, bytes, resizeWidth, resizeHeight, pixels } = e.data;
   if (e.data.bmp) {
     try {
       const out = await createImageBitmap(e.data.bmp, { resizeWidth, resizeHeight, resizeQuality: 'high' });
-      post({ id, bmp: out }, [out]);
+      if (pixels) {
+        const px = read(out);
+        post({ id, ...px }, [px.data]);
+      } else post({ id, bmp: out }, [out]);
     } catch (err) {
       post({ id, error: String(err) }, []);
     } finally {
@@ -46,15 +63,8 @@ self.onmessage = async (e: MessageEvent<Job>) => {
       bmp = await createImageBitmap(blob, resizeWidth ? { resizeWidth } : undefined);
     }
     if (pixels) {
-      const c = new OffscreenCanvas(bmp.width, bmp.height);
-      const ctx = c.getContext('2d', { willReadFrequently: true });
-      if (!ctx) throw new Error('No canvas.');
-      ctx.drawImage(bmp, 0, 0);
-      const data = ctx.getImageData(0, 0, bmp.width, bmp.height).data.buffer;
-      const w = bmp.width;
-      const h = bmp.height;
-      bmp.close();
-      post({ id, data, w, h, bytes }, [data, bytes]);
+      const px = read(bmp);
+      post({ id, ...px, bytes }, [px.data, bytes]);
       return;
     }
     post({ id, bmp, bytes }, [bmp, bytes]);

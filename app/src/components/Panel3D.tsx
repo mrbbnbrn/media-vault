@@ -526,7 +526,7 @@ export function Panel3D(props: Panel3DProps) {
   const realPart = (
     <section>
       <div className="note3">
-        Real 3D builds its own scene of the picture, so Effects and Edges don't show in it. The first time takes 10 to 20 seconds per picture.
+        Real 3D builds its own scene of the picture, so Effects and Edges don't show in it. A new one begins after about 5 seconds on a picture and takes 10 to 35 seconds; leaving the picture stops it.
         <button type="button" className="link" onClick={() => void change({ depthSharp: false })}>Turn Real 3D off</button>
       </div>
     </section>

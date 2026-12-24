@@ -384,6 +384,7 @@ fn with_model<T>(
             }
             Err(e) if e == STOPPED => return Err(e),
             Err(e) if gpu && attempt == 0 => {
+                gpuroom::trouble(&e);
                 // The card refuses: the processor for now (said in the badge and the log).
                 gpuroom::say(&format!("model: upscaler {} failed on the graphics card ({e}): on the processor for now", model.file()));
                 *lock(&CARD_PROBLEM) = Some(e);

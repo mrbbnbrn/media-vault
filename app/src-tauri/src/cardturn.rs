@@ -13,7 +13,8 @@
 //!   large picture doesn't hold up the scan either.
 //! - **Who goes first** when several wait: the depth of the picture on screen
 //!   (it moves with that alone), then what else is for it, then what was asked
-//!   for ahead or in the background (`Rank`).
+//!   for ahead or in the background, and last what needs the whole card for
+//!   long (Real 3D, sharp.rs) (`Rank`).
 //! - A model that runs on the **processor** keeps its turn (two of those would
 //!   fight for the processor) but leaves the card to the faces (`Turn::off_card`).
 
@@ -36,7 +37,7 @@ const HELD_UP: Duration = Duration::from_millis(300);
 const SAID_FOR: Duration = Duration::from_secs(10);
 
 /// What a turn is for: the smaller goes first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Rank {
     /// The depth of the picture on screen: it can move as soon as that is there.
     Moves = 0,
@@ -44,6 +45,8 @@ pub enum Rank {
     Screen = 1,
     /// Pictures worked out ahead, and preparing in the background.
     Behind = 2,
+    /// Real 3D (SHARP): every other model has to leave the card for it, so all of them go first.
+    Last = 3,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,7 +70,7 @@ struct State {
     /// How many wait in `turn`…
     waiting: usize,
     /// …and how many of each rank.
-    ranks: [usize; 3],
+    ranks: [usize; 4],
     /// A face run is on the card.
     face_on: bool,
     /// A face run waits, since then.
@@ -83,7 +86,7 @@ struct State {
 
 impl State {
     const fn new() -> Self {
-        State { card: Card::Free, since: None, waiting: 0, ranks: [0; 3], face_on: false, face_waits: None, owed: Duration::ZERO, share: None, last_face: None, held_up: None }
+        State { card: Card::Free, since: None, waiting: 0, ranks: [0; 4], face_on: false, face_waits: None, owed: Duration::ZERO, share: None, last_face: None, held_up: None }
     }
 
     /// The faces are in the middle of their share (and have something to do).
@@ -192,16 +195,30 @@ impl Desk {
 
     /// Wait for a turn (a 3D model, the upscaler) and keep it until this is dropped.
     pub fn turn(&self, rank: Rank) -> Turn<'_> {
+        self.turn_unless(rank, &|| false).expect("nothing stops this wait")
+    }
+
+    /// The same, but it stops waiting (None) once `gone` says that nobody wants it any more
+    /// (looked at every quarter of a second, and once more when its turn comes).
+    pub fn turn_unless(&self, rank: Rank, gone: &dyn Fn() -> bool) -> Option<Turn<'_>> {
         let mut s = self.lock();
         s.waiting += 1;
         s.ranks[rank as usize] += 1;
-        while !(s.may_take(Instant::now()) && s.is_next(rank)) {
+        let mut left = gone();
+        while !left && !(s.may_take(Instant::now()) && s.is_next(rank)) {
             s = self.wait(s);
+            left = gone();
         }
         s.waiting -= 1;
         s.ranks[rank as usize] -= 1;
+        if left {
+            drop(s);
+            // (Whoever waited behind it may be next now.)
+            self.changed.notify_all();
+            return None;
+        }
         s.take(Instant::now());
-        Turn { desk: self }
+        Some(Turn { desk: self })
     }
 
     /// Wait until a face run may go ahead (one at a time), until this is dropped.
@@ -495,7 +512,39 @@ mod tests {
         let order = order.lock().unwrap();
         assert_eq!(order[..2], ["depth", "outline"], "{order:?}");
         let s = desk.lock();
-        assert_eq!((order.len(), s.waiting, s.ranks), (4, 0, [0; 3]));
+        assert_eq!((order.len(), s.waiting, s.ranks), (4, 0, [0; 4]));
+    }
+
+    #[test]
+    fn real_3d_comes_after_everything_else_and_can_leave_the_queue() {
+        let desk = Arc::new(Desk::new());
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let held = desk.turn(Rank::Screen);
+        let all: Vec<_> = [("sharp", Rank::Last), ("next", Rank::Behind), ("depth", Rank::Moves)]
+            .into_iter()
+            .map(|(name, rank)| {
+                let (d, o) = (desk.clone(), order.clone());
+                let t = std::thread::spawn(move || {
+                    let _t = d.turn(rank);
+                    o.lock().unwrap().push(name);
+                });
+                std::thread::sleep(Duration::from_millis(30));
+                t
+            })
+            .collect();
+        // One whose picture was left while it waited: it goes without a turn, and is no longer counted.
+        let left = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (d, l) = (desk.clone(), left.clone());
+        let gone = std::thread::spawn(move || d.turn_unless(Rank::Last, &|| l.load(std::sync::atomic::Ordering::SeqCst)).is_none());
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(desk.lock().ranks, [1, 0, 1, 2]);
+        left.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(gone.join().unwrap());
+        assert_eq!(desk.lock().ranks, [1, 0, 1, 1]);
+        drop(held);
+        all.into_iter().for_each(|t| t.join().unwrap());
+        assert_eq!(*order.lock().unwrap(), ["depth", "next", "sharp"]);
+        assert!(desk.turn_unless(Rank::Last, &|| false).is_some());
     }
 
     #[test]
